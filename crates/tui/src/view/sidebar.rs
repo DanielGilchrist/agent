@@ -2726,7 +2726,7 @@ mod tests {
         );
         assert_eq!(
             text(&super::super::sidebar_title(&m, 41)),
-            "[1] Inbox 3 · Agents · heucrist… · Pinned"
+            "[1] Inbox 3 · Agents · helpcent… · Pinned"
         );
         assert_eq!(
             text(&super::super::sidebar_title(&m, 43)),
