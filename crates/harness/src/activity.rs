@@ -138,10 +138,7 @@ pub(crate) fn cut(text: &str) -> Cut {
         let opening = |text: String| Opening {
             text: long(&text),
             id: id.clone().unwrap_or_default(),
-            at: record
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .and_then(transcript::parse_time),
+            at: transcript::written_at(&record),
         };
         match said(&record) {
             Some(Said::Typed(text)) => {

@@ -5,7 +5,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use agent_core::activity::{Activity, Going, Reported, Stopped};
+use agent_core::activity::{Activity, Move, Reported};
 use agent_core::names::{AgentName, SessionName};
 use agent_core::paths::{PathError, RepoRoot, home};
 use agent_core::ports::{AgentRecord, Hint, Listing, Replaced, Store, StoreError, Unlisting};
@@ -440,17 +440,8 @@ impl Store for FsStore {
         self.rewrite(name, |activity| activity.acknowledged(SystemTime::now()))
     }
 
-    fn interrupt(
-        &self,
-        name: &SessionName,
-        proof: Going,
-        at: SystemTime,
-    ) -> Result<(), StoreError> {
-        self.rewrite(name, |activity| activity.interrupted(proof, at))
-    }
-
-    fn resume(&self, name: &SessionName, proof: Stopped) -> Result<(), StoreError> {
-        self.rewrite(name, |activity| activity.resumed(proof, SystemTime::now()))
+    fn apply(&self, name: &SessionName, to: &Move) -> Result<(), StoreError> {
+        self.rewrite(name, |activity| activity.moved(to, SystemTime::now()))
     }
 
     fn activity(&self, name: &SessionName) -> Result<Option<Activity>, StoreError> {
@@ -485,6 +476,8 @@ impl Store for FsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_core::activity::{MainEvent, TranscriptRef};
+    use agent_core::ports::{Probe, TranscriptStamp};
 
     fn name(s: &str) -> SessionName {
         s.parse().expect("parses")
@@ -784,39 +777,96 @@ mod tests {
         assert!(log.starts_with('[') && log.contains("a.json"), "{log}");
     }
 
+    fn from_transcripts(event: impl Into<MainEvent>) -> Reported {
+        Reported::main(event)
+            .interrupted_in_transcript()
+            .at_transcript(Some(TranscriptRef::new("/t/s.jsonl")))
+    }
+
+    fn stamp() -> TranscriptStamp {
+        TranscriptStamp::new(1, None)
+    }
+
+    /// The move `found` proves for `activity` as it stands.
+    fn proved(activity: &Activity, found: &Probe) -> Move {
+        activity
+            .probeable()
+            .and_then(|(_, standing)| standing.moved_by(found))
+            .expect("it moves")
+    }
+
     #[test]
     fn an_interrupt_is_written_only_for_the_activity_it_was_proved_for_and_can_be_undone() {
-        use agent_core::activity::{Input, MainEvent, State};
+        use agent_core::activity::{Input, State};
         let dir = tempfile::tempdir().expect("a temp dir");
         let store = FsStore::new(dir.path().to_path_buf());
-        let prompt = || Reported::main(MainEvent::Prompted(Input::User("go".into())));
-        let state = || store.activities().expect("reads")[&name("a")].state.clone();
+        let prompt = || from_transcripts(MainEvent::Prompted(Input::User("go".into())));
+        let read = || store.activities().expect("reads")[&name("a")].clone();
+        let interrupt = || {
+            proved(
+                &read(),
+                &Probe::Interrupted(stamp(), SystemTime::UNIX_EPOCH),
+            )
+        };
         store.report(&name("a"), prompt()).expect("reports");
-        let stale = store.activities().expect("reads")[&name("a")]
-            .going()
-            .expect("going");
+        let stale = interrupt();
         store.report(&name("a"), prompt()).expect("reports");
-        store
-            .interrupt(&name("a"), stale, SystemTime::now())
-            .expect("succeeds");
-        assert!(matches!(state(), State::Working { .. }));
+        store.apply(&name("a"), &stale).expect("succeeds");
+        assert!(matches!(read().state, State::Working { .. }));
 
-        let current = store.activities().expect("reads")[&name("a")]
-            .going()
-            .expect("going");
-        store
-            .interrupt(&name("a"), current, SystemTime::now())
-            .expect("succeeds");
-        assert_eq!(state(), State::Interrupted);
+        store.apply(&name("a"), &interrupt()).expect("succeeds");
+        assert_eq!(read().state, State::Interrupted);
 
-        let stopped = store.activities().expect("reads")[&name("a")]
-            .stopped()
-            .expect("stopped");
-        store.resume(&name("a"), stopped).expect("succeeds");
-        assert!(matches!(state(), State::Working { .. }));
+        let on = proved(&read(), &Probe::Going(stamp()));
+        store.apply(&name("a"), &on).expect("succeeds");
+        assert!(matches!(read().state, State::Working { .. }));
         store
-            .resume(&name("never-reported"), stopped)
+            .apply(&name("never-reported"), &on)
             .expect("nothing to change is fine");
+    }
+
+    #[test]
+    fn an_allowed_call_is_written_for_every_reader_only_for_the_question_it_was_proved_for() {
+        use agent_core::activity::{About, Common, ToolId};
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = FsStore::new(dir.path().to_path_buf());
+        let report = |event| {
+            store
+                .report(&name("a"), from_transcripts(event))
+                .expect("reports");
+        };
+        let ask = || Common::Asked {
+            question: "Bash: make".into(),
+            about: About::Call {
+                tool: "Bash".into(),
+                target: None,
+            },
+        };
+        let read = || {
+            FsStore::new(dir.path().to_path_buf())
+                .activity(&name("a"))
+                .expect("reads")
+                .expect("recorded")
+        };
+        let started = || {
+            let starts = [(ToolId::new("t1"), SystemTime::now())].into();
+            let starts = agent_core::ports::Starts::of(starts).expect("one started");
+            proved(&read(), &Probe::Started(stamp(), starts))
+        };
+        report(Common::ToolStarted {
+            id: ToolId::new("t1"),
+            tool: "Bash".into(),
+            target: None,
+        });
+        report(ask());
+        let stale = started();
+        report(ask());
+        store.apply(&name("a"), &stale).expect("succeeds");
+        assert_eq!(read().asks().len(), 1);
+
+        store.apply(&name("a"), &started()).expect("succeeds");
+        assert_eq!(read().asks(), []);
+        assert_eq!(read().current_tool().map(|t| t.name.as_str()), Some("Bash"));
     }
 
     #[test]

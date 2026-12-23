@@ -22,7 +22,7 @@ use super::sidebar::{
 };
 use super::{
     accent, age, ago, bold, dim, error, fit, justify, line_width, spinner, success, truncate_end,
-    truncate_start, warning, wrap,
+    truncate_start, warning, with_others_open, wrap,
 };
 use crate::cause::Cause;
 use crate::document::{
@@ -111,7 +111,7 @@ pub(super) fn page(m: &Model, area: Rect, width: usize, border: Style) -> Option
     let question = m
         .selected_entry()
         .and_then(|e| match m.status(e) {
-            AgentStatus::Asking { question, .. } => Some(question),
+            AgentStatus::Asking { question, more, .. } => Some((question, more)),
             _ => None,
         })
         .filter(|_| !pins_own);
@@ -156,8 +156,8 @@ pub(super) fn page(m: &Model, area: Rect, width: usize, border: Style) -> Option
     let top = placed.top;
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.extend(banner);
-    if let Some(question) = question {
-        lines.extend(question_lines(&question, columns));
+    if let Some((question, more)) = question {
+        lines.extend(question_lines(&question, more, columns));
     }
     lines.extend(body.pinned.iter().take(pinned).cloned());
     let from = lines.len();
@@ -202,24 +202,16 @@ pub(super) fn page(m: &Model, area: Rect, width: usize, border: Style) -> Option
 
 /// The question an agent asks, which takes the top row since it needs an
 /// answer and the document doesn't.
-fn question_lines(question: &str, columns: usize) -> Vec<Line<'static>> {
+fn question_lines(question: &str, more: usize, columns: usize) -> Vec<Line<'static>> {
     let ask = "i answer";
     let room = columns.saturating_sub(ask.len() + 3);
     let text = first_printable_line(question).unwrap_or_default();
-    vec![
-        justify(
-            vec![
-                Span::styled(
-                    format!("{} ", symbol(Symbol::Asking)),
-                    warning().add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(truncate_end(&text, room), warning()),
-            ],
-            vec![Span::raw(ask)],
-            columns,
-        ),
-        Line::raw(""),
-    ]
+    let mut asked = vec![Span::styled(
+        format!("{} ", symbol(Symbol::Asking)),
+        warning().add_modifier(Modifier::BOLD),
+    )];
+    asked.extend(with_others_open(&text, warning(), more, room));
+    vec![justify(asked, vec![Span::raw(ask)], columns), Line::raw("")]
 }
 
 /// `▌` in the gutter of the log entry the cursor is on while [0] has the
@@ -833,14 +825,15 @@ fn activity_state<'a>(
 ) -> log::ActivityStage<'a> {
     use agent_core::activity::State;
     let stale = activity.stale(m.clock.wall());
-    if let Some(ask) = activity.waiting() {
+    if let Some(open) = activity.waiting() {
         let by = match asking {
             Some(Asking::Subagent(id)) => activity.subagents.get(id).map(|s| s.title().to_string()),
             _ => None,
         };
         return log::ActivityStage::Asking {
-            since: ask.since,
-            question: &ask.question,
+            since: open.oldest.since,
+            question: open.oldest.text,
+            more: open.more,
             asking,
             by,
         };

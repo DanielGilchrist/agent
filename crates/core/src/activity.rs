@@ -7,7 +7,9 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ports::Probe;
+mod standing;
+
+pub use standing::{Asking, Going, Move, Standing, Stopped};
 
 /// No event for this long while working, with no tool running, looks stuck.
 /// Thinking through a long answer can go a few minutes without an event,
@@ -71,7 +73,7 @@ impl TaskId {
 }
 
 /// A tool call's id, as the harness names it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ToolId(String);
 
@@ -178,14 +180,15 @@ pub struct Conversing {
     pub continues: Option<TranscriptRef>,
 }
 
-/// How the harness lets the TUI know the user interrupted an activity.
+/// How a harness shows what its user did to an activity without a prompt:
+/// stopped it, let the call it asked about run, or had it carry on after all.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterruptSignal {
-    /// It sends an event, so the TUI has nothing to look for.
+    /// It sends events, so its transcript is never read for them.
     #[default]
     Reported,
-    /// Only the transcript shows it, which the TUI has to read.
+    /// Only its transcript shows them.
     Transcript,
 }
 
@@ -323,10 +326,12 @@ impl From<Common> for SubagentEvent {
 impl Common {
     fn answers(&self, by: &Answer) -> bool {
         match (self, by) {
-            (Self::ToolFinished { id }, Answer::ToolEnding(tool)) => id == tool,
-            (Self::ToolStarted { .. } | Self::ToolFinished { .. }, Answer::AnyTool)
-            | (Self::Declined, _) => true,
-            (Self::ToolStarted { .. } | Self::Asked { .. }, _) => false,
+            (Self::ToolFinished { id }, Answer::ToolEnding(_) | Answer::PerhapsEnding(_)) => {
+                by.is_end_of(id)
+            }
+            (Self::ToolStarted { .. } | Self::ToolFinished { .. }, Answer::AnyTool) => true,
+            (Self::ToolStarted { .. }, Answer::ToolEnding(_) | Answer::PerhapsEnding(_))
+            | (Self::Asked { .. } | Self::Declined, _) => false,
         }
     }
 }
@@ -344,20 +349,32 @@ impl Event {
         )
     }
 
-    fn is_from(&self, asker: &Origin) -> bool {
-        match (self, asker) {
-            (Self::Main(_), Origin::Main) => true,
-            (Self::Subagent(id, _), Origin::Subagent(asker)) => id == asker,
-            (Self::Main(_), Origin::Subagent(_)) | (Self::Subagent(..), Origin::Main) => false,
+    /// Whose question it says was turned down, without saying which.
+    fn declines(&self) -> Option<Origin> {
+        match self {
+            Self::Main(MainEvent::Common(Common::Declined)) => Some(Origin::Main),
+            Self::Subagent(id, SubagentEvent::Common(Common::Declined)) => {
+                Some(Origin::Subagent(id.clone()))
+            }
+            _ => None,
         }
     }
 
-    fn answers(&self, by: &Answer) -> bool {
+    /// Whether it shows `ask` was answered.
+    fn answers(&self, ask: &Ask) -> bool {
+        let by_subagent = |id: &AgentId| matches!(&ask.asker, Origin::Subagent(own) if own == id);
         match self {
-            Self::Main(MainEvent::Common(common))
-            | Self::Subagent(_, SubagentEvent::Common(common)) => common.answers(by),
-            Self::Main(MainEvent::Prompted(_) | MainEvent::Failed(_))
-            | Self::Subagent(_, SubagentEvent::Stopped) => true,
+            Self::Main(MainEvent::Common(common)) => {
+                ask.asker == Origin::Main && common.answers(&ask.answered_by)
+            }
+            Self::Subagent(id, SubagentEvent::Common(common)) => {
+                by_subagent(id) && common.answers(&ask.answered_by)
+            }
+            Self::Main(MainEvent::Prompted(_) | MainEvent::Failed(_)) => ask.asker == Origin::Main,
+            Self::Subagent(id, SubagentEvent::Stopped) => by_subagent(id),
+            Self::Subagent(_, SubagentEvent::Launched { tool, .. }) => {
+                ask.answered_by.is_end_of(tool)
+            }
             Self::Main(
                 MainEvent::Launched(_)
                 | MainEvent::Started
@@ -365,9 +382,7 @@ impl Event {
                 | MainEvent::Finished { .. }
                 | MainEvent::Ended,
             )
-            | Self::Subagent(_, SubagentEvent::Started { .. } | SubagentEvent::Launched { .. }) => {
-                false
-            }
+            | Self::Subagent(_, SubagentEvent::Started { .. }) => false,
         }
     }
 }
@@ -700,6 +715,7 @@ pub struct Tool {
 
 /// A question waiting on the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "FiledAsk", into = "FiledAsk")]
 pub struct Ask {
     pub asker: Origin,
     pub question: String,
@@ -707,14 +723,58 @@ pub struct Ask {
     pub since: SystemTime,
 }
 
+impl Ask {
+    /// Whether both came from one request, which could be about several calls.
+    fn is_one_with(&self, other: &Self) -> bool {
+        (&self.asker, &self.question, self.since) == (&other.asker, &other.question, other.since)
+    }
+}
+
+/// The questions waiting on the user, as the user would count them: one
+/// request tied to several calls is one question. A question that replaced
+/// another counts from when it was asked, so `oldest` is the oldest of those
+/// that can be told apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Questions<'a> {
+    pub oldest: OpenQuestion<'a>,
+    pub more: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenQuestion<'a> {
+    pub asker: &'a Origin,
+    pub text: &'a str,
+    pub since: SystemTime,
+    /// The call it is about, when it is known to be about just that one.
+    pub call: Option<&'a ToolId>,
+}
+
+/// The call a denial that named none was about.
+struct Denied(ToolId);
+
 /// What shows a question was answered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// The end of the tool call it's about.
+    /// The end of the call it named, by id or as one that looks like this, or
+    /// that call's start when the transcript shows one later than the
+    /// question.
     ToolEnding(ToolId),
-    /// Any tool activity from the asker, when the call isn't known.
+    /// The end of a call the asker had running when it asked something that
+    /// matched none of them. The question may have nothing to do with it, so
+    /// nothing short of its end is an answer.
+    PerhapsEnding(ToolId),
+    /// Any tool activity from the asker, which had nothing running when it
+    /// asked.
     AnyTool,
+}
+
+impl Answer {
+    fn is_end_of(&self, call: &ToolId) -> bool {
+        match self {
+            Self::ToolEnding(id) | Self::PerhapsEnding(id) => id == call,
+            Self::AnyTool => false,
+        }
+    }
 }
 
 /// A subagent the agent started.
@@ -955,64 +1015,6 @@ impl Session {
     }
 }
 
-/// How many reports an activity had taken when a proof was made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Revision(u64);
-
-/// Proof that an activity was going when its transcript was about to be
-/// read, and as of which report. Only [`Activity::going`] makes one, and
-/// only an activity still at that report takes what the read concluded, so
-/// a conclusion about an earlier turn can't change a later one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Going {
-    revision: Revision,
-    after: SystemTime,
-}
-
-/// The same for an activity that was interrupted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stopped {
-    revision: Revision,
-    after: SystemTime,
-}
-
-/// What a transcript is read to find out about an activity, with the proof
-/// the answer is applied under.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Standing {
-    /// Whether the user has interrupted it.
-    Going(Going),
-    /// Whether it has carried on after all.
-    Stopped(Stopped),
-}
-
-/// What an answer about a transcript does to the activity it was asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Move {
-    /// The user interrupted it, by the record written at the time given.
-    Interrupted(Going, SystemTime),
-    Resumed(Stopped),
-}
-
-impl Standing {
-    /// Records older than this say nothing about the activity as it stands.
-    pub fn after(self) -> SystemTime {
-        match self {
-            Self::Going(Going { after, .. }) | Self::Stopped(Stopped { after, .. }) => after,
-        }
-    }
-
-    /// How `probe` moves the activity this proves, if it does rather than
-    /// confirms it.
-    pub fn moved_by(self, probe: &Probe) -> Option<Move> {
-        match (self, probe) {
-            (Self::Going(proof), Probe::Interrupted(_, at)) => Some(Move::Interrupted(proof, *at)),
-            (Self::Stopped(proof), Probe::Going(_)) => Some(Move::Resumed(proof)),
-            _ => None,
-        }
-    }
-}
-
 /// An agent's state, since when, what it was last asked, and what it's
 /// waiting on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1033,8 +1035,7 @@ pub struct Activity {
     /// so a view can show progress as it happens and a proof can tell
     /// whether anything has been applied since it was made.
     pub events: u64,
-    /// Open questions, at most one per asker, oldest first.
-    pub asks: Vec<Ask>,
+    asks: Vec<Ask>,
     pub subagents: BTreeMap<AgentId, Subagent>,
     /// Only a listing, a launch, a start or an end changes them: they
     /// outlive prompts, failures and interrupts.
@@ -1162,6 +1163,13 @@ impl Activity {
         self.prompts != before.prompts
     }
 
+    /// Open questions, oldest first, at most one for each asker and
+    /// [`Answer`]. A question that could be about several calls is here once
+    /// for each. [`waiting`](Self::waiting) counts them as the user would.
+    pub fn asks(&self) -> &[Ask] {
+        &self.asks
+    }
+
     /// The background commands it has running, as of the latest listing.
     pub fn commands(&self) -> Option<&BackgroundCommands> {
         self.commands.as_ref()
@@ -1235,8 +1243,8 @@ impl Activity {
             activity.transcript = Some(conversation.at);
         }
         activity.interrupts = reported.interrupts;
-        let answered = activity.answer(&reported.event);
-        activity.apply(reported.event, answered, now);
+        let denied = activity.answer(&reported.event);
+        activity.apply(reported.event, denied, now);
         if !same_kind(&before, &activity.state) {
             activity.since = now;
         }
@@ -1303,20 +1311,49 @@ impl Activity {
         }
     }
 
-    /// Takes out the question `event` shows was answered.
-    fn answer(&mut self, event: &Event) -> Option<Ask> {
-        let at = self
-            .asks
-            .iter()
-            .position(|ask| event.is_from(&ask.asker) && event.answers(&ask.answered_by))?;
-        Some(self.asks.remove(at))
+    /// Takes out the questions `event` shows were answered.
+    fn answer(&mut self, event: &Event) -> Option<Denied> {
+        if let Some(asker) = event.declines() {
+            return self.decline(&asker);
+        }
+        self.asks.retain(|ask| !event.answers(ask));
+        None
     }
 
-    fn apply(&mut self, event: Event, answered: Option<Ask>, now: SystemTime) {
+    /// A denial says neither which call was denied nor which question that
+    /// answers, and a call can be denied without having asked. So it answers
+    /// one only when `asker` has one call running and one question, known to
+    /// be about that call.
+    fn decline(&mut self, asker: &Origin) -> Option<Denied> {
+        let [call] = self.running_by(asker, &self.state) else {
+            return None;
+        };
+        let mut own = self.asks.iter().filter(|ask| ask.asker == *asker);
+        let (only, None) = (own.next()?, own.next()) else {
+            return None;
+        };
+        let denied = match &only.answered_by {
+            Answer::ToolEnding(id) if *id == call.id => id.clone(),
+            Answer::ToolEnding(_) | Answer::PerhapsEnding(_) | Answer::AnyTool => return None,
+        };
+        self.asks.retain(|ask| ask.asker != *asker);
+        Some(Denied(denied))
+    }
+
+    /// The calls `asker` has running, where `state` is the agent's own.
+    fn running_by<'a>(&'a self, asker: &Origin, state: &'a State) -> &'a [Tool] {
+        match (asker, state) {
+            (Origin::Main, State::Working { tools }) => tools,
+            (Origin::Main, _) => &[],
+            (Origin::Subagent(id), _) => self.subagents.get(id).map_or(&[], Subagent::tools),
+        }
+    }
+
+    fn apply(&mut self, event: Event, denied: Option<Denied>, now: SystemTime) {
         let state = std::mem::replace(&mut self.state, State::Idle);
         self.state = match event {
-            Event::Main(event) => self.apply_main(event, state, answered, now),
-            Event::Subagent(id, event) => self.apply_subagent(&id, event, state, answered, now),
+            Event::Main(event) => self.apply_main(event, state, denied, now),
+            Event::Subagent(id, event) => self.apply_subagent(&id, event, state, denied, now),
         };
     }
 
@@ -1324,7 +1361,7 @@ impl Activity {
         &mut self,
         event: MainEvent,
         state: State,
-        answered: Option<Ask>,
+        denied: Option<Denied>,
         now: SystemTime,
     ) -> State {
         match event {
@@ -1381,12 +1418,12 @@ impl Activity {
                 State::Working { tools }
             }
             MainEvent::Common(Common::ToolFinished { id }) => finish(state, &id),
-            MainEvent::Common(Common::Declined) => match declined(answered) {
-                Some(id) => finish(state, &id),
+            MainEvent::Common(Common::Declined) => match denied {
+                Some(Denied(id)) => finish(state, &id),
                 None => state,
             },
             MainEvent::Common(Common::Asked { question, about }) => {
-                self.ask(Origin::Main, question, about, &state, now);
+                self.ask(&Origin::Main, &question, about, &state, now);
                 state
             }
         }
@@ -1397,10 +1434,10 @@ impl Activity {
         id: &AgentId,
         event: SubagentEvent,
         state: State,
-        answered: Option<Ask>,
+        denied: Option<Denied>,
         now: SystemTime,
     ) -> State {
-        let state = self.apply_subagent_event(id.clone(), event, state, answered, now);
+        let state = self.apply_subagent_event(id.clone(), event, state, denied, now);
         if let Some(subagent) = self.subagents.get_mut(id) {
             subagent.heard = now;
         }
@@ -1431,7 +1468,7 @@ impl Activity {
         id: AgentId,
         event: SubagentEvent,
         state: State,
-        answered: Option<Ask>,
+        denied: Option<Denied>,
         now: SystemTime,
     ) -> State {
         match event {
@@ -1480,36 +1517,41 @@ impl Activity {
                 state
             }
             SubagentEvent::Common(Common::Declined) => {
-                if let (Some(subagent), Some(tool)) =
-                    (self.subagents.get_mut(&id), declined(answered))
+                if let (Some(subagent), Some(Denied(tool))) = (self.subagents.get_mut(&id), denied)
                 {
                     subagent.end(&tool);
                 }
                 state
             }
             SubagentEvent::Common(Common::Asked { question, about }) => {
-                self.ask(Origin::Subagent(id), question, about, &state, now);
+                self.ask(&Origin::Subagent(id), &question, about, &state, now);
                 state
             }
         }
     }
 
+    /// A newer question replaces the asker's older one with the same
+    /// [`Answer`]. For questions that matched no call, nothing reported tells
+    /// an older one still open from one already answered, so the one shown is
+    /// the newest, which was open last. It is tied to every call the older
+    /// one was, so replacing it frees nothing sooner.
     fn ask(
         &mut self,
-        asker: Origin,
-        question: String,
+        asker: &Origin,
+        question: &str,
         about: About,
         state: &State,
         now: SystemTime,
     ) {
-        let answered_by = self.answered_by(&asker, about, state);
-        self.asks.retain(|ask| ask.asker != asker);
-        self.asks.push(Ask {
-            asker,
-            question,
+        let answers = self.answered_by(asker, about, state);
+        self.asks
+            .retain(|ask| ask.asker != *asker || !answers.contains(&ask.answered_by));
+        self.asks.extend(answers.into_iter().map(|answered_by| Ask {
+            asker: asker.clone(),
+            question: question.into(),
             answered_by,
             since: now,
-        });
+        }));
     }
 
     /// The finished activity's background subagents replace the ones tracked.
@@ -1531,24 +1573,31 @@ impl Activity {
         }
     }
 
-    /// What will show `asker`'s question about `about` was answered: the
-    /// end of the matching call it most recently started, when there is one.
-    fn answered_by(&self, asker: &Origin, about: About, state: &State) -> Answer {
-        let (tool, target) = match about {
-            About::Tool(id) => return Answer::ToolEnding(id),
-            About::Call { tool, target } => (tool, target),
-            About::Unknown => return Answer::AnyTool,
+    /// What will show `asker`'s question about `about` was answered. One that
+    /// describes its call goes to every running call that fits, whether or not
+    /// it has a question open: any of them may be the one asking, and a call
+    /// asking again must renew its own.
+    fn answered_by(&self, asker: &Origin, about: About, state: &State) -> Vec<Answer> {
+        let running = self.running_by(asker, state);
+        let fitting: Vec<Answer> = match about {
+            About::Tool(id) => vec![Answer::ToolEnding(id)],
+            About::Call { tool, target } => running
+                .iter()
+                .filter(|t| t.name == tool && t.target == target)
+                .map(|t| Answer::ToolEnding(t.id.clone()))
+                .collect(),
+            About::Unknown => Vec::new(),
         };
-        let running: &[Tool] = match (asker, state) {
-            (Origin::Main, State::Working { tools }) => tools,
-            (Origin::Main, _) => &[],
-            (Origin::Subagent(id), _) => self.subagents.get(id).map_or(&[], Subagent::tools),
-        };
+        if !fitting.is_empty() {
+            return fitting;
+        }
+        if running.is_empty() {
+            return vec![Answer::AnyTool];
+        }
         running
             .iter()
-            .rev()
-            .find(|t| t.name == tool && t.target == target)
-            .map_or(Answer::AnyTool, |t| Answer::ToolEnding(t.id.clone()))
+            .map(|t| Answer::PerhapsEnding(t.id.clone()))
+            .collect()
     }
 
     /// Drops what only the foreground held: its subagents, and every question
@@ -1665,9 +1714,27 @@ impl Activity {
         self.count(now, |l| matches!(l, Liveness::Lost { .. }))
     }
 
-    /// The question that's waited longest, if any.
-    pub fn waiting(&self) -> Option<&Ask> {
-        self.asks.first()
+    /// The question that's waited longest, if any, and how many others wait.
+    pub fn waiting(&self) -> Option<Questions<'_>> {
+        let first = self.asks.first()?;
+        let is_shared = self.asks[1..].iter().any(|ask| ask.is_one_with(first));
+        let call = match &first.answered_by {
+            Answer::ToolEnding(id) if !is_shared => Some(id),
+            Answer::ToolEnding(_) | Answer::PerhapsEnding(_) | Answer::AnyTool => None,
+        };
+        Some(Questions {
+            oldest: OpenQuestion {
+                asker: &first.asker,
+                text: &first.question,
+                since: first.since,
+                call,
+            },
+            more: self
+                .asks
+                .windows(2)
+                .filter(|pair| !pair[0].is_one_with(&pair[1]))
+                .count(),
+        })
     }
 
     /// The user has looked at it: a finished activity stops being news. This
@@ -1682,60 +1749,6 @@ impl Activity {
             },
             _ => self,
         }
-    }
-
-    /// The proof to read its transcript for an interrupt, while it is going.
-    pub fn going(&self) -> Option<Going> {
-        self.state.is_going().then_some(Going {
-            revision: Revision(self.events),
-            after: self.since,
-        })
-    }
-
-    /// The proof to read its transcript for it carrying on, while it is
-    /// interrupted.
-    pub fn stopped(&self) -> Option<Stopped> {
-        matches!(self.state, State::Interrupted).then_some(Stopped {
-            revision: Revision(self.events),
-            after: self.since,
-        })
-    }
-
-    /// What its transcript is worth reading for, if anything.
-    pub fn standing(&self) -> Option<Standing> {
-        self.going()
-            .map(Standing::Going)
-            .or_else(|| self.stopped().map(Standing::Stopped))
-    }
-
-    /// The user interrupted the activity `proof` was made for, by the record
-    /// written at `at`, which is when it counts as interrupted. Reports and
-    /// applied conclusions are counted, so an activity still at the proof's
-    /// count has had none since, and nothing else moves a going activity on.
-    /// Any other activity is returned as it was.
-    #[must_use]
-    pub fn interrupted(mut self, proof: Going, at: SystemTime) -> Self {
-        if proof.revision != Revision(self.events) {
-            return self;
-        }
-        self.keep_background();
-        self.state = State::Interrupted;
-        self.since = at;
-        self.events += 1;
-        self
-    }
-
-    /// The interrupted activity `proof` was made for carried on after all,
-    /// under the same rule as [`Self::interrupted`].
-    #[must_use]
-    pub fn resumed(mut self, proof: Stopped, now: SystemTime) -> Self {
-        if proof.revision != Revision(self.events) {
-            return self;
-        }
-        self.state = State::Working { tools: Vec::new() };
-        self.since = now;
-        self.events += 1;
-        self
     }
 
     /// The tool most recently started, if any is running.
@@ -1767,6 +1780,67 @@ fn readable_commands<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<BackgroundCommands>, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).ok())
+}
+
+/// A question as an activity file holds it. A guess is written as the end of
+/// its call with `placed` beside it, so a binary from before guesses were told
+/// apart still reads the file and waits for that call.
+#[derive(Clone, Serialize, Deserialize)]
+struct FiledAsk {
+    asker: Origin,
+    question: String,
+    answered_by: FiledAnswer,
+    since: SystemTime,
+    #[serde(default)]
+    placed: Placed,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FiledAnswer {
+    ToolEnding(ToolId),
+    AnyTool,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Placed {
+    #[default]
+    Named,
+    Assumed,
+}
+
+impl From<Ask> for FiledAsk {
+    fn from(ask: Ask) -> Self {
+        let (answered_by, placed) = match ask.answered_by {
+            Answer::ToolEnding(id) => (FiledAnswer::ToolEnding(id), Placed::Named),
+            Answer::PerhapsEnding(id) => (FiledAnswer::ToolEnding(id), Placed::Assumed),
+            Answer::AnyTool => (FiledAnswer::AnyTool, Placed::Named),
+        };
+        Self {
+            asker: ask.asker,
+            question: ask.question,
+            answered_by,
+            since: ask.since,
+            placed,
+        }
+    }
+}
+
+impl From<FiledAsk> for Ask {
+    fn from(filed: FiledAsk) -> Self {
+        let answered_by = match (filed.answered_by, filed.placed) {
+            (FiledAnswer::ToolEnding(id), Placed::Named) => Answer::ToolEnding(id),
+            (FiledAnswer::ToolEnding(id), Placed::Assumed) => Answer::PerhapsEnding(id),
+            (FiledAnswer::AnyTool, Placed::Named | Placed::Assumed) => Answer::AnyTool,
+        };
+        Self {
+            asker: filed.asker,
+            question: filed.question,
+            answered_by,
+            since: filed.since,
+        }
+    }
 }
 
 /// An activity file as written by any version, including ones that kept a
@@ -2023,17 +2097,6 @@ fn running(state: State) -> Vec<Tool> {
     }
 }
 
-/// The call a declined question was about, when it named one.
-fn declined(answered: Option<Ask>) -> Option<ToolId> {
-    match answered {
-        Some(Ask {
-            answered_by: Answer::ToolEnding(id),
-            ..
-        }) => Some(id),
-        _ => None,
-    }
-}
-
 fn finish(state: State, id: &ToolId) -> State {
     match state {
         State::Working { mut tools } => {
@@ -2055,6 +2118,7 @@ fn same_kind(a: &State, b: &State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ports::{Probe, Starts};
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
@@ -2359,8 +2423,8 @@ mod tests {
             (4, main(asked("Bash: git push"))),
         ]);
         assert_eq!(
-            both.waiting().map(|a| a.question.as_str()),
-            Some("Bash: cargo test"),
+            both.waiting().map(|w| (w.oldest.text, w.more)),
+            Some(("Bash: cargo test", 1)),
             "longest wait first"
         );
         let one = Activity::next(Some(both), main(end("u")), at(5));
@@ -2935,9 +2999,694 @@ mod tests {
         }
     }
 
+    fn asks_to_run(tool: &str, target: Option<&str>) -> Common {
+        Common::Asked {
+            question: tool.into(),
+            about: About::Call {
+                tool: tool.into(),
+                target: target.map(Into::into),
+            },
+        }
+    }
+
+    /// Working on `t1` since 11, and asking to run it since 12.
+    fn asking_to_run_t1() -> Activity {
+        Activity::next(
+            Some(working_on_a_prompt()),
+            main(asks_to_run("Bash", None)),
+            at(12),
+        )
+    }
+
+    fn stamp() -> crate::ports::TranscriptStamp {
+        crate::ports::TranscriptStamp::new(1, None)
+    }
+
+    fn started_at(calls: &[(&str, u64)]) -> Probe {
+        let starts = calls
+            .iter()
+            .map(|(id, secs)| (ToolId::new(*id), at(*secs)))
+            .collect();
+        Probe::Started(stamp(), Starts::of(starts).expect("one started"))
+    }
+
+    fn proved(activity: &Activity, found: &Probe) -> Option<Move> {
+        activity.standing()?.moved_by(found)
+    }
+
+    /// `activity` once a read of its transcript found `calls` last started
+    /// when given.
+    fn seen(activity: Activity, calls: &[(&str, u64)]) -> Activity {
+        match proved(&activity, &started_at(calls)) {
+            Some(to) => activity.moved(&to, at(100)),
+            None => activity,
+        }
+    }
+
+    fn seen_starting(activity: Activity, secs: u64) -> Activity {
+        let calls: Vec<String> = looked_for(&activity);
+        let calls: Vec<(&str, u64)> = calls.iter().map(|id| (id.as_str(), secs)).collect();
+        if calls.is_empty() {
+            return activity;
+        }
+        seen(activity, &calls)
+    }
+
+    fn looked_for(activity: &Activity) -> Vec<String> {
+        activity
+            .standing()
+            .iter()
+            .flat_map(Standing::calls)
+            .map(|id| id.as_str().to_string())
+            .collect()
+    }
+
+    fn interrupts(activity: &Activity, secs: u64) -> Move {
+        proved(activity, &Probe::Interrupted(stamp(), at(secs))).expect("going")
+    }
+
+    fn resumes(activity: &Activity) -> Move {
+        proved(activity, &Probe::Going(stamp())).expect("stopped")
+    }
+
+    #[test]
+    fn a_call_that_starts_after_its_question_answers_it_and_is_what_the_agent_works_on() {
+        let asking = asking_to_run_t1();
+        assert_eq!(looked_for(&asking), ["t1"]);
+        assert_eq!(asking.hold(at(13)), Some(Hold::Asking));
+        let ran = seen_starting(asking.clone(), 13);
+        assert_eq!(questions(&ran), [""; 0]);
+        assert_eq!(ran.hold(at(13)), None);
+        assert_eq!((&ran.state, ran.since), (&asking.state, asking.since));
+        assert_eq!(
+            ran.current_tool().map(|t| t.id.as_str()),
+            Some("t1"),
+            "it runs until its own end is reported"
+        );
+        assert_eq!(looked_for(&ran), [""; 0], "nothing is left to look for");
+    }
+
+    #[test]
+    fn a_call_that_started_no_later_than_its_question_leaves_it_open() {
+        for secs in [11, 12] {
+            let asking = seen_starting(asking_to_run_t1(), secs);
+            assert_eq!(asking.hold(at(20)), Some(Hold::Asking), "started at {secs}");
+        }
+    }
+
+    #[test]
+    fn a_call_that_asks_again_after_starting_waits_for_a_start_later_than_that() {
+        let ran = seen_starting(asking_to_run_t1(), 13);
+        let again = Activity::next(Some(ran), main(asks_to_run("Bash", None)), at(14));
+        assert_eq!(questions(&seen_starting(again.clone(), 13)), ["Bash"]);
+        assert_eq!(questions(&seen_starting(again, 15)), [""; 0]);
+    }
+
+    #[test]
+    fn a_start_proved_before_the_call_asked_again_cannot_answer_the_newer_question() {
+        let asking = asking_to_run_t1();
+        let allowed = proved(&asking, &started_at(&[("t1", 13)])).expect("allowed");
+        let again = Activity::next(Some(asking), main(asks_to_run("Bash", None)), at(14));
+        assert_eq!(again.clone().moved(&allowed, at(15)), again);
+    }
+
+    #[test]
+    fn a_started_call_answers_only_the_question_about_it() {
+        let mut asking = asking_to_run_t1();
+        asking.asks.push(Ask {
+            asker: Origin::Main,
+            question: "which?".into(),
+            answered_by: Answer::ToolEnding(ToolId::new("t2")),
+            since: at(12),
+        });
+        let ran = seen_starting(asking, 13);
+        assert_eq!(questions(&ran), ["which?"]);
+        assert_eq!(ran.hold(at(14)), Some(Hold::Asking));
+    }
+
+    #[test]
+    fn a_transcript_is_read_only_for_a_harness_that_sends_no_events_and_named_one() {
+        let transcript = TranscriptRef::new("/t/s.jsonl");
+        let asking = asking_to_run_t1();
+        for activity in [
+            working_on_a_prompt(),
+            asking.clone(),
+            interrupted(working_on_a_prompt()),
+        ] {
+            let with = |interrupts, transcript: Option<&TranscriptRef>| Activity {
+                interrupts,
+                transcript: transcript.cloned(),
+                ..activity.clone()
+            };
+            assert_eq!(
+                with(InterruptSignal::Transcript, Some(&transcript)).probeable(),
+                activity.standing().map(|standing| (&transcript, standing))
+            );
+            for unread in [
+                with(InterruptSignal::Reported, Some(&transcript)),
+                with(InterruptSignal::Transcript, None),
+            ] {
+                assert_eq!(unread.probeable(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn no_start_is_looked_for_without_a_question_about_a_running_call_of_the_agents_own() {
+        let nothing_runs = run(vec![(10, main(user("go"))), (12, main(asked("Bash")))]);
+        let subagents = run(vec![
+            (0, main(start("agent", "Agent"))),
+            (1, sub("a", started())),
+            (2, sub("a", start("x", "Bash"))),
+            (3, sub("a", asks_to_run("Bash", None))),
+        ]);
+        assert_eq!(
+            subagents.waiting().and_then(|w| w.oldest.call),
+            Some(&ToolId::new("x"))
+        );
+        for activity in [nothing_runs, subagents] {
+            assert_eq!(looked_for(&activity), [""; 0]);
+            assert_eq!(seen_starting(activity, 20).asks.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_started_call_answers_its_own_question_and_not_a_subagents() {
+        let both = run(vec![
+            (0, main(start("t", "Agent"))),
+            (1, sub("a", launched("t"))),
+            (2, sub("a", start("x", "Bash"))),
+            (3, sub("a", asks_to_run("Bash", None))),
+            (4, main(start("y", "Bash"))),
+            (5, main(asks_to_run("Bash", None))),
+        ]);
+        assert_eq!(both.asks.len(), 2);
+        let one = seen_starting(both, 6);
+        assert_eq!(
+            one.asks.iter().map(|a| &a.asker).collect::<Vec<_>>(),
+            [&Origin::Subagent(AgentId::new("a"))]
+        );
+        assert_eq!(one.hold(at(7)), Some(Hold::Asking));
+    }
+
+    mod several_questions {
+        use super::*;
+
+        fn running(calls: &[(&str, &str)]) -> Vec<(u64, Reported)> {
+            std::iter::once((0, main(user("go"))))
+                .chain(calls.iter().map(|(id, tool)| (1, main(start(id, tool)))))
+                .collect()
+        }
+
+        fn then(activity: Activity, secs: u64, reported: Reported) -> Activity {
+            Activity::next(Some(activity), reported, at(secs))
+        }
+
+        /// `calls` started at 1, then asked about in the order of `asks` from
+        /// 10 on, a second apart.
+        fn asking(calls: &[(&str, &str)], asks: &[Common]) -> Activity {
+            (10..)
+                .zip(asks)
+                .fold(run(running(calls)), |activity, (secs, ask)| {
+                    then(activity, secs, main(ask.clone()))
+                })
+        }
+
+        fn wants(tool: &str) -> Common {
+            asks_to_run(tool, None)
+        }
+
+        fn about(id: &str, question: &str) -> Common {
+            Common::Asked {
+                question: question.into(),
+                about: About::Tool(ToolId::new(id)),
+            }
+        }
+
+        /// The calls with a question open and when each was asked.
+        fn open(activity: &Activity) -> Vec<(&str, u64)> {
+            activity
+                .asks
+                .iter()
+                .map(|ask| {
+                    let id = match &ask.answered_by {
+                        Answer::ToolEnding(id) | Answer::PerhapsEnding(id) => id.as_str(),
+                        Answer::AnyTool => "any",
+                    };
+                    let asked = ask.since.duration_since(SystemTime::UNIX_EPOCH);
+                    (id, asked.expect("after").as_secs())
+                })
+                .collect()
+        }
+
+        fn counted(activity: &Activity) -> Option<(&str, Option<&str>, usize)> {
+            let Questions { oldest, more } = activity.waiting()?;
+            Some((oldest.text, oldest.call.map(ToolId::as_str), more))
+        }
+
+        fn holds(activity: &Activity) -> bool {
+            activity.hold(at(50)) == Some(Hold::Asking)
+        }
+
+        const BOTH: [(&str, &str); 2] = [("a", "Bash"), ("b", "Edit")];
+        const ALIKE: [(&str, &str); 2] = [("a", "Bash"), ("b", "Bash")];
+
+        #[test]
+        fn a_call_ending_leaves_the_question_asked_before_it_about_another_open() {
+            let asking = asking(&BOTH, &[wants("Edit"), wants("Bash")]);
+            assert_eq!(counted(&asking), Some(("Edit", Some("b"), 1)));
+            let one = then(asking, 20, main(end("a")));
+            assert_eq!((open(&one), holds(&one)), (vec![("b", 10)], true));
+            let none = then(one, 21, main(end("b")));
+            assert_eq!((open(&none), holds(&none)), (vec![], false));
+        }
+
+        #[test]
+        fn a_question_matching_no_running_call_stays_until_every_call_running_then_ends() {
+            for ask in [wants("mcp__db__query"), asked("Pick one")] {
+                let asking = asking(&BOTH, &[ask]);
+                assert_eq!(open(&asking), [("a", 10), ("b", 10)]);
+                let other = then(asking, 20, main(start("c", "Read")));
+                let other = then(other, 21, main(end("c")));
+                assert_eq!(open(&other), [("a", 10), ("b", 10)]);
+                let one = then(other, 22, main(end("a")));
+                assert!(holds(&one));
+                assert!(!holds(&then(one, 23, main(end("b")))));
+            }
+        }
+
+        #[test]
+        fn a_request_like_several_calls_is_one_question_until_all_of_them_end() {
+            let asking = asking(&ALIKE, &[wants("Bash")]);
+            assert_eq!(counted(&asking), Some(("Bash", None, 0)));
+            let one = then(asking, 20, main(end("b")));
+            assert_eq!(counted(&one), Some(("Bash", Some("a"), 0)));
+            assert!(holds(&one));
+            assert!(!holds(&then(one, 21, main(end("a")))));
+        }
+
+        #[test]
+        fn a_question_unlike_any_running_call_waits_beside_the_calls_own_and_outlasts_its_start() {
+            for unrelated in [wants("mcp__db__query"), asked("Pick one")] {
+                let guess = asking(&BOTH[..1], std::slice::from_ref(&unrelated));
+                assert_eq!(open(&seen(guess, &[("a", 12)])), [("a", 10)]);
+
+                let both = asking(&BOTH, &[wants("Bash"), unrelated]);
+                assert_eq!(open(&both), [("a", 10), ("a", 11), ("b", 11)]);
+                assert_eq!(counted(&both), Some(("Bash", Some("a"), 1)));
+
+                let one = then(both.clone(), 20, main(end("b")));
+                assert_eq!(open(&one), [("a", 10), ("a", 11)]);
+                assert_eq!(counted(&one), Some(("Bash", Some("a"), 1)));
+                assert_eq!(open(&then(one, 21, main(end("a")))), []);
+
+                let started = seen(both, &[("a", 12)]);
+                assert_eq!(open(&started), [("a", 11), ("b", 11)]);
+                assert_eq!(looked_for(&started), [""; 0]);
+            }
+        }
+
+        #[test]
+        fn a_calls_own_question_does_not_replace_one_only_assumed_to_be_about_it() {
+            let asking = asking(&BOTH[..1], &[asked("Pick one"), wants("Bash")]);
+            assert_eq!(questions(&asking), ["Pick one", "Bash"]);
+            assert_eq!(counted(&asking), Some(("Pick one", None, 1)));
+        }
+
+        #[test]
+        fn a_call_asking_again_is_not_answered_by_its_start_before_that_once_its_double_ends() {
+            let first = asking(&ALIKE[..1], &[wants("Bash")]);
+            let doubled = then(first, 11, main(start("b", "Bash")));
+            let again = then(doubled, 13, main(wants("Bash")));
+            let one = then(again, 14, main(end("b")));
+            let read = seen(one, &[("a", 12)]);
+            assert_eq!((open(&read), holds(&read)), (vec![("a", 13)], true));
+        }
+
+        #[test]
+        fn a_start_leaves_a_request_like_two_calls_open_about_the_other() {
+            let asking = asking(&ALIKE, &[wants("Bash")]);
+            assert_eq!(looked_for(&asking), ["a", "b"]);
+            let one = seen(asking, &[("a", 11)]);
+            assert_eq!((open(&one), holds(&one)), (vec![("b", 10)], true));
+            assert!(!holds(&seen(one, &[("b", 12)])));
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Step {
+            Begin(usize),
+            /// The call's permission menu opens, reported without its id.
+            Permission(usize),
+            /// A menu that isn't about the call opens and stays while it runs.
+            Dialog(usize),
+            /// The user lets the call run, which only the transcript shows.
+            Start(usize),
+            End(usize),
+            /// The call is denied, reported without its id.
+            Deny(usize),
+        }
+
+        /// What is on the screen and in the transcript, whatever was reported.
+        #[derive(Debug, Clone, Default)]
+        struct Screen {
+            running: [bool; 2],
+            permission: [bool; 2],
+            dialog: [bool; 2],
+            starts: BTreeMap<usize, u64>,
+        }
+
+        impl Screen {
+            fn after(mut self, step: Step, secs: u64) -> Option<Self> {
+                let (Step::Begin(call)
+                | Step::Permission(call)
+                | Step::Dialog(call)
+                | Step::Start(call)
+                | Step::End(call)
+                | Step::Deny(call)) = step;
+                if self.running[call] == matches!(step, Step::Begin(_)) {
+                    return None;
+                }
+                match step {
+                    Step::Begin(_) => self.running[call] = true,
+                    Step::Permission(_) => self.permission[call] = true,
+                    Step::Dialog(_) => self.dialog[call] = true,
+                    Step::Start(_) => {
+                        self.permission[call] = false;
+                        self.starts.insert(call, secs);
+                    }
+                    Step::End(_) | Step::Deny(_) => {
+                        self.permission[call] = false;
+                        self.dialog[call] = false;
+                        self.running[call] = false;
+                    }
+                }
+                Some(self)
+            }
+
+            fn shows_a_menu(&self) -> bool {
+                self.permission.contains(&true) || self.dialog.contains(&true)
+            }
+        }
+
+        fn walk(
+            calls: &[(&str, &str); 2],
+            activity: &Activity,
+            screen: &Screen,
+            taken: &mut Vec<Step>,
+        ) {
+            let starts: Vec<_> = screen
+                .starts
+                .iter()
+                .map(|(call, secs)| (calls[*call].0, *secs))
+                .collect();
+            let read = if starts.is_empty() {
+                activity.clone()
+            } else {
+                seen(activity.clone(), &starts)
+            };
+            assert!(
+                holds(&read) || !screen.shows_a_menu(),
+                "{calls:?} {taken:?}"
+            );
+            if taken.len() == 6 {
+                return;
+            }
+            let secs = 10 + taken.len() as u64;
+            let steps = [
+                Step::Begin,
+                Step::Permission,
+                Step::Dialog,
+                Step::Start,
+                Step::End,
+                Step::Deny,
+            ];
+            for step in steps.iter().flat_map(|of| [of(0), of(1)]) {
+                let Some(screen) = screen.clone().after(step, secs) else {
+                    continue;
+                };
+                let report = match step {
+                    Step::Begin(call) => Some(start(calls[call].0, calls[call].1)),
+                    Step::Permission(call) => Some(wants(calls[call].1)),
+                    Step::Dialog(_) => Some(asked("Pick one")),
+                    Step::Start(_) => None,
+                    Step::End(call) => Some(end(calls[call].0)),
+                    Step::Deny(_) => Some(Common::Declined),
+                };
+                taken.push(step);
+                for before in [activity, &read] {
+                    let next = match &report {
+                        Some(report) => then(before.clone(), secs, main(report.clone())),
+                        None => before.clone(),
+                    };
+                    walk(calls, &next, &screen, taken);
+                    if activity == &read {
+                        break;
+                    }
+                }
+                taken.pop();
+            }
+        }
+
+        #[test]
+        fn an_agent_is_held_while_a_menu_is_open_whatever_order_two_calls_go_in() {
+            for calls in [BOTH, ALIKE] {
+                let nothing_runs = run(running(&[]));
+                walk(&calls, &nothing_runs, &Screen::default(), &mut Vec::new());
+            }
+        }
+
+        #[test]
+        fn a_request_like_calls_that_all_have_one_open_renews_each() {
+            let asking = asking(&ALIKE, &[wants("Bash"), wants("Bash")]);
+            assert_eq!(open(&asking), [("a", 11), ("b", 11)]);
+        }
+
+        #[test]
+        fn a_request_differing_in_target_alone_is_not_like_the_call() {
+            let on = |id: &str, target: &str| Common::ToolStarted {
+                id: ToolId::new(id),
+                tool: "Bash".into(),
+                target: Some(target.into()),
+            };
+            let asking = run(vec![
+                (0, main(on("a", "make"))),
+                (1, main(on("b", "ls"))),
+                (2, main(asks_to_run("Bash", Some("ls")))),
+            ]);
+            assert_eq!(open(&asking), [("b", 2)]);
+        }
+
+        #[test]
+        fn a_call_asking_again_replaces_its_own_question_and_time_alone() {
+            let asks = [about("a", "old"), about("b", "other"), about("a", "new")];
+            let asking = asking(&BOTH, &asks);
+            assert_eq!(open(&asking), [("b", 11), ("a", 12)]);
+            assert_eq!(questions(&asking), ["other", "new"]);
+        }
+
+        #[test]
+        fn asking_again_with_nothing_running_is_one_question_the_next_tool_answers() {
+            let asking = asking(&[], &[asked("old"), asked("new")]);
+            assert_eq!(counted(&asking), Some(("new", None, 0)));
+            assert!(!holds(&then(asking, 20, main(start("a", "Bash")))));
+        }
+
+        #[test]
+        fn one_question_tied_to_every_call_reads_as_one_beside_another() {
+            let asking = asking(&BOTH, &[asked("Pick one"), about("q", "Which DB?")]);
+            assert_eq!(asking.asks.len(), 3);
+            assert_eq!(counted(&asking), Some(("Pick one", None, 1)));
+        }
+
+        #[test]
+        fn a_question_only_assumed_to_be_about_the_one_running_call_does_not_name_it() {
+            let asking = asking(&BOTH[..1], &[asked("Pick one")]);
+            assert_eq!(counted(&asking), Some(("Pick one", None, 0)));
+        }
+
+        #[test]
+        fn a_denial_naming_no_call_changes_nothing_unless_it_can_mean_only_one() {
+            let one = &BOTH[..1];
+            for (calls, asks) in [
+                (&BOTH[..], &[wants("Bash"), wants("Edit")][..]),
+                (&BOTH, &[wants("Bash")]),
+                (&BOTH, &[asked("Pick one")]),
+                (one, &[asked("Pick one")]),
+                (one, &[wants("Bash"), asked("Pick one")]),
+                (one, &[about("q", "Which DB?")]),
+                (&[], &[asked("Pick one")]),
+            ] {
+                let asking = asking(calls, asks);
+                let denied = then(asking.clone(), 20, main(Common::Declined));
+                assert_eq!(denied.asks, asking.asks, "{calls:?} {asks:?}");
+                assert_eq!(denied.state, asking.state, "{calls:?} {asks:?}");
+            }
+            let denied = then(asking(one, &[wants("Bash")]), 20, main(Common::Declined));
+            assert!(!holds(&denied));
+            assert_eq!(denied.current_tool(), None);
+        }
+
+        #[test]
+        fn a_denial_counts_only_the_calls_and_questions_of_whoever_was_denied() {
+            let mut activity = asking(&BOTH[..1], &[wants("Bash")]);
+            for (secs, event) in [
+                (11, sub("s", started())),
+                (12, sub("s", start("x", "Read"))),
+                (13, sub("s", wants("Read"))),
+            ] {
+                activity = then(activity, secs, event);
+            }
+            assert_eq!(questions(&activity), ["Bash", "Read"]);
+            let denied = then(activity, 14, sub("s", Common::Declined));
+            assert_eq!(questions(&denied), ["Bash"]);
+            assert_eq!(denied.current_tool().map(|t| t.id.as_str()), Some("a"));
+        }
+
+        #[test]
+        fn a_call_handed_off_to_the_background_is_over_for_the_question_tied_to_it() {
+            let asking = asking(&[("t", "Agent"), ("b", "Edit")], &[asked("Pick one")]);
+            let launched = then(asking, 20, sub("s", launched("t")));
+            assert_eq!(open(&launched), [("b", 10)]);
+        }
+
+        #[test]
+        fn whatever_ends_the_turn_closes_every_question_of_the_agents_own() {
+            let asking = asking(&BOTH, &[wants("Bash"), wants("Edit"), asked("Pick one")]);
+            for event in [
+                user("never mind"),
+                MainEvent::Prompted(Input::Notification),
+                finished(&[]),
+                MainEvent::Failed("overloaded".into()),
+                MainEvent::Ended,
+                MainEvent::Started,
+                untraced(),
+            ] {
+                let over = then(asking.clone(), 20, main(event.clone()));
+                assert_eq!(open(&over), [], "{event:?}");
+            }
+            assert_eq!(open(&interrupted(asking)), []);
+        }
+
+        #[test]
+        fn a_subagent_and_the_agent_asking_at_once_each_wait_for_their_own_calls() {
+            let mut reports = running(&[("t", "Agent")]);
+            reports.extend([
+                (2, sub("s", launched("t"))),
+                (3, main(start("a", "Bash"))),
+                (4, sub("s", start("x", "Bash"))),
+                (5, sub("s", start("y", "Edit"))),
+                (6, sub("s", asked("theirs"))),
+                (7, main(wants("Bash"))),
+            ]);
+            let asking = run(reports);
+            assert_eq!(open(&asking), [("x", 6), ("y", 6), ("a", 7)]);
+            assert_eq!(counted(&asking), Some(("theirs", None, 1)));
+            let ours = then(asking.clone(), 8, sub("s", stopped()));
+            assert_eq!(open(&ours), [("a", 7)]);
+            let theirs = then(asking, 8, main(end("a")));
+            assert_eq!(open(&theirs), [("x", 6), ("y", 6)]);
+        }
+
+        #[test]
+        fn every_open_call_is_looked_for_at_once_and_each_start_answers_its_own() {
+            let asking = asking(&BOTH, &[wants("Bash"), wants("Edit")]);
+            assert_eq!(looked_for(&asking), ["a", "b"]);
+            for (starts, left) in [
+                (&[("a", 11), ("b", 12)][..], &[][..]),
+                (&[("a", 11)], &[("b", 11)]),
+                (&[("b", 12)], &[("a", 10)]),
+                (&[("a", 11), ("b", 11)], &[("b", 11)]),
+                (&[("a", 10), ("b", 11)], &[("a", 10), ("b", 11)]),
+                (&[("c", 40)], &[("a", 10), ("b", 11)]),
+            ] {
+                let after = seen(asking.clone(), starts);
+                assert_eq!(open(&after), left, "{starts:?}");
+                let still: Vec<_> = left.iter().map(|(id, _)| *id).collect();
+                assert_eq!(looked_for(&after), still, "{starts:?}");
+                assert_eq!(holds(&after), !left.is_empty());
+            }
+        }
+
+        /// An activity file as written before questions said how they were
+        /// placed, when each asker had at most one.
+        const OLD_FILE: &str = r#"{"state":{"kind":"working","tools":[{"id":"a","name":"Bash","target":null,"since":{"secs_since_epoch":1,"nanos_since_epoch":0}}]},"since":{"secs_since_epoch":0,"nanos_since_epoch":0},"prompt":"go","prompts":1,"prompt_event":1,"heard":{"secs_since_epoch":11,"nanos_since_epoch":0},"events":4,"asks":[{"asker":"main","question":"Bash","answered_by":{"tool_ending":"a"},"since":{"secs_since_epoch":10,"nanos_since_epoch":0}},{"asker":{"subagent":"s"},"question":"Read","answered_by":"any_tool","since":{"secs_since_epoch":11,"nanos_since_epoch":0}}]}"#;
+
+        #[test]
+        fn a_file_from_before_questions_were_kept_side_by_side_reads_as_it_was() {
+            let read: Activity = serde_json::from_str(OLD_FILE).expect("reads");
+            assert_eq!(open(&read), [("a", 10), ("any", 11)]);
+            assert_eq!(counted(&read), Some(("Bash", Some("a"), 1)));
+            assert_eq!(open(&then(read, 20, main(end("a")))), [("any", 11)]);
+        }
+
+        #[test]
+        fn a_start_leaves_a_later_question_an_older_binary_filed_as_known_open() {
+            let later = r#"{"asker":"main","question":"Pick one","answered_by":{"tool_ending":"a"},"since":{"secs_since_epoch":20,"nanos_since_epoch":0}}]}"#;
+            let file = OLD_FILE.replacen("]}", &format!(",{later}"), 2);
+            let file = file.replacen(&format!(",{later}"), "]}", 1);
+            let read: Activity = serde_json::from_str(&file).expect("reads");
+            assert_eq!(open(&read), [("a", 10), ("any", 11), ("a", 20)]);
+            assert_eq!(open(&seen(read, &[("a", 15)])), [("any", 11), ("a", 20)]);
+        }
+
+        #[test]
+        fn the_questions_written_are_ones_an_older_binary_reads() {
+            #[derive(Debug, PartialEq, Deserialize)]
+            struct OldAsk {
+                asker: Origin,
+                question: String,
+                answered_by: OldAnswer,
+                since: SystemTime,
+            }
+            #[derive(Debug, PartialEq, Deserialize)]
+            #[serde(rename_all = "snake_case")]
+            enum OldAnswer {
+                ToolEnding(ToolId),
+                AnyTool,
+            }
+            #[derive(Deserialize)]
+            struct OldFile {
+                asks: Vec<OldAsk>,
+            }
+            let mut asking = asking(&BOTH, &[asked("Pick one")]);
+            asking = then(asking, 11, sub("s", asked("Read")));
+            let written = serde_json::to_string(&asking).expect("writes");
+            let read: OldFile = serde_json::from_str(&written).expect("reads");
+            let own = |id: &str| OldAsk {
+                asker: Origin::Main,
+                question: "Pick one".into(),
+                answered_by: OldAnswer::ToolEnding(ToolId::new(id)),
+                since: at(10),
+            };
+            let theirs = OldAsk {
+                asker: Origin::Subagent(AgentId::new("s")),
+                question: "Read".into(),
+                answered_by: OldAnswer::AnyTool,
+                since: at(11),
+            };
+            assert_eq!(read.asks, [own("a"), own("b"), theirs]);
+            assert_eq!(
+                serde_json::from_str::<Activity>(&written).expect("reads"),
+                asking
+            );
+        }
+    }
+
+    #[test]
+    fn an_agent_that_is_asking_can_still_be_found_interrupted() {
+        let asking = asking_to_run_t1();
+        let to = interrupts(&asking, 13);
+        let stopped = asking.moved(&to, at(14));
+        assert_eq!(
+            (&stopped.state, stopped.since),
+            (&State::Interrupted, at(13))
+        );
+        assert_eq!(questions(&stopped), [""; 0]);
+    }
+
     fn interrupted(working: Activity) -> Activity {
-        let proof = working.going().expect("going");
-        working.interrupted(proof, at(20))
+        let to = interrupts(&working, 20);
+        working.moved(&to, at(21))
     }
 
     fn prompted_again(activity: Activity) -> Activity {
@@ -2966,9 +3715,9 @@ mod tests {
     #[test]
     fn an_interrupt_proved_before_a_newer_prompt_cannot_idle_the_newer_turn() {
         let working = working_on_a_prompt();
-        let stale = working.going().expect("going");
+        let stale = interrupts(&working, 20);
         let newer = prompted_again(working);
-        let after = newer.clone().interrupted(stale, at(20));
+        let after = newer.clone().moved(&stale, at(21));
         assert_eq!(after, newer, "unchanged");
         assert!(matches!(after.state, State::Working { .. }));
     }
@@ -2976,9 +3725,9 @@ mod tests {
     #[test]
     fn an_interrupt_proved_before_any_later_report_is_dropped_too() {
         let working = working_on_a_prompt();
-        let stale = working.going().expect("going");
+        let stale = interrupts(&working, 20);
         let later = Activity::next(Some(working), main(started_tool("t2")), at(15));
-        assert_eq!(later.clone().interrupted(stale, at(20)), later);
+        assert_eq!(later.clone().moved(&stale, at(21)), later);
     }
 
     #[test]
@@ -2997,18 +3746,22 @@ mod tests {
         }
         let working = working_on_a_prompt();
         assert!(matches!(working.standing(), Some(Standing::Going(_))));
-        assert!(working.stopped().is_none());
         let stopped = interrupted(working);
         assert!(matches!(stopped.standing(), Some(Standing::Stopped(_))));
-        assert!(stopped.going().is_none());
     }
 
     #[test]
     fn the_proof_says_from_when_a_transcript_record_counts() {
         let working = working_on_a_prompt();
-        assert_eq!(working.standing().map(Standing::after), Some(at(10)));
+        assert_eq!(
+            working.standing().as_ref().map(Standing::after),
+            Some(at(10))
+        );
         let stopped = interrupted(working);
-        assert_eq!(stopped.standing().map(Standing::after), Some(at(20)));
+        assert_eq!(
+            stopped.standing().as_ref().map(Standing::after),
+            Some(at(20))
+        );
     }
 
     #[test]
@@ -3070,12 +3823,29 @@ mod tests {
     #[test]
     fn an_interrupted_agent_goes_back_to_work_only_under_a_proof_that_is_still_current() {
         let stopped = interrupted(working_on_a_prompt());
-        let proof = stopped.stopped().expect("stopped");
-        let resumed = stopped.clone().resumed(proof, at(40));
+        let on = resumes(&stopped);
+        let resumed = stopped.clone().moved(&on, at(40));
         assert!(matches!(resumed.state, State::Working { ref tools } if tools.is_empty()));
         assert_eq!(resumed.since, at(40));
         let moved_on = Activity::next(Some(stopped), main(user("again")), at(35));
-        assert_eq!(moved_on.clone().resumed(proof, at(40)), moved_on);
+        assert_eq!(moved_on.clone().moved(&on, at(40)), moved_on);
+    }
+
+    #[test]
+    fn a_move_leaves_every_other_proof_made_before_it_out_of_date() {
+        let asking = asking_to_run_t1();
+        let allowed = proved(&asking, &started_at(&[("t1", 13)])).expect("allowed");
+        let interrupted = interrupts(&asking, 13);
+        let stopped = self::interrupted(working_on_a_prompt());
+        let on = resumes(&stopped);
+        for (activity, first, second) in [
+            (asking.clone(), &allowed, &interrupted),
+            (asking, &interrupted, &allowed),
+            (stopped, &on, &on),
+        ] {
+            let once = activity.moved(first, at(30));
+            assert_eq!(once.clone().moved(second, at(40)), once);
+        }
     }
 
     #[test]
@@ -3770,12 +4540,12 @@ mod tests {
             (2, main(listing(vec![command("c1", "a")]))),
             (3, main(user("again"))),
         ]);
-        let going = a.going().expect("working");
-        let interrupted = a.interrupted(going, at(4));
+        let to = interrupts(&a, 4);
+        let interrupted = a.moved(&to, at(4));
         assert_eq!(interrupted.state, State::Interrupted);
         assert_eq!(tracked(&interrupted), ["c1"]);
-        let stopped = interrupted.stopped().expect("interrupted");
-        let resumed = interrupted.resumed(stopped, at(5));
+        let on = resumes(&interrupted);
+        let resumed = interrupted.moved(&on, at(5));
         assert!(matches!(resumed.state, State::Working { .. }));
         assert_eq!(tracked(&resumed), ["c1"]);
     }

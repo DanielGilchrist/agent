@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
-use crate::activity::{Hold, Join, MainEvent, Move, Reported, Standing, TaskId, TranscriptRef};
+use crate::activity::{
+    Activity, Hold, Join, MainEvent, Move, Reported, Standing, TaskId, TranscriptRef,
+};
 use crate::discover::{self, Warning};
 use crate::model::{HostedRepo, HostedWorktree, Presence, Running, Snapshot, Startable};
 use crate::names::{
@@ -582,11 +584,24 @@ struct Clear<'a> {
 }
 
 /// Refuses with [`Error::Held`] when the store says text typed into `name`
-/// could land in a menu. A session with no activity record at all, one agent
-/// didn't start, has nothing to refuse on.
+/// could land in a menu. While it is asking its transcript is read first,
+/// since the TUI that would have seen it answered or interrupted may not be
+/// running. A session with no activity record at all, one agent didn't start,
+/// has nothing to refuse on.
 fn check_typeable<'a>(svc: Services<'_>, name: &'a SessionName) -> Result<Clear<'a>> {
-    let activities = svc.store.activities()?;
-    match activities.get(name).and_then(|a| a.hold(SystemTime::now())) {
+    let stored = || Ok::<_, Error>(svc.store.activities()?.remove(name));
+    let mut activity = stored()?;
+    let asking = activity
+        .as_ref()
+        .filter(|a| a.hold(SystemTime::now()) == Some(Hold::Asking));
+    if let Some((at, standing)) = asking.and_then(Activity::probeable) {
+        match probe_transcript(svc, name, at, &standing, None) {
+            Ok((_, Some(_))) => activity = stored()?,
+            Ok((_, None)) => {}
+            Err(e) => svc.store.note(&format!("{name}: {e}")),
+        }
+    }
+    match activity.and_then(|a| a.hold(SystemTime::now())) {
         Some(hold) => Err(Error::Held {
             name: name.clone(),
             hold,
@@ -697,19 +712,17 @@ pub fn command_output(
 /// Reads `name`'s transcript for what `standing` asks, and records the move
 /// the answer makes, if it makes one. Nothing is read while `seen` still
 /// describes the file.
-pub fn probe_interrupt(
+pub fn probe_transcript(
     svc: Services<'_>,
     name: &SessionName,
     at: &TranscriptRef,
-    standing: Standing,
+    standing: &Standing,
     seen: Option<&TranscriptStamp>,
 ) -> Result<(Probe, Option<Move>)> {
-    let probe = harness_for(svc, name)?.interruption(at, standing.after(), seen)?;
+    let probe = harness_for(svc, name)?.probe(at, standing, seen)?;
     let moved = standing.moved_by(&probe);
-    match moved {
-        Some(Move::Interrupted(proof, at)) => svc.store.interrupt(name, proof, at)?,
-        Some(Move::Resumed(proof)) => svc.store.resume(name, proof)?,
-        None => {}
+    if let Some(to) = &moved {
+        svc.store.apply(name, to)?;
     }
     Ok((probe, moved))
 }

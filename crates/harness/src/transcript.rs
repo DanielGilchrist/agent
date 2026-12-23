@@ -1,7 +1,7 @@
 //! A subagent's transcript read as a log: what it said, each tool call with
 //! how it went, and what it handed back.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::time::{Duration, SystemTime};
 
@@ -62,7 +62,7 @@ pub(crate) enum Beat {
 /// conversational ones (snapshots, titles, costs) and a subagent's own
 /// messages.
 pub(crate) fn beat(record: &Value) -> Option<Beat> {
-    if record.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+    if is_sidechain(record) {
         return None;
     }
     match record.get("type").and_then(Value::as_str)? {
@@ -74,6 +74,43 @@ pub(crate) fn beat(record: &Value) -> Option<Beat> {
         }),
         _ => None,
     }
+}
+
+fn is_sidechain(record: &Value) -> bool {
+    record.get("isSidechain").and_then(Value::as_bool) == Some(true)
+}
+
+pub(crate) fn written_at(record: &Value) -> Option<SystemTime> {
+    parse_time(record.get("timestamp")?.as_str()?)
+}
+
+/// When each of `calls` last began to run, by the `call-started` records in
+/// `text`. Claude Code (seen in 2.1.354 to 2.1.357, undocumented) writes one
+/// once a call is let run, for some calls only, so having none says nothing.
+pub(crate) fn last_starts(text: &str, calls: &BTreeSet<&ToolId>) -> BTreeMap<ToolId, SystemTime> {
+    let mut starts = BTreeMap::new();
+    if calls.is_empty() {
+        return starts;
+    }
+    for record in text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        let field = |key: &str| record.get(key).and_then(Value::as_str);
+        if field("type") != Some("call-started") || is_sidechain(&record) {
+            continue;
+        }
+        let call = field("toolUseId").map(ToolId::new);
+        if let (Some(call), Some(at)) = (call, written_at(&record))
+            && calls.contains(&call)
+        {
+            starts
+                .entry(call)
+                .and_modify(|last: &mut SystemTime| *last = at.max(*last))
+                .or_insert(at);
+        }
+    }
+    starts
 }
 
 /// Whether a user `record` is the one written when the user stops a turn:
@@ -114,10 +151,7 @@ pub(crate) fn last_conversational(text: &str) -> Option<Last> {
         .find_map(|record| {
             Some(Last {
                 beat: beat(&record)?,
-                at: record
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .and_then(parse_time),
+                at: written_at(&record),
             })
         })
 }
@@ -131,10 +165,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
     {
-        let at = record
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(parse_time);
+        let at = written_at(&record);
         out.last_heard = out.last_heard.max(at);
         let kind = record.get("type").and_then(Value::as_str);
         note_activity_record(&mut out, &record, at);

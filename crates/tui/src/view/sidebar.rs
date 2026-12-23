@@ -22,7 +22,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{
     COMMAND_GLYPH, NAME_MIN, accent, ago, at_least, bold, dim, error, fit, glyph, justify,
     line_width, name_style, nothing_listed, palette, panel, scroll, sidebar_count, sidebar_focused,
-    sidebar_title, spinner, success, truncate_end, truncate_start, warning,
+    sidebar_title, spinner, success, truncate_end, truncate_start, warning, with_others_open,
 };
 use crate::cause::Cause;
 use crate::model::{
@@ -118,7 +118,10 @@ fn target_text(target: &Target) -> &str {
 /// idle with nothing running in the background) have none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Gist<'a> {
-    Asking(&'a str),
+    Asking {
+        question: &'a str,
+        more: usize,
+    },
     Failed(&'a Failure),
     Tool {
         name: &'a str,
@@ -158,7 +161,10 @@ impl<'a> Gist<'a> {
             AgentStatus::NoSession | AgentStatus::Exited => None,
             AgentStatus::Idle => commands.map(Self::Commands),
             AgentStatus::Interrupted { .. } => Some(Self::Interrupted),
-            AgentStatus::Asking { question, .. } => Some(Self::Asking(question)),
+            AgentStatus::Asking { question, more, .. } => Some(Self::Asking {
+                question,
+                more: *more,
+            }),
             AgentStatus::Failed { failure, .. } => Some(Self::Failed(failure)),
             AgentStatus::Done { summary, .. } => Some(Self::Done(summary.as_deref())),
             AgentStatus::Starting { .. } => Some(Self::Starting),
@@ -185,15 +191,15 @@ impl<'a> Gist<'a> {
     /// A question is read, everything else glanced at.
     fn style(&self) -> Style {
         match self {
-            Self::Asking(_) => Style::new(),
+            Self::Asking { .. } => Style::new(),
             _ => dim(),
         }
     }
 
     /// The second line in `width` columns, and whether that's all of it.
-    fn line(&self, form: Form, width: usize) -> (String, Shown) {
+    fn line(&self, form: Form, width: usize) -> (Vec<Span<'static>>, Shown) {
         let (text, shown) = match (self, form) {
-            (Self::Asking(question), _) => gist_of(question),
+            (Self::Asking { question, .. }, _) => gist_of(question),
             (Self::Failed(failure), _) => gist_of(failure_text(failure)),
             (Self::Tool { name, target }, form) => tool_line(name, *target, form, width),
             (Self::Starting, _) => (STARTING.to_string(), Shown::Whole),
@@ -230,16 +236,19 @@ impl<'a> Gist<'a> {
             (Self::Interrupted, _) => ("interrupted".to_string(), Shown::Whole),
             (Self::Commands(commands), form) => commands_line(commands, form, width),
         };
-        let fitted = truncate_end(&text, width);
-        let shown = if fitted == text { shown } else { Shown::Cut };
-        (fitted, shown)
+        let spans = match self {
+            Self::Asking { more, .. } => with_others_open(&text, self.style(), *more, width),
+            _ => vec![Span::styled(truncate_end(&text, width), self.style())],
+        };
+        let is_whole = spans.first().is_some_and(|fitted| fitted.content == text);
+        (spans, if is_whole { shown } else { Shown::Cut })
     }
 
     /// All of what the agent says about this, for [0]'s activity document.
     /// Delegating has none, since the subagents say more.
     fn message(&self) -> Option<String> {
         Some(match self {
-            Self::Asking(question) => question.trim().to_string(),
+            Self::Asking { question, .. } => question.trim().to_string(),
             Self::Failed(failure) => failure_text(failure).to_string(),
             Self::Tool {
                 name,
@@ -449,11 +458,9 @@ impl<'m> Deck<'m> {
             Some(gist) => {
                 let room = self.content.saturating_sub(indent.width() + 2);
                 let (text, shown) = gist.line(self.form, room);
-                let line2 = Line::from(vec![
-                    Span::raw(format!("{indent}  ")),
-                    Span::styled(text, gist.style()),
-                ]);
-                (vec![line1, line2], shown)
+                let mut line2 = vec![Span::raw(format!("{indent}  "))];
+                line2.extend(text);
+                (vec![line1, Line::from(line2)], shown)
             }
             None => (vec![line1], Shown::Hidden),
         }
@@ -1898,7 +1905,7 @@ pub(super) fn status_line(m: &Model, entry: &Entry, width: usize) -> Vec<Span<'s
         && room >= GIST_MIN
     {
         spans.push(Span::raw("  "));
-        spans.push(Span::styled(gist.line(Form::Long, room).0, gist.style()));
+        spans.extend(gist.line(Form::Long, room).0);
     }
     if !time.is_empty() {
         spans.push(Span::raw("  "));
@@ -2080,7 +2087,7 @@ mod tests {
     use ratatui::style::{Color, Modifier};
 
     use super::*;
-    use crate::fixtures::{fleet, name, reported};
+    use crate::fixtures::{fleet, name, reported, reports};
     use crate::model::{Overlay, Tab, Visibility};
 
     const SIZES: [(u16, u16); 3] = [(200, 50), (100, 30), (80, 24)];
@@ -2174,6 +2181,11 @@ mod tests {
         assert_eq!(list_room(4), 2);
     }
 
+    fn said(gist: &Gist<'_>, form: Form, width: usize) -> (String, Shown) {
+        let (spans, shown) = gist.line(form, width);
+        (spans.iter().map(|s| s.content.as_ref()).collect(), shown)
+    }
+
     #[test]
     fn second_lines_keep_a_paths_end_and_a_commands_start() {
         let path = Target::Path("src/payroll/rules/calc.ts".into());
@@ -2182,11 +2194,11 @@ mod tests {
             target: Some(&path),
         };
         assert_eq!(
-            edit.line(Form::Long, 20),
+            said(&edit, Form::Long, 20),
             ("Edit  …rules/calc.ts".to_string(), Shown::Cut)
         );
         assert_eq!(
-            edit.line(Form::Short, 20),
+            said(&edit, Form::Short, 20),
             ("Edit calc.ts".to_string(), Shown::Cut)
         );
         let command = Target::Text("pnpm test --filter triage".into());
@@ -2195,28 +2207,34 @@ mod tests {
             target: Some(&command),
         };
         assert_eq!(
-            bash.line(Form::Long, 20),
+            said(&bash, Form::Long, 20),
             ("Bash  pnpm test --f…".to_string(), Shown::Cut)
         );
         let delegating = Gist::Delegating {
             subagents: n(1),
             quiet: "22s".into(),
         };
-        assert_eq!(delegating.line(Form::Long, 40).0, "↳1 subagent · quiet 22s");
+        assert_eq!(
+            said(&delegating, Form::Long, 40).0,
+            "↳1 subagent · quiet 22s"
+        );
         assert_eq!(delegating.message(), None, "the tree says more");
     }
 
     #[test]
     fn a_finished_activity_reads_its_first_line_and_says_all_of_it() {
         let done = Gist::Done(Some("## **Done**\n\nAdded `retry`.\nTests pass."));
-        assert_eq!(done.line(Form::Long, 40), ("Done".to_string(), Shown::Cut));
+        assert_eq!(
+            said(&done, Form::Long, 40),
+            ("Done".to_string(), Shown::Cut)
+        );
         assert_eq!(
             done.message().as_deref(),
             Some("Done\n\nAdded retry.\nTests pass."),
             "[0] shows all of it"
         );
         assert_eq!(
-            Gist::Failed(&Failure::RateLimit).line(Form::Short, 24),
+            said(&Gist::Failed(&Failure::RateLimit), Form::Short, 24),
             ("rate limited".to_string(), Shown::Whole)
         );
     }
@@ -2815,7 +2833,7 @@ mod tests {
         let now = SystemTime::now();
         let status = AgentStatus::Starting { since: now };
         let gist = Gist::of(&status, now, now, None).expect("a starting agent has a second line");
-        assert_eq!(gist.line(Form::Long, 40).0, STARTING);
+        assert_eq!(said(&gist, Form::Long, 40).0, STARTING);
         assert_eq!(gist.message().as_deref(), Some(STARTING));
     }
 
@@ -6112,6 +6130,142 @@ mod tests {
                 .collect()
         }
 
+        const ASKER: &str = "auth-refresh-2";
+
+        /// `ASKER` running a build and a push, asking about the first `open`
+        /// of them, the first a minute ago.
+        fn asking_about(open: usize) -> Model {
+            use agent_core::activity::{About, Input, MainEvent};
+            let mut m = fleet(10);
+            let calls = [
+                ("a", "cargo build --release --workspace"),
+                ("b", "git push"),
+            ];
+            let started = calls.iter().map(|(id, target)| Common::ToolStarted {
+                id: ToolId::new(*id),
+                tool: "Bash".into(),
+                target: Some((*target).into()),
+            });
+            let asked = calls.iter().take(open).map(|(id, target)| Common::Asked {
+                question: format!("Bash: {target}"),
+                about: About::Tool(ToolId::new(*id)),
+            });
+            let prompted = MainEvent::Prompted(Input::User("ship it".into()));
+            let mut at = m.clock.wall() - Duration::from_secs(63);
+            let mut activity = Activity::next(None, Reported::main(prompted), at);
+            for event in started.chain(asked) {
+                at += Duration::from_secs(1);
+                activity = Activity::next(Some(activity), Reported::main(event), at);
+            }
+            m.activities
+                .as_mut()
+                .expect("reports")
+                .insert(name(ASKER), activity);
+            m
+        }
+
+        #[test]
+        fn a_card_shows_its_oldest_question_and_how_many_more_are_open() {
+            let mut one = asking_about(1);
+            let mut both = asking_about(2);
+            for size in [WIDE, NARROW] {
+                let alone = card(&mut one, ASKER, size);
+                assert!(alone[0].contains("◆ auth-refresh-2"), "{alone:?}");
+                assert!(alone[1].contains("Bash: cargo"), "{alone:?}");
+                assert!(!alone[1].contains("more"), "{alone:?}");
+                let card = card(&mut both, ASKER, size);
+                assert_eq!(card[0], alone[0], "the oldest one's age");
+                assert!(card[1].contains("Bash: cargo"), "{card:?}");
+                assert!(card[1].trim_end().ends_with(" +1 more"), "{card:?}");
+            }
+        }
+
+        #[test]
+        fn how_many_more_are_open_is_dim_wherever_it_is_shown() {
+            let mut m = asking_about(2);
+            m.set_cursor(Cursor::Entry(name(ASKER)));
+            m.panel = Focused::activity();
+            let banner = render(&mut m, WIDE);
+            let detail = crate::log::fixtures::activity_at(m.clock.wall(), Vec::new(), None);
+            m.set_activity(&name(ASKER), Ok(Some(detail)));
+            let read = render(&mut m, WIDE);
+            for terminal in [banner, read] {
+                let buffer = terminal.backend().buffer();
+                let cells: Vec<_> = buffer.content().chunks(usize::from(WIDE.0)).collect();
+                let text = screen(&terminal).join("\n");
+                let mut shown = 0;
+                for row in cells {
+                    for more in row.windows(7) {
+                        let symbols: String =
+                            more.iter().map(ratatui::buffer::Cell::symbol).collect();
+                        if symbols != "+1 more" {
+                            continue;
+                        }
+                        shown += 1;
+                        for cell in more {
+                            assert_eq!(cell.fg, dim().fg.unwrap_or(Color::Reset), "{text}");
+                            assert!(
+                                cell.modifier.contains(dim().add_modifier),
+                                "{:?}\n{text}",
+                                cell.modifier
+                            );
+                        }
+                    }
+                }
+                assert!(shown >= 2, "the card and [0]\n{text}");
+            }
+        }
+
+        #[test]
+        fn a_question_that_may_be_about_any_call_is_counted_beside_a_calls_own() {
+            use agent_core::activity::About;
+
+            let mut m = asking_about(1);
+            let unrelated = Common::Asked {
+                question: "Pick one".into(),
+                about: About::Unknown,
+            };
+            reports(&mut m, &name(ASKER), Reported::main(unrelated), 30);
+            let card = card(&mut m, ASKER, WIDE);
+            assert!(card[1].contains("Bash: cargo"), "{card:?}");
+            assert!(card[1].trim_end().ends_with(" +1 more"), "{card:?}");
+        }
+
+        #[test]
+        fn an_agent_with_several_questions_has_one_row_in_the_inbox() {
+            let mut m = asking_about(2);
+            m.show_view(Tab::NeedsYou);
+            let lines = texts(&laid(&mut m, WIDE).list.lines);
+            let text = lines.join("\n");
+            assert_eq!(text.matches(ASKER).count(), 1, "{text}");
+            assert_eq!(text.matches("+1 more").count(), 1, "{text}");
+            assert_eq!(text.matches("Bash: cargo build").count(), 1, "{text}");
+            assert_eq!(text.matches("Bash: git push").count(), 0, "{text}");
+        }
+
+        #[test]
+        fn the_top_row_of_0_counts_the_questions_beside_the_one_it_shows() {
+            for size in [WIDE, (100, 30), SHORT] {
+                for (open, more) in [(1, false), (2, true)] {
+                    let mut m = asking_about(open);
+                    m.set_cursor(Cursor::Entry(name(ASKER)));
+                    m.panel = Focused::activity();
+                    let banner = screen(&render(&mut m, size)).join("\n");
+                    let row = banner.lines().find(|r| r.contains("i answer"));
+                    let row = row.unwrap_or_else(|| panic!("{size:?}\n{banner}"));
+                    assert_eq!(row.contains("+1 more"), more, "{size:?}\n{banner}");
+
+                    let detail =
+                        crate::log::fixtures::activity_at(m.clock.wall(), Vec::new(), None);
+                    m.set_activity(&name(ASKER), Ok(Some(detail)));
+                    let read = screen(&render(&mut m, size)).join("\n");
+                    let row = read.lines().find(|r| r.contains("asking 1m"));
+                    let row = row.unwrap_or_else(|| panic!("{size:?}\n{read}"));
+                    assert_eq!(row.contains("+1 more"), more, "{size:?}\n{read}");
+                }
+            }
+        }
+
         #[test]
         fn a_done_agent_keeps_its_summary_and_gains_a_count_after_its_name() {
             let mut m = fleet(10);
@@ -7592,7 +7746,7 @@ mod tests {
     mod detail {
         use std::time::Duration;
 
-        use agent_core::activity::{Answer, Ask, Origin, State, Tool, ToolId};
+        use agent_core::activity::{About, Common, Reported, State, Tool, ToolId};
         use agent_core::ports::{
             ActivityDetail, Asked, CallState, Choice, LogEntry, Outcome, Progress, Question,
             Summary, Target,
@@ -7754,21 +7908,15 @@ mod tests {
             running: LogEntry,
         ) -> SessionName {
             let who = at(m, agent, (140, 40));
-            let activity = m
-                .activities
-                .as_mut()
-                .and_then(|a| a.get_mut(&who))
-                .expect("reports");
             let call = match &running {
                 LogEntry::Called(call) => call.id.clone(),
                 other => panic!("{other:?}"),
             };
-            activity.asks.push(Ask {
-                asker: Origin::Main,
+            let asked = Common::Asked {
                 question: "Meta-session: drop the grid?".into(),
-                answered_by: Answer::ToolEnding(call.clone()),
-                since: m.clock.wall() - Duration::from_secs(120),
-            });
+                about: About::Tool(call.clone()),
+            };
+            reports(m, &who, Reported::main(asked), 120);
             let log = vec![
                 said_at(
                     m.clock.wall(),
@@ -7869,7 +8017,12 @@ mod tests {
                 CallState::Running,
                 120,
             );
-            asking(&mut asking_agent, "payroll-fix-3", grid(), ask);
+            let who = asking(&mut asking_agent, "payroll-fix-3", grid(), ask);
+            let another = Common::Asked {
+                question: "And another?".into(),
+                about: About::Unknown,
+            };
+            reports(&mut asking_agent, &who, Reported::main(another), 60);
             let mut done_agent = fleet(10);
             touching(
                 &mut done_agent,
@@ -7973,7 +8126,6 @@ mod tests {
                 .as_mut()
                 .and_then(|a| a.get_mut(&who))
                 .expect("reports");
-            activity.asks.clear();
             activity.subagents.insert(
                 AgentId::new("s9"),
                 agent_core::activity::Subagent::running(
@@ -7983,12 +8135,16 @@ mod tests {
                     wall,
                 ),
             );
-            activity.asks.push(Ask {
-                asker: Origin::Subagent(AgentId::new("s9")),
+            let over = Common::ToolFinished {
+                id: ToolId::new("p1"),
+            };
+            reports(&mut m, &who, Reported::main(over), 60);
+            let asked = Common::Asked {
                 question: "Delete the cache directory?".into(),
-                answered_by: Answer::AnyTool,
-                since: wall - Duration::from_secs(60),
-            });
+                about: About::Unknown,
+            };
+            let asked = Reported::subagent(AgentId::new("s9"), asked);
+            reports(&mut m, &who, asked, 60);
             let rows = page(&mut m, (140, 40));
             let text = rows.join("\n");
             assert!(
@@ -8001,6 +8157,37 @@ mod tests {
                 rows.iter().filter(|r| r.contains('◆')).count(),
                 1,
                 "only the status row, no call is waiting\n{text}"
+            );
+        }
+
+        #[test]
+        fn a_question_tied_to_several_calls_shows_what_was_asked_and_marks_none_of_them() {
+            let mut m = fleet(10);
+            let who = parallel(&mut m);
+            for id in ["p0", "p1"] {
+                let started = Common::ToolStarted {
+                    id: ToolId::new(id),
+                    tool: "Bash".into(),
+                    target: None,
+                };
+                reports(&mut m, &who, Reported::main(started), 125);
+            }
+            let asked = Common::Asked {
+                question: "Meta-session: drop the grid?".into(),
+                about: About::Call {
+                    tool: "Bash".into(),
+                    target: None,
+                },
+            };
+            reports(&mut m, &who, Reported::main(asked), 120);
+            let rows = page(&mut m, (140, 40));
+            let text = rows.join("\n");
+            assert!(text.contains("Meta-session: drop the grid?"), "{text}");
+            assert!(!text.contains(" more"), "{text}");
+            assert_eq!(
+                rows.iter().filter(|r| r.contains('◆')).count(),
+                1,
+                "only the status row\n{text}"
             );
         }
 

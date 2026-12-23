@@ -1,6 +1,6 @@
 //! In-memory ports for exercising use cases without git, a session host or a disk store.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::activity::{
-    Activity, Going, Input, MainEvent, Reported, Stopped, TaskId, TranscriptRef,
+    Activity, Input, MainEvent, Move, Reported, Standing, TaskId, ToolId, TranscriptRef,
 };
 use crate::model::{Head, HostedWorktree, Running, Startable, Worktree};
 use crate::names::{AgentName, BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
@@ -21,8 +21,8 @@ use crate::ports::{
     Forge, Harness, HarnessError, HarnessId, Harnesses, Hint, HostError, LaunchCtx, ListError,
     Listing, Liveness, LocalBranch, Lookup, Observation, PaneCommand, PendingPrompt, Probe,
     PullRequestHead, RemoteBranch, RemoteRef, Rendering, Replaced, RepoWorktrees, Seen,
-    SessionHost, SessionInfo, SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState,
-    TranscriptStamp, Unlisted, Unlisting, Vcs, WorktreeFacts, WorktreeStart,
+    SessionHost, SessionInfo, SessionStatus, Starts, Stop, Store, StoreError, Survivor,
+    SurvivorState, TranscriptStamp, Unlisted, Unlisting, Vcs, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 
@@ -807,21 +807,9 @@ impl Store for MemStore {
         Ok(())
     }
 
-    fn interrupt(
-        &self,
-        name: &SessionName,
-        proof: Going,
-        at: SystemTime,
-    ) -> Result<(), StoreError> {
+    fn apply(&self, name: &SessionName, to: &Move) -> Result<(), StoreError> {
         if let Some(activity) = self.activities.lock().expect("lock").get_mut(name) {
-            *activity = activity.clone().interrupted(proof, at);
-        }
-        Ok(())
-    }
-
-    fn resume(&self, name: &SessionName, proof: Stopped) -> Result<(), StoreError> {
-        if let Some(activity) = self.activities.lock().expect("lock").get_mut(name) {
-            *activity = activity.clone().resumed(proof, SystemTime::now());
+            *activity = activity.clone().moved(to, SystemTime::now());
         }
         Ok(())
     }
@@ -898,8 +886,11 @@ type Lurkers = Arc<Mutex<HashMap<PathBuf, Lurking>>>;
 pub struct FakeHarness {
     id: HarnessId,
     pub active: AtomicBool,
-    /// What every probe of a transcript finds.
+    /// What a probe of a transcript finds, unless it asks about any of the
+    /// calls in `started`.
     pub probe: Mutex<Probe>,
+    /// The calls its transcript shows started, and when.
+    pub started: Mutex<BTreeMap<ToolId, SystemTime>>,
     /// Processes left running after their session was killed, by workdir.
     pub survivors: Lurkers,
     pub stop: Arc<Mutex<Stopping>>,
@@ -926,6 +917,7 @@ impl FakeHarness {
             id: "fake".parse().expect("parses"),
             active: AtomicBool::new(false),
             probe: Mutex::new(Probe::NoTranscript),
+            started: Mutex::default(),
             survivors: Lurkers::default(),
             stop: Arc::new(Mutex::new(Stopping::Works)),
             lookup_fails: AtomicBool::new(false),
@@ -1050,13 +1042,21 @@ impl Harness for FakeHarness {
         })
     }
 
-    fn interruption(
+    fn probe(
         &self,
         _: &TranscriptRef,
-        _: SystemTime,
+        standing: &Standing,
         _: Option<&TranscriptStamp>,
     ) -> Result<Probe, HarnessError> {
-        Ok(self.probe.lock().expect("lock").clone())
+        let all = self.started.lock().expect("lock");
+        let asked = standing
+            .calls()
+            .filter_map(|call| Some((call.clone(), *all.get(call)?)))
+            .collect();
+        Ok(match Starts::of(asked) {
+            Some(starts) => Probe::Started(TranscriptStamp::new(10, None), starts),
+            None => self.probe.lock().expect("lock").clone(),
+        })
     }
 }
 

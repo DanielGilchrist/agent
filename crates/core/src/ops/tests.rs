@@ -3,7 +3,9 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use super::*;
-use crate::activity::{Activity, Input, Move, Standing, State, TaskId, TranscriptRef};
+use crate::activity::{
+    Activity, Input, InterruptSignal, Standing, State, TaskId, ToolId, TranscriptRef,
+};
 use crate::model::{Head, Removable};
 use crate::names::PullRequest;
 use crate::ports::{
@@ -1776,10 +1778,17 @@ fn resurrecting_an_exited_session_marks_its_record_booting_first() {
     assert_eq!(hold_of_fix(&w), Some(Hold::Booting));
 }
 
+/// A report from a harness that leaves what its user did to its transcript.
+fn from_transcripts(event: impl Into<MainEvent>) -> Reported {
+    Reported::main(event)
+        .interrupted_in_transcript()
+        .at_transcript(Some(transcript()))
+}
+
 fn working_agent(w: &World, who: &str) -> Activity {
     let working = Activity::next(
         None,
-        Reported::main(MainEvent::Prompted(Input::User("go".into()))),
+        from_transcripts(MainEvent::Prompted(Input::User("go".into()))),
         SystemTime::UNIX_EPOCH,
     );
     w.store
@@ -1814,7 +1823,7 @@ fn probing(w: &World, found: Probe) {
 }
 
 fn standing_of(activity: &Activity) -> Standing {
-    activity.standing().expect("going or stopped")
+    activity.probeable().expect("going or stopped").1
 }
 
 #[test]
@@ -1823,21 +1832,21 @@ fn a_transcript_ending_in_an_interrupt_stops_the_working_agent_it_was_read_for()
     let working = working_agent(&w, "fix");
     let marker = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(50);
     probing(&w, Probe::Interrupted(stamp(), marker));
-    let (probe, moved) = probe_interrupt(
+    let (probe, moved) = probe_transcript(
         w.svc(),
         &session("fix"),
         &transcript(),
-        standing_of(&working),
+        &standing_of(&working),
         None,
     )
     .expect("succeeds");
     assert_eq!(probe, Probe::Interrupted(stamp(), marker));
-    assert!(matches!(moved, Some(Move::Interrupted(..))));
+    assert!(moved.is_some());
     assert_eq!(stored_state(&w, "fix"), State::Interrupted);
     let stored = w.store.activities.lock().expect("lock")[&session("fix")].clone();
     assert_eq!(
-        stored.standing().map(Standing::after),
-        Some(marker),
+        standing_of(&stored).after(),
+        marker,
         "it counts as interrupted from the record, so work landing within the lag still reads as going"
     );
 }
@@ -1853,11 +1862,11 @@ fn a_transcript_still_going_or_older_leaves_the_agent_working() {
         Probe::NoTranscript,
     ] {
         probing(&w, found);
-        probe_interrupt(
+        probe_transcript(
             w.svc(),
             &session("fix"),
             &transcript(),
-            standing_of(&working),
+            &standing_of(&working),
             None,
         )
         .expect("succeeds");
@@ -1872,7 +1881,7 @@ fn an_interrupt_found_after_a_newer_prompt_arrived_does_not_idle_the_newer_turn(
     let asked_at = standing_of(&working);
     let newer = Activity::next(
         Some(working),
-        Reported::main(MainEvent::Prompted(Input::User("again".into()))),
+        from_transcripts(MainEvent::Prompted(Input::User("again".into()))),
         SystemTime::UNIX_EPOCH,
     );
     w.store
@@ -1881,7 +1890,7 @@ fn an_interrupt_found_after_a_newer_prompt_arrived_does_not_idle_the_newer_turn(
         .expect("lock")
         .insert(session("fix"), newer);
     probing(&w, Probe::Interrupted(stamp(), SystemTime::UNIX_EPOCH));
-    probe_interrupt(w.svc(), &session("fix"), &transcript(), asked_at, None).expect("succeeds");
+    probe_transcript(w.svc(), &session("fix"), &transcript(), &asked_at, None).expect("succeeds");
     assert!(stored_state(&w, "fix").is_going());
 }
 
@@ -1890,37 +1899,241 @@ fn an_interrupted_agent_whose_transcript_went_on_is_working_again() {
     let w = World::new();
     let working = working_agent(&w, "fix");
     probing(&w, Probe::Interrupted(stamp(), SystemTime::UNIX_EPOCH));
-    probe_interrupt(
+    probe_transcript(
         w.svc(),
         &session("fix"),
         &transcript(),
-        standing_of(&working),
+        &standing_of(&working),
         None,
     )
     .expect("succeeds");
     let stopped = w.store.activities.lock().expect("lock")[&session("fix")].clone();
 
     probing(&w, Probe::Interrupted(stamp(), SystemTime::UNIX_EPOCH));
-    probe_interrupt(
+    probe_transcript(
         w.svc(),
         &session("fix"),
         &transcript(),
-        standing_of(&stopped),
+        &standing_of(&stopped),
         None,
     )
     .expect("succeeds");
     assert_eq!(stored_state(&w, "fix"), State::Interrupted, "still stopped");
 
     probing(&w, Probe::Going(stamp()));
-    probe_interrupt(
+    probe_transcript(
         w.svc(),
         &session("fix"),
         &transcript(),
-        standing_of(&stopped),
+        &standing_of(&stopped),
         None,
     )
     .expect("succeeds");
     assert!(stored_state(&w, "fix").is_going());
+}
+
+fn asked_at() -> SystemTime {
+    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(20)
+}
+
+/// `who`, live, asking since [`asked_at`] to run a command its hooks named a
+/// transcript for.
+fn asking_to_run(w: &World, who: &str) -> Activity {
+    use crate::activity::{About, Common};
+    w.add_session(who, SessionStatus::Live { cwd: None });
+    let events = [
+        Common::ToolStarted {
+            id: ToolId::new("t1"),
+            tool: "Bash".into(),
+            target: None,
+        },
+        Common::Asked {
+            question: "Bash: make".into(),
+            about: About::Call {
+                tool: "Bash".into(),
+                target: None,
+            },
+        },
+    ];
+    let asking = events.into_iter().fold(working_agent(w, who), |a, event| {
+        Activity::next(Some(a), from_transcripts(event), asked_at())
+    });
+    w.store
+        .activities
+        .lock()
+        .expect("lock")
+        .insert(session(who), asking.clone());
+    asking
+}
+
+/// The transcripts show `call` started `secs` after [`asked_at`].
+fn starting(w: &World, call: &str, secs: u64) {
+    let at = asked_at() + std::time::Duration::from_secs(secs);
+    let mut started = w.harnesses.0.started.lock().expect("lock");
+    started.insert(ToolId::new(call), at);
+}
+
+fn send_hi(w: &World, who: &str) -> Result<()> {
+    inject(w.svc(), &session(who), Injection::Message(&prompt("hi")))
+}
+
+#[test]
+fn a_message_reaches_an_agent_whose_approved_command_no_tui_saw_start() {
+    let w = World::new();
+    asking_to_run(&w, "fix");
+    starting(&w, "t1", 1);
+    send_hi(&w, "fix").expect("nothing is open");
+    assert_eq!(w.host.written.lock().expect("lock")[0].1, b"hi\r");
+    let stored = w.store.activities.lock().expect("lock")[&session("fix")].clone();
+    assert_eq!(stored.asks(), [], "and everyone else sees it too");
+    assert_eq!(stored.current_tool().map(|t| t.name.as_str()), Some("Bash"));
+}
+
+#[test]
+fn a_message_is_refused_while_nothing_shows_the_command_was_let_run() {
+    for (found, started) in [
+        (Probe::Going(stamp()), Some(("t1", 0))),
+        (Probe::Going(stamp()), Some(("t2", 1))),
+        (Probe::Going(stamp()), None),
+        (Probe::Older(stamp()), None),
+        (Probe::Unchanged, None),
+        (Probe::NoTranscript, None),
+    ] {
+        let w = World::new();
+        let asking = asking_to_run(&w, "fix");
+        probing(&w, found.clone());
+        if let Some((call, secs)) = started {
+            starting(&w, call, secs);
+        }
+        let result = send_hi(&w, "fix");
+        assert!(
+            matches!(
+                result,
+                Err(Error::Held {
+                    hold: Hold::Asking,
+                    ..
+                })
+            ),
+            "{found:?}, {started:?}: {result:?}"
+        );
+        assert!(nothing_typed(&w));
+        assert_eq!(
+            w.store.activities.lock().expect("lock")[&session("fix")],
+            asking
+        );
+    }
+}
+
+#[test]
+fn a_message_reaches_an_agent_whose_question_was_escaped_with_no_tui_to_see_it() {
+    let w = World::new();
+    asking_to_run(&w, "fix");
+    let unmatched = crate::activity::Common::Asked {
+        question: "Pick one".into(),
+        about: crate::activity::About::Unknown,
+    };
+    let guessed = Activity::next(
+        Some(working_agent(&w, "fix")),
+        from_transcripts(unmatched),
+        asked_at(),
+    );
+    assert!(matches!(standing_of(&guessed), Standing::Going(_)));
+    w.store
+        .activities
+        .lock()
+        .expect("lock")
+        .insert(session("fix"), guessed);
+    let escaped = asked_at() + std::time::Duration::from_secs(1);
+    probing(&w, Probe::Interrupted(stamp(), escaped));
+    send_hi(&w, "fix").expect("the question is gone");
+    assert_eq!(w.host.written.lock().expect("lock")[0].1, b"hi\r");
+}
+
+#[test]
+fn a_message_waits_for_every_command_asked_about_to_have_started() {
+    use crate::activity::{About, Common};
+    let w = World::new();
+    let events = [
+        Common::ToolStarted {
+            id: ToolId::new("t2"),
+            tool: "Edit".into(),
+            target: None,
+        },
+        Common::Asked {
+            question: "Edit".into(),
+            about: About::Tool(ToolId::new("t2")),
+        },
+    ];
+    let both = events
+        .into_iter()
+        .fold(asking_to_run(&w, "fix"), |a, event| {
+            Activity::next(Some(a), from_transcripts(event), asked_at())
+        });
+    let mut activities = w.store.activities.lock().expect("lock");
+    activities.insert(session("fix"), both);
+    drop(activities);
+
+    starting(&w, "t2", 1);
+    assert!(matches!(
+        send_hi(&w, "fix"),
+        Err(Error::Held {
+            hold: Hold::Asking,
+            ..
+        })
+    ));
+    assert!(nothing_typed(&w));
+    let stored = w.store.activities.lock().expect("lock")[&session("fix")].clone();
+    assert_eq!(stored.asks().len(), 1, "the one that started is answered");
+
+    starting(&w, "t1", 1);
+    send_hi(&w, "fix").expect("nothing is open");
+}
+
+#[test]
+fn no_transcript_is_read_before_messaging_an_agent_whose_harness_reports_for_itself() {
+    let w = World::new();
+    let mut asking = asking_to_run(&w, "fix");
+    asking.interrupts = InterruptSignal::Reported;
+    w.store
+        .activities
+        .lock()
+        .expect("lock")
+        .insert(session("fix"), asking);
+    starting(&w, "t1", 1);
+    assert!(matches!(
+        send_hi(&w, "fix"),
+        Err(Error::Held {
+            hold: Hold::Asking,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_start_found_after_the_command_asked_again_leaves_the_newer_question_open() {
+    use crate::activity::Common;
+    let w = World::new();
+    let asking = asking_to_run(&w, "fix");
+    let proof = standing_of(&asking);
+    let newer = Activity::next(
+        Some(asking),
+        from_transcripts(Common::Asked {
+            question: "Bash: make again".into(),
+            about: crate::activity::About::Unknown,
+        }),
+        asked_at(),
+    );
+    w.store
+        .activities
+        .lock()
+        .expect("lock")
+        .insert(session("fix"), newer.clone());
+    starting(&w, "t1", 1);
+    probe_transcript(w.svc(), &session("fix"), &transcript(), &proof, None).expect("succeeds");
+    assert_eq!(
+        w.store.activities.lock().expect("lock")[&session("fix")],
+        newer
+    );
 }
 
 mod restart;

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use agent_core::actions::Actions;
 use agent_core::activity::{
-    Activity, AgentId, Answer as AskedBy, BackgroundCommands, CommandLine, Hold, Origin as Asker,
+    Activity, AgentId, BackgroundCommands, CommandLine, Hold, Origin as Asker,
     Running as RunningCommand, State, Subagent, TaskId, ToolId,
 };
 use agent_core::model::{
@@ -1206,7 +1206,10 @@ pub enum AgentStatus {
         pulse: Pulse,
     },
     Asking {
+        /// The oldest one open.
         question: String,
+        /// How many others are open.
+        more: usize,
         since: SystemTime,
     },
     Failed {
@@ -2849,13 +2852,11 @@ impl Model {
     /// What `name` is asking about, matched by tool id to its activity. `None`
     /// when it asks nothing or the activity hasn't caught up with the ask.
     pub fn asking(&self, name: &SessionName) -> Option<Asking> {
-        let ask = self.activity(name)?.waiting()?;
-        if let Asker::Subagent(id) = &ask.asker {
+        let ask = self.activity(name)?.waiting()?.oldest;
+        if let Asker::Subagent(id) = ask.asker {
             return Some(Asking::Subagent(id.clone()));
         }
-        let AskedBy::ToolEnding(call) = &ask.answered_by else {
-            return None;
-        };
+        let call = ask.call?;
         let detail = self.activity_detail(name)?;
         if let Progress::Running { asked: Some(asked) } = &detail.progress
             && asked.call == *call
@@ -3604,10 +3605,11 @@ impl Model {
             return AgentStatus::Idle;
         };
         let since = activity.since;
-        if let Some(ask) = activity.waiting() {
+        if let Some(open) = activity.waiting() {
             return AgentStatus::Asking {
-                question: ask.question.clone(),
-                since: ask.since,
+                question: open.oldest.text.to_string(),
+                more: open.more,
+                since: open.oldest.since,
             };
         }
         if let Some(boot) = activity.boot(self.clock.wall()) {

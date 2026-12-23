@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::activity::{Activity, AgentId, Going, Reported, Stopped, TaskId, ToolId, TranscriptRef};
+use crate::activity::{Activity, AgentId, Move, Reported, Standing, TaskId, ToolId, TranscriptRef};
 use crate::model::{Head, Presence, Running, Worktree};
 use crate::names::{
     AgentName, BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName,
@@ -1238,17 +1238,19 @@ pub trait Harness: Send + Sync {
         let _ = (workdir, scratch, at, task);
         Ok(CommandOutput::Unlocated)
     }
-    /// Whether the user has interrupted the activity, from the end of the
-    /// transcript at `at`, for a harness that sends no event when they do.
-    /// It reads nothing when `seen` still describes the file. Reads files:
-    /// call it off the UI thread.
-    fn interruption(
+    /// What the end of the transcript at `at` shows of what `standing` asks,
+    /// for a harness that sends no event for it. A record written before
+    /// [`Standing::after`] counts only as a start of [`Standing::calls`]. A
+    /// start that can't be read, or lies further back than the harness reads,
+    /// is not reported. It reads nothing when `seen` still describes the file.
+    /// Reads files: call it off the UI thread.
+    fn probe(
         &self,
         at: &TranscriptRef,
-        after: SystemTime,
+        standing: &Standing,
         seen: Option<&TranscriptStamp>,
     ) -> Result<Probe, HarnessError> {
-        let _ = (at, after, seen);
+        let _ = (at, standing, seen);
         Ok(Probe::NoTranscript)
     }
 }
@@ -1389,9 +1391,8 @@ impl TranscriptStamp {
     }
 }
 
-/// What reading the end of an agent's transcript found about the activity
-/// it stands in, comparing only records later than the `after` it was asked
-/// with.
+/// What reading the end of an agent's transcript found about the activity a
+/// [`Standing`] proves. Only a start can be older than [`Standing::after`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probe {
     /// There was nothing to conclude: the file is as `seen` says, or what
@@ -1402,10 +1403,28 @@ pub enum Probe {
     /// The last record is the user stopping the activity, written at the time
     /// given.
     Interrupted(TranscriptStamp, SystemTime),
-    /// The last record is older than `after`.
+    /// Some of the calls asked about have started, and the user hasn't stopped
+    /// the activity.
+    Started(TranscriptStamp, Starts),
+    /// The last record is older than [`Standing::after`].
     Older(TranscriptStamp),
     /// There is no transcript to read.
     NoTranscript,
+}
+
+/// When each of at least one call last started, which can be before its
+/// question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Starts(BTreeMap<ToolId, SystemTime>);
+
+impl Starts {
+    pub fn of(starts: BTreeMap<ToolId, SystemTime>) -> Option<Self> {
+        (!starts.is_empty()).then_some(Self(starts))
+    }
+
+    pub fn of_call(&self, id: &ToolId) -> Option<SystemTime> {
+        self.0.get(id).copied()
+    }
 }
 
 /// An unanswered question call and what it asked.
@@ -1753,13 +1772,9 @@ pub trait Store: Send + Sync {
     fn report(&self, name: &SessionName, event: Reported) -> Result<(), StoreError>;
     /// The user has looked at `name`: a finished activity stops being news.
     fn acknowledge(&self, name: &SessionName) -> Result<(), StoreError>;
-    /// `name`'s transcript shows the user interrupted the activity `proof` was
-    /// made for, by the record written at `at`. An activity that has moved on
-    /// is left alone.
-    fn interrupt(&self, name: &SessionName, proof: Going, at: SystemTime)
-    -> Result<(), StoreError>;
-    /// `name`'s transcript shows the activity `proof` was made for carried on.
-    fn resume(&self, name: &SessionName, proof: Stopped) -> Result<(), StoreError>;
+    /// Applies what `name`'s transcript showed to its activity. One that has
+    /// moved on since `to` was proved is left alone.
+    fn apply(&self, name: &SessionName, to: &Move) -> Result<(), StoreError>;
     /// The sessions that have a record, without reading the records.
     fn recorded(&self) -> Result<Vec<SessionName>, StoreError>;
     /// `name`'s latest activity, if it has any.

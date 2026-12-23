@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_core::actions::{Action, CommandLine, Context, EventName, Invocation};
-use agent_core::activity::{
-    Activity, AgentId, Hold, InterruptSignal, Standing, State, TranscriptRef,
-};
+use agent_core::activity::{Activity, AgentId, Hold, Standing, State, TranscriptRef};
 use agent_core::config::KeyField;
 use agent_core::model::{Entry, EntryState, RepoKey, Snapshot};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
@@ -331,7 +329,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             standing,
             result,
         } => {
-            on_probed(m, &name, standing, result);
+            on_probed(m, &name, &standing, result);
             Vec::new()
         }
         Msg::Subagent { name, id, detail } => {
@@ -404,27 +402,28 @@ fn on_command_output(m: &mut Model, read: OutputRead) {
 /// recorded by the worker, and arrives as the activity changing. The file's
 /// stamp is kept for the proof it was read under, and a failure is told once
 /// and then read again whole.
-fn on_probed(m: &mut Model, name: &SessionName, standing: Standing, result: Result<Probe, Cause>) {
+fn on_probed(m: &mut Model, name: &SessionName, standing: &Standing, result: Result<Probe, Cause>) {
     let Some(probed) = m
         .agents
         .get_mut(name)
         .and_then(|t| t.probed.as_mut())
-        .filter(|p| p.standing == standing)
+        .filter(|p| p.standing == *standing)
     else {
         return;
     };
     let told = probed.found == Found::Failed;
     let found = match result {
-        Ok(Probe::Going(stamp) | Probe::Interrupted(stamp, _) | Probe::Older(stamp)) => {
-            Found::Stamp(stamp)
-        }
+        Ok(
+            Probe::Going(stamp)
+            | Probe::Interrupted(stamp, _)
+            | Probe::Started(stamp, _)
+            | Probe::Older(stamp),
+        ) => Found::Stamp(stamp),
         Ok(Probe::Unchanged) => return,
         Ok(Probe::NoTranscript) => Found::NoTranscript,
         Err(why) => {
             if !told {
-                m.error(format!(
-                    "couldn't read {name}'s transcript for an interrupt: {why}"
-                ));
+                m.error(format!("couldn't read {name}'s transcript: {why}"));
             }
             Found::Failed
         }
@@ -434,12 +433,10 @@ fn on_probed(m: &mut Model, name: &SessionName, standing: Standing, result: Resu
     }
 }
 
-/// Asks for a read of the transcript of every agent that is going, or was
-/// interrupted, for whether the user stopped it or it carried on: its
-/// harness sends no event for that, so the transcript is the only place it
-/// shows. An agent is read again every [`PROBE_EVERY`], and nothing is read
-/// while its file is unchanged.
-fn probe_interrupts(m: &mut Model) -> Vec<Effect> {
+/// Asks for a read of every live agent's transcript that is
+/// [`probeable`](Activity::probeable). An agent is read again every
+/// [`PROBE_EVERY`], and nothing is read while its file is unchanged.
+fn probe_transcripts(m: &mut Model) -> Vec<Effect> {
     let Some(snapshot) = m.snapshot() else {
         return Vec::new();
     };
@@ -449,19 +446,15 @@ fn probe_interrupts(m: &mut Model) -> Vec<Effect> {
         .filter(|(_, e)| matches!(e.state(), EntryState::Live))
         .filter_map(|(_, entry)| {
             let name = entry.name();
-            let activity = m
-                .activity(name)
-                .filter(|a| a.interrupts == InterruptSignal::Transcript)?;
-            let standing = activity.standing()?;
-            let transcript = activity.transcript.clone()?;
+            let (transcript, standing) = m.activity(name)?.probeable()?;
             let last = m.tracked(name).and_then(|t| t.probed.as_ref());
-            Probed::due(last, standing, now).then(|| (name.clone(), transcript, standing))
+            Probed::due(last, &standing, now).then(|| (name.clone(), transcript.clone(), standing))
         })
         .collect();
     due.into_iter()
         .map(|(name, at, standing)| {
             let tracked = m.track(&name);
-            let (probed, seen) = Probed::asked(tracked.probed.take(), standing, now);
+            let (probed, seen) = Probed::asked(tracked.probed.take(), standing.clone(), now);
             tracked.probed = Some(probed);
             Effect::ProbeTranscript {
                 name,
@@ -872,7 +865,7 @@ fn tick_effects(m: &mut Model) -> Vec<Effect> {
     effects.extend(read_subagent(m));
     effects.extend(read_activity(m));
     effects.extend(read_command_output(m));
-    effects.extend(probe_interrupts(m));
+    effects.extend(probe_transcripts(m));
     effects.extend(read_document(m));
     effects.extend(check_dir(m));
     effects
@@ -1754,9 +1747,9 @@ fn newly_waiting(m: &Model, next: &HashMap<SessionName, Activity>) -> bool {
         .any(|(name, activity)| {
             let before = previous.get(name);
             let asks_anew = activity
-                .asks
+                .asks()
                 .iter()
-                .any(|ask| before.is_none_or(|b| !b.asks.contains(ask)));
+                .any(|ask| before.is_none_or(|b| !b.asks().contains(ask)));
             asks_anew
                 || match &activity.state {
                     State::Failed { .. } => {
@@ -6164,6 +6157,7 @@ mod tests {
 
     mod interrupts {
         use super::*;
+        use agent_core::activity::InterruptSignal;
         use agent_core::ports::{Probe, TranscriptStamp};
 
         const WORKER: &str = "auth-refresh-2";
@@ -6207,8 +6201,9 @@ mod tests {
 
         fn standing(m: &Model) -> Standing {
             m.activity(&name(WORKER))
-                .and_then(Activity::standing)
+                .and_then(Activity::probeable)
                 .expect("going or stopped")
+                .1
         }
 
         fn answer(m: &mut Model, standing: Standing, result: Result<Probe, Cause>) {
@@ -6278,7 +6273,7 @@ mod tests {
             let mut m = watching(&[(WORKER, working())]);
             let proof = standing(&m);
             assert_eq!(probes(&tick(&mut m)), [(WORKER.to_string(), None)]);
-            answer(&mut m, proof, Ok(Probe::Going(stamp(10))));
+            answer(&mut m, proof.clone(), Ok(Probe::Going(stamp(10))));
             let due = m.clock.after(PROBE_EVERY);
             assert_eq!(
                 probes(&tick_at(&mut m, due)),
@@ -6291,7 +6286,7 @@ mod tests {
             let mut m = watching(&[(WORKER, working())]);
             let proof = standing(&m);
             tick(&mut m);
-            answer(&mut m, proof, Ok(Probe::Going(stamp(10))));
+            answer(&mut m, proof.clone(), Ok(Probe::Going(stamp(10))));
             newer(&mut m);
             let due = m.clock.after(PROBE_EVERY);
             assert_eq!(probes(&tick_at(&mut m, due)), [(WORKER.to_string(), None)]);
@@ -6315,15 +6310,15 @@ mod tests {
             let mut m = watching(&[(WORKER, working())]);
             let proof = standing(&m);
             tick(&mut m);
-            answer(&mut m, proof, Ok(Probe::Going(stamp(10))));
+            answer(&mut m, proof.clone(), Ok(Probe::Going(stamp(10))));
             let due = m.clock.after(PROBE_EVERY);
             tick_at(&mut m, due);
-            answer(&mut m, proof, Err(Cause::message("io".into())));
+            answer(&mut m, proof.clone(), Err(Cause::message("io".into())));
             assert!(status(&m).contains("couldn't read auth-refresh-2's transcript"));
             m.status = None;
             let due = m.clock.after(PROBE_EVERY * 2);
             assert_eq!(probes(&tick_at(&mut m, due)), [(WORKER.to_string(), None)]);
-            answer(&mut m, proof, Err(Cause::message("io".into())));
+            answer(&mut m, proof.clone(), Err(Cause::message("io".into())));
             assert_eq!(status(&m), "", "once is enough");
         }
 
@@ -6332,7 +6327,7 @@ mod tests {
             let mut m = watching(&[(WORKER, working())]);
             let proof = standing(&m);
             tick(&mut m);
-            answer(&mut m, proof, Ok(Probe::NoTranscript));
+            answer(&mut m, proof.clone(), Ok(Probe::NoTranscript));
             let due = m.clock.after(PROBE_EVERY * 5);
             assert_eq!(probes(&tick_at(&mut m, due)), []);
             newer(&mut m);
@@ -6356,6 +6351,74 @@ mod tests {
                 crate::model::AgentStatus::Interrupted { .. }
             ));
             assert_eq!(probes(&tick(&mut m)).len(), 1, "it may carry on");
+        }
+    }
+
+    mod approvals {
+        use super::*;
+        use crate::fixtures::{ask_to_run, found_started};
+        use crate::model::{AgentStatus, Doing};
+
+        const WORKER: &str = "auth-refresh-2";
+
+        fn status_of(m: &Model) -> AgentStatus {
+            let (_, entry) = m
+                .snapshot()
+                .and_then(|s| s.entry(&name(WORKER)))
+                .expect("listed");
+            m.status(entry)
+        }
+
+        fn asking_to_run_make() -> Model {
+            let mut m = crate::fixtures::fleet(10);
+            ask_to_run(&mut m, WORKER, "make");
+            assert!(matches!(status_of(&m), AgentStatus::Asking { .. }));
+            assert!(m.needs_you().contains(&name(WORKER)));
+            assert_eq!(m.hold(&name(WORKER)), Some(Hold::Asking));
+            m
+        }
+
+        #[test]
+        fn an_approved_command_shows_as_running_and_takes_messages_before_it_ends() {
+            let mut m = asking_to_run_make();
+            let effects = tick(&mut m);
+            found_started(&mut m, &effects, WORKER, 30);
+            let status = status_of(&m);
+            assert!(
+                matches!(
+                    &status,
+                    AgentStatus::Working { doing: Doing::Tool { name, .. }, .. } if name == "Bash"
+                ),
+                "{status:?}"
+            );
+            assert!(!m.needs_you().contains(&name(WORKER)));
+            assert_eq!(m.hold(&name(WORKER)), None);
+        }
+
+        #[test]
+        fn a_command_that_last_started_before_it_asked_still_needs_the_user() {
+            let mut m = asking_to_run_make();
+            let effects = tick(&mut m);
+            found_started(&mut m, &effects, WORKER, 90);
+            assert!(matches!(status_of(&m), AgentStatus::Asking { .. }));
+            assert!(m.needs_you().contains(&name(WORKER)));
+            assert_eq!(m.hold(&name(WORKER)), Some(Hold::Asking));
+        }
+
+        #[test]
+        fn the_file_a_start_before_the_question_was_found_in_travels_with_the_next_read() {
+            let mut m = asking_to_run_make();
+            let effects = tick(&mut m);
+            found_started(&mut m, &effects, WORKER, 90);
+            let due = m.clock.after(PROBE_EVERY);
+            let seen = tick_at(&mut m, due).into_iter().find_map(|e| match e {
+                Effect::ProbeTranscript { name: of, seen, .. } if of == name(WORKER) => seen,
+                _ => None,
+            });
+            assert_eq!(
+                seen,
+                Some(agent_core::ports::TranscriptStamp::new(10, None))
+            );
         }
     }
 

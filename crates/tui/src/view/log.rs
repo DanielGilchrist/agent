@@ -18,7 +18,7 @@ use super::page::count_spans;
 use super::sidebar::file_marker;
 use super::{
     COMMAND_GLYPH, SPINNER, accent, ago, bold, dim, error, fit, justify, line_width, success,
-    truncate_end, truncate_start, warning, wrap,
+    truncate_end, truncate_start, warning, with_others_open, wrap,
 };
 use crate::log::{
     Entry, EntryKey, EntryRows, Nav, Phase, activity_entries, agent_count, call_count, delegates,
@@ -798,6 +798,8 @@ pub(super) enum ActivityStage<'a> {
         since: SystemTime,
         /// What the harness says it was asked.
         question: &'a str,
+        /// How many other questions are open.
+        more: usize,
         /// What the question is about, when it could be placed.
         asking: Option<&'a Asking>,
         /// Who is asking, when it isn't the agent itself.
@@ -1357,9 +1359,13 @@ fn activity_status(
         ActivityStage::Asking {
             since,
             question,
+            more,
             asking,
             by,
-        } => asking_activity_row(&figures, *since, question, *asking, by.as_deref()),
+        } => {
+            let about = asked_about(question, *asking, by.as_deref());
+            asking_activity_row(&figures, *since, &about, *more)
+        }
         ActivityStage::Delegating {
             running,
             lost,
@@ -1421,9 +1427,8 @@ fn working_activity_row(
 fn asking_activity_row(
     figures: &ActivityFigures<'_>,
     since: SystemTime,
-    question: &str,
-    asking: Option<&Asking>,
-    by: Option<&str>,
+    about: &str,
+    more: usize,
 ) -> Vec<Span<'static>> {
     let ctx = figures.ctx;
     let mut spans = vec![
@@ -1434,8 +1439,26 @@ fn asking_activity_row(
         Span::raw(format!(" asking {}", ago(since, ctx.now))),
         Span::styled(" · ", dim()),
     ];
+    let width = ctx.columns;
+    let room = width.saturating_sub(line_width(&spans) + 1);
+    spans.extend(with_others_open(
+        about,
+        ratatui::style::Style::new(),
+        more,
+        room,
+    ));
+    let gap = width.saturating_sub(line_width(&spans) + ANSWER_HINT.len() + 1);
+    if ctx.width() == Width::Wide && gap > 3 {
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(ANSWER_HINT, dim()));
+    }
+    spans
+}
+
+/// Who asks or what about, in a few words.
+fn asked_about(question: &str, asking: Option<&Asking>, by: Option<&str>) -> String {
     let first = |text: &str| first_printable_line(text).unwrap_or_default();
-    let about = match (asking, by) {
+    match (asking, by) {
         (Some(Asking::Choice { questions, .. }), _) => questions
             .first()
             .map(|q| first(&q.header))
@@ -1443,21 +1466,7 @@ fn asking_activity_row(
             .unwrap_or_else(|| "question".to_string()),
         (_, Some(by)) => format!("↳ {by}"),
         _ => first(question),
-    };
-    let width = ctx.columns;
-    let room = width.saturating_sub(line_width(&spans) + 1);
-    if figures.ctx.width() == Width::Wide && room > about.chars().count() + ANSWER_HINT.len() + 3 {
-        let used = line_width(&spans) + about.chars().count();
-        let gap = " ".repeat(width.saturating_sub(used + ANSWER_HINT.len() + 1));
-        spans.extend([
-            Span::raw(about),
-            Span::raw(gap),
-            Span::styled(ANSWER_HINT, dim()),
-        ]);
-    } else {
-        spans.push(Span::raw(truncate_end(&about, room)));
     }
-    spans
 }
 
 const ANSWER_HINT: &str = "i answer in the terminal";

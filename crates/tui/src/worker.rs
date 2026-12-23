@@ -41,7 +41,7 @@ const INSPECTORS: usize = 2;
 /// Threads reading subagent transcripts.
 const SUBAGENT_READERS: NonZeroUsize = NonZeroUsize::MIN;
 
-/// Threads checking transcripts for interrupts.
+/// Threads reading transcripts for what the user did.
 const PROBERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
 /// Threads reading diffs and branch logs.
@@ -748,17 +748,17 @@ type Prober = Queue<SessionName, Probing>;
 /// activity is followed by every agent's activity as the store now has it,
 /// so the change shows without waiting for the next poll.
 fn probe(backend: &Backend, name: &SessionName, probing: &Probing) -> Vec<Msg> {
-    let result = ops::probe_interrupt(
+    let result = ops::probe_transcript(
         backend.services(),
         name,
         &probing.at,
-        probing.standing,
+        &probing.standing,
         probing.seen.as_ref(),
     );
     let moved = matches!(result, Ok((_, Some(_))));
     let mut msgs = vec![Msg::Probed {
         name: name.clone(),
-        standing: probing.standing,
+        standing: probing.standing.clone(),
         result: result.map(|(probe, _)| probe).map_err(|e| Cause::of(&e)),
     }];
     if moved {

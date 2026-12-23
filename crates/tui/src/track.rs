@@ -125,7 +125,7 @@ pub struct Tracked {
     pub look_health: CheckHealth,
     /// Its current activity, as [0] last read it.
     pub activity_view: ActivityWatch,
-    /// Where reading its transcript for an interrupt stands.
+    /// Where reading its transcript stands.
     pub probed: Option<Probed>,
     /// Its changed files when that activity began.
     pub baseline: Baseline,
@@ -164,7 +164,7 @@ impl Tracked {
     }
 }
 
-/// Where reading an agent's transcript for an interrupt stands: for which
+/// Where reading an agent's transcript for what its user did stands: for which
 /// proof it was asked, when, and what the last answer left to know. Anything
 /// found only holds for the proof it was found under, since a report since
 /// then makes the verdict need taking again.
@@ -189,8 +189,8 @@ pub enum Found {
 
 impl Probed {
     /// Whether a read for `standing` is due at `now`, given the last one.
-    pub fn due(last: Option<&Self>, standing: Standing, now: Instant) -> bool {
-        match last.filter(|p| p.standing == standing) {
+    pub fn due(last: Option<&Self>, standing: &Standing, now: Instant) -> bool {
+        match last.filter(|p| p.standing == *standing) {
             None => true,
             Some(p) => p.found != Found::NoTranscript && now >= p.at + PROBE_EVERY,
         }
@@ -219,7 +219,7 @@ impl Probed {
     }
 }
 
-/// How often a working agent's transcript is read for an interrupt.
+/// How often an agent's transcript is read for what its user did.
 pub const PROBE_EVERY: Duration = Duration::from_secs(2);
 
 /// What is known about an agent's current activity, and how far the user had

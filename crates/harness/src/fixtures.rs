@@ -83,6 +83,13 @@ pub fn stopped(prompt_id: &str, at: &str, text: &str) -> String {
     )
 }
 
+/// The record Claude Code writes once the call `id` is let run.
+pub fn call_started(id: &str, at: &str) -> String {
+    format!(
+        r#"{{"type":"call-started","sessionId":"s","timestamp":"{at}","toolUseId":"{id}","name":"Bash","input":{{"command":"make"}},"promptUuid":"p","lastRowUuid":"r"}}"#
+    )
+}
+
 pub fn bookkeeping(kind: &str) -> String {
     format!(r#"{{"type":"{kind}","sessionId":"s"}}"#)
 }

@@ -245,6 +245,34 @@ fn a_bulk_send_types_into_every_agent_nothing_holds_and_keeps_the_refused_marked
 }
 
 #[test]
+fn a_bulk_send_reaches_an_agent_running_a_command_the_user_already_approved() {
+    let mut m = fleet(10);
+    crate::fixtures::ask_to_run(&mut m, "auth-refresh-2", "make");
+    let effects = tick(&mut m);
+    crate::fixtures::found_started(&mut m, &effects, "auth-refresh-2", 30);
+    mark(&mut m, &["rate-limit-1", "auth-refresh-2", "payroll-fix-3"]);
+    update(&mut m, key(KeyCode::Char('s')));
+    type_text(&mut m, "hi");
+    let mut sent = sent_to(&update(&mut m, key(KeyCode::Enter)));
+    sent.sort();
+    assert_eq!(
+        sent.iter().map(|(to, _)| to.as_str()).collect::<Vec<_>>(),
+        ["auth-refresh-2", "payroll-fix-3", "rate-limit-1"]
+    );
+    for (to, ticket) in sent {
+        update(
+            &mut m,
+            Msg::Sent {
+                to: name(&to),
+                ticket,
+                result: Ok(()),
+            },
+        );
+    }
+    assert_eq!(marked(&m), Vec::<String>::new());
+}
+
+#[test]
 fn a_bulk_send_leaves_each_agents_own_box_alone() {
     let (m, _) = broadcast();
     for agent in ["rate-limit-1", "auth-refresh-2", "payroll-fix-3"] {

@@ -69,6 +69,26 @@ fn palette() -> Palette {
     PALETTE.get()
 }
 
+/// How many questions are open beside the one shown, with the gap before it.
+fn others_open(more: usize) -> String {
+    match more {
+        0 => String::new(),
+        more => format!(" +{more} more"),
+    }
+}
+
+/// `text` with how many questions are open beside it, in `width` columns. The
+/// text gives way first.
+fn with_others_open(text: &str, style: Style, more: usize, width: usize) -> Vec<Span<'static>> {
+    let others = others_open(more);
+    let text = truncate_end(text, width.saturating_sub(others.width()));
+    let left = width.saturating_sub(text.width());
+    vec![
+        Span::styled(text, style),
+        Span::styled(truncate_end(&others, left), dim()),
+    ]
+}
+
 fn dim() -> Style {
     palette().dim.style()
 }

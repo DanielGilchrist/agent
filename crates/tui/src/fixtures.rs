@@ -4,16 +4,16 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use agent_core::activity::{
-    Activity, AgentId, Answer, Ask, Join, Launch, ListedCommand, Origin, Session, State, Subagent,
-    Tool, ToolId,
+    About, Activity, AgentId, Common, InterruptSignal, Join, Launch, ListedCommand, Reported,
+    Session, State, Subagent, Tool, ToolId, TranscriptRef,
 };
 use agent_core::discover::{Observation, assemble};
 use agent_core::model::{Head, Worktree};
 use agent_core::names::SessionName;
 use agent_core::paths::{Layout, RepoRoot};
 use agent_core::ports::{
-    Added, Change, Checkout, Compared, Lines, Place, RepoWorktrees, SessionInfo, SessionStatus,
-    TrackedState, WorktreeFacts,
+    Added, Change, Checkout, Compared, Lines, Place, Probe, RepoWorktrees, SessionInfo,
+    SessionStatus, Starts, TrackedState, TranscriptStamp, WorktreeFacts,
 };
 
 use crate::model::{Company, Connection, Cursor, Mode, Model, Moment, Pane};
@@ -231,14 +231,21 @@ pub fn reported(state: State, secs_ago: u64) -> Activity {
 }
 
 pub fn asking(question: &str, secs_ago: u64) -> Activity {
-    let mut activity = reported(State::Working { tools: Vec::new() }, secs_ago);
-    activity.asks.push(Ask {
-        asker: Origin::Main,
+    let activity = reported(State::Working { tools: Vec::new() }, secs_ago);
+    let asked = Reported::main(Common::Asked {
         question: question.into(),
-        answered_by: Answer::AnyTool,
-        since: activity.since,
+        about: About::Unknown,
     });
-    activity
+    let since = activity.since;
+    Activity::next(Some(activity), asked, since)
+}
+
+/// `agent`'s activity once it reported `reported`, `secs_ago`.
+pub fn reports(m: &mut Model, agent: &SessionName, reported: Reported, secs_ago: u64) {
+    let at = m.clock.wall() - Duration::from_secs(secs_ago);
+    let activities = m.activities.get_or_insert_default();
+    let before = activities.remove(agent);
+    activities.insert(agent.clone(), Activity::next(before, reported, at));
 }
 
 /// A background command as a harness lists it.
@@ -295,6 +302,74 @@ pub fn ask(m: &mut Model, agent: &str) {
     m.activities
         .get_or_insert_default()
         .insert(name(agent), asking("rm?", 1));
+}
+
+/// `agent` asking since a minute ago to run a command, which a read of its
+/// transcript can show was let run.
+pub fn ask_to_run(m: &mut Model, agent: &str, command: &str) {
+    let who = name(agent);
+    m.activities.get_or_insert_default().insert(
+        who.clone(),
+        reported(State::Working { tools: Vec::new() }, 60),
+    );
+    let started = Common::ToolStarted {
+        id: ToolId::new("toolu_1"),
+        tool: "Bash".into(),
+        target: Some(command.into()),
+    };
+    let asked = Common::Asked {
+        question: format!("Bash: {command}"),
+        about: About::Call {
+            tool: "Bash".into(),
+            target: Some(command.into()),
+        },
+    };
+    for event in [started, asked] {
+        let reported = Reported {
+            interrupts: InterruptSignal::Transcript,
+            ..Reported::main(event)
+        };
+        let reported = reported.at_transcript(Some(TranscriptRef::new("/t/s.jsonl")));
+        reports(m, &who, reported, 60);
+    }
+}
+
+/// Answers the read of `agent`'s transcript in `effects` as finding the call
+/// it asks about started `secs_ago`, the way the worker does: what that moves
+/// is stored, and every agent's activity follows the answer.
+pub fn found_started(m: &mut Model, effects: &[Effect], agent: &str, secs_ago: u64) {
+    let standing = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::ProbeTranscript {
+                name: asked,
+                standing,
+                ..
+            } if *asked == name(agent) => Some(standing.clone()),
+            _ => None,
+        })
+        .expect("its transcript is read");
+    let at = m.clock.wall() - Duration::from_secs(secs_ago);
+    let starts = standing.calls().map(|call| (call.clone(), at)).collect();
+    let probe = Probe::Started(
+        TranscriptStamp::new(10, None),
+        Starts::of(starts).expect("it asks about a call"),
+    );
+    let moved = standing.moved_by(&probe);
+    update(
+        m,
+        Msg::Probed {
+            name: name(agent),
+            standing,
+            result: Ok(probe),
+        },
+    );
+    if let Some(to) = moved {
+        let mut activities = m.activities.clone().expect("reported");
+        let activity = activities.remove(&name(agent)).expect("reported");
+        activities.insert(name(agent), activity.moved(&to, m.clock.wall()));
+        update(m, Msg::Activities(activities));
+    }
 }
 
 const REPOS: [&str; 5] = ["helpcentre", "agent-tui", "tools_cli", "ledger", "payroll"];

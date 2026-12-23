@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -6,13 +7,13 @@ use std::time::SystemTime;
 
 use agent_core::activity::{
     About, AgentId, Background, CommandLine, CommandListing, Common, Input, ListedCommand,
-    MainEvent, Reported, SubagentEvent, TaskId, ToolId, TranscriptRef,
+    MainEvent, Reported, Standing, SubagentEvent, TaskId, ToolId, TranscriptRef,
 };
 use agent_core::config::HarnessTables;
 use agent_core::names::Prompt;
 use agent_core::ports::{
     ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, Harnesses, LaunchCtx, Log,
-    Lookup, Outcome, PendingPrompt, Probe, Seen, TranscriptStamp, ends_with_report,
+    Lookup, Outcome, PendingPrompt, Probe, Seen, Starts, TranscriptStamp, ends_with_report,
 };
 use agent_core::process::{LaunchSpec, quiet};
 use serde::Deserialize;
@@ -753,16 +754,17 @@ impl Harness for Claude {
         file.tail(OUTPUT_BYTES).map_err(context)
     }
 
-    fn interruption(
+    fn probe(
         &self,
         at: &TranscriptRef,
-        after: SystemTime,
+        standing: &Standing,
         seen: Option<&TranscriptStamp>,
     ) -> Result<Probe, HarnessError> {
         let context = |source| HarnessError {
-            context: "checking the transcript for an interrupt".into(),
+            context: "checking the transcript".into(),
             source,
         };
+        let calls: BTreeSet<&ToolId> = standing.calls().collect();
         let Some(path) = self.named_transcript(at).map_err(context)? else {
             return Ok(Probe::NoTranscript);
         };
@@ -778,11 +780,20 @@ impl Harness for Claude {
             if transcript::unfinished(tail.text()) {
                 return Ok(Probe::Unchanged);
             }
-            match transcript::last_conversational(tail.text()) {
-                Some(last) => return Ok(verdict(last, after, stamp)),
-                None if tail.reaches_start() => return Ok(Probe::Older(stamp)),
-                None if window >= TAIL_BYTES => return Ok(Probe::Unchanged),
-                None => window = (window * 4).min(TAIL_BYTES),
+            let exhausted = tail.reaches_start() || window >= TAIL_BYTES;
+            let last = transcript::last_conversational(tail.text())
+                .map(|last| verdict(last, standing.after(), stamp.clone()));
+            let started = transcript::last_starts(tail.text(), &calls);
+            let found_all = started.len() == calls.len();
+            match (last, Starts::of(started)) {
+                (Some(interrupted @ Probe::Interrupted(..)), _) => return Ok(interrupted),
+                (_, Some(starts)) if found_all || exhausted => {
+                    return Ok(Probe::Started(stamp, starts));
+                }
+                (Some(last), None) if calls.is_empty() || exhausted => return Ok(last),
+                (None, None) if tail.reaches_start() => return Ok(Probe::Older(stamp)),
+                (None, None) if exhausted => return Ok(Probe::Unchanged),
+                _ => window = (window * 4).min(TAIL_BYTES),
             }
         }
     }
@@ -966,10 +977,7 @@ fn read_head(file: &std::fs::File) -> io::Result<Head> {
     io::BufReader::new(file.take(HEAD_BYTES)).read_until(b'\n', &mut first)?;
     let first = String::from_utf8_lossy(&first);
     let record: Option<serde_json::Value> = serde_json::from_str(first.trim()).ok();
-    let started = record
-        .as_ref()
-        .and_then(|r| r.get("timestamp")?.as_str())
-        .and_then(transcript::parse_time);
+    let started = record.as_ref().and_then(transcript::written_at);
     let prompt = record.as_ref().and_then(prompt_of);
     Ok(Head { prompt, started })
 }
@@ -1598,6 +1606,7 @@ fn background_commands(tasks: &[Lenient<BackgroundTask>]) -> Vec<ListedCommand> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_core::activity::Activity;
     use agent_core::ports::{CallState, LogEntry};
 
     #[test]
@@ -2426,13 +2435,33 @@ mod tests {
                 1,
             );
             let hooked = TranscriptRef::new(project.dir.join("old.jsonl").to_string_lossy());
-            let after = transcript::parse_time("2026-11-08T10:00:00.000Z").expect("a time");
-            let probe = project
-                .claude
-                .interruption(&hooked, after, None)
-                .expect("reads");
+            let going = going_since("2026-11-08T10:00:00.000Z");
+            let probe = project.claude.probe(&hooked, &going, None).expect("reads");
             assert!(matches!(probe, Probe::Interrupted(..)), "{probe:?}");
         }
+    }
+
+    /// `previous` after its hooks reported `event` at `stamp`.
+    fn hooked(previous: Option<Activity>, event: impl Into<MainEvent>, stamp: &str) -> Activity {
+        Activity::next(
+            previous,
+            Reported::main(event)
+                .interrupted_in_transcript()
+                .at_transcript(Some(TranscriptRef::new("/p/s.jsonl"))),
+            transcript::parse_time(stamp).expect("a time"),
+        )
+    }
+
+    fn prompted_at(stamp: &str) -> Activity {
+        hooked(None, MainEvent::Prompted(Input::User("go".into())), stamp)
+    }
+
+    fn standing_of(activity: &Activity) -> Standing {
+        activity.probeable().expect("going").1
+    }
+
+    fn going_since(stamp: &str) -> Standing {
+        standing_of(&prompted_at(stamp))
     }
 
     #[test]
@@ -3629,9 +3658,9 @@ mod tests {
         }
     }
 
-    mod interruption {
+    mod probing {
         use super::*;
-        use crate::fixtures::{said, stopped, typed, user, write};
+        use crate::fixtures::{call_started, said, stopped, typed, user, write};
 
         const BEFORE: &str = "2026-11-08T10:00:00.000Z";
         const MARKER: &str = "2026-11-08T10:00:05.000Z";
@@ -3660,11 +3689,18 @@ mod tests {
             transcript::parse_time(stamp).expect("a time")
         }
 
-        fn asked(s: &Setup, after: &str, seen: Option<&TranscriptStamp>) -> Probe {
+        fn probe(s: &Setup, standing: &Standing, seen: Option<&TranscriptStamp>) -> Probe {
             let at = TranscriptRef::new(s.file.to_string_lossy());
-            s.claude
-                .interruption(&at, since(after), seen)
-                .expect("reads")
+            s.claude.probe(&at, standing, seen).expect("reads")
+        }
+
+        fn asked(s: &Setup, after: &str, seen: Option<&TranscriptStamp>) -> Probe {
+            probe(s, &going_since(after), seen)
+        }
+
+        fn filler(bytes: u64) -> Vec<String> {
+            let line = format!(r#"{{"type":"attachment","pad":"{}"}}"#, "x".repeat(4096));
+            std::iter::repeat_n(line, usize::try_from(bytes / 4096).expect("fits")).collect()
         }
 
         fn marker() -> Vec<String> {
@@ -3736,11 +3772,7 @@ mod tests {
         fn more_bookkeeping_than_the_window_still_finds_the_marker_and_saves_no_stamp_without_one()
         {
             let mut lines = marker();
-            let filler = format!(r#"{{"type":"attachment","pad":"{}"}}"#, "x".repeat(4096));
-            lines.extend(std::iter::repeat_n(
-                filler,
-                (usize::try_from(PROBE_BYTES).expect("fits") / 4096) * 2,
-            ));
+            lines.extend(filler(PROBE_BYTES * 2));
             let s = setup(&lines);
             assert!(matches!(asked(&s, BEFORE, None), Probe::Interrupted(..)));
 
@@ -3770,6 +3802,205 @@ mod tests {
             ));
         }
 
+        const RAN: &str = "2026-11-08T10:00:07.000Z";
+
+        fn started(s: &Setup, seen: Option<&TranscriptStamp>) -> Probe {
+            let asking = [
+                Common::ToolStarted {
+                    id: ToolId::new("toolu_1"),
+                    tool: "Bash".into(),
+                    target: None,
+                },
+                Common::Asked {
+                    question: "Bash: make".into(),
+                    about: About::Tool(ToolId::new("toolu_1")),
+                },
+            ]
+            .into_iter()
+            .fold(prompted_at(BEFORE), |activity, event| {
+                hooked(Some(activity), event, BEFORE)
+            });
+            probe(s, &standing_of(&asking), seen)
+        }
+
+        fn asking_about(calls: &[&str]) -> Standing {
+            let events = calls.iter().flat_map(|id| {
+                [
+                    Common::ToolStarted {
+                        id: ToolId::new(*id),
+                        tool: format!("mcp__{id}"),
+                        target: None,
+                    },
+                    Common::Asked {
+                        question: "Bash: make".into(),
+                        about: About::Tool(ToolId::new(*id)),
+                    },
+                ]
+            });
+            standing_of(&events.fold(prompted_at(BEFORE), |activity, event| {
+                hooked(Some(activity), event, BEFORE)
+            }))
+        }
+
+        #[test]
+        fn one_read_answers_for_every_call_asked_about() {
+            let standing = asking_about(&["x", "y"]);
+            let later = "2026-11-08T10:00:08.000Z";
+            for (records, expected) in [
+                (vec![("x", RAN), ("y", later)], [Some(RAN), Some(later)]),
+                (vec![("x", RAN), ("z", later)], [Some(RAN), None]),
+                (vec![("y", later)], [None, Some(later)]),
+            ] {
+                let started: Vec<String> = records
+                    .iter()
+                    .map(|(id, at)| call_started(id, at))
+                    .collect();
+                let probe = probe(&setup(&started), &standing, None);
+                let Probe::Started(_, starts) = &probe else {
+                    panic!("{records:?}: {probe:?}");
+                };
+                assert_eq!(
+                    ["x", "y"].map(|id| starts.of_call(&ToolId::new(id))),
+                    expected.map(|at| at.map(since)),
+                    "{records:?}"
+                );
+            }
+            let neither = setup(&[typed("p", MARKER, "go"), call_started("z", RAN)]);
+            assert!(matches!(probe(&neither, &standing, None), Probe::Going(_)));
+        }
+
+        #[test]
+        fn a_start_near_the_end_does_not_stop_the_search_for_an_earlier_one() {
+            let mut lines = vec![call_started("x", RAN)];
+            lines.extend(filler(PROBE_BYTES * 2));
+            lines.push(call_started("y", AFTER));
+            let probe = probe(&setup(&lines), &asking_about(&["x", "y"]), None);
+            let Probe::Started(_, starts) = &probe else {
+                panic!("{probe:?}");
+            };
+            assert_eq!(starts.of_call(&ToolId::new("x")), Some(since(RAN)));
+            assert_eq!(starts.of_call(&ToolId::new("y")), Some(since(AFTER)));
+        }
+
+        fn start_of(probe: &Probe) -> Option<SystemTime> {
+            match probe {
+                Probe::Started(_, starts) => starts.of_call(&ToolId::new("toolu_1")),
+                _ => None,
+            }
+        }
+
+        fn call(id: &str) -> String {
+            crate::fixtures::use_of(id, "Bash", r#"{"command":"make"}"#, MARKER)
+        }
+
+        #[test]
+        fn a_started_call_is_found_wherever_its_record_lies_among_the_others() {
+            let prompt = typed("p", BEFORE, "go");
+            let ran = call_started("toolu_1", RAN);
+            let other = call_started("toolu_2", AFTER);
+            for lines in [
+                vec![prompt.clone(), call("toolu_1"), ran.clone()],
+                vec![prompt.clone(), ran.clone(), call("toolu_1")],
+                vec![
+                    prompt,
+                    call("toolu_1"),
+                    ran.clone(),
+                    other,
+                    said(AFTER, "Also this."),
+                    crate::fixtures::bookkeeping("last-prompt"),
+                ],
+                vec![ran],
+            ] {
+                let s = setup(&lines);
+                assert_eq!(start_of(&started(&s, None)), Some(since(RAN)), "{lines:?}");
+            }
+        }
+
+        #[test]
+        fn only_a_whole_record_naming_the_call_and_a_time_says_it_started() {
+            let ran = call_started("toolu_1", RAN);
+            let sidechain = ran.replacen('{', r#"{"isSidechain":true,"#, 1);
+            for record in [
+                call("toolu_1"),
+                call_started("toolu_2", RAN),
+                call_started("toolu_1", "yesterday"),
+                ran.replace(r#""timestamp""#, r#""when""#),
+                ran.replace("call-started", "call-queued"),
+                ran[..ran.len() - 1].to_string(),
+                sidechain,
+            ] {
+                let s = setup(&[typed("p", MARKER, "go"), record]);
+                let probe = started(&s, None);
+                assert!(matches!(probe, Probe::Going(_)), "{probe:?}");
+            }
+        }
+
+        #[test]
+        fn the_latest_start_of_a_call_that_started_twice_is_the_one_given() {
+            let s = setup(&[
+                call_started("toolu_1", MARKER),
+                call_started("toolu_1", RAN),
+                call("toolu_1"),
+            ]);
+            assert_eq!(start_of(&started(&s, None)), Some(since(RAN)));
+        }
+
+        #[test]
+        fn a_half_written_start_is_found_once_it_is_whole() {
+            let s = setup(&[typed("p", MARKER, "go"), call_started("toolu_1", RAN)]);
+            let whole = std::fs::read_to_string(&s.file).expect("reads");
+            std::fs::write(&s.file, &whole[..whole.len() - 20]).expect("writes");
+            assert_eq!(started(&s, None), Probe::Unchanged);
+            std::fs::write(&s.file, whole).expect("writes");
+            assert_eq!(start_of(&started(&s, None)), Some(since(RAN)));
+        }
+
+        #[test]
+        fn an_activity_stopped_after_its_call_started_is_interrupted() {
+            let s = setup(&[
+                call("toolu_1"),
+                call_started("toolu_1", RAN),
+                stopped("p", AFTER, "[Request interrupted by user]"),
+            ]);
+            assert!(matches!(started(&s, None), Probe::Interrupted(..)));
+        }
+
+        #[test]
+        fn a_start_is_looked_for_further_back_than_the_last_record_but_not_past_the_bound() {
+            let transcript = |bytes| {
+                let mut lines = vec![call_started("toolu_1", RAN)];
+                lines.extend(filler(bytes));
+                lines.push(said(AFTER, "Also this."));
+                setup(&lines)
+            };
+            let within = transcript(PROBE_BYTES * 2);
+            assert_eq!(start_of(&started(&within, None)), Some(since(RAN)));
+
+            let beyond = transcript(TAIL_BYTES + PROBE_BYTES);
+            let Probe::Going(stamp) = started(&beyond, None) else {
+                panic!("it is out of reach");
+            };
+            assert_eq!(
+                started(&beyond, Some(&stamp)),
+                Probe::Unchanged,
+                "reading the same end again would find no more"
+            );
+        }
+
+        #[test]
+        fn a_file_unchanged_since_its_stamp_is_not_read_again_for_a_start() {
+            let s = setup(&[typed("p", MARKER, "go")]);
+            let Probe::Going(stamp) = started(&s, None) else {
+                panic!("nothing started");
+            };
+            assert_eq!(started(&s, Some(&stamp)), Probe::Unchanged);
+
+            let mut lines = vec![typed("p", MARKER, "go")];
+            lines.push(call_started("toolu_1", RAN));
+            std::fs::write(&s.file, lines.join("\n") + "\n").expect("writes");
+            assert_eq!(start_of(&started(&s, Some(&stamp))), Some(since(RAN)));
+        }
+
         #[test]
         fn a_path_outside_the_projects_directory_is_no_transcript() {
             let s = setup(&marker());
@@ -3782,7 +4013,7 @@ mod tests {
             let at = TranscriptRef::new(outside.to_string_lossy());
             assert_eq!(
                 s.claude
-                    .interruption(&at, since(BEFORE), None)
+                    .probe(&at, &going_since(BEFORE), None)
                     .expect("refused quietly"),
                 Probe::NoTranscript
             );

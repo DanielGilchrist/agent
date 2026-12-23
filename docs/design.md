@@ -87,6 +87,7 @@ These sit beside a state and never replace it:
 ## Attention
 
 - An agent needs you when it is asking, has failed, or has finished and you haven't looked. Asking and failed come first, then the longest waiting.
+- An agent with several questions open shows the one that has waited longest, then `+n more`. It is still one agent that needs you, in one row.
 - Finished clears once its terminal or its activity has been in front of you for a few seconds. Reading its diff doesn't clear it.
 - The bell rings once when an agent you aren't typing into starts to need you, and not for very short activities.
 - A folded repo still counts its waiting agents.
