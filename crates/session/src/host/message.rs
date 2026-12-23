@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use agent_host::{ClientRef, Command, ExitStatus, Frame, HostFrame, Payload, Role};
@@ -52,6 +52,17 @@ struct BudgetState {
     closed: bool,
 }
 
+fn wait_for_room<'a>(
+    freed: &Condvar,
+    state: MutexGuard<'a, BudgetState>,
+    within: Duration,
+) -> MutexGuard<'a, BudgetState> {
+    freed
+        .wait_timeout(state, within)
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
+}
+
 impl Budget {
     pub(super) fn new(cap: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -69,15 +80,25 @@ impl Budget {
     /// goes alone. `None` is a wait that ran out: nothing is being consumed,
     /// and a thread that waited on it would otherwise outlive its client.
     pub(super) fn acquire(self: &Arc<Self>, bytes: usize, within: Duration) -> Option<Held> {
+        self.acquire_waiting(bytes, within, wait_for_room)
+    }
+
+    /// `wait` is called with the lock held, and gives it up while it waits.
+    fn acquire_waiting(
+        self: &Arc<Self>,
+        bytes: usize,
+        within: Duration,
+        wait: impl for<'a> Fn(
+            &Condvar,
+            MutexGuard<'a, BudgetState>,
+            Duration,
+        ) -> MutexGuard<'a, BudgetState>,
+    ) -> Option<Held> {
         let deadline = Instant::now() + within;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while !state.closed && state.used > 0 && state.used + bytes > self.cap {
             let left = deadline.checked_duration_since(Instant::now())?;
-            state = self
-                .freed
-                .wait_timeout(state, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            state = wait(&self.freed, state, left);
         }
         if state.closed {
             return Some(Held::nothing());
@@ -331,6 +352,8 @@ mod tests {
     use agent_host::{Decoder, MAX_FRAME, Progress};
 
     use super::*;
+    use crate::testing::{NEVER, WAIT};
+    use std::sync::mpsc;
 
     #[test]
     fn a_replay_larger_than_a_frame_is_several_frames_that_each_fit_and_carry_all_of_it() {
@@ -401,28 +424,37 @@ mod tests {
         assert!(drain.next().is_none());
     }
 
+    /// A sender of `bytes` that is blocked on the budget when this returns, or
+    /// is by the time anyone else can take the budget's lock.
+    fn blocked_sender(budget: &Arc<Budget>, bytes: usize) -> mpsc::Receiver<Option<usize>> {
+        let (sent, acquired) = mpsc::channel();
+        let (blocking, blocked) = mpsc::channel();
+        let waiting = Arc::clone(budget);
+        thread::spawn(move || {
+            let held = waiting.acquire_waiting(bytes, NEVER, |freed, state, left| {
+                let _ = blocking.send(());
+                wait_for_room(freed, state, left)
+            });
+            let _ = sent.send(held.map(|held| held.bytes));
+        });
+        assert_eq!(blocked.recv_timeout(WAIT), Ok(()), "the sender should wait");
+        acquired
+    }
+
     #[test]
     fn a_sender_waits_for_the_budget_and_nothing_is_dropped() {
         let budget = Budget::new(10);
-        let first = budget.acquire(8, Duration::from_secs(5)).expect("fits");
-        let waiting = {
-            let budget = Arc::clone(&budget);
-            thread::spawn(move || {
-                budget
-                    .acquire(8, Duration::from_secs(5))
-                    .map(|held| held.bytes)
-            })
-        };
-        thread::sleep(Duration::from_millis(100));
-        assert!(!waiting.is_finished(), "the sender should wait");
+        let first = budget.acquire(8, WAIT).expect("fits");
+        let acquired = blocked_sender(&budget, 8);
+        assert_eq!(acquired.try_recv(), Err(mpsc::TryRecvError::Empty));
         drop(first);
-        assert_eq!(waiting.join().expect("joins"), Some(8));
+        assert_eq!(acquired.recv_timeout(WAIT), Ok(Some(8)));
     }
 
     #[test]
     fn a_wait_that_nothing_ends_gives_up_so_its_thread_can_go() {
         let budget = Budget::new(10);
-        let _first = budget.acquire(8, Duration::from_secs(1));
+        let _first = budget.acquire(8, WAIT);
         let started = Instant::now();
         assert!(budget.acquire(8, Duration::from_millis(150)).is_none());
         assert!(started.elapsed() >= Duration::from_millis(140));
@@ -454,29 +486,16 @@ mod tests {
     #[test]
     fn a_payload_larger_than_the_cap_goes_through_alone() {
         let budget = Budget::new(10);
-        assert_eq!(
-            budget
-                .acquire(100, Duration::from_secs(1))
-                .map(|held| held.bytes),
-            Some(100)
-        );
+        assert_eq!(budget.acquire(100, WAIT).map(|held| held.bytes), Some(100));
     }
 
     #[test]
     fn a_closed_budget_lets_every_sender_through() {
         let budget = Budget::new(1);
-        let _held = budget.acquire(1, Duration::from_secs(5));
-        let waiting = {
-            let budget = Arc::clone(&budget);
-            thread::spawn(move || {
-                budget
-                    .acquire(1, Duration::from_secs(5))
-                    .map(|held| held.bytes)
-            })
-        };
-        thread::sleep(Duration::from_millis(50));
+        let _held = budget.acquire(1, WAIT);
+        let acquired = blocked_sender(&budget, 1);
         budget.close();
-        assert_eq!(waiting.join().expect("joins"), Some(0));
+        assert_eq!(acquired.recv_timeout(WAIT), Ok(Some(0)));
     }
 
     #[test]

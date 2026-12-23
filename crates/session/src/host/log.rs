@@ -45,7 +45,10 @@ impl Log {
     }
 
     pub(super) fn warn(&self, message: impl Display) {
-        let now = Instant::now();
+        self.warn_at(Instant::now(), message);
+    }
+
+    fn warn_at(&self, now: Instant, message: impl Display) {
         let mut state = unpoisoned(self.0.lock());
         if now.duration_since(state.window_began) >= WINDOW {
             let suppressed = state.suppressed;
@@ -104,12 +107,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("l.log");
         let log = Log::create(&path).expect("creates");
+        let start = Instant::now();
         for n in 0..500 {
-            log.warn(format_args!("refused {n}"));
+            log.warn_at(start, format_args!("refused {n}"));
         }
         assert_eq!(read(&path).lines().count(), LINES_PER_WINDOW);
-        std::thread::sleep(WINDOW + Duration::from_millis(50));
-        log.warn("after");
+        log.warn_at(start + WINDOW, "after");
         let text = read(&path);
         assert!(text.contains("(480 lines suppressed)"), "{text}");
         assert!(text.ends_with("after\n"));
@@ -121,15 +124,10 @@ mod tests {
         let path = dir.path().join("l.log");
         let log = Log::create(&path).expect("creates");
         let long = "x".repeat(10_000);
+        let start = Instant::now();
         for round in 0..40 {
-            if round > 0 {
-                let mut state = unpoisoned(log.0.lock());
-                state.window_began = Instant::now()
-                    .checked_sub(WINDOW)
-                    .unwrap_or(state.window_began);
-            }
             for _ in 0..LINES_PER_WINDOW {
-                log.warn(&long);
+                log.warn_at(start + WINDOW * round, &long);
             }
         }
         let size = std::fs::metadata(&path).expect("stat").len();

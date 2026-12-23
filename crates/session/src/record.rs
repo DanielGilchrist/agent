@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
@@ -65,15 +65,24 @@ pub(crate) enum Presence {
     MustExist,
 }
 
-/// How long taking the lock waits out a [`probe`], which holds it shared
-/// for an instant. A live host holds it exclusively for its life, so a real
-/// conflict is reported once this has passed.
-const PROBE_GRACE: Duration = Duration::from_millis(250);
+/// How many times taking the lock pauses to wait out a [`probe`], which holds
+/// it shared for an instant. A live host holds it exclusively for its life, so
+/// a real conflict is reported once these are spent.
+const PROBE_PAUSES: u32 = 50;
 
 const RETRY_EVERY: Duration = Duration::from_millis(5);
 
 impl HostLock {
     pub(crate) fn acquire(path: &Path, presence: Presence) -> Result<Self, LockError> {
+        Self::acquire_pausing(path, presence, || std::thread::sleep(RETRY_EVERY))
+    }
+
+    /// Calls `pause` between tries, [`PROBE_PAUSES`] times at most.
+    fn acquire_pausing(
+        path: &Path,
+        presence: Presence,
+        mut pause: impl FnMut(),
+    ) -> Result<Self, LockError> {
         let io = |source| LockError::Io {
             path: path.to_path_buf(),
             source,
@@ -94,14 +103,14 @@ impl HostLock {
                 Err(e) => return Err(io(e)),
             },
         };
-        let deadline = Instant::now() + PROBE_GRACE;
+        let mut pauses = 0..PROBE_PAUSES;
         let mut file = file;
         loop {
             match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
                 Ok(file) => return Ok(Self { file, created }),
-                Err((back, Errno::EWOULDBLOCK)) if Instant::now() < deadline => {
+                Err((back, Errno::EWOULDBLOCK)) if pauses.next().is_some() => {
                     file = back;
-                    std::thread::sleep(RETRY_EVERY);
+                    pause();
                 }
                 Err((_, errno)) => {
                     if created {
@@ -231,13 +240,21 @@ mod tests {
         drop(HostLock::acquire(&path, Presence::CreateIfMissing).expect("locks"));
         let probing = OpenOptions::new().read(true).open(&path).expect("opens");
         let shared = Flock::lock(probing, FlockArg::LockSharedNonblock).expect("shared");
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
-            drop(shared);
-        });
-        let started = HostLock::acquire(&path, Presence::MustExist);
-        release.join().expect("joins");
+        let mut shared = Some(shared);
+        let started = HostLock::acquire_pausing(&path, Presence::MustExist, || drop(shared.take()));
         assert!(started.is_ok(), "a momentary probe is waited out");
+        assert!(shared.is_none(), "the start met the probe");
+    }
+
+    #[test]
+    fn a_lock_that_stays_held_is_reported_once_every_pause_is_spent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.json");
+        let _live = HostLock::acquire(&path, Presence::CreateIfMissing).expect("locks");
+        let mut paused = 0;
+        let second = HostLock::acquire_pausing(&path, Presence::MustExist, || paused += 1);
+        assert!(matches!(second, Err(LockError::Held)));
+        assert_eq!(paused, PROBE_PAUSES);
     }
 
     #[test]

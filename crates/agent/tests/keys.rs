@@ -5,13 +5,17 @@
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
 
+use agent_session::testing::{WAIT, eventually};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+#[path = "support/pty.rs"]
+mod pty;
+
+use pty::exit_of;
 
 const PRIMARY_ATTRIBUTES: &[u8] = b"\x1b[?62;c";
 const KITTY_FLAGS: &[u8] = b"\x1b[?0u";
-const DEADLINE: Duration = Duration::from_secs(10);
 
 struct Probe {
     _scratch: tempfile::TempDir,
@@ -75,28 +79,17 @@ impl Probe {
     }
 
     fn wait_for(&self, needle: &str) {
-        let started = Instant::now();
-        while started.elapsed() < DEADLINE {
-            let text = String::from_utf8_lossy(&self.heard.lock().expect("lock")).into_owned();
-            if text.contains(needle) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        let text = String::from_utf8_lossy(&self.heard.lock().expect("lock")).into_owned();
-        panic!("never heard {needle:?} in {text:?}");
+        let text = || String::from_utf8_lossy(&self.heard.lock().expect("lock")).into_owned();
+        assert!(
+            eventually(WAIT, || text().contains(needle)),
+            "never heard {needle:?} in {:?}",
+            text()
+        );
     }
 
     fn wait_for_exit(&mut self) {
-        let started = Instant::now();
-        while started.elapsed() < DEADLINE {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                assert!(status.success(), "{status:?}");
-                return;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        panic!("agent keys never quit");
+        let ended = exit_of(self.child.as_mut());
+        assert!(ended.success(), "{ended:?}");
     }
 }
 

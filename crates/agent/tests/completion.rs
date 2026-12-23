@@ -5,6 +5,10 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
+
+use agent_core::complete::SOURCE_BUDGET;
+use agent_session::testing::{WAIT, eventually};
 
 const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
@@ -163,17 +167,29 @@ fn a_hung_session_host_costs_the_states_and_not_the_prompt() {
     let scratch = Scratch::new();
     std::fs::remove_file(scratch.record("old")).expect("removes");
     nix::unistd::mkfifo(&scratch.record("old"), nix::sys::stat::Mode::S_IRWXU).expect("a fifo");
-    let started = std::time::Instant::now();
-    let out = scratch
+    let mut completing = scratch
         .command(AGENT)
         .args(["complete", "agents", "--notes"])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("runs");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let answered = eventually(WAIT, || completing.try_wait().expect("polls").is_some());
+    if !answered {
+        let _ = completing.kill();
+    }
+    assert!(answered, "completion waited on the hung host");
+    let out = completing.wait_with_output().expect("ends");
     assert!(out.status.success(), "{}", stderr(&out));
     let listed = String::from_utf8_lossy(&out.stdout);
     assert!(listed.contains("fix\tunknown · api\n"), "{listed}");
     assert!(stderr(&out).contains("agent complete:"), "{}", stderr(&out));
+    let left_out = format!("took longer than {}ms", SOURCE_BUDGET.as_millis());
+    assert!(stderr(&out).contains(&left_out), "{}", stderr(&out));
+    assert!(
+        SOURCE_BUDGET <= Duration::from_secs(1),
+        "a hung host holds a prompt up for this long"
+    );
 }
 
 #[test]

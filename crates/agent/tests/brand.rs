@@ -5,8 +5,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
 
+use agent_session::testing::{WAIT, eventually};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 fn places(home: &Path) -> [(&'static str, std::path::PathBuf); 6] {
@@ -77,7 +77,6 @@ fn keys_are_explained_in_the_users_words() {
 /// Runs the TUI in `home`, which has one repo with a session that has ended,
 /// until a screen `cols` wide shows everything in `wanted`.
 fn tui_shows(home: &Path, cols: u16, wanted: &[&str]) {
-    const DEADLINE: Duration = Duration::from_secs(10);
     let rows = 30;
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -108,11 +107,8 @@ fn tui_shows(home: &Path, cols: u16, wanted: &[&str]) {
         }
     });
     writer.write_all(b"\x1b[?62;c").expect("writes");
-    let started = Instant::now();
     let text = || screen.lock().expect("lock").screen().contents();
-    while started.elapsed() < DEADLINE && !wanted.iter().all(|w| text().contains(w)) {
-        thread::sleep(Duration::from_millis(20));
-    }
+    eventually(WAIT, || wanted.iter().all(|w| text().contains(w)));
     let shown = text();
     child.kill().expect("stops");
     child.wait().expect("ends");

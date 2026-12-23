@@ -6,52 +6,33 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use agent_host::{Command as HostCommand, Role};
-use agent_session::testing::{Conn, WAIT, eventually};
-use agent_session::{Creation, Liveness, RuntimeDir, probe};
+use agent_session::testing::{Conn, Gate, NEVER, Sandbox, WAIT, eventually};
+use agent_session::{Creation, HostFiles, Liveness, RuntimeDir, probe};
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, Uid};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
+#[path = "support/hosts.rs"]
+mod hosts;
+#[path = "support/pty.rs"]
+mod pty;
+
+use hosts::HostDir;
+use pty::exit_of;
+
 const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
 struct Scratch {
-    dir: tempfile::TempDir,
-    sessions: Mutex<Vec<String>>,
-}
-
-impl Drop for Scratch {
-    /// Ends the hosts a test started, so none outlives it.
-    fn drop(&mut self) {
-        let runtime = RuntimeDir::locate(Some(self.path("r")), None, Uid::current());
-        let Ok(runtime) = runtime.open(Creation::Existing) else {
-            return;
-        };
-        let sessions = self.sessions.lock().map(|s| s.clone()).unwrap_or_default();
-        for session in sessions {
-            let Ok(name) = session.parse() else { continue };
-            let Ok(socket) = runtime.socket(&name) else {
-                continue;
-            };
-            if let Ok(mut control) = Conn::open(&socket, Role::Control) {
-                control.send(&HostCommand::Kill);
-            }
-        }
-    }
+    dir: HostDir,
 }
 
 impl Scratch {
     fn new() -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("a")
-            .tempdir_in("/tmp")
-            .expect("a temp dir");
         Self {
-            dir,
-            sessions: Mutex::new(Vec::new()),
+            dir: HostDir::new(),
         }
     }
 
@@ -72,16 +53,13 @@ impl Scratch {
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", self.path("h"))
             .env("XDG_STATE_HOME", self.path("s"))
-            .env("AGENT_RUNTIME_DIR", self.path("r"))
+            .env("AGENT_RUNTIME_DIR", self.dir.runtime())
             .env("AGENT_WORKTREES", self.path("w"))
             .env("TERM", "xterm-256color");
         command
     }
 
     fn host(&self, session: &str, script: &str) -> std::process::Output {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.push(session.to_owned());
-        }
         self.command()
             .args([
                 "session", "host", session, "--spawn", "--size", "80x24", "--",
@@ -155,11 +133,13 @@ fn read_until(child: &mut Child, marker: &str) -> String {
 #[test]
 fn a_spawned_host_outlives_its_spawner_serves_a_client_and_leaves_no_zombie() {
     let scratch = Scratch::new();
+    let exit = Gate::at(&scratch.path("exit"));
     let started = scratch.host(
         "zombie",
         &format!(
-            "echo $PPID > {}; echo marker; sleep 1; exit 0",
-            scratch.path("host.pid").display()
+            "echo $PPID > {}; echo marker; {}; exit 0",
+            scratch.path("host.pid").display(),
+            exit.wait()
         ),
     );
     assert!(
@@ -180,8 +160,8 @@ fn a_spawned_host_outlives_its_spawner_serves_a_client_and_leaves_no_zombie() {
         Liveness::Live
     );
     let mut client = attach_piped(&scratch, "zombie", &["--watch"]);
-    let text = read_until(&mut client, "marker");
-    assert!(text.contains("marker"));
+    read_until(&mut client, "marker");
+    exit.open();
     assert!(
         eventually(WAIT, || !alive(host)),
         "the host is still there or a zombie of something"
@@ -197,8 +177,10 @@ fn a_spawned_host_outlives_its_spawner_serves_a_client_and_leaves_no_zombie() {
 #[test]
 fn a_host_killed_with_sigkill_leaves_a_lock_that_reads_dead_and_a_new_host_starts() {
     let scratch = Scratch::new();
+    let never = Gate::at(&scratch.path("never"));
     let script = format!(
-        "trap '' HUP; echo $PPID > {host}; echo $$ > {child}; echo up; while :; do sleep 0.1; done",
+        "trap '' HUP; echo $PPID > {host}; echo $$ > {child}; echo up; {stay}",
+        stay = never.wait(),
         host = scratch.path("host.pid").display(),
         child = scratch.path("child.pid").display()
     );
@@ -221,7 +203,7 @@ fn a_host_killed_with_sigkill_leaves_a_lock_that_reads_dead_and_a_new_host_start
     );
     assert!(alive(child), "the program was meant to survive its host");
     assert!(
-        scratch.path("r").join("crash.sock").exists(),
+        scratch.dir.runtime().join("crash.sock").exists(),
         "a killed host can't remove its socket"
     );
 
@@ -245,9 +227,9 @@ fn a_host_killed_with_sigkill_leaves_a_lock_that_reads_dead_and_a_new_host_start
 #[test]
 fn a_session_with_a_live_host_is_not_started_twice() {
     let scratch = Scratch::new();
-    let first = scratch.host("twice", "sleep 30");
+    let first = scratch.host("twice", "read x");
     assert!(first.status.success());
-    let again = scratch.host("twice", "sleep 30");
+    let again = scratch.host("twice", "read x");
     assert!(!again.status.success());
     assert!(
         String::from_utf8_lossy(&again.stderr).contains("already runs"),
@@ -292,9 +274,13 @@ fn a_symlinked_runtime_directory_is_refused() {
 #[test]
 fn the_exit_status_of_the_harness_is_the_clients() {
     let scratch = Scratch::new();
-    let started = scratch.host("status", "echo going; sleep 0.3; exit 5");
+    let exit = Gate::at(&scratch.path("exit"));
+    let script = format!("echo going; {}; exit 5", exit.wait());
+    let started = scratch.host("status", &script);
     assert!(started.status.success());
     let mut client = attach_piped(&scratch, "status", &[]);
+    read_until(&mut client, "going");
+    exit.open();
     let status = client.wait().expect("ends");
     assert_eq!(status.code(), Some(5));
 }
@@ -302,7 +288,6 @@ fn the_exit_status_of_the_harness_is_the_clients() {
 #[test]
 fn the_program_runs_in_the_declared_environment_when_started_from_a_terminal_session() {
     let scratch = Scratch::new();
-    scratch.sessions.lock().expect("lock").push("env".into());
     let out = scratch
         .command()
         .env("SSH_CONNECTION", "1.2.3.4")
@@ -349,7 +334,7 @@ fn attach_on_pty(scratch: &Scratch, session: &str, flags: &[&str]) -> OnPty {
         ("PATH", std::env::var_os("PATH").unwrap_or_default()),
         ("HOME", scratch.path("h").into()),
         ("XDG_STATE_HOME", scratch.path("s").into()),
-        ("AGENT_RUNTIME_DIR", scratch.path("r").into()),
+        ("AGENT_RUNTIME_DIR", scratch.dir.runtime().into()),
         ("TERM", "xterm-256color".into()),
     ] {
         command.env(name, value);
@@ -421,14 +406,7 @@ fn on_a_terminal_the_client_replays_follows_resizes_and_puts_the_terminal_back_o
         .writer
         .write_all(b"\x1c")
         .expect("types the detach key");
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = client.child.try_wait().expect("polls") {
-            break status;
-        }
-        assert!(started.elapsed() < WAIT, "the client didn't leave");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let status = exit_of(client.child.as_mut());
     assert!(status.success());
     assert!(
         client.outer(|screen| !screen.alternate_screen() && !screen.hide_cursor()),
@@ -449,7 +427,7 @@ fn the_sandbox_the_tests_use_is_not_the_users() {
     assert!(
         !Path::new("/tmp")
             .join("agent-501")
-            .starts_with(scratch.path("r"))
+            .starts_with(scratch.dir.runtime())
     );
 }
 
@@ -476,7 +454,7 @@ fn a_host_that_cannot_start_says_why_and_leaves_no_record_and_no_socket() {
         probe(&scratch.record("broken")).expect("probes"),
         Liveness::Unrecorded
     );
-    assert!(!scratch.path("r").join("broken.sock").exists());
+    assert!(!scratch.dir.runtime().join("broken.sock").exists());
 
     let nothing = scratch
         .command()
@@ -525,14 +503,7 @@ fn a_sigterm_to_the_client_on_a_terminal_puts_the_terminal_back() {
         Signal::SIGTERM,
     )
     .expect("signals");
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = client.child.try_wait().expect("polls") {
-            break status;
-        }
-        assert!(started.elapsed() < WAIT, "the client didn't end");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let status = exit_of(client.child.as_mut());
     assert_eq!(status.exit_code(), 143);
     assert!(
         client.outer(|screen| !screen.alternate_screen() && !screen.hide_cursor()),
@@ -544,7 +515,7 @@ fn a_sigterm_to_the_client_on_a_terminal_puts_the_terminal_back() {
 fn a_host_stays_small_when_clients_state_huge_terminal_sizes() {
     let scratch = Scratch::new();
     let script = format!(
-        "echo $PPID > {}; sleep 120",
+        "echo $PPID > {}; read x",
         scratch.path("host.pid").display()
     );
     let started = scratch.host("small", &script);
@@ -555,7 +526,7 @@ fn a_host_stays_small_when_clients_state_huge_terminal_sizes() {
     );
     let host = scratch.pid_in("host.pid");
     let _cleanup = Cleanup(vec![host]);
-    let runtime = RuntimeDir::locate(Some(scratch.path("r")), None, Uid::current())
+    let runtime = RuntimeDir::locate(Some(scratch.dir.runtime()), None, Uid::current())
         .open(Creation::Existing)
         .expect("opens");
     let socket = runtime
@@ -599,7 +570,7 @@ fn a_host_stays_small_when_clients_state_huge_terminal_sizes() {
 #[test]
 fn attaching_to_a_session_that_isnt_there_writes_nothing_to_the_terminal() {
     let scratch = Scratch::new();
-    std::fs::create_dir_all(scratch.path("r")).expect("mkdir");
+    std::fs::create_dir_all(scratch.dir.runtime()).expect("mkdir");
     let out = scratch
         .command()
         .args(["session", "attach", "absent", "--size", "80x24"])
@@ -613,41 +584,41 @@ fn attaching_to_a_session_that_isnt_there_writes_nothing_to_the_terminal() {
 #[test]
 fn a_sigterm_reaches_a_client_whose_host_has_stopped_reading() {
     let scratch = Scratch::new();
-    let started = scratch.host("deafhost", "stty raw -echo; echo READY; sleep 600");
-    assert!(
-        started.status.success(),
-        "{}",
-        String::from_utf8_lossy(&started.stderr)
+    let sandbox = Sandbox::new();
+    let never = sandbox.gate("never");
+    let mut config = sandbox.config(
+        &agent_session::testing::session("deafhost"),
+        &format!("stty raw -echo; echo READY; {}", never.wait()),
     );
+    config.files = HostFiles::under(&scratch.path("s/agent"));
+    config.runtime = RuntimeDir::locate(Some(scratch.dir.runtime()), None, Uid::current())
+        .open(Creation::Create)
+        .expect("a runtime directory");
+    config.timing.input_wait = NEVER;
+    config.timing.write_stall = NEVER;
+    let _host = sandbox.start(config);
     let mut client = attach_on_pty(&scratch, "deafhost", &[]);
     assert!(client.shows("READY"));
     let mut typing = client.writer;
-    thread::spawn(move || {
+    let typed = thread::spawn(move || {
         let chunk = vec![b'x'; 64 * 1024];
         for _ in 0..48 {
-            if typing.write_all(&chunk).is_err() {
-                return;
-            }
+            typing.write_all(&chunk).expect("types");
         }
+        typing
     });
-    thread::sleep(Duration::from_millis(500));
+    assert!(
+        eventually(WAIT, || typed.is_finished()),
+        "the client stopped reading its terminal"
+    );
+    let _typing = typed.join().expect("types everything");
     let pid = client.child.process_id().expect("a pid");
     kill(
         Pid::from_raw(i32::try_from(pid).expect("small")),
         Signal::SIGTERM,
     )
     .expect("signals");
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = client.child.try_wait().expect("polls") {
-            break status;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the client didn't end"
-        );
-        thread::sleep(Duration::from_millis(10));
-    };
+    let status = exit_of(client.child.as_mut());
     assert_eq!(status.exit_code(), 143);
 }
 
@@ -791,7 +762,9 @@ fn a_host_starts_whatever_the_users_config_file_says() {
         "[keys]\nprev_agent = \"alt-;\"\nnot toml at all {",
     )
     .expect("writes the config");
-    let started = scratch.host("broken", "echo marker; sleep 1; exit 0");
+    let exit = Gate::at(&scratch.path("exit"));
+    let script = format!("echo marker; {}; exit 0", exit.wait());
+    let started = scratch.host("broken", &script);
     assert!(
         started.status.success(),
         "{}",

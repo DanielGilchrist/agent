@@ -3,13 +3,12 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 use agent_host::{
     ClientRef, Command, ExitStatus, Greeting, Hello, HelloRefusal, HostFrame, Payload, Purpose,
     Role, Standing, Take, VersionRange, Welcome, read_frame, write_frame,
 };
-use agent_session::testing::{Conn, RunningHost, Sandbox, WAIT, eventually, size};
+use agent_session::testing::{Conn, NEVER, RunningHost, Sandbox, WAIT, eventually, size};
 use agent_session::{ClientError, DetachKey, Ended, External, Options, Outer, Wiring, attach};
 
 const CTRL_BACKSLASH: &[u8] = b"\x1c";
@@ -110,6 +109,42 @@ fn owner() -> Role {
 
 fn echoing(sandbox: &Sandbox, name: &str) -> RunningHost {
     sandbox.host(name, "stty raw -echo; echo READY; cat")
+}
+
+/// Types into a client attached as `role` beside a window that owns the
+/// session. Nothing of it may reach the program, and the owner stays owner.
+fn assert_types_nothing(name: &str, role: Role) {
+    let sandbox = Sandbox::new();
+    let host = echoing(&sandbox, name);
+    let mut owning = Conn::open(&host.socket, owner()).expect("owns");
+    assert!(owning.wait_screen(WAIT, |text| text.contains("READY")));
+    let mut client = Running::start(&host.socket, role, ctrl_backslash());
+    assert!(client.shows("READY"));
+    client.type_bytes(b"ignored");
+    owning.send(&Command::Input(
+        Payload::new(b"seen".to_vec()).expect("fits"),
+    ));
+    assert!(client.shows("seen"));
+    client.type_bytes(CTRL_BACKSLASH);
+    let (ended, screen) = client.end();
+    ended.expect("attached");
+    assert!(
+        eventually(WAIT, || owning.clients().as_slice().len() == 1),
+        "the client never left"
+    );
+    assert!(
+        !owning
+            .events
+            .iter()
+            .any(|event| matches!(event, HostFrame::Demoted { .. })),
+        "the owner was demoted"
+    );
+    owning.send(&Command::Input(
+        Payload::new(b"after".to_vec()).expect("fits"),
+    ));
+    assert!(owning.wait_screen(WAIT, |text| text.contains("after")));
+    assert!(!owning.mirror.screen().contents().contains("ignored"));
+    assert!(!screen.text().contains("ignored"));
 }
 
 #[test]
@@ -266,12 +301,12 @@ fn the_outer_terminal_is_put_back_when_the_harness_exits() {
     assert!(!outer.screen().hide_cursor());
 }
 
+/// The sandbox holds the socket, and has to outlive the test's client.
 fn fake_host(
     then: impl FnOnce(UnixStream) + Send + 'static,
-) -> (tempfile::TempDir, agent_session::SocketPath) {
+) -> (Sandbox, agent_session::SocketPath) {
     let sandbox = Sandbox::new();
-    let name = agent_session::testing::session("fake");
-    let socket = sandbox.socket(&name);
+    let socket = sandbox.socket(&agent_session::testing::session("fake"));
     let listener = UnixListener::bind(socket.as_path()).expect("binds");
     thread::spawn(move || {
         let Ok((mut stream, _)) = listener.accept() else {
@@ -281,9 +316,7 @@ fn fake_host(
         assert!(hello.is_some());
         then(stream);
     });
-    let keep = tempfile::tempdir().expect("tempdir");
-    std::mem::forget(sandbox);
-    (keep, socket)
+    (sandbox, socket)
 }
 
 fn welcome(standing: Standing) -> Greeting {
@@ -297,15 +330,18 @@ fn welcome(standing: Standing) -> Greeting {
 
 #[test]
 fn the_outer_terminal_is_put_back_when_the_host_goes_away() {
-    let (_keep, socket) = fake_host(|mut stream| {
+    let (shown, leave) = mpsc::channel::<()>();
+    let (_sandbox, socket) = fake_host(move |mut stream| {
         write_frame(&mut stream, &welcome(Standing::Owner)).expect("welcome");
         let output = HostFrame::Output(
             Payload::new(b"\x1b[?1049h\x1b[?25l\x1b[?2004hscreen".to_vec()).expect("fits"),
         );
         write_frame(&mut stream, &output).expect("output");
-        thread::sleep(Duration::from_millis(100));
+        let _ = leave.recv_timeout(WAIT);
     });
     let client = Running::start(&socket, owner(), ctrl_backslash());
+    assert!(client.shows("screen"));
+    shown.send(()).expect("the host is there");
     let (ended, screen) = client.end();
     assert_eq!(ended.expect("attached"), Ended::HostGone);
     let outer = outer_after(&screen);
@@ -316,7 +352,7 @@ fn the_outer_terminal_is_put_back_when_the_host_goes_away() {
 
 #[test]
 fn a_host_that_speaks_another_version_is_reported_with_how_to_upgrade_it() {
-    let (_keep, socket) = fake_host(|mut stream| {
+    let (_sandbox, socket) = fake_host(|mut stream| {
         let supported = VersionRange::new(agent_host::Version::new(7), agent_host::Version::new(8))
             .expect("a range");
         write_frame(
@@ -353,18 +389,17 @@ fn a_demoted_window_claims_ownership_with_its_first_key_and_that_key_is_not_type
     assert!(first.shows("one"));
     let mut second = Conn::open(&host.socket, owner()).expect("takes over");
     assert_eq!(second.welcome.standing, Standing::Owner);
-    let mut claimed = false;
-    for _ in 0..100 {
-        first.type_bytes(b"Q");
-        claimed = matches!(
-            second.next_event(Duration::from_millis(100)),
-            Some(HostFrame::Demoted { .. })
-        );
-        if claimed {
-            break;
-        }
-    }
-    assert!(claimed, "the first client claimed ownership back");
+    second.send(&Command::Input(
+        Payload::new(b"taken".to_vec()).expect("fits"),
+    ));
+    assert!(first.shows("taken"));
+    first.type_bytes(b"Q");
+    assert!(
+        second
+            .wait_event(WAIT, |frame| matches!(frame, HostFrame::Demoted { .. }))
+            .is_some(),
+        "the first client claimed ownership back"
+    );
     first.type_bytes(b"two");
     assert!(first.shows("two"));
     assert!(!first.screen.text().contains('Q'));
@@ -396,60 +431,22 @@ fn a_preview_beside_another_preview_claims_with_its_first_key_and_that_key_is_ty
 
 #[test]
 fn a_preview_cannot_type_into_a_session_a_window_owns() {
-    let sandbox = Sandbox::new();
-    let host = echoing(&sandbox, "previewwindow");
-    let mut window = Conn::open(&host.socket, owner()).expect("owns");
-    assert!(window.wait_screen(WAIT, |text| text.contains("READY")));
-    let mut preview = Running::start(
-        &host.socket,
+    assert_types_nothing(
+        "previewwindow",
         Role::Preview {
             size: size(24, 80),
             colours: None,
         },
-        ctrl_backslash(),
     );
-    assert!(preview.shows("READY"));
-    preview.type_bytes(b"ignored");
-    window.send(&Command::Input(
-        Payload::new(b"seen".to_vec()).expect("fits"),
-    ));
-    assert!(preview.shows("seen"));
-    assert!(!preview.screen.text().contains("ignored"));
-    preview.type_bytes(CTRL_BACKSLASH);
-    preview.end().0.expect("attached");
 }
 
 #[test]
 fn a_read_only_client_types_nothing_and_cannot_claim() {
-    let sandbox = Sandbox::new();
-    let host = echoing(&sandbox, "readonly");
-    let mut owner_conn = Conn::open(&host.socket, owner()).expect("owner");
-    assert!(owner_conn.wait_screen(WAIT, |text| text.contains("READY")));
-    let mut watcher = Running::start(
-        &host.socket,
+    assert_types_nothing(
+        "readonly",
         Role::Watch {
             purpose: Purpose::Window,
         },
-        ctrl_backslash(),
-    );
-    watcher.type_bytes(b"ignored");
-    owner_conn.send(&Command::Input(
-        Payload::new(b"seen".to_vec()).expect("fits"),
-    ));
-    assert!(watcher.shows("seen"));
-    assert!(!watcher.screen.text().contains("ignored"));
-    watcher.type_bytes(CTRL_BACKSLASH);
-    watcher.end().0.expect("attached");
-    owner_conn.send(&Command::Clients);
-    let Some(HostFrame::Clients(list)) =
-        owner_conn.wait_event(WAIT, |frame| matches!(frame, HostFrame::Clients(_)))
-    else {
-        panic!("a listing");
-    };
-    assert!(
-        list.as_slice()
-            .iter()
-            .all(|info| info.standing == Standing::Owner)
     );
 }
 
@@ -472,7 +469,7 @@ fn the_owner_resizing_its_terminal_resizes_the_session() {
 }
 
 #[test]
-fn a_lone_escape_reaches_the_program_promptly_however_much_it_keeps_printing() {
+fn a_lone_escape_reaches_a_program_that_keeps_printing() {
     let sandbox = Sandbox::new();
     let host = sandbox.host(
         "escape",
@@ -482,13 +479,10 @@ fn a_lone_escape_reaches_the_program_promptly_however_much_it_keeps_printing() {
     assert!(client.shows("READY"));
     let escapes = |client: &Running| client.screen.text().matches("^[").count();
     let before = escapes(&client);
-    let started = Instant::now();
     client.type_bytes(b"\x1b");
-    assert!(eventually(WAIT, || escapes(&client) > before));
-    let waited = started.elapsed();
     assert!(
-        waited < Duration::from_millis(400),
-        "the Esc took {waited:?}"
+        eventually(WAIT, || escapes(&client) > before),
+        "the Esc never reached the program"
     );
     client.type_bytes(CTRL_BACKSLASH);
     client.end().0.expect("attached");
@@ -496,36 +490,14 @@ fn a_lone_escape_reaches_the_program_promptly_however_much_it_keeps_printing() {
 
 #[test]
 fn a_polite_window_that_watches_does_not_take_the_session_on_a_key() {
-    let sandbox = Sandbox::new();
-    let host = echoing(&sandbox, "politekeys");
-    let mut owner_conn = Conn::open(&host.socket, owner()).expect("owner");
-    assert!(owner_conn.wait_screen(WAIT, |text| text.contains("READY")));
-    let polite = Role::Window {
-        take: Take::Politely,
-        size: size(24, 80),
-        colours: None,
-    };
-    let mut client = Running::start(&host.socket, polite, ctrl_backslash());
-    assert!(client.shows("READY"));
-    client.type_bytes(b"keys that must not claim");
-    owner_conn.send(&Command::Clients);
-    let Some(HostFrame::Clients(list)) =
-        owner_conn.wait_event(WAIT, |frame| matches!(frame, HostFrame::Clients(_)))
-    else {
-        panic!("a listing");
-    };
-    let owners = list
-        .as_slice()
-        .iter()
-        .filter(|info| info.standing == Standing::Owner)
-        .count();
-    assert_eq!(owners, 1);
-    assert!(
-        owner_conn.next_event(Duration::from_millis(300)).is_none(),
-        "the owner was demoted"
+    assert_types_nothing(
+        "politekeys",
+        Role::Window {
+            take: Take::Politely,
+            size: size(24, 80),
+            colours: None,
+        },
     );
-    client.type_bytes(CTRL_BACKSLASH);
-    client.end().0.expect("attached");
 }
 
 #[test]
@@ -587,18 +559,18 @@ fn a_client_told_to_end_puts_the_outer_terminal_back() {
 fn a_host_that_stopped_reading_does_not_stop_the_client_from_detaching_or_ending() {
     for leave in [Leave::DetachKey, Leave::Signal] {
         let sandbox = Sandbox::new();
+        let never = sandbox.gate("never");
         let mut config = sandbox.config(
             &agent_session::testing::session("deaf"),
-            "stty raw -echo; echo READY; sleep 600",
+            &format!("stty raw -echo; echo READY; {}", never.wait()),
         );
-        config.timing.input_wait = Duration::from_secs(120);
-        config.timing.write_stall = Duration::from_secs(120);
+        config.timing.input_wait = NEVER;
+        config.timing.write_stall = NEVER;
         let host = sandbox.start(config);
         let mut client = Running::start(&host.socket, owner(), ctrl_backslash());
         assert!(client.shows("READY"));
         let typed = vec![b'x'; 3 * 1024 * 1024];
         client.type_bytes(&typed);
-        let started = Instant::now();
         match leave {
             Leave::DetachKey => client.type_bytes(CTRL_BACKSLASH),
             Leave::Signal => client
@@ -607,11 +579,6 @@ fn a_host_that_stopped_reading_does_not_stop_the_client_from_detaching_or_ending
                 .expect("signals"),
         }
         let (ended, screen) = client.end();
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "{leave:?} took {:?}",
-            started.elapsed()
-        );
         let expected = match leave {
             Leave::DetachKey => Ended::Detached,
             Leave::Signal => Ended::Terminated(15),

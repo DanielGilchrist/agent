@@ -7,13 +7,17 @@ use std::process::{Command, Output};
 
 use agent_session::testing::{WAIT, eventually};
 
+#[path = "support/hosts.rs"]
+mod hosts;
 mod support;
+
+use hosts::HostDir;
 
 const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
 struct Scratch {
     dir: tempfile::TempDir,
-    runtime: tempfile::TempDir,
+    hosts: HostDir,
 }
 
 /// Runs git in `dir` as if at `secs` past the epoch, which is the time its
@@ -39,11 +43,10 @@ fn git_at(dir: &Path, secs: u64, args: &[&str]) -> String {
 impl Scratch {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let runtime = tempfile::Builder::new()
-            .prefix("rm")
-            .tempdir_in("/tmp")
-            .expect("a runtime dir");
-        let scratch = Self { dir, runtime };
+        let scratch = Self {
+            dir,
+            hosts: HostDir::new(),
+        };
         for sub in ["home", "config"] {
             std::fs::create_dir_all(scratch.path(sub)).expect("creates");
         }
@@ -66,7 +69,7 @@ impl Scratch {
             .env("XDG_STATE_HOME", self.path("state"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("AGENT_WORKTREES", self.path("wt"))
-            .env("AGENT_RUNTIME_DIR", self.runtime.path())
+            .env("AGENT_RUNTIME_DIR", self.hosts.runtime())
             .env_remove("AGENT_SESSION")
             .current_dir(self.dir.path());
         command
@@ -159,7 +162,7 @@ fn rm_names_every_branch_it_would_delete_and_deletes_them_with_the_scratch_direc
 fn rm_from_inside_the_agents_own_session_removes_it_in_the_background() {
     let scratch = Scratch::new();
     let (_, worktree) = scratch.agent_with_branches();
-    let script = format!("'{AGENT}' rm --force fix; sleep 60");
+    let script = format!("'{AGENT}' rm --force fix; read x");
     let started = scratch.agent(&[
         "session", "host", "fix", "--spawn", "--", "sh", "-c", &script,
     ]);
@@ -182,7 +185,7 @@ fn restart_from_inside_the_agents_own_session_starts_it_again() {
         &script,
         format!(
             "#!/bin/sh\necho start >> '{starts}'\n\
-             [ $(wc -l < '{starts}') -eq 1 ] && '{AGENT}' restart --force\nsleep 60\n",
+             [ $(wc -l < '{starts}') -eq 1 ] && '{AGENT}' restart --force\nread x\n",
             starts = starts.display()
         ),
     )

@@ -2,15 +2,17 @@
 //! what the host sends, byte for byte, and what is typed goes to the host.
 
 mod detach;
+mod events;
 mod outer;
 mod tty;
+mod typing;
 
 use std::io::Write;
 use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,24 +27,17 @@ use crate::paths::SocketPath;
 use crate::peer::{Foreign, Peer, PeerPolicy};
 
 pub use detach::DetachKey;
-use detach::Scanner;
+use events::{Event, Events, Next, Stamped};
 pub use outer::Outer;
 pub use tty::{Console, run};
-
-/// How long a held byte that may start the detach key waits for the rest of
-/// it, which is also how long a lone Esc is held back.
-const HELD_KEY_WAIT: Duration = Duration::from_millis(50);
-
-/// How long the host has to answer a `Hello`.
-/// The longest a bracketed paste is taken for one without its end, in
-/// time. Past it the detach key works again, and nothing is said.
-const PASTE_WINDOW: Duration = Duration::from_secs(10);
+use typing::Typing;
 
 /// Bytes of typing waiting for a host that doesn't read, past which more is
 /// dropped. Typing is still scanned for the detach key, which is what lets a
 /// person leave a session whose host has stopped.
 const UPLINK_BYTES: usize = 16 * 1024 * 1024;
 
+/// How long the host has to answer a `Hello`.
 const GREETING_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
@@ -132,18 +127,10 @@ pub struct Options {
     pub detach: Option<DetachKey>,
 }
 
-enum Event {
-    Input(Vec<u8>),
-    InputClosed,
-    External(External),
-    Host(HostFrame),
-    HostClosed,
-}
-
-/// Where the client sits, which decides what a key does. Only a window that
-/// was told it lost the session claims it back on a key. One that waits to
-/// own it, because it asked politely or is a preview, is promoted when the
-/// owner leaves, and a watcher never owns.
+/// Where the client sits, which decides what a key does. A window that was
+/// told it lost the session takes it back on a key, and so does a preview. A
+/// window that asked politely waits to be promoted when the owner leaves, and
+/// a watcher never owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Posture {
     Owning,
@@ -152,7 +139,8 @@ enum Posture {
     /// the new owner's size makes the program repaint would show for as long
     /// as it takes the TUI to learn the agent is open elsewhere.
     Displaced,
-    Waiting,
+    WaitingWindow,
+    WaitingPreview,
     Watching,
 }
 
@@ -160,7 +148,8 @@ impl Posture {
     fn at_welcome(role: Role, standing: Standing) -> Self {
         match (role, standing) {
             (_, Standing::Owner) => Self::Owning,
-            (Role::Window { .. } | Role::Preview { .. }, Standing::Watcher) => Self::Waiting,
+            (Role::Window { .. }, Standing::Watcher) => Self::WaitingWindow,
+            (Role::Preview { .. }, Standing::Watcher) => Self::WaitingPreview,
             (Role::Watch { .. } | Role::Control, Standing::Watcher) | (_, Standing::Control) => {
                 Self::Watching
             }
@@ -178,6 +167,24 @@ impl Posture {
     fn draws(self) -> bool {
         self != Self::Displaced
     }
+
+    fn on_typing(self) -> OnTyping {
+        match self {
+            Self::Owning => OnTyping::Forward,
+            Self::Demoted => OnTyping::Claim,
+            Self::Displaced | Self::WaitingPreview => OnTyping::ClaimAndForward,
+            Self::WaitingWindow | Self::Watching => OnTyping::Ignore,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnTyping {
+    Forward,
+    /// The key that takes the session back is not typed into it.
+    Claim,
+    ClaimAndForward,
+    Ignore,
 }
 
 fn role_size(role: Role) -> Option<TermSize> {
@@ -219,7 +226,7 @@ fn connect(socket: &SocketPath, role: Role) -> Result<(UnixStream, Welcome), Cli
 pub fn attach(socket: &SocketPath, options: Options, wiring: Wiring) -> Result<Ended, ClientError> {
     let Options { role, detach } = options;
     let (stream, welcome) = connect(socket, role)?;
-    let (events, heard) = mpsc::channel();
+    let (events, heard) = events::channel();
     let mut host = stream.try_clone().map_err(ClientError::Host)?;
     let host_events = events.clone();
     thread::spawn(move || {
@@ -272,9 +279,7 @@ pub fn attach(socket: &SocketPath, options: Options, wiring: Wiring) -> Result<E
         role,
         posture: Posture::at_welcome(role, welcome.standing),
         size: role_size(role).unwrap_or(welcome.size),
-        scanner: Scanner::new(detach),
-        holding_since: None,
-        paste_since: None,
+        typing: Typing::new(detach),
         outer,
     };
     let ended = client.run(&heard);
@@ -291,7 +296,7 @@ struct Uplink {
 }
 
 impl Uplink {
-    fn start(mut stream: UnixStream, events: Sender<Event>) -> Self {
+    fn start(mut stream: UnixStream, events: Events) -> Self {
         let (queue, writing) = mpsc::channel::<Vec<u8>>();
         let queued = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&queued);
@@ -338,78 +343,41 @@ struct Client {
     role: Role,
     posture: Posture,
     size: TermSize,
-    scanner: Scanner,
-    /// When the scanner began holding back bytes, so the wait for the rest of
-    /// a key ends at a fixed time however much else arrives meanwhile.
-    holding_since: Option<Instant>,
-    /// When the scanner began taking input for a bracketed paste.
-    paste_since: Option<Instant>,
+    typing: Typing,
     outer: Arc<Outer>,
 }
 
 impl Client {
-    fn deadline(&self) -> Option<Instant> {
-        let held = self.holding_since.map(|since| since + HELD_KEY_WAIT);
-        let pasting = self.paste_since.map(|since| since + PASTE_WINDOW);
-        [held, pasting].into_iter().flatten().min()
-    }
-
-    /// Acts on a deadline that passed: bytes held back as a possible key are
-    /// typed, and a paste that never ended is let go of.
-    fn expire(&mut self) {
-        let now = Instant::now();
-        if self
-            .holding_since
-            .is_some_and(|since| now >= since + HELD_KEY_WAIT)
-        {
-            self.holding_since = None;
-            let held = self.scanner.flush();
-            self.typed(&held);
-        }
-        if self
-            .paste_since
-            .is_some_and(|since| now >= since + PASTE_WINDOW)
-        {
-            self.paste_since = None;
-            let held = self.scanner.abandon_paste();
-            self.typed(&held);
-        }
-    }
-
-    fn run(&mut self, heard: &Receiver<Event>) -> Result<Ended, ClientError> {
+    fn run(&mut self, queue: &Receiver<Stamped>) -> Result<Ended, ClientError> {
         loop {
-            let event = match self.deadline() {
-                Some(at) => {
-                    match heard.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                        Ok(event) => event,
-                        Err(RecvTimeoutError::Timeout) => {
-                            self.expire();
-                            continue;
-                        }
-                        Err(RecvTimeoutError::Disconnected) => return Ok(Ended::HostGone),
-                    }
-                }
-                None => match heard.recv() {
-                    Ok(event) => event,
-                    Err(_) => return Ok(Ended::HostGone),
-                },
-            };
-            if let Some(ended) = self.handle(event)? {
+            if let Some(ended) = self.step(queue, Instant::now())? {
                 return Ok(ended);
             }
         }
     }
 
-    fn handle(&mut self, event: Event) -> Result<Option<Ended>, ClientError> {
+    fn step(
+        &mut self,
+        queue: &Receiver<Stamped>,
+        now: Instant,
+    ) -> Result<Option<Ended>, ClientError> {
+        match Next::of(&mut self.typing, queue, now) {
+            Next::Due(due) => {
+                self.typed(&due);
+                Ok(None)
+            }
+            Next::Heard { due, heard } => {
+                self.typed(&due);
+                self.handle(heard)
+            }
+            Next::Closed => Ok(Some(Ended::HostGone)),
+        }
+    }
+
+    fn handle(&mut self, Stamped { at, event }: Stamped) -> Result<Option<Ended>, ClientError> {
         match event {
             Event::Input(bytes) => {
-                let scanned = self.scanner.feed(&bytes);
-                let now = Instant::now();
-                self.holding_since = self.scanner.holding().then_some(now);
-                self.paste_since = match (self.scanner.pasting(), self.paste_since) {
-                    (true, since) => since.or(Some(now)),
-                    (false, _) => None,
-                };
+                let scanned = self.typing.feed(&bytes, at);
                 self.typed(&scanned.forward);
                 if scanned.detach {
                     self.send(&Command::Bye);
@@ -462,17 +430,17 @@ impl Client {
         if bytes.is_empty() {
             return;
         }
-        match (self.posture, self.role) {
-            (Posture::Owning, _) => self.input(bytes),
-            (Posture::Demoted, _) => {
+        match self.posture.on_typing() {
+            OnTyping::Forward => self.input(bytes),
+            OnTyping::Claim => {
                 self.send(&Command::Claim(self.size));
                 self.posture = Posture::Owning;
             }
-            (Posture::Waiting | Posture::Displaced, Role::Preview { .. }) => {
+            OnTyping::ClaimAndForward => {
                 self.send(&Command::Claim(self.size));
                 self.input(bytes);
             }
-            (Posture::Waiting | Posture::Displaced | Posture::Watching, _) => {}
+            OnTyping::Ignore => {}
         }
     }
 
@@ -489,6 +457,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    use super::typing::{HELD_KEY_WAIT, PASTE_WINDOW};
     use super::*;
     use crate::testing::size;
 
@@ -503,7 +472,7 @@ mod tests {
     #[test]
     fn a_watching_window_or_preview_waits_and_only_a_demoted_window_is_demoted() {
         let polite = Posture::at_welcome(window(Take::Politely), Standing::Watcher);
-        assert_eq!(polite, Posture::Waiting);
+        assert_eq!(polite, Posture::WaitingWindow);
         assert_eq!(Posture::demoted(window(Take::Over)), Posture::Demoted);
         let preview = Role::Preview {
             size: size(1, 1),
@@ -511,11 +480,11 @@ mod tests {
         };
         assert_eq!(
             Posture::at_welcome(preview, Standing::Watcher),
-            Posture::Waiting
+            Posture::WaitingPreview
         );
         assert_eq!(Posture::demoted(preview), Posture::Displaced);
         assert!(!Posture::Displaced.draws());
-        assert!(Posture::Waiting.draws());
+        assert!(Posture::WaitingPreview.draws());
         let watch = Role::Watch {
             purpose: Purpose::Window,
         };
@@ -531,5 +500,159 @@ mod tests {
             Posture::at_welcome(window(Take::Over), Standing::Owner),
             Posture::Owning
         );
+    }
+
+    #[test]
+    fn what_typing_does_follows_from_where_the_client_sits() {
+        for (posture, expected) in [
+            (Posture::Owning, OnTyping::Forward),
+            (Posture::Demoted, OnTyping::Claim),
+            (Posture::Displaced, OnTyping::ClaimAndForward),
+            (Posture::WaitingWindow, OnTyping::Ignore),
+            (Posture::WaitingPreview, OnTyping::ClaimAndForward),
+            (Posture::Watching, OnTyping::Ignore),
+        ] {
+            assert_eq!(posture.on_typing(), expected, "{posture:?}");
+        }
+    }
+
+    const INSTANT: Duration = Duration::from_nanos(1);
+    const SLOW_DRAW: Duration = Duration::from_secs(3600);
+
+    /// A client that owns its session, with what it sends kept in `sent`. Its
+    /// events are read from `t0`, which is far from the real time so that
+    /// reading the real clock shows.
+    struct Bench {
+        client: Client,
+        events: Events,
+        queue: Receiver<Stamped>,
+        sent: Receiver<Vec<u8>>,
+        t0: Instant,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let (stream, _) = UnixStream::pair().expect("a pair");
+            let (events, queue) = events::channel();
+            let (uplink, sent) = mpsc::channel();
+            let role = window(Take::Over);
+            Self {
+                client: Client {
+                    stream,
+                    uplink: Uplink {
+                        queue: uplink,
+                        queued: Arc::default(),
+                    },
+                    role,
+                    posture: Posture::at_welcome(role, Standing::Owner),
+                    size: size(1, 1),
+                    typing: Typing::new(Some(DetachKey::standard())),
+                    outer: Arc::new(Outer::new(io::sink())),
+                },
+                events,
+                queue,
+                sent,
+                t0: Instant::now() + SLOW_DRAW,
+            }
+        }
+
+        fn typed(&self, after: Duration, bytes: &[u8]) {
+            self.events
+                .send_read_at(self.t0 + after, Event::Input(bytes.to_vec()));
+        }
+
+        fn heard(&self, after: Duration, frame: HostFrame) {
+            self.events
+                .send_read_at(self.t0 + after, Event::Host(frame));
+        }
+
+        fn step(&mut self, now: Duration) -> Option<Ended> {
+            self.client
+                .step(&self.queue, self.t0 + now)
+                .expect("a terminal that takes everything")
+        }
+
+        fn sent(&self) -> Vec<u8> {
+            self.sent.try_iter().flatten().collect()
+        }
+    }
+
+    fn input(bytes: &[u8]) -> Vec<u8> {
+        Payload::split(bytes)
+            .flat_map(|chunk| Command::Input(chunk).encode())
+            .collect()
+    }
+
+    #[test]
+    fn a_detach_key_whose_halves_were_read_within_the_wait_detaches_after_a_slow_draw() {
+        let mut bench = Bench::new();
+        bench.typed(Duration::ZERO, b"\x1b[9");
+        bench.heard(INSTANT, HostFrame::Resync);
+        bench.typed(HELD_KEY_WAIT.saturating_sub(INSTANT), b"2;5u");
+        assert_eq!(bench.step(Duration::ZERO), None);
+        assert_eq!(bench.step(Duration::ZERO), None);
+        assert_eq!(bench.step(SLOW_DRAW), Some(Ended::Detached));
+        assert_eq!(bench.sent(), Command::Bye.encode());
+    }
+
+    #[test]
+    fn a_paste_whose_start_was_read_within_the_wait_keeps_the_detach_key_as_text_after_a_slow_draw()
+    {
+        let mut bench = Bench::new();
+        bench.typed(Duration::ZERO, b"\x1b[20");
+        bench.heard(INSTANT, HostFrame::Resync);
+        bench.typed(HELD_KEY_WAIT.saturating_sub(INSTANT), b"0~a\x1cb");
+        assert_eq!(bench.step(Duration::ZERO), None);
+        assert_eq!(bench.step(Duration::ZERO), None);
+        assert_eq!(bench.step(SLOW_DRAW), None);
+        assert_eq!(bench.sent(), input(b"\x1b[200~a\x1cb"));
+    }
+
+    #[test]
+    fn halves_read_further_apart_than_the_wait_are_typed_in_order_and_do_not_detach() {
+        let mut bench = Bench::new();
+        bench.typed(Duration::ZERO, b"\x1b[9");
+        bench.typed(HELD_KEY_WAIT, b"2;5u");
+        assert_eq!(bench.step(SLOW_DRAW), None);
+        assert_eq!(bench.step(SLOW_DRAW), None);
+        assert_eq!(bench.sent(), [input(b"\x1b[9"), input(b"2;5u")].concat());
+    }
+
+    #[test]
+    fn a_held_escape_is_typed_before_the_first_event_read_at_its_deadline_with_output_queued() {
+        let mut bench = Bench::new();
+        bench.typed(Duration::ZERO, b"\x1b");
+        bench.heard(HELD_KEY_WAIT, HostFrame::Promoted);
+        bench.heard(HELD_KEY_WAIT, HostFrame::Resync);
+        bench.step(Duration::ZERO);
+        assert_eq!(bench.sent(), b"");
+        bench.step(Duration::ZERO);
+        let resize = Command::Resize(size(1, 1)).encode();
+        assert_eq!(bench.sent(), [input(b"\x1b"), resize].concat());
+    }
+
+    #[test]
+    fn output_read_while_a_key_is_held_leaves_its_deadline_where_it_was() {
+        let mut bench = Bench::new();
+        bench.typed(Duration::ZERO, b"\x1b");
+        bench.step(Duration::ZERO);
+        let deadline = bench.t0 + HELD_KEY_WAIT;
+        for read in 1..=3 {
+            bench.heard(INSTANT * read, HostFrame::Resync);
+            bench.step(SLOW_DRAW);
+            assert_eq!(bench.client.typing.deadline(), Some(deadline));
+        }
+        assert_eq!(bench.sent(), b"");
+        bench.step(HELD_KEY_WAIT);
+        assert_eq!(bench.sent(), input(b"\x1b"));
+    }
+
+    #[test]
+    fn a_paste_past_its_window_is_given_up_before_a_key_read_then() {
+        let mut bench = Bench::new();
+        bench.typed(Duration::ZERO, b"\x1b[200~never ended");
+        bench.typed(PASTE_WINDOW, b"\x1c");
+        assert_eq!(bench.step(Duration::ZERO), None);
+        assert_eq!(bench.step(Duration::ZERO), Some(Ended::Detached));
     }
 }

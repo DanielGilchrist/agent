@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::num::NonZeroU16;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -15,8 +15,8 @@ use agent_core::config::Osc52;
 use agent_core::names::SessionName;
 use agent_core::size::TermSize;
 use agent_host::{
-    Command, Decoder, ExitStatus, Frame, Greeting, Hello, HostFrame, PROTOCOL_VERSION, Progress,
-    ReadError, Role, Welcome,
+    ClientList, Command, Decoder, ExitStatus, Frame, Greeting, Hello, HostFrame, PROTOCOL_VERSION,
+    Progress, ReadError, Role, Welcome,
 };
 use nix::errno::Errno;
 use nix::sys::stat::Mode;
@@ -28,6 +28,9 @@ use crate::screen::ScrollbackCap;
 use crate::{HostConfig, HostError, Launch, Timing, serve};
 
 pub const WAIT: Duration = Duration::from_secs(60);
+
+/// A limit no test reaches, for a host that must not run into it.
+pub const NEVER: Duration = Duration::from_secs(3600);
 
 pub fn size(rows: u16, cols: u16) -> TermSize {
     TermSize {
@@ -104,13 +107,9 @@ impl Sandbox {
         }
     }
 
-    /// A FIFO a program blocks on, so a test decides when it goes on: a
-    /// program that exits by itself can be gone before a client connects.
     pub fn gate(&self, name: &str) -> Gate {
         std::fs::create_dir_all(&self.state).unwrap_or_else(|e| panic!("a state dir: {e}"));
-        let path = self.state.join(name);
-        mkfifo(&path, Mode::S_IRWXU).unwrap_or_else(|e| panic!("the gate {name}: {e}"));
-        Gate(path)
+        Gate::at(&self.state.join(name))
     }
 
     pub fn socket(&self, name: &SessionName) -> SocketPath {
@@ -155,7 +154,10 @@ impl Sandbox {
     }
 
     pub fn start(&self, config: HostConfig) -> RunningHost {
-        let socket = self.socket(&config.name);
+        let socket = config
+            .runtime
+            .socket(&config.name)
+            .unwrap_or_else(|e| panic!("a socket path: {e}"));
         let thread = thread::spawn(move || serve(config));
         let up = eventually(WAIT, || UnixStream::connect(socket.as_path()).is_ok());
         assert!(up, "the host's socket never came up");
@@ -176,9 +178,16 @@ impl Default for Sandbox {
     }
 }
 
+/// A FIFO a program blocks on, so a test decides when it goes on: a program
+/// that exits by itself can be gone before a client connects.
 pub struct Gate(PathBuf);
 
 impl Gate {
+    pub fn at(path: &Path) -> Self {
+        mkfifo(path, Mode::S_IRWXU).unwrap_or_else(|e| panic!("the gate {}: {e}", path.display()));
+        Self(path.to_path_buf())
+    }
+
     /// A shell command that returns once the gate is open.
     pub fn wait(&self) -> String {
         format!("read gate < {}", self.0.display())
@@ -464,6 +473,26 @@ impl Conn {
             if ready(&event) {
                 return Some(event);
             }
+        }
+    }
+
+    /// Asks who is connected, the asker included. What came before the answer
+    /// is left in `events`.
+    pub fn clients(&mut self) -> ClientList {
+        self.send(&Command::Clients);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let answer = self
+                .events
+                .iter()
+                .position(|event| matches!(event, HostFrame::Clients(_)));
+            if let Some(at) = answer
+                && let Some(HostFrame::Clients(list)) = self.events.remove(at)
+            {
+                return list;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert_eq!(self.pump(left), Heard::Frame, "no listing came");
         }
     }
 

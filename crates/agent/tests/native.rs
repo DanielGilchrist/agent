@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use agent_core::config::Osc52;
 use agent_core::model::Running;
@@ -97,7 +96,7 @@ impl Fixture {
 
     fn liveness(&self, session: &SessionName) -> Option<Liveness> {
         self.native
-            .liveness(Duration::from_secs(1))
+            .liveness(WAIT)
             .expect("lists")
             .into_iter()
             .find_map(|(listed, liveness)| (&listed == session).then_some(liveness))
@@ -173,7 +172,7 @@ fn typing_into_a_session_reaches_its_program() {
     assert!(f.screen_shows(&typed, "READY"));
     f.native.write(&typed, b"hello\n").expect("writes");
     assert!(f.screen_shows(&typed, "got:hello;"));
-    let big = "x".repeat(3_000_000);
+    let big = "x".repeat(agent_host::MAX_PAYLOAD);
     f.native
         .write(&typed, format!("{big}\n").as_bytes())
         .expect("writes more than a frame holds");
@@ -235,13 +234,12 @@ fn only_windows_are_listed_and_closing_one_tells_it_and_leaves_a_preview_of_its_
             .wait_event(WAIT, |frame| matches!(frame, HostFrame::Detached { .. }))
             .is_some()
     );
+    preview.clients();
     assert!(
-        preview
-            .wait_event(Duration::from_millis(300), |frame| matches!(
-                frame,
-                HostFrame::Detached { .. }
-            ))
-            .is_none(),
+        !preview
+            .events
+            .iter()
+            .any(|event| matches!(event, HostFrame::Detached { .. })),
         "a preview of the same process is not the window that was closed"
     );
 }
@@ -405,10 +403,7 @@ fn a_running_session_that_cannot_be_asked_says_so_and_the_others_still_answer() 
 fn a_session_with_no_state_directory_has_no_sessions() {
     let f = Fixture::new();
     assert_eq!(f.native.sessions().expect("lists"), Vec::new());
-    assert_eq!(
-        f.native.liveness(Duration::from_secs(1)).expect("lists"),
-        Vec::new()
-    );
+    assert_eq!(f.native.liveness(WAIT).expect("lists"), Vec::new());
     assert!(f.native.windows(None).expect("lists").is_empty());
 }
 
@@ -443,7 +438,7 @@ fn creating_over_a_dead_session_replaces_its_command_and_over_a_live_one_fails()
     f.native
         .create(
             &admitted,
-            &f.pane("printf SECOND; sleep 30"),
+            &f.pane("printf SECOND; read x"),
             agent_core::ports::Attachment::Window,
         )
         .expect("replaces");

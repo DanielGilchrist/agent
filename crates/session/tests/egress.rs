@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use agent_core::config::Osc52;
 use agent_core::theme::Rgb;
-use agent_host::{Colours, Command, Purpose, Role, Scrollback, Take};
-use agent_session::testing::{Conn, Sandbox, WAIT, eventually, session, size};
+use agent_host::{Colours, Command, Payload, Purpose, Role, Scrollback, Take};
+use agent_session::testing::{Conn, Gate, Sandbox, WAIT, eventually, session, size};
 
 fn window(colours: Option<Colours>) -> Role {
     Role::Window {
@@ -73,19 +73,23 @@ impl Asking {
         }
     }
 
-    fn replied(&self) -> bool {
+    /// Returns once every reply is as long as it should be, or a wait has
+    /// passed.
+    fn wait_for_replies(&self) {
         eventually(WAIT, || {
             self.files
                 .iter()
                 .all(|(file, reply)| read_file(file).len() >= reply.len())
-        })
+        });
     }
 
-    fn replies(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.files
-            .iter()
-            .map(|(file, reply)| (read_file(file), reply.clone()))
-            .collect()
+    fn assert_answered(&self) {
+        for (file, reply) in &self.files {
+            assert_eq!(
+                String::from_utf8_lossy(&read_file(file)),
+                String::from_utf8_lossy(reply)
+            );
+        }
     }
 }
 
@@ -117,13 +121,8 @@ fn queries_are_answered_with_the_exact_bytes_while_no_client_is_attached() {
     ];
     let program = Asking::new(&sandbox, "echo READY", &asked);
     let host = sandbox.host("noclient", &program.script);
-    assert!(program.replied(), "{:?}", program.replies());
-    for (got, expected) in program.replies() {
-        assert_eq!(
-            String::from_utf8_lossy(&got),
-            String::from_utf8_lossy(&expected)
-        );
-    }
+    program.wait_for_replies();
+    program.assert_answered();
     let mut late = Conn::open(&host.socket, watcher()).expect("watcher");
     assert!(late.wait_screen(WAIT, |text| text.contains("DONE")));
 }
@@ -131,36 +130,26 @@ fn queries_are_answered_with_the_exact_bytes_while_no_client_is_attached() {
 #[test]
 fn a_query_is_answered_once_and_never_reaches_the_clients_terminals() {
     let sandbox = Sandbox::new();
-    std::fs::create_dir_all(&sandbox.state).expect("state dir");
     let gate = sandbox.gate("go");
-    let reply = sandbox.state.join("reply");
-    let script = format!(
-        "{}; stty raw -echo min 0 time 10; printf before; printf '\\033[6n\\033[c'; dd bs=1 count=100 of={} 2>/dev/null; printf after; stty min 1 time 0; cat",
-        gate.wait(),
-        reply.display()
+    let program = Asking::new(
+        &sandbox,
+        &gate.wait(),
+        &[
+            (b"before\x1b[6n\x1b[c", b"\x1b[1;7R\x1b[?62;22c".to_vec()),
+            (b"\x1b[5n", STATUS_OK.to_vec()),
+        ],
     );
-    let host = sandbox.host("attached", &script);
+    let host = sandbox.host("attached", &program.script);
     let mut owner = Conn::open(&host.socket, window(None)).expect("owner");
     let mut watching = Conn::open(&host.socket, watcher()).expect("watcher");
     gate.open();
     for conn in [&mut owner, &mut watching] {
-        assert!(conn.wait_screen(WAIT, |text| text.contains("beforeafter")));
+        assert!(conn.wait_screen(WAIT, |text| text.contains("beforeDONE")));
         for query in [&b"\x1b[6n"[..], b"\x1b[c"] {
-            assert!(
-                !conn
-                    .output
-                    .windows(query.len())
-                    .any(|window| window == query),
-                "{query:?} reached a client"
-            );
+            assert!(!contains(&conn.output, query), "{query:?} reached a client");
         }
     }
-    assert_eq!(
-        String::from_utf8_lossy(&read_file(&reply)),
-        "\x1b[1;7R\x1b[?62;22c",
-        "the program is read everything it was sent until a second of quiet"
-    );
-    owner.send(&Command::Bye);
+    program.assert_answered();
 }
 
 fn colours() -> Colours {
@@ -178,45 +167,41 @@ fn colours() -> Colours {
     }
 }
 
-fn colour_query_program(sandbox: &Sandbox, gate: &str) -> (String, Vec<PathBuf>) {
-    let files: Vec<PathBuf> = ["bg", "fg"]
-        .iter()
-        .map(|name| sandbox.state.join(name))
-        .collect();
-    let script = format!(
-        "{gate}; stty raw -echo min 0 time 10; {}; dd bs=1 count=24 of={} 2>/dev/null; {}; dd bs=1 count=25 of={} 2>/dev/null; echo DONE; cat",
-        printf_of(b"\x1b]11;?\x07"),
-        files[0].display(),
-        printf_of(b"\x1b]10;?\x1b\\"),
-        files[1].display(),
-    );
-    (script, files)
+/// What a program reads back for `\x1b[5n`. Asked after a query that may get
+/// no answer, it marks where that answer would have ended.
+const STATUS_OK: &[u8] = b"\x1b[0n";
+
+/// Asks for the background and then the foreground, each followed by a
+/// status, and reads exactly those replies and the status after each.
+fn asking_colours(sandbox: &Sandbox, gate: &Gate, background: &[u8], foreground: &[u8]) -> Asking {
+    Asking::new(
+        sandbox,
+        &gate.wait(),
+        &[
+            (b"\x1b]11;?\x07\x1b[5n", [background, STATUS_OK].concat()),
+            (b"\x1b]10;?\x1b\\\x1b[5n", [foreground, STATUS_OK].concat()),
+        ],
+    )
 }
 
 #[test]
 fn colour_queries_are_answered_from_the_owners_colours_and_not_at_all_without_them() {
     let sandbox = Sandbox::new();
-    std::fs::create_dir_all(&sandbox.state).expect("state dir");
     let gate = sandbox.gate("owned");
-    let (script, files) = colour_query_program(&sandbox, &gate.wait());
-    let host = sandbox.host("colours", &script);
+    let program = asking_colours(
+        &sandbox,
+        &gate,
+        b"\x1b]11;rgb:0000/1010/2020\x07",
+        b"\x1b]10;rgb:e0e0/0101/ffff\x1b\\",
+    );
+    let host = sandbox.host("colours", &program.script);
     let mut owner = Conn::open(&host.socket, window(Some(colours()))).expect("owner");
     gate.open();
     assert!(owner.wait_screen(WAIT, |text| text.contains("DONE")));
-    assert_eq!(
-        String::from_utf8_lossy(&read_file(&files[0])),
-        "\x1b]11;rgb:0000/1010/2020\x07"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&read_file(&files[1])),
-        "\x1b]10;rgb:e0e0/0101/ffff\x1b\\"
-    );
+    program.assert_answered();
     for query in [&b"\x1b]11;?"[..], b"\x1b]10;?"] {
         assert!(
-            !owner
-                .output
-                .windows(query.len())
-                .any(|window| window == query),
+            !contains(&owner.output, query),
             "{query:?} reached the client"
         );
     }
@@ -226,23 +211,17 @@ fn colour_queries_are_answered_from_the_owners_colours_and_not_at_all_without_th
 fn colour_queries_get_no_reply_from_an_owner_that_gave_no_colours_or_from_no_owner() {
     for with_owner in [true, false] {
         let sandbox = Sandbox::new();
-        std::fs::create_dir_all(&sandbox.state).expect("state dir");
         let gate = sandbox.gate("owned");
-        let (script, files) = colour_query_program(&sandbox, &gate.wait());
-        let host = sandbox.host("nocolours", &script);
+        let program = asking_colours(&sandbox, &gate, b"", b"");
+        let host = sandbox.host("nocolours", &program.script);
         let mut owner = with_owner.then(|| Conn::open(&host.socket, window(None)).expect("owner"));
         gate.open();
         let mut watching = Conn::open(&host.socket, watcher()).expect("watcher");
         assert!(watching.wait_screen(WAIT, |text| text.contains("DONE")));
-        for file in &files {
-            assert_eq!(read_file(file), b"", "owner: {with_owner}");
-        }
+        program.assert_answered();
         for conn in owner.iter_mut().chain(std::iter::once(&mut watching)) {
             assert!(
-                !conn
-                    .output
-                    .windows(7)
-                    .any(|window| window == b"\x1b]11;?\x07"),
+                !contains(&conn.output, b"\x1b]11;?\x07"),
                 "the query reached a client"
             );
         }
@@ -314,7 +293,6 @@ fn marker(number: u32) -> Vec<u8> {
 fn hostile_run(osc52: Osc52) -> (Conn, Conn) {
     let sandbox = Sandbox::new();
     let name = session("hostile");
-    std::fs::create_dir_all(&sandbox.state).expect("state dir");
     let gate = sandbox.gate("clients");
     let mut config = sandbox.config(&name, &hostile_script(&gate.wait()));
     config.osc52 = osc52;
@@ -322,7 +300,7 @@ fn hostile_run(osc52: Osc52) -> (Conn, Conn) {
     let mut owner = Conn::open(&host.socket, window(None)).expect("owner");
     let mut watching = Conn::open(&host.socket, watcher()).expect("watcher");
     gate.open();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline
         && [&owner, &watching]
             .iter()
@@ -379,7 +357,6 @@ fn nothing_dangerous_reaches_a_client_the_text_around_it_flows_and_only_the_owne
 fn a_clipboard_write_reaches_no_client_unless_the_host_was_configured_to_pass_it_to_the_owner() {
     for (osc52, passed) in [(Osc52::Off, false), (Osc52::Owner, true)] {
         let sandbox = Sandbox::new();
-        std::fs::create_dir_all(&sandbox.state).expect("state dir");
         let gate = sandbox.gate("clients");
         let name = session("clipboard");
         let script = format!(
@@ -455,37 +432,34 @@ const REPLY_QUEUE_LIMIT: usize = 256 * 1024;
 #[test]
 fn a_program_that_asks_and_reads_no_answer_cannot_make_the_host_grow_or_stall() {
     let sandbox = Sandbox::new();
-    std::fs::create_dir_all(&sandbox.state).expect("state dir");
     let received = sandbox.state.join("received");
-    let read_now = sandbox.state.join("read-now");
+    let read_now = sandbox.gate("read-now");
     let script = format!(
-        "stty raw -echo; yes \"$(printf '\\033[c')\" | head -n {QUERIES}; echo FLOODED; while [ ! -e {} ]; do sleep 0.05; done; stty min 0 time 10; dd bs=1024 of={} 2>/dev/null; echo DRAINED; sleep 30",
-        read_now.display(),
+        "stty raw -echo; yes \"$(printf '\\033[c')\" | head -n {QUERIES}; echo FLOODED; {}; cat > {}",
+        read_now.wait(),
         received.display()
     );
     let name = session("noreader");
     let host = sandbox.start(sandbox.config(&name, &script));
     let mut watching = Conn::open(&host.socket, watcher()).expect("watcher");
     assert!(
-        watching.wait_output(Duration::from_secs(30), |output| contains(
-            output, b"FLOODED"
-        )),
+        watching.wait_output(WAIT, |output| contains(output, b"FLOODED")),
         "the host stopped reading the program's output"
     );
-    std::fs::write(&read_now, "").expect("writes");
+    let mut owner = Conn::open(&host.socket, window(None)).expect("owner");
+    read_now.open();
     let log = sandbox.files.log(&name);
     assert!(eventually(WAIT, || {
         std::fs::read_to_string(&log)
             .unwrap_or_default()
             .contains("replies to the program's queries were dropped")
     }));
+    owner.send(&Command::Input(Payload::new(b"Z".to_vec()).expect("fits")));
     assert!(
-        watching.wait_output(Duration::from_secs(30), |output| contains(
-            output, b"DRAINED"
-        )),
+        eventually(WAIT, || read_file(&received).ends_with(b"Z")),
         "the program never finished reading what it was sent"
     );
-    let bytes = read_file(&received).len();
+    let bytes = read_file(&received).len() - 1;
     assert!(bytes > 0, "no reply was delivered at all");
     assert!(
         bytes <= REPLY_QUEUE_LIMIT,
