@@ -138,7 +138,6 @@ pub(super) fn serve(
         role: hello.role,
         outbox,
         connection: control,
-        pending: Vec::new(),
     };
     if inbox.send(Message::Join(joining)).is_err() {
         return;
@@ -239,7 +238,26 @@ mod tests {
 
     use agent_host::ClientRef;
 
+    use super::super::message::Snapshots;
     use super::*;
+    use crate::testing::{WAIT, eventually};
+
+    #[test]
+    fn a_client_that_never_reads_its_snapshot_ends_its_writer_and_frees_the_permit() {
+        let (writing, _deaf) = UnixStream::pair().expect("a pair");
+        let snapshots = Arc::new(Snapshots::new(1));
+        let permit = snapshots.permit().expect("a permit");
+        let (outbox, drain) = queue();
+        let more_than_a_socket_holds = vec![b'x'; 16 * 1024 * 1024];
+        outbox.deliver(Outgoing::Snapshot(more_than_a_socket_holds.into(), permit));
+        let writer = thread::spawn(move || write_loop(&drain, writing, Duration::from_millis(50)));
+        assert!(
+            eventually(WAIT, || writer.is_finished()),
+            "the writer never gave up on a client that reads nothing"
+        );
+        assert!(writer.join().is_ok());
+        assert!(snapshots.permit().is_some(), "the permit was kept");
+    }
 
     #[test]
     fn a_reader_thread_that_panics_still_tells_the_core_its_client_is_gone() {

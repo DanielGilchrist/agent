@@ -11,6 +11,7 @@
 mod child;
 mod connection;
 mod core;
+mod door;
 mod listener;
 mod log;
 mod message;

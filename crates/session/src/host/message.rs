@@ -32,8 +32,6 @@ pub(super) struct Joining {
     pub outbox: Outbox,
     /// Closing it ends both of the client's threads.
     pub connection: UnixStream,
-    /// Commands it sent while it waited, which are handled once it is seated.
-    pub pending: Vec<Pending>,
 }
 
 pub(super) struct Pending {

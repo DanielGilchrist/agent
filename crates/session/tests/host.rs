@@ -2,15 +2,16 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use agent_host::{
-    ClientInfo, Command, ExitStatus, Greeting, HelloRefusal, HostFrame, Payload, Purpose, Role,
-    Scrollback, Standing, Style, Take, Version,
+    ClientInfo, ClientList, Command, ExitStatus, Greeting, HelloRefusal, HostFrame, Payload,
+    Purpose, Role, Scrollback, Standing, Style, Take, Version,
 };
 use agent_session::testing::{
-    Conn, Heard, Sandbox, WAIT, eventually, screen_differences, session, size,
+    Conn, Dialled, Heard, OpenError, RunningHost, Sandbox, WAIT, eventually, obtained,
+    screen_differences, session, size,
 };
 use agent_session::{HostError, Launch, Liveness, LockError, probe};
 
-const SLEEPS: &str = "while :; do sleep 0.05; done";
+const IDLES: &str = "read x";
 
 fn window(take: Take, rows: u16, cols: u16) -> Role {
     Role::Window {
@@ -33,33 +34,68 @@ fn watch() -> Role {
     }
 }
 
-fn open(host: &agent_session::testing::RunningHost, role: Role) -> Conn {
+fn open(host: &RunningHost, role: Role) -> Conn {
     Conn::open(&host.socket, role).expect("the host welcomes it")
 }
 
-const SECOND: Duration = Duration::from_secs(1);
+fn listing(conn: &mut Conn) -> ClientList {
+    conn.send(&Command::Clients);
+    let Some(HostFrame::Clients(list)) = conn.next_event(WAIT) else {
+        panic!("a listing");
+    };
+    list
+}
+
+/// A host whose program is in the middle of a synchronized update, with
+/// `half` drawn, and goes on with `rest`.
+fn mid_update(sandbox: &Sandbox, name: &str, hold: Duration, rest: &str) -> RunningHost {
+    let go = sandbox.gate(name);
+    let script = format!(
+        r"stty raw -echo; {}; printf '\033[?2026hhalf'; {rest}",
+        go.wait()
+    );
+    let mut config = sandbox.config(&session(name), &script);
+    config.timing.update_hold = hold;
+    let host = sandbox.start(config);
+    let mut before = open(&host, watch());
+    go.open();
+    assert!(before.wait_screen(WAIT, |text| text.contains("half")));
+    host
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
 
 #[test]
 fn a_client_that_attaches_mid_stream_replays_to_the_same_screen_cell_for_cell() {
     let sandbox = Sandbox::new();
-    let script = r"
+    let gate = sandbox.gate("finish");
+    let script = format!(
+        r"
+        draw() {{
+            while [ $i -lt $1 ]; do
+                printf '\033[%d;%dH\033[3%dm\033[1mframe %d\033[0m' $((i % 20 + 1)) $((i % 30 + 1)) $((i % 7 + 1)) $i
+                i=$((i + 1))
+            done
+        }}
         printf '\033[?1049h\033[2J'
         i=0
-        while [ $i -lt 40 ]; do
-            printf '\033[%d;%dH\033[3%dm\033[1mframe %d\033[0m' $((i % 20 + 1)) $((i % 30 + 1)) $((i % 7 + 1)) $i
-            i=$((i + 1)); sleep 0.03
-        done
+        draw 400
+        {gate}
+        draw 440
         printf '\033[1;1H\033[4mREADY\033[0m'
         read x
-    ";
-    let host = sandbox.host("replay", script);
+        ",
+        gate = gate.wait()
+    );
+    let host = sandbox.host("replay", &script);
     let mut early = open(&host, watch());
-    assert!(early.wait_screen(WAIT, |text| text.contains("frame 5")));
+    assert!(early.wait_screen(WAIT, |text| text.contains("frame")));
     let mut late = open(&host, watch());
     assert!(
         !late.mirror.screen().contents().contains("READY"),
         "the late client should have attached mid stream"
     );
+    gate.open();
     assert!(early.wait_screen(WAIT, |text| text.contains("READY")));
     assert!(late.wait_screen(WAIT, |text| text.contains("READY")));
     assert_eq!(
@@ -71,26 +107,25 @@ fn a_client_that_attaches_mid_stream_replays_to_the_same_screen_cell_for_cell() 
 #[test]
 fn a_client_that_attaches_during_an_alternate_screen_program_sees_the_main_screen_after_it_quits() {
     let sandbox = Sandbox::new();
-    let flag = sandbox.state.join("leave");
+    let leave = sandbox.gate("leave");
     let script = format!(
         r"
         printf 'main line one\r\nmain line two\r\n'
         printf '\033[?1049h\033[2J\033[Halt screen'
-        while [ ! -f {flag} ]; do sleep 0.02; done
+        {leave}
         printf '\033[?1049l'
         printf 'after\r\nREADY'
         read x
         ",
-        flag = flag.display()
+        leave = leave.wait()
     );
-    std::fs::create_dir_all(&sandbox.state).expect("state dir");
     let host = sandbox.host("mainscreen", &script);
     let mut early = open(&host, watch());
     assert!(early.wait_screen(WAIT, |text| text.contains("alt screen")));
     let mut late = open(&host, watch());
     assert!(late.wait_screen(WAIT, |text| text.contains("alt screen")));
     assert!(late.mirror.screen().alternate_screen());
-    std::fs::write(&flag, "").expect("flag");
+    leave.open();
     assert!(early.wait_screen(WAIT, |text| text.contains("READY")));
     assert!(late.wait_screen(WAIT, |text| text.contains("READY")));
     assert!(late.mirror.screen().contents().contains("main line two"));
@@ -103,7 +138,7 @@ fn a_client_that_attaches_during_an_alternate_screen_program_sees_the_main_scree
 #[test]
 fn the_first_window_owns_and_a_window_takes_ownership_from_a_preview() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("seats", SLEEPS);
+    let host = sandbox.host("seats", IDLES);
     let mut preview = open(&host, preview(20, 60));
     assert_eq!(preview.welcome.standing, Standing::Owner);
     let window = open(&host, window(Take::Politely, 30, 100));
@@ -120,7 +155,7 @@ fn the_first_window_owns_and_a_window_takes_ownership_from_a_preview() {
 #[test]
 fn a_preview_does_not_displace_a_window_and_a_polite_window_waits() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("polite", SLEEPS);
+    let host = sandbox.host("polite", IDLES);
     let first = open(&host, window(Take::Over, 30, 100));
     let preview = open(&host, preview(20, 60));
     let polite = open(&host, window(Take::Politely, 25, 90));
@@ -133,7 +168,7 @@ fn a_preview_does_not_displace_a_window_and_a_polite_window_waits() {
 #[test]
 fn a_window_taking_over_demotes_the_owner_who_claims_back_with_a_keypress_equivalent() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("takeover", SLEEPS);
+    let host = sandbox.host("takeover", IDLES);
     let mut first = open(&host, window(Take::Over, 30, 100));
     let mut second = open(&host, window(Take::Over, 40, 120));
     assert_eq!(second.welcome.standing, Standing::Owner);
@@ -152,7 +187,7 @@ fn a_window_taking_over_demotes_the_owner_who_claims_back_with_a_keypress_equiva
 #[test]
 fn a_preview_claiming_from_a_preview_is_promoted_and_redrawn() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("previewrepaint", "echo READY; while :; do sleep 0.05; done");
+    let host = sandbox.host("previewrepaint", "echo READY; read x");
     let mut first = open(&host, preview(20, 60));
     assert_eq!(first.welcome.standing, Standing::Owner);
     let mut second = open(&host, preview(20, 60));
@@ -162,10 +197,7 @@ fn a_preview_claiming_from_a_preview_is_promoted_and_redrawn() {
     second.send(&Command::Claim(size(20, 60)));
     assert_eq!(second.next_event(WAIT), Some(HostFrame::Promoted));
     assert!(
-        eventually(WAIT, || {
-            let _ = second.next_event(Duration::from_millis(20));
-            second.output_bytes > before
-        }),
+        second.wait_output(WAIT, |output| output.len() > before),
         "the claimant is sent the screen again though the program printed nothing"
     );
     let Some(HostFrame::Demoted { by }) =
@@ -179,7 +211,7 @@ fn a_preview_claiming_from_a_preview_is_promoted_and_redrawn() {
 #[test]
 fn a_preview_cannot_claim_from_a_window() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("previewclaim", SLEEPS);
+    let host = sandbox.host("previewclaim", IDLES);
     let _window = open(&host, window(Take::Over, 30, 100));
     let mut preview = open(&host, preview(20, 60));
     preview.send(&Command::Claim(size(20, 60)));
@@ -232,6 +264,7 @@ fn a_watcher_cannot_resize_or_type_and_the_owner_can() {
             command: agent_host::CommandKind::Input
         })
     );
+    assert_eq!(open(&host, watch()).welcome.size, size(30, 100));
     owner.send(&Command::Resize(size(31, 101)));
     assert!(watcher.wait_screen(WAIT, |text| text.contains("SIZE 31 101")));
     assert!(!watcher.mirror.screen().contents().contains("SIZE 10 10"));
@@ -297,13 +330,10 @@ fn a_watcher_can_inject_too() {
 #[test]
 fn clients_lists_everyone_including_the_asker_and_the_owner_can_detach_another() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("clients", SLEEPS);
+    let host = sandbox.host("clients", IDLES);
     let mut owner = open(&host, window(Take::Over, 24, 80));
     let mut watcher = open(&host, watch());
-    watcher.send(&Command::Clients);
-    let Some(HostFrame::Clients(list)) = watcher.next_event(WAIT) else {
-        panic!("a listing");
-    };
+    let list = listing(&mut watcher);
     let ours: Vec<&ClientInfo> = list
         .as_slice()
         .iter()
@@ -329,7 +359,7 @@ fn clients_lists_everyone_including_the_asker_and_the_owner_can_detach_another()
 #[test]
 fn a_control_client_can_detach_the_owner_and_a_watcher_cannot() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("detach", SLEEPS);
+    let host = sandbox.host("detach", IDLES);
     let mut owner = open(&host, window(Take::Over, 24, 80));
     let mut watcher = open(&host, watch());
     watcher.send(&Command::Detach(owner.welcome.you));
@@ -373,7 +403,7 @@ fn a_client_still_connected_can_take_a_snapshot_after_the_exit() {
     let gate = sandbox.gate("exit");
     let script = format!("{}; echo last words; exit 0", gate.wait());
     let mut config = sandbox.config(&session("late"), &script);
-    config.timing.drain = Duration::from_secs(2);
+    config.timing.drain = HOUR;
     let host = sandbox.start(config);
     let mut control = open(&host, Role::Control);
     gate.open();
@@ -386,36 +416,38 @@ fn a_client_still_connected_can_take_a_snapshot_after_the_exit() {
             .snapshot_text(Scrollback::Screen)
             .contains("last words")
     );
+    // A host that still has its socket is one the sandbox tries to kill, and
+    // this one only ends with its drain.
+    assert!(eventually(WAIT, || !host.socket.as_path().exists()));
 }
 
 #[test]
 fn the_session_can_be_started_again_while_the_old_host_still_drains() {
     let sandbox = Sandbox::new();
-    let name = session("resume");
-    let gate = sandbox.gate("exit");
-    let script = format!("{}; echo first run; exit 0", gate.wait());
-    let mut config = sandbox.config(&name, &script);
-    config.timing.drain = Duration::from_secs(3);
-    let first = sandbox.start(config);
-    let mut control = open(&first, Role::Control);
-    gate.open();
-    assert!(
-        control
-            .wait_event(WAIT, |frame| matches!(frame, HostFrame::Exited(_)))
-            .is_some()
-    );
-    let started = Instant::now();
-    assert!(
-        eventually(WAIT, || probe(&sandbox.files.record(&name))
-            .is_ok_and(|liveness| liveness == Liveness::Dead)),
-        "the lock was kept for the drain"
-    );
+    let exits = |name: &str, drain: Duration| {
+        let session = session(name);
+        let gate = sandbox.gate(name);
+        let script = format!("{}; echo first run; exit 0", gate.wait());
+        let mut config = sandbox.config(&session, &script);
+        config.timing.drain = drain;
+        let host = sandbox.start(config);
+        let mut control = open(&host, Role::Control);
+        gate.open();
+        assert!(
+            control
+                .wait_event(WAIT, |frame| matches!(frame, HostFrame::Exited(_)))
+                .is_some()
+        );
+        assert!(
+            eventually(WAIT, || probe(&sandbox.files.record(&session))
+                .is_ok_and(|liveness| liveness == Liveness::Dead)),
+            "the lock was kept for the drain"
+        );
+        (host, control)
+    };
+
+    let (_draining, mut control) = exits("resume", HOUR);
     let second = sandbox.host("resume", "echo second run; read x");
-    assert!(
-        started.elapsed() < Duration::from_millis(1500),
-        "resume waited {:?}",
-        started.elapsed()
-    );
     let mut watcher = open(&second, watch());
     assert!(watcher.wait_screen(WAIT, |text| text.contains("second run")));
     assert!(
@@ -424,22 +456,31 @@ fn the_session_can_be_started_again_while_the_old_host_still_drains() {
             .contains("first run"),
         "the old host still serves the clients it has"
     );
+
+    let overlapping = [1, 4, 16].into_iter().find_map(|seconds| {
+        let name = format!("ending{seconds}");
+        let (ending, _control) = exits(&name, Duration::from_secs(seconds));
+        let successor = sandbox.host(&name, "read x");
+        ending.is_running().then_some((ending, successor))
+    });
+    let Some((ending, successor)) = overlapping else {
+        panic!("no old host was still draining once its successor was up");
+    };
+    assert!(ending.finish().is_ok());
     assert!(
-        second.socket.as_path().exists(),
+        successor.socket.as_path().exists(),
         "the old host took the new host's socket away"
     );
-    assert!(first.finish().is_ok());
-    assert!(second.socket.as_path().exists());
-    assert!(Conn::open(&second.socket, Role::Control).is_ok());
+    assert!(Conn::open(&successor.socket, Role::Control).is_ok());
 }
 
 #[test]
 fn kill_ends_a_harness_that_ignores_hangup_after_the_grace() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host(
-        "stubborn",
-        "trap '' HUP; echo ready; while :; do sleep 0.05; done",
-    );
+    let grace = Duration::from_millis(400);
+    let mut config = sandbox.config(&session("stubborn"), "trap '' HUP; echo ready; read x");
+    config.timing.kill_grace = grace;
+    let host = sandbox.start(config);
     let mut watcher = open(&host, watch());
     assert!(watcher.wait_screen(WAIT, |text| text.contains("ready")));
     let started = Instant::now();
@@ -454,16 +495,17 @@ fn kill_ends_a_harness_that_ignores_hangup_after_the_grace() {
         matches!(status, ExitStatus::Signal(signal) if signal.get() == 9),
         "{status:?}"
     );
-    assert!(started.elapsed() >= Duration::from_millis(350));
+    assert!(started.elapsed() >= grace);
     assert!(host.finish().is_ok());
 }
 
 #[test]
 fn kill_ends_a_harness_that_obeys_hangup_at_once() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("obedient", "sleep 60");
+    let mut config = sandbox.config(&session("obedient"), "sleep 60");
+    config.timing.kill_grace = HOUR;
+    let host = sandbox.start(config);
     let mut control = open(&host, Role::Control);
-    let started = Instant::now();
     control.send(&Command::Kill);
     let Some(HostFrame::Exited(status)) =
         control.wait_event(WAIT, |frame| matches!(frame, HostFrame::Exited(_)))
@@ -474,13 +516,12 @@ fn kill_ends_a_harness_that_obeys_hangup_at_once() {
         matches!(status, ExitStatus::Signal(signal) if signal.get() == 1),
         "{status:?}"
     );
-    assert!(started.elapsed() < Duration::from_millis(350));
 }
 
 #[test]
 fn a_socket_file_that_is_deleted_is_bound_again() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("rebound", SLEEPS);
+    let host = sandbox.host("rebound", IDLES);
     std::fs::remove_file(host.socket.as_path()).expect("removes the socket");
     assert!(
         eventually(WAIT, || Conn::open(&host.socket, Role::Control).is_ok()),
@@ -491,24 +532,25 @@ fn a_socket_file_that_is_deleted_is_bound_again() {
 #[test]
 fn a_connection_that_never_says_hello_is_refused_after_the_timeout() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("quiet", SLEEPS);
-    let mut stream = UnixStream::connect(host.socket.as_path()).expect("connects");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
+    let hello = Duration::from_millis(200);
+    let mut config = sandbox.config(&session("quiet"), IDLES);
+    config.timing.hello = hello;
+    let host = sandbox.start(config);
     let started = Instant::now();
+    let mut stream = UnixStream::connect(host.socket.as_path()).expect("connects");
+    stream.set_read_timeout(Some(WAIT)).expect("timeout");
     let greeting = agent_host::read_frame::<Greeting>(&mut stream).expect("a frame");
     assert_eq!(
         greeting,
         Some(Greeting::Refused(HelloRefusal::HelloTimeout))
     );
-    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(started.elapsed() >= hello);
 }
 
 #[test]
 fn a_malformed_hello_is_refused_and_a_malformed_command_closes_the_connection() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("garbage", SLEEPS);
+    let host = sandbox.host("garbage", IDLES);
     let mut stream = UnixStream::connect(host.socket.as_path()).expect("connects");
     stream.set_read_timeout(Some(WAIT)).expect("timeout");
     std::io::Write::write_all(&mut stream, &[0, 0, 0, 1, 0x7f]).expect("writes");
@@ -532,12 +574,12 @@ fn a_malformed_hello_is_refused_and_a_malformed_command_closes_the_connection() 
 #[test]
 fn a_hello_for_another_protocol_version_is_refused_with_the_versions_the_host_speaks() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("version", SLEEPS);
+    let host = sandbox.host("version", IDLES);
     let hello = agent_host::Hello {
         version: Version::new(9),
         role: Role::Control,
     };
-    let Err(agent_session::testing::OpenError::Refused(HelloRefusal::Version { supported })) =
+    let Err(OpenError::Refused(HelloRefusal::Version { supported })) =
         Conn::open_with(&host.socket, &hello)
     else {
         panic!("refused for its version");
@@ -548,7 +590,7 @@ fn a_hello_for_another_protocol_version_is_refused_with_the_versions_the_host_sp
 #[test]
 fn a_second_host_for_a_running_session_is_refused() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("twice", SLEEPS);
+    let host = sandbox.host("twice", IDLES);
     let again = sandbox.config(&session("twice"), "true");
     assert!(matches!(
         agent_session::serve(again),
@@ -592,24 +634,50 @@ fn the_program_gets_the_declared_environment_and_not_the_spawners_terminal() {
 #[test]
 fn a_client_that_stops_reading_is_closed_and_the_others_keep_getting_output() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("flood", "yes abcdefghijklmnopqrstuvwxyz0123456789");
+    let script = r"stty -echo; echo READY; n=0; while read x; do
+        head -c 262144 /dev/zero | tr '\0' a
+        n=$((n + 1)); printf '\r\nburst-%d.\r\n' $n
+    done";
+    let mut config = sandbox.config(&session("flood"), script);
+    config.timing.write_stall = HOUR;
+    let host = sandbox.start(config);
     let mut stalled = open(&host, watch());
     let mut reading = open(&host, watch());
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(4) {
-        for _ in 0..50 {
-            reading.pump(Duration::from_millis(2));
-        }
-    }
-    assert_eq!(reading.pump(SECOND), Heard::Frame);
+    let mut control = open(&host, Role::Control);
+    assert!(reading.wait_screen(WAIT, |text| text.contains("READY")));
+    let mut bursts = 0;
+    let mut burst = |reading: &mut Conn| {
+        bursts += 1;
+        reading.send(&Command::Inject(
+            Payload::new(b"\n".to_vec()).expect("fits"),
+        ));
+        let marker = format!("burst-{bursts}.");
+        assert!(
+            reading.wait_screen(WAIT, |text| text.contains(&marker)),
+            "the client that reads stopped getting output at {marker}"
+        );
+    };
+    let closed = (0..200).any(|_| {
+        burst(&mut reading);
+        !seated(&mut control, &stalled)
+    });
+    assert!(closed, "the client that reads nothing was never closed");
+    burst(&mut reading);
     assert!(stalled.wait_closed(WAIT));
+}
+
+fn seated(control: &mut Conn, client: &Conn) -> bool {
+    listing(control)
+        .as_slice()
+        .iter()
+        .any(|info| info.client == client.welcome.you)
 }
 
 #[test]
 fn the_socket_is_private_to_its_owner() {
     use std::os::unix::fs::PermissionsExt;
     let sandbox = Sandbox::new();
-    let host = sandbox.host("private", SLEEPS);
+    let host = sandbox.host("private", IDLES);
     let mode = |path: &std::path::Path| {
         std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
     };
@@ -618,72 +686,45 @@ fn the_socket_is_private_to_its_owner() {
     assert_eq!(mode(&sandbox.files.log(&session("private"))), 0o600);
 }
 
-fn wait_for_flag_script(go: &std::path::Path, then: &str) -> String {
-    format!(
-        r"
-        while [ ! -f {go} ]; do sleep 0.02; done
-        {then}
-        ",
-        go = go.display()
-    )
-}
-
 #[test]
 fn a_client_that_arrives_during_a_synchronized_update_gets_the_finished_frame() {
     let sandbox = Sandbox::new();
-    std::fs::create_dir_all(&sandbox.state).expect("state dir");
-    let (go, finish) = (sandbox.state.join("go"), sandbox.state.join("finish"));
-    let script = wait_for_flag_script(
-        &go,
-        &format!(
-            r"printf '\033[?2026hhalf'; while [ ! -f {finish} ]; do sleep 0.02; done; printf ' a frame\033[?2026l'; read x",
-            finish = finish.display()
-        ),
-    );
-    let mut config = sandbox.config(&session("sync"), &script);
-    config.timing.update_hold = Duration::from_secs(8);
-    let host = sandbox.start(config);
-    let mut before = open(&host, watch());
-    std::fs::write(&go, "").expect("go");
-    assert!(before.wait_screen(WAIT, |text| text.contains("half")));
-    let finisher = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        std::fs::write(finish, "").expect("finish");
-    });
-    let started = Instant::now();
-    let mut client = open(&host, watch());
+    let finish = sandbox.gate("finish");
+    let rest = format!(r"{}; printf ' a frame\033[?2026l'; read x", finish.wait());
+    let host = mid_update(&sandbox, "sync", HOUR, &rest);
+    let hello = agent_host::Hello {
+        version: agent_host::PROTOCOL_VERSION,
+        role: watch(),
+    };
+    let dialled = Dialled::send(&host.socket, &hello, &[]).expect("says hello");
+    // Gives the host time to see the held client first. That isn't guaranteed,
+    // and losing the race can only pass the test unchecked, never fail it.
+    listing(&mut open(&host, Role::Control));
+    finish.open();
+    let mut client = dialled.welcomed().expect("the host welcomes it");
+    assert!(client.wait_screen(WAIT, |text| text.contains("half")));
+    let first_seen = client.mirror.screen().contents();
     assert!(
-        started.elapsed() >= Duration::from_millis(250),
-        "the client wasn't held"
+        first_seen.contains("half a frame"),
+        "the client was let in mid update and saw {first_seen:?}"
     );
-    assert!(client.wait_screen(WAIT, |text| text.contains("half a frame")));
-    finisher.join().expect("joins");
 }
 
 #[test]
 fn a_client_held_for_a_synchronized_update_that_never_ends_is_let_in_after_the_hold() {
     let sandbox = Sandbox::new();
-    std::fs::create_dir_all(&sandbox.state).expect("state dir");
-    let go = sandbox.state.join("go");
-    let script = wait_for_flag_script(&go, r"printf '\033[?2026hhalf'; sleep 30");
-    let mut config = sandbox.config(&session("stuck"), &script);
-    config.timing.update_hold = Duration::from_millis(300);
-    let host = sandbox.start(config);
-    let mut before = open(&host, watch());
-    std::fs::write(&go, "").expect("go");
-    assert!(before.wait_screen(WAIT, |text| text.contains("half")));
+    let hold = Duration::from_millis(300);
+    let host = mid_update(&sandbox, "stuck", hold, "read x");
     let started = Instant::now();
     let mut client = open(&host, watch());
-    let waited = started.elapsed();
-    assert!(waited >= Duration::from_millis(250), "{waited:?}");
-    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    assert!(started.elapsed() >= hold);
     assert!(client.wait_screen(WAIT, |text| text.contains("half")));
 }
 
 #[test]
 fn a_size_over_the_cap_is_refused_at_every_entry_point_and_the_host_stays_small_and_up() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("huge", SLEEPS);
+    let host = sandbox.host("huge", IDLES);
     let huge = Role::Window {
         take: Take::Over,
         size: size(20000, 20000),
@@ -695,9 +736,7 @@ fn a_size_over_the_cap_is_refused_at_every_entry_point_and_the_host_stays_small_
     };
     assert!(matches!(
         Conn::open_with(&host.socket, &hello),
-        Err(agent_session::testing::OpenError::Refused(
-            HelloRefusal::Malformed
-        ))
+        Err(OpenError::Refused(HelloRefusal::Malformed))
     ));
     let mut owner = open(&host, window(Take::Over, 24, 80));
     owner.send(&Command::Resize(size(20000, 20000)));
@@ -705,7 +744,6 @@ fn a_size_over_the_cap_is_refused_at_every_entry_point_and_the_host_stays_small_
     let mut watcher = open(&host, watch());
     watcher.send(&Command::Claim(size(1001, 80)));
     assert!(watcher.wait_closed(WAIT));
-    let started = Instant::now();
     let mut biggest = open(
         &host,
         window(
@@ -715,14 +753,13 @@ fn a_size_over_the_cap_is_refused_at_every_entry_point_and_the_host_stays_small_
         ),
     );
     assert_eq!(biggest.welcome.size, size(1000, 1000));
-    assert!(started.elapsed() < Duration::from_secs(5));
-    assert_ne!(biggest.pump(SECOND), Heard::Closed);
+    assert_eq!(listing(&mut biggest).as_slice().len(), 1);
 }
 
 #[test]
 fn a_host_never_unlinks_a_socket_it_did_not_bind_and_a_second_state_directory_cannot_share_one() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("shared", SLEEPS);
+    let host = sandbox.host("shared", IDLES);
     let other = sandbox.beside();
     let twin = other.config(&session("shared"), "true");
     let refused = agent_session::serve(twin);
@@ -739,19 +776,23 @@ fn a_host_never_unlinks_a_socket_it_did_not_bind_and_a_second_state_directory_ca
         "the refused start left a record"
     );
 
+    let mut control = open(&host, Role::Control);
     let planted = host.socket.as_path().with_extension("planted");
     let listener = std::os::unix::net::UnixListener::bind(&planted).expect("binds");
     std::fs::rename(&planted, host.socket.as_path()).expect("replaces the socket");
-    std::thread::sleep(Duration::from_millis(400));
-    let log = std::fs::read_to_string(sandbox.files.log(&session("shared"))).expect("log");
-    assert!(log.contains("replaced the socket"), "{log}");
-    listener.set_nonblocking(true).expect("nonblocking");
-    let accepting = std::thread::spawn(move || {
-        eventually(Duration::from_secs(5), || listener.accept().is_ok())
-    });
-    let _ = UnixStream::connect(host.socket.as_path());
     assert!(
-        accepting.join().expect("joins"),
+        eventually(WAIT, || std::fs::read_to_string(
+            sandbox.files.log(&session("shared"))
+        )
+        .is_ok_and(|log| log.contains("replaced the socket"))),
+        "the host never noticed the other socket"
+    );
+    control.send(&Command::Kill);
+    let socket = host.socket.clone();
+    assert!(host.finish().is_ok());
+    listener.set_nonblocking(true).expect("nonblocking");
+    assert!(
+        UnixStream::connect(socket.as_path()).is_ok() && listener.accept().is_ok(),
         "the planted socket was unlinked or rebound"
     );
 }
@@ -761,7 +802,7 @@ fn readiness_comes_from_the_host_and_a_failed_start_leaves_nothing_behind() {
     use std::io::Read;
     let sandbox = Sandbox::new();
     let (mut told, pipe) = std::io::pipe().expect("a pipe");
-    let mut config = sandbox.config(&session("readies"), SLEEPS);
+    let mut config = sandbox.config(&session("readies"), IDLES);
     config.ready = Some(std::fs::File::from(std::os::fd::OwnedFd::from(pipe)));
     let socket = sandbox.socket(&session("readies"));
     let thread = std::thread::spawn(move || agent_session::serve(config));
@@ -833,7 +874,7 @@ fn a_large_paste_reaches_the_program_whole_because_the_sender_waits_instead_of_b
         owner.send(&Command::Input(Payload::new(part.to_vec()).expect("fits")));
     }
     assert!(
-        eventually(Duration::from_secs(60), || std::fs::metadata(&out)
+        eventually(WAIT, || std::fs::metadata(&out)
             .is_ok_and(|m| m.len() >= total as u64)),
         "the program got {:?} of {total} bytes",
         std::fs::metadata(&out).map(|m| m.len())
@@ -851,40 +892,51 @@ fn with_big_scrollback(sandbox: &Sandbox, name: &str) -> agent_session::HostConf
     config
 }
 
+/// Returns once the host has given back every permit `control` took.
 fn wait_for_scrollback(control: &mut Conn) {
     assert!(eventually(WAIT, || control
         .snapshot_text(Scrollback::Screen)
         .contains("scrollback-complete")));
+    listing(control);
+}
+
+fn full_snapshot() -> Command {
+    Command::Snapshot {
+        scrollback: Scrollback::Full,
+        style: Style::Styled,
+    }
+}
+
+/// Two clients that asked for a snapshot, read the first frame of it and
+/// leave the rest unread.
+fn two_deaf_to_their_snapshots(host: &RunningHost) -> Vec<Conn> {
+    let mut deaf: Vec<Conn> = (0..2).map(|_| open(host, Role::Control)).collect();
+    for conn in &mut deaf {
+        conn.send(&full_snapshot());
+        assert_eq!(conn.pump(WAIT), Heard::Frame);
+        assert!(!conn.snapshot.is_empty(), "no snapshot started");
+    }
+    deaf
 }
 
 #[test]
 fn exactly_two_snapshots_are_in_flight_at_once() {
     let sandbox = Sandbox::new();
     let mut config = with_big_scrollback(&sandbox, "snaps");
-    config.timing.write_stall = Duration::from_secs(20);
+    config.timing.write_stall = HOUR;
     let host = sandbox.start(config);
     let mut first = open(&host, Role::Control);
     wait_for_scrollback(&mut first);
-    let mut deaf: Vec<Conn> = (0..2).map(|_| open(&host, Role::Control)).collect();
-    for conn in &mut deaf {
-        conn.send(&Command::Snapshot {
-            scrollback: Scrollback::Full,
-            style: Style::Styled,
-        });
-    }
-    std::thread::sleep(Duration::from_millis(300));
+    let mut deaf = two_deaf_to_their_snapshots(&host);
     for _ in 0..3 {
         let mut refused = open(&host, Role::Control);
-        refused.send(&Command::Snapshot {
-            scrollback: Scrollback::Full,
-            style: Style::Styled,
-        });
+        refused.send(&full_snapshot());
         assert_eq!(
             refused.next_event(WAIT),
             Some(HostFrame::Forbidden {
                 command: agent_host::CommandKind::Snapshot
             }),
-            "two permits are held by clients that read nothing"
+            "two permits are held by clients that stopped reading"
         );
     }
     for conn in &mut deaf {
@@ -899,136 +951,107 @@ fn exactly_two_snapshots_are_in_flight_at_once() {
 #[test]
 fn clients_that_never_read_their_snapshots_are_closed_and_free_the_permits() {
     let sandbox = Sandbox::new();
-    let host = sandbox.start(with_big_scrollback(&sandbox, "snapstall"));
-    let mut first = open(&host, Role::Control);
-    wait_for_scrollback(&mut first);
-    let mut deaf: Vec<Conn> = (0..2).map(|_| open(&host, Role::Control)).collect();
+    let mut config = with_big_scrollback(&sandbox, "snapstall");
+    // Only the deaf clients can stall: each answer the other one is sent fits
+    // in its socket's buffer and is read before it asks again.
+    config.timing.write_stall = Duration::from_millis(100);
+    let host = sandbox.start(config);
+    let mut control = open(&host, Role::Control);
+    wait_for_scrollback(&mut control);
+    let mut deaf = [(); 2].map(|()| open(&host, Role::Control));
     for conn in &mut deaf {
-        conn.send(&Command::Snapshot {
-            scrollback: Scrollback::Full,
-            style: Style::Styled,
-        });
+        conn.send(&full_snapshot());
     }
-    std::thread::sleep(Duration::from_millis(300));
-    let mut third = open(&host, Role::Control);
-    third.send(&Command::Snapshot {
-        scrollback: Scrollback::Full,
+    assert!(
+        eventually(WAIT, || deaf.iter().all(|conn| !seated(&mut control, conn))),
+        "a client that read nothing was never closed"
+    );
+    for conn in &mut deaf {
+        assert!(conn.wait_closed(WAIT));
+        assert!(
+            !conn.events.contains(&HostFrame::SnapshotEnd),
+            "its snapshot was sent whole though it read none"
+        );
+    }
+    control.send(&Command::Snapshot {
+        scrollback: Scrollback::Screen,
         style: Style::Styled,
     });
     assert_eq!(
-        third.next_event(WAIT),
-        Some(HostFrame::Forbidden {
-            command: agent_host::CommandKind::Snapshot
-        }),
-        "both permits are held while the clients don't read"
-    );
-    let freed = eventually(WAIT, || {
-        third.send(&Command::Snapshot {
-            scrollback: Scrollback::Full,
-            style: Style::Styled,
-        });
-        matches!(
-            third.wait_event(Duration::from_secs(1), |frame| matches!(
-                frame,
-                HostFrame::SnapshotEnd | HostFrame::Forbidden { .. }
-            )),
-            Some(HostFrame::SnapshotEnd)
-        )
-    });
-    assert!(
-        freed,
+        control.next_event(WAIT),
+        Some(HostFrame::SnapshotEnd),
         "the permits of clients that read nothing were never given back"
     );
-    let closed = deaf
-        .iter_mut()
-        .filter_map(|conn| conn.wait_closed(Duration::from_secs(3)).then_some(()))
-        .count();
-    assert!(closed >= 1, "no client that read nothing was closed");
 }
 
 #[test]
 fn a_control_client_is_not_held_for_a_synchronized_update_and_a_command_sent_with_its_hello_is_handled()
  {
     let sandbox = Sandbox::new();
-    std::fs::create_dir_all(&sandbox.state).expect("state dir");
-    let go = sandbox.state.join("go");
-    let script = format!(
-        r"stty raw -echo; while [ ! -f {go} ]; do sleep 0.02; done; printf '\033[?2026hhalf'; cat",
-        go = go.display()
-    );
-    let mut config = sandbox.config(&session("pipelined"), &script);
-    config.timing.update_hold = Duration::from_secs(5);
-    let host = sandbox.start(config);
-    let mut before = open(&host, watch());
-    std::fs::write(&go, "").expect("go");
-    assert!(before.wait_screen(WAIT, |text| text.contains("half")));
+    let endless = mid_update(&sandbox, "unheld", HOUR, "cat");
+    let _control = open(&endless, Role::Control);
 
-    let started = Instant::now();
-    let _control = open(&host, Role::Control);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a control client was held"
-    );
-
-    let mut stream = UnixStream::connect(host.socket.as_path()).expect("connects");
-    stream.set_read_timeout(Some(WAIT)).expect("timeout");
-    let mut bytes = agent_host::Frame::encode(&agent_host::Hello {
+    let host = mid_update(&sandbox, "pipelined", Duration::from_millis(500), "cat");
+    let hello = agent_host::Hello {
         version: agent_host::PROTOCOL_VERSION,
         role: watch(),
-    });
-    bytes.extend(agent_host::Frame::encode(&Command::Inject(
-        Payload::new(b"pipelined text".to_vec()).expect("fits"),
-    )));
-    std::io::Write::write_all(&mut stream, &bytes).expect("writes");
-    let greeting = agent_host::read_frame::<Greeting>(&mut stream).expect("a frame");
-    assert!(matches!(greeting, Some(Greeting::Welcome(_))));
-    let mut mirror = vt100::Parser::new(24, 80, 0);
-    let seen = eventually(WAIT, || {
-        match agent_host::read_frame::<HostFrame>(&mut stream) {
-            Ok(Some(HostFrame::Output(bytes))) => mirror.process(bytes.as_slice()),
-            Ok(_) | Err(_) => return false,
-        }
-        mirror.screen().contents().contains("pipelined text")
-    });
-    assert!(seen, "{}", mirror.screen().contents());
+    };
+    let inject = Command::Inject(Payload::new(b"pipelined text".to_vec()).expect("fits"));
+    let mut client = Dialled::send(&host.socket, &hello, &[inject])
+        .expect("says hello")
+        .welcomed()
+        .expect("the host welcomes it");
+    assert!(
+        client.wait_screen(WAIT, |text| text.contains("pipelined text")),
+        "{}",
+        client.mirror.screen().contents()
+    );
 }
 
 #[test]
 fn clients_that_send_input_to_a_program_that_reads_nothing_and_leave_cannot_lock_the_host() {
     let sandbox = Sandbox::new();
-    let mut config = sandbox.config(&session("clog"), "stty raw -echo; echo READY; sleep 600");
-    config.max_connections = Some(3);
-    let host = sandbox.start(config);
-    let mut ready = open(&host, watch());
-    assert!(ready.wait_screen(WAIT, |text| text.contains("READY")));
-    drop(ready);
-    let megabyte = Payload::new(vec![b'z'; 1000 * 1000]).expect("fits");
-    for _ in 0..4 {
-        let mut leaver = open(&host, watch());
-        leaver.send(&Command::Inject(megabyte.clone()));
-    }
+    let clogged = |name: &str, input_wait: Duration| {
+        let mut config = sandbox.config(&session(name), "stty raw -echo; echo READY; sleep 600");
+        config.max_connections = Some(3);
+        config.timing.input_wait = input_wait;
+        let host = sandbox.start(config);
+        let mut ready = open(&host, watch());
+        assert!(ready.wait_screen(WAIT, |text| text.contains("READY")));
+        drop(ready);
+        let megabyte = Payload::new(vec![b'z'; 1000 * 1000]).expect("fits");
+        for _ in 0..4 {
+            let mut leaver = obtained(WAIT, || Conn::open(&host.socket, watch()).ok())
+                .expect("a slot for the next client");
+            leaver.send(&Command::Inject(megabyte.clone()));
+        }
+        host
+    };
+
+    let full = clogged("clog", HOUR);
     assert!(
-        Conn::open(&host.socket, watch()).is_err(),
+        matches!(Conn::open(&full.socket, watch()), Err(OpenError::Closed)),
         "the host is full of clients waiting on a program that reads nothing"
     );
-    let mut control = Conn::open(&host.socket, Role::Control)
+    let mut control = Conn::open(&full.socket, Role::Control)
         .expect("a control client can always reach a host that is full");
+    control.send(&Command::Kill);
+    assert!(full.finish().is_ok());
+
+    let freed = clogged("unclog", Duration::from_millis(100));
     assert!(
-        eventually(WAIT, || Conn::open(&host.socket, watch()).is_ok()),
+        eventually(WAIT, || Conn::open(&freed.socket, watch()).is_ok()),
         "the slots of clients that left were never given back"
     );
-    control.send(&Command::Kill);
-    assert!(host.finish().is_ok());
 }
 
 #[test]
 fn the_sender_of_a_paste_is_not_read_ahead_of_a_program_that_takes_none_of_it() {
     use std::io::Write;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    const FAR_AHEAD: usize = 4 * 1024 * 1024;
     let sandbox = Sandbox::new();
     let mut config = sandbox.config(&session("backlog"), "stty raw -echo; echo READY; sleep 600");
-    config.timing.input_wait = Duration::from_secs(60);
+    config.timing.input_wait = Duration::from_millis(200);
     let host = sandbox.start(config);
     let mut owner = open(&host, window(Take::Over, 24, 80));
     assert!(owner.wait_screen(WAIT, |text| text.contains("READY")));
@@ -1041,23 +1064,13 @@ fn the_sender_of_a_paste_is_not_read_ahead_of_a_program_that_takes_none_of_it() 
     let frame = agent_host::Frame::encode(&Command::Inject(
         Payload::new(vec![b'q'; 60 * 1024]).expect("fits"),
     ));
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&accepted);
-    let mut writing = stream.try_clone().expect("clones");
-    let sender = std::thread::spawn(move || {
-        for _ in 0..200 {
-            if writing.write_all(&frame).is_err() {
-                return;
-            }
-            counted.fetch_add(frame.len(), Ordering::AcqRel);
-        }
-    });
-    std::thread::sleep(Duration::from_millis(1500));
-    let taken = accepted.load(Ordering::Acquire);
-    let _ = stream.shutdown(std::net::Shutdown::Both);
-    sender.join().expect("joins");
+    stream.set_write_timeout(Some(WAIT)).expect("timeout");
+    let mut taken = 0;
+    while taken < FAR_AHEAD && stream.write_all(&frame).is_ok() {
+        taken += frame.len();
+    }
     assert!(
-        taken < 4 * 1024 * 1024,
+        taken < FAR_AHEAD,
         "the host read {taken} bytes of input for a program that takes none"
     );
 }
@@ -1065,11 +1078,16 @@ fn the_sender_of_a_paste_is_not_read_ahead_of_a_program_that_takes_none_of_it() 
 #[test]
 fn probing_a_socket_by_connecting_and_leaving_does_not_fill_the_log() {
     let sandbox = Sandbox::new();
-    let host = sandbox.host("probed", SLEEPS);
+    let mut config = sandbox.config(&session("probed"), IDLES);
+    config.max_connections = Some(1);
+    let host = sandbox.start(config);
     for _ in 0..30 {
         drop(UnixStream::connect(host.socket.as_path()).expect("connects"));
+        assert!(
+            eventually(WAIT, || Conn::open(&host.socket, watch()).is_ok()),
+            "the probe's slot was never given back"
+        );
     }
-    assert!(Conn::open(&host.socket, Role::Control).is_ok());
     let log = std::fs::read_to_string(sandbox.files.log(&session("probed"))).expect("log");
     assert!(!log.contains("could not be identified"), "{log}");
 }
@@ -1083,6 +1101,9 @@ fn two_hosts_starting_together_on_a_dead_socket_cannot_both_win() {
         let stale = first.socket(&name);
         drop(std::os::unix::net::UnixListener::bind(stale.as_path()).expect("binds"));
         assert!(stale.as_path().exists());
+        // A program another test is spawning can hold the listener until it
+        // execs, and both hosts would find the socket answered.
+        assert!(eventually(WAIT, || UnixStream::connect(stale.as_path()).is_err()));
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let start = |sandbox: &Sandbox, barrier: std::sync::Arc<std::sync::Barrier>| {
             let config = sandbox.config(&name, "sleep 600");
@@ -1093,10 +1114,14 @@ fn two_hosts_starting_together_on_a_dead_socket_cannot_both_win() {
         };
         let one = start(&first, std::sync::Arc::clone(&barrier));
         let two = start(&second, barrier);
+        assert!(
+            eventually(WAIT, || one.is_finished() || two.is_finished()),
+            "round {round}: neither host was refused"
+        );
         let mut control = None;
         assert!(eventually(WAIT, || {
             control = Conn::open(&stale, Role::Control).ok();
-            control.is_some()
+            control.is_some() || (one.is_finished() && two.is_finished())
         }));
         if let Some(control) = &mut control {
             control.send(&Command::Kill);
@@ -1123,13 +1148,13 @@ fn a_screen_whose_replay_is_larger_than_a_queue_still_replays_to_a_new_client() 
     config.size = size(700, 700);
     let host = sandbox.start(config);
     let mut control = open(&host, Role::Control);
-    assert!(eventually(Duration::from_secs(60), || control
+    assert!(eventually(WAIT, || control
         .snapshot_text(Scrollback::Screen)
         .contains("FINISHED")));
     let mut first = open(&host, watch());
     let mut second = open(&host, watch());
     for client in [&mut first, &mut second] {
-        assert!(client.wait_screen(Duration::from_secs(60), |text| text.contains("FINISHED")));
+        assert!(client.wait_screen(WAIT, |text| text.contains("FINISHED")));
     }
     assert!(
         first.output_bytes > 4 * 1024 * 1024,

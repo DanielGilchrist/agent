@@ -14,6 +14,7 @@ use nix::sys::signal::Signal;
 
 use super::Shared;
 use super::child::{Program, Typed};
+use super::door::{Door, Update, Waiting};
 use super::message::{Delivery, Held, Joining, Message, Outbox, Outgoing, Pending, output_frames};
 use crate::egress::{Egress, Filtered, Policy, Recipient, Tally};
 use crate::screen::Screen;
@@ -74,9 +75,7 @@ pub(super) struct Core {
     seating: Seating<Attached>,
     program: Program,
     size: TermSize,
-    /// Clients that arrived during a synchronized update, in order.
-    waiting: Vec<Joining>,
-    waiting_since: Option<Instant>,
+    door: Door<Joining, Pending>,
     life: Life,
     output: Output,
     shared: Arc<Shared>,
@@ -100,8 +99,7 @@ impl Core {
             seating: Seating::default(),
             program,
             size,
-            waiting: Vec::new(),
-            waiting_since: None,
+            door: Door::Open,
             life: Life::Running(Termination::NotAsked),
             output: Output::Open,
             shared,
@@ -142,7 +140,7 @@ impl Core {
 
     fn deadline(&self) -> Option<Instant> {
         let timing = self.shared.timing;
-        let hold = self.waiting_since.map(|since| since + timing.update_hold);
+        let hold = self.door.deadline();
         let life = match self.life {
             Life::Running(Termination::Hangup { at }) => Some(at + timing.kill_grace),
             Life::Running(_) => None,
@@ -162,12 +160,8 @@ impl Core {
     /// Acts on whatever deadline has passed. `Some` ends the host.
     fn tick(&mut self, now: Instant) -> Option<ExitStatus> {
         let timing = self.shared.timing;
-        if self
-            .waiting_since
-            .is_some_and(|since| now >= since + timing.update_hold)
-        {
-            self.admit_waiting(now);
-        }
+        let due = self.door.settle(self.update(), now);
+        self.admit_all(due, now);
         match self.life {
             Life::Running(Termination::Hangup { at }) if now >= at + timing.kill_grace => {
                 self.signal(Signal::SIGKILL);
@@ -213,7 +207,7 @@ impl Core {
                 held,
             } => self.command(client, command, held, now),
             Message::Gone(client) => {
-                self.waiting.retain(|joining| joining.client != client);
+                self.door.leave(|joining| joining.client == client);
                 self.remove(client);
             }
         }
@@ -258,8 +252,13 @@ impl Core {
         for (client, delivery) in failed {
             self.drop_failed(client, delivery);
         }
-        if !self.waiting.is_empty() && !self.screen.synchronized() {
-            self.admit_waiting(now);
+    }
+
+    fn update(&self) -> Update {
+        if self.screen.synchronized() {
+            Update::Drawing
+        } else {
+            Update::Finished
         }
     }
 
@@ -300,18 +299,28 @@ impl Core {
 
     /// A control client has no screen to keep from showing half a frame.
     fn arrive(&mut self, joining: Joining, now: Instant) {
-        if joining.role != Role::Control && self.screen.synchronized() {
-            self.waiting_since.get_or_insert(now);
-            self.waiting.push(joining);
+        let seated = if joining.role == Role::Control {
+            Some(joining)
         } else {
+            let hold = self.shared.timing.update_hold;
+            self.door.arrive(joining, self.update(), now, hold)
+        };
+        if let Some(joining) = seated {
             self.admit(joining, now);
         }
     }
 
-    fn admit_waiting(&mut self, now: Instant) {
-        self.waiting_since = None;
-        for joining in std::mem::take(&mut self.waiting) {
+    fn admit_all(&mut self, waiting: Vec<Waiting<Joining, Pending>>, now: Instant) {
+        for Waiting {
+            client: joining,
+            sent,
+        } in waiting
+        {
+            let client = joining.client;
             self.admit(joining, now);
+            for Pending { command, held } in sent {
+                self.command(client, command, held, now);
+            }
         }
     }
 
@@ -326,7 +335,6 @@ impl Core {
             role,
             outbox,
             connection,
-            pending,
         } = joining;
         if self.seating.len() >= MAX_CLIENTS {
             self.shared.log.warn(format_args!(
@@ -370,16 +378,15 @@ impl Core {
         }
         if delivery != Delivery::Queued {
             self.drop_failed(client, delivery);
-            return;
-        }
-        for Pending { command, held } in pending {
-            self.command(client, command, held, now);
         }
     }
 
     fn command(&mut self, client: ClientRef, command: Command, held: Held, now: Instant) {
         let Some(standing) = self.seating.standing(client) else {
-            self.queue_unseated(client, command, held);
+            self.door.queue(
+                |joining| joining.client == client,
+                Pending { command, held },
+            );
             return;
         };
         match standing.admit(command) {
@@ -402,19 +409,6 @@ impl Core {
                 ControlCall::Detach(target) => self.detach(client, target),
                 ControlCall::Shared(call) => self.shared_call(client, call, held, now),
             },
-        }
-    }
-
-    /// A command that arrives before its client was seated, because it is
-    /// held for a synchronized update, waits and is handled after `Welcome`.
-    /// One for a client that isn't here at all is ignored.
-    fn queue_unseated(&mut self, client: ClientRef, command: Command, held: Held) {
-        if let Some(joining) = self
-            .waiting
-            .iter_mut()
-            .find(|joining| joining.client == client)
-        {
-            joining.pending.push(Pending { command, held });
         }
     }
 

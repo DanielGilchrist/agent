@@ -3,8 +3,9 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{self, Write};
 use std::num::NonZeroU16;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::thread::{self, JoinHandle};
@@ -15,16 +16,18 @@ use agent_core::names::SessionName;
 use agent_core::size::TermSize;
 use agent_host::{
     Command, Decoder, ExitStatus, Frame, Greeting, Hello, HostFrame, PROTOCOL_VERSION, Progress,
-    Role, Welcome, write_frame,
+    ReadError, Role, Welcome,
 };
-use nix::unistd::Uid;
+use nix::errno::Errno;
+use nix::sys::stat::Mode;
+use nix::unistd::{Uid, mkfifo};
 
 use crate::paths::{Creation, HostFiles, Runtime, RuntimeDir, SocketPath};
 use crate::record::HostRecord;
 use crate::screen::ScrollbackCap;
 use crate::{HostConfig, HostError, Launch, Timing, serve};
 
-pub const WAIT: Duration = Duration::from_secs(10);
+pub const WAIT: Duration = Duration::from_secs(60);
 
 pub fn size(rows: u16, cols: u16) -> TermSize {
     TermSize {
@@ -40,13 +43,18 @@ pub fn session(name: &str) -> SessionName {
 
 /// Calls `ready` until it holds or `within` passes.
 pub fn eventually(within: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    obtained(within, || ready().then_some(())).is_some()
+}
+
+/// Calls `attempt` until it gives something or `within` passes.
+pub fn obtained<T>(within: Duration, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
     let started = Instant::now();
     loop {
-        if ready() {
-            return true;
+        if let Some(value) = attempt() {
+            return Some(value);
         }
         if started.elapsed() >= within {
-            return false;
+            return None;
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -96,11 +104,13 @@ impl Sandbox {
         }
     }
 
-    /// A file a program waits for, so a test decides when it goes on: a
+    /// A FIFO a program blocks on, so a test decides when it goes on: a
     /// program that exits by itself can be gone before a client connects.
     pub fn gate(&self, name: &str) -> Gate {
         std::fs::create_dir_all(&self.state).unwrap_or_else(|e| panic!("a state dir: {e}"));
-        Gate(self.state.join(name))
+        let path = self.state.join(name);
+        mkfifo(&path, Mode::S_IRWXU).unwrap_or_else(|e| panic!("the gate {name}: {e}"));
+        Gate(path)
     }
 
     pub fn socket(&self, name: &SessionName) -> SocketPath {
@@ -109,8 +119,9 @@ impl Sandbox {
             .unwrap_or_else(|e| panic!("a socket path: {e}"))
     }
 
-    /// A host for `name` that runs `script` under `sh -c`, with timings short
-    /// enough for a test.
+    /// A host for `name` that runs `script` under `sh -c`. The limits a
+    /// client or a program could run into by being slow are long, and a test
+    /// of one of them shortens it.
     pub fn config(&self, name: &SessionName, script: &str) -> HostConfig {
         HostConfig {
             name: name.clone(),
@@ -129,14 +140,14 @@ impl Sandbox {
                 std::env::var_os("PATH").unwrap_or_default(),
             )],
             timing: Timing {
-                hello: Duration::from_millis(400),
+                hello: WAIT,
                 drain: Duration::from_millis(600),
                 kill_grace: Duration::from_millis(400),
-                output_after_exit: Duration::from_millis(200),
-                update_hold: Duration::from_millis(100),
+                output_after_exit: WAIT,
                 socket_check: Duration::from_millis(40),
-                input_wait: Duration::from_millis(1500),
-                write_stall: Duration::from_millis(1500),
+                input_wait: WAIT,
+                write_stall: WAIT,
+                ..Timing::default()
             },
             max_connections: None,
             ready: None,
@@ -170,11 +181,28 @@ pub struct Gate(PathBuf);
 impl Gate {
     /// A shell command that returns once the gate is open.
     pub fn wait(&self) -> String {
-        format!("while [ ! -f {} ]; do sleep 0.02; done", self.0.display())
+        format!("read gate < {}", self.0.display())
     }
 
-    pub fn open(&self) {
-        std::fs::write(&self.0, "").unwrap_or_else(|e| panic!("opening a gate: {e}"));
+    /// Waits for the program to reach the gate, and panics when it never
+    /// does.
+    pub fn open(self) {
+        let Self(path) = self;
+        let writer = obtained(WAIT, || {
+            let opened = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(&path);
+            match opened {
+                Ok(writer) => Some(writer),
+                Err(e) if e.raw_os_error() == Some(Errno::ENXIO as i32) => None,
+                Err(e) => panic!("opening the gate {}: {e}", path.display()),
+            }
+        });
+        let Some(mut writer) = writer else {
+            panic!("nothing waits at the gate {}", path.display());
+        };
+        writeln!(writer).unwrap_or_else(|e| panic!("opening the gate {}: {e}", path.display()));
     }
 }
 
@@ -184,6 +212,12 @@ pub struct RunningHost {
 }
 
 impl RunningHost {
+    pub fn is_running(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+
     /// The host's result once it has ended, or a panic when it doesn't.
     pub fn finish(mut self) -> Result<ExitStatus, HostError> {
         let Some(thread) = self.thread.take() else {
@@ -218,6 +252,57 @@ pub enum Heard {
     Closed,
 }
 
+/// A client that said `Hello` and has not read the greeting, which a host
+/// may be holding back.
+pub struct Dialled(UnixStream);
+
+impl Dialled {
+    /// Sends `commands` in the same write as the hello.
+    pub fn send(
+        socket: &SocketPath,
+        hello: &Hello,
+        commands: &[Command],
+    ) -> Result<Self, OpenError> {
+        let mut stream = UnixStream::connect(socket.as_path())
+            .map_err(|e| OpenError::Io(format!("connecting: {e}")))?;
+        stream
+            .set_read_timeout(Some(WAIT))
+            .map_err(|e| match e.kind() {
+                // macOS refuses a timeout on a socket the host already closed.
+                io::ErrorKind::InvalidInput => OpenError::Closed,
+                _ => OpenError::from(e),
+            })?;
+        let mut bytes = hello.encode();
+        bytes.extend(commands.iter().flat_map(Frame::encode));
+        stream.write_all(&bytes)?;
+        Ok(Self(stream))
+    }
+
+    pub fn welcomed(self) -> Result<Conn, OpenError> {
+        let Self(mut stream) = self;
+        match agent_host::read_frame::<Greeting>(&mut stream) {
+            Ok(Some(Greeting::Welcome(welcome))) => {
+                let (rows, cols) = (welcome.size.rows.get(), welcome.size.cols.get());
+                Ok(Conn {
+                    stream,
+                    decoder: Some(Decoder::new()),
+                    welcome,
+                    mirror: vt100::Parser::new(rows, cols, 0),
+                    events: VecDeque::new(),
+                    snapshot: Vec::new(),
+                    output_bytes: 0,
+                    output: Vec::new(),
+                    closed: false,
+                })
+            }
+            Ok(Some(Greeting::Refused(refusal))) => Err(OpenError::Refused(refusal)),
+            Ok(None) | Err(ReadError::Cut) => Err(OpenError::Closed),
+            Err(ReadError::Io(e)) => Err(e.into()),
+            Err(ReadError::Decode(e)) => Err(OpenError::Io(e.to_string())),
+        }
+    }
+}
+
 /// A client of a host, with a screen of its own built from what it was sent.
 pub struct Conn {
     stream: UnixStream,
@@ -237,7 +322,18 @@ pub struct Conn {
 #[derive(Debug)]
 pub enum OpenError {
     Refused(agent_host::HelloRefusal),
+    /// The host closed the connection before it sent a greeting.
+    Closed,
     Io(String),
+}
+
+impl From<io::Error> for OpenError {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe => Self::Closed,
+            _ => Self::Io(error.to_string()),
+        }
+    }
 }
 
 impl Conn {
@@ -252,31 +348,7 @@ impl Conn {
     }
 
     pub fn open_with(socket: &SocketPath, hello: &Hello) -> Result<Self, OpenError> {
-        let mut stream =
-            UnixStream::connect(socket.as_path()).map_err(|e| OpenError::Io(e.to_string()))?;
-        write_frame(&mut stream, hello).map_err(|e| OpenError::Io(e.to_string()))?;
-        stream
-            .set_read_timeout(Some(WAIT))
-            .map_err(|e| OpenError::Io(e.to_string()))?;
-        match agent_host::read_frame::<Greeting>(&mut stream) {
-            Ok(Some(Greeting::Welcome(welcome))) => {
-                let (rows, cols) = (welcome.size.rows.get(), welcome.size.cols.get());
-                Ok(Self {
-                    stream,
-                    decoder: Some(Decoder::new()),
-                    welcome,
-                    mirror: vt100::Parser::new(rows, cols, 0),
-                    events: VecDeque::new(),
-                    snapshot: Vec::new(),
-                    output_bytes: 0,
-                    output: Vec::new(),
-                    closed: false,
-                })
-            }
-            Ok(Some(Greeting::Refused(refusal))) => Err(OpenError::Refused(refusal)),
-            Ok(None) => Err(OpenError::Io("closed before a greeting".into())),
-            Err(e) => Err(OpenError::Io(e.to_string())),
-        }
+        Dialled::send(socket, hello, &[])?.welcomed()
     }
 
     pub fn send(&mut self, command: &Command) {
