@@ -44,4 +44,10 @@ jobs:
           path: dist
           merge-multiple: true
       - run: cd dist && sha256sum agent-* > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+      - name: Publish, keeping a version like 0.2.0-rc1 off the stable channel
+        run: |
+          case "$GITHUB_REF_NAME" in
+            *-*) kind=--prerelease ;;
+            *) kind=--latest ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" dist/* "$kind" --verify-tag --generate-notes

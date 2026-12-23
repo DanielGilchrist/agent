@@ -16,6 +16,8 @@ use crate::build::{Build, Channel, THIS};
 const RELEASES: &str = "https://github.com/DanielGilchrist/agent/releases";
 /// Somewhere else to download from, laid out like GitHub's releases.
 const RELEASES_ENV: &str = "AGENT_RELEASES";
+/// What a download is called until it replaces the program.
+const DOWNLOADING: &str = ".agent-update.";
 const CHECKSUMS: &str = "SHA256SUMS";
 /// Cargo leaves it in every build directory.
 const BUILD_DIRECTORY_MARK: &str = "CACHEDIR.TAG";
@@ -87,8 +89,9 @@ fn in_build_directory(program: &Path) -> bool {
 /// checksum and has run, and gives the version it said it is.
 fn install(published: &Published, expected: &Checksum, program: &Path) -> Result<String> {
     let dir = program.parent().context("the program has no directory")?;
+    discard_interrupted(dir);
     let fresh = tempfile::Builder::new()
-        .prefix(".agent-update.")
+        .prefix(DOWNLOADING)
         .tempfile_in(dir)
         .with_context(|| format!("writing to {}", dir.display()))?
         .into_temp_path();
@@ -105,6 +108,16 @@ fn install(published: &Published, expected: &Checksum, program: &Path) -> Result
         .persist(program)
         .with_context(|| format!("replacing {}", program.display()))?;
     Ok(version)
+}
+
+/// Deletes what an update that was interrupted left in `dir`. One that can't
+/// be deleted is in nobody's way.
+fn discard_interrupted(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(DOWNLOADING) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn version_of(program: &Path) -> Result<String> {
@@ -169,7 +182,8 @@ impl Published {
         url.push(file);
         let mut curl = Command::new("curl");
         curl.args(["--fail", "--silent", "--show-error", "--location"])
-            .args(["--proto-redir", "=https", "--connect-timeout", "15"]);
+            .args(["--proto-redir", "=https", "--connect-timeout", "15"])
+            .args(["--speed-limit", "1", "--speed-time", "60"]);
         if let Some(into) = into {
             curl.arg("--output").arg(into);
         }

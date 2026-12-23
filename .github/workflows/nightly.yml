@@ -45,18 +45,17 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
       - run: cd dist && sha256sum agent-* > SHA256SUMS
-      - name: Replace the nightly release, moving its tag once the files are up
+      - name: Replace the nightly release
         run: |
-          if ! gh release view nightly >/dev/null 2>&1; then
-            gh release create nightly --prerelease --target "$GITHUB_SHA" --title Nightly \
-              --notes "The newest build of main that passed its tests, replaced each night."
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release delete nightly --cleanup-tag --yes
           fi
-          gh release upload nightly dist/* --clobber
-          git tag --force nightly "$GITHUB_SHA"
-          git push --force origin refs/tags/nightly
+          # Publishes once every file is up, so a failure leaves no tag and
+          # the next night tries again.
+          gh release create nightly dist/* --prerelease --target "$GITHUB_SHA" --title Nightly \
+            --notes "The newest build of main that passed its tests, replaced each night."

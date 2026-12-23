@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Checks that an older build still works on state a newer one wrote, since
-# going from nightly to stable is usually a downgrade.
+# Checks that an older build lists, restarts and removes an agent a newer one
+# made, and sees that it is working, since going from nightly to stable is usually a downgrade.
 #
 #   reads-newer-state.sh <older> <newer>
 set -euo pipefail
@@ -10,7 +10,7 @@ home="$(mktemp -d /tmp/downgrade.XXXXXX)"
 export HOME="$home" XDG_STATE_HOME="$home/state" XDG_CONFIG_HOME="$home/config"
 export AGENT_WORKTREES="$home/wt" AGENT_RUNTIME_DIR="$home/run" AGENT_CLAUDE="$home/harness"
 unset AGENT_SESSION
-trap '"$newer" rm --all --force </dev/null >/dev/null 2>&1 || true; rm -rf "$home"' EXIT
+trap '"$newer" rm --force fix >/dev/null 2>&1 || true; rm -rf "$home"' EXIT
 
 printf '#!/bin/sh\nexec sleep 60\n' > "$AGENT_CLAUDE"
 chmod +x "$AGENT_CLAUDE"
@@ -29,5 +29,10 @@ printf '{"hook_event_name":"UserPromptSubmit","prompt":"go"}' | "$newer" event f
 listed="$("$older" ls)"
 echo "$listed"
 echo "$listed" | grep -Eq 'fix +live +pinned'
+if refused="$("$older" restart fix </dev/null 2>&1)"; then
+  echo "the older build didn't see that fix is working" >&2
+  exit 1
+fi
+echo "$refused" | grep -q working
 "$older" restart fix --force
 "$older" rm --force fix

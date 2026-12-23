@@ -8,6 +8,14 @@ use std::process::Command;
 const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 const RELEASE: &str = "#!/bin/sh\necho agent 0.9.0\n";
 
+/// Linked where it can be: a copy that is still open for writing in a
+/// process another test forked can't be run.
+fn put_this_build(at: &Path) {
+    if std::fs::hard_link(AGENT, at).is_err() {
+        std::fs::copy(AGENT, at).expect("copies");
+    }
+}
+
 struct Machine {
     home: tempfile::TempDir,
 }
@@ -21,7 +29,7 @@ impl Machine {
             .expect("a temp dir");
         std::fs::create_dir(home.path().join("bin")).expect("creates");
         let machine = Self { home };
-        std::fs::copy(AGENT, machine.installed()).expect("copies");
+        put_this_build(&machine.installed());
         machine
     }
 
@@ -139,7 +147,7 @@ fn a_program_in_a_build_directory_is_not_replaced() {
     let built = machine.home.path().join("target/debug/agent");
     std::fs::create_dir_all(built.parent().expect("a parent")).expect("creates");
     std::fs::write(machine.home.path().join("target/CACHEDIR.TAG"), "").expect("writes");
-    std::fs::copy(AGENT, &built).expect("copies");
+    put_this_build(&built);
     let (done, said) = machine.run(&built, &["update", "--stable"]);
     assert!(!done);
     assert!(said.contains("is in a build directory"), "{said}");
@@ -171,4 +179,28 @@ fn a_channel_with_nothing_published_says_so() {
         "{said}"
     );
     assert!(machine.is_untouched());
+}
+
+#[test]
+fn updating_through_a_link_replaces_what_it_points_at() {
+    let machine = Machine::new();
+    machine.publish("latest/download", RELEASE.as_bytes(), RELEASE.as_bytes());
+    let link = machine.home.path().join("linked");
+    std::os::unix::fs::symlink(machine.installed(), &link).expect("links");
+    let (done, said) = machine.run(&link, &["update", "--stable"]);
+    assert!(done, "{said}");
+    assert!(link.is_symlink());
+    let installed = std::fs::read_to_string(machine.installed()).expect("reads");
+    assert_eq!(installed, RELEASE);
+}
+
+#[test]
+fn what_an_interrupted_update_left_is_cleared_by_the_next() {
+    let machine = Machine::new();
+    machine.publish("latest/download", RELEASE.as_bytes(), RELEASE.as_bytes());
+    let left = machine.home.path().join("bin/.agent-update.abc123");
+    std::fs::write(&left, "half").expect("writes");
+    let (done, said) = machine.update(&["--stable"]);
+    assert!(done, "{said}");
+    assert!(!left.exists());
 }
