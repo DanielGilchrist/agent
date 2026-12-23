@@ -282,7 +282,7 @@ cargo test --workspace
 1. Change `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and commit both to `main`
 2. Tag that commit `v<version>` and push the tag
 
-CI tests it, builds it for macOS and Linux and publishes the release. `main` is also published as a nightly each day it has changed.
+Once CI has passed on that commit, it's built for macOS and Linux and published. `main` is also published as a nightly each day it has changed.
 
 ## Contributing
 
