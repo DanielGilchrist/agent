@@ -25,6 +25,8 @@ If you'd rather call it something else, install it under another name and its he
 ```sh
 git pull && ./install.sh
 ```
+If you installed it under another name, pass the same `--as` again.
+
 Agents that are already running carry on with the old version. Restart them with `R` in the TUI or `agent restart --all`, which resumes each conversation.
 
 ## Usage
@@ -45,7 +47,7 @@ You can read an agent's changes as it works, comment on lines with `c` and send 
 
 <img width="900" alt="The diff of a file an agent has changed" src="docs/images/diff.png">
 
-Everything is also available from the command line. See `--help` for a list of commands (each subcommand also accepts a `--help` flag)
+Agents can also be managed from the command line. See `--help` for a list of commands (each subcommand also accepts a `--help` flag)
 
 #### Examples
 ```sh

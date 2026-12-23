@@ -174,7 +174,8 @@ impl Noun {
     fn agree(&self, out: &mut String) {
         let sounds_like_a_vowel = self
             .one
-            .starts_with(|c: char| "aeiouáàâäéèêëíìîïóòôöúùûü".contains(c.to_ascii_lowercase()));
+            .to_lowercase()
+            .starts_with(|c| "aeiouáàâäéèêëíìîïóòôöúùûü".contains(c));
         let article = ["an ", "An "].iter().any(|an| {
             out.strip_suffix(an)
                 .is_some_and(|before| !before.ends_with(char::is_alphanumeric))
@@ -356,7 +357,7 @@ mod tests {
         assert_eq!(minion("An agent's checkout"), "A minion's checkout");
         assert_eq!(minion("than agents, an hour"), "than minions, an hour");
         assert_eq!(said("imp", "imps", "an agent"), "an imp");
-        assert_eq!(said("élan", "élans", "an agent"), "an élan");
+        assert_eq!(said("Élan", "Élans", "an agent"), "an Élan");
     }
 
     #[test]

@@ -21,7 +21,7 @@ fn places(home: &Path) -> [(&'static str, std::path::PathBuf); 6] {
 }
 
 fn said(brand: &str, args: &[&str]) -> String {
-    let home = tempfile::tempdir().expect("a temp dir");
+    let home = scratch();
     let config = home.path().join("config/agent");
     std::fs::create_dir_all(&config).expect("creates");
     std::fs::write(config.join("config.toml"), brand).expect("writes");
@@ -37,6 +37,14 @@ fn said(brand: &str, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     )
+}
+
+/// Under `/tmp`, since a session's socket has to fit a short path.
+fn scratch() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("brand")
+        .tempdir_in("/tmp")
+        .expect("a temp dir")
 }
 
 const MINIONS: &str = "[brand]\nagent = ['minion', 'minions']";
@@ -115,7 +123,7 @@ fn tui_shows(home: &Path, cols: u16, wanted: &[&str]) {
 
 #[test]
 fn the_tui_has_the_users_word_and_symbols_and_makes_room_for_a_long_word() {
-    let home = tempfile::tempdir().expect("a temp dir");
+    let home = scratch();
     let config = home.path().join("config/agent");
     std::fs::create_dir_all(&config).expect("creates");
     std::fs::write(
