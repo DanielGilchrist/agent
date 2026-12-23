@@ -65,7 +65,9 @@ To update, run `git pull` and the same command again. `agent update` only replac
 If you installed it under another name, use that name instead of `agent`.
 
 ## Usage
-Run `agent` inside a repo to open the TUI, then press `n` to start an agent.
+Run `agent` inside a repo to open the TUI, then press `n` to start an agent. It can name the agent from your prompt
+
+<img width="900" alt="The new agent form, with a name suggested from the prompt" src="docs/images/new.png">
 
 | Key | |
 |---|---|
@@ -78,9 +80,17 @@ Run `agent` inside a repo to open the TUI, then press `n` to start an agent.
 | `D` | Remove the agent, its worktree and its branches |
 | `?` | Every other key |
 
-You can read an agent's changes as it works, comment on lines with `c` and send the comments back with `s`
+Send an agent a message with `s`, without leaving the list
 
-<img width="900" alt="The diff of a file an agent has changed" src="docs/images/diff.png">
+<img width="900" alt="A message being written to an agent that is running tests" src="docs/images/send.png">
+
+Read an agent's changes as it works, comment on lines with `c` and send the comments back with `s`
+
+<img width="900" alt="A comment being written on a line an agent has added" src="docs/images/diff.png">
+
+See what an agent's subagents are doing with `2`
+
+<img width="900" alt="An agent's activity, with the two subagents it is waiting for" src="docs/images/subagents.png">
 
 Agents can also be managed from the command line. See `--help` for a list of commands (each subcommand also accepts a `--help` flag)
 
@@ -207,6 +217,8 @@ interactive = ["lazygit"]
 cwd = "{path}"
 ```
 
+<img width="900" alt="The menu of actions for an agent" src="docs/images/actions.png">
+
 Each action has a `key` (one character), a `label` and one of these
 
 | | |
@@ -255,6 +267,8 @@ agent = ["minion", "minions"]
 symbols = { asking = "?", done = "*" }
 ```
 
+<img width="900" alt="The TUI with agents called minions, in a window called Mission Control" src="docs/images/brand.png">
+
 ## Shell completions
 ```fish
 # fish (~/.config/fish/config.fish)
@@ -278,11 +292,18 @@ cargo test --workspace
 ```
 `agent-dev` keeps its own agents, state and config, so it can't touch your real ones. Don't use `cargo run`, which is called `agent` and would use them. Its agents would also break when `target/` is cleaned, because they remember the program that started them.
 
+### Screenshots
+When the TUI changes, redraw the screenshots in this README with
+```sh
+docs/images/shoot.py
+```
+It needs Python, Chrome and the JetBrains Mono font. It runs in a temporary folder with made-up repos, so your agents aren't touched.
+
 ### Releasing
 1. Change `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and commit both to `main`
 2. Tag that commit `v<version>` and push the tag
 
-Once CI has passed on that commit, it's built for macOS and Linux and published. `main` is also published as a nightly each day it has changed.
+Once CI has passed, it's built for macOS and Linux and published. `main` is also published as a nightly each day it has changed.
 
 ## Contributing
 
