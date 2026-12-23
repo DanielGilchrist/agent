@@ -11,11 +11,15 @@
 //! the user a warning they can ignore, so the table holds only what changes
 //! a choice and the output says where its claims come from.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use agent_core::brand::says;
 use agent_core::keyspec::KeySpec;
 
-pub const ATTRIBUTION: &str = "from memory, unchecked, except agents per Claude Code docs";
+pub fn attribution() -> Cow<'static, str> {
+    says("from memory, unchecked, except agents per Claude Code docs")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Program {
@@ -26,13 +30,13 @@ pub enum Program {
 }
 
 impl Program {
-    pub fn label(self) -> &'static str {
-        match self {
+    pub fn label(self) -> Cow<'static, str> {
+        says(match self {
             Self::Readline => "readline and shells",
             Self::Terminal => "the terminal driver",
             Self::Zellij => "zellij's default keys",
             Self::Agents => "keys agents commonly use",
-        }
+        })
     }
 }
 

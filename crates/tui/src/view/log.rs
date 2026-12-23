@@ -712,7 +712,7 @@ fn finished_row(figures: Figures) -> Vec<Span<'static>> {
 
 fn stopped_row(reason: &str) -> Vec<Span<'static>> {
     let spans = vec![
-        Span::styled("!", error().add_modifier(Modifier::BOLD)),
+        Span::styled(symbol(Symbol::Failed), error().add_modifier(Modifier::BOLD)),
         Span::raw(" stopped"),
     ];
     with_tail(spans, vec![Some(Span::raw(reason.to_string()))])
@@ -720,7 +720,7 @@ fn stopped_row(reason: &str) -> Vec<Span<'static>> {
 
 fn ended_row(figures: Figures) -> Vec<Span<'static>> {
     let spans = vec![
-        Span::styled("●", dim()),
+        Span::styled(symbol(Symbol::Idle), dim()),
         Span::styled(format!(" ended{}", elapsed(figures.took, "after")), dim()),
     ];
     with_tail(
@@ -735,7 +735,7 @@ fn ended_row(figures: Figures) -> Vec<Span<'static>> {
 
 fn failing_row(reason: &str, figures: Figures, ctx: &Context<'_>) -> Vec<Span<'static>> {
     let spans = vec![
-        Span::styled("!", error().add_modifier(Modifier::BOLD)),
+        Span::styled(symbol(Symbol::Failed), error().add_modifier(Modifier::BOLD)),
         Span::styled(" failing", bold()),
         Span::styled(" · ", dim()),
         Span::raw(reason.to_string()),
@@ -1380,7 +1380,7 @@ fn working_activity_row(
     let narrow = figures.ctx.width() == Width::Narrow;
     if let Some(reason) = failing(figures.log) {
         let spans = vec![
-            Span::styled("!", error().add_modifier(Modifier::BOLD)),
+            Span::styled(symbol(Symbol::Failed), error().add_modifier(Modifier::BOLD)),
             Span::styled(" failing", bold()),
             Span::styled(" · ", dim()),
             Span::raw(reason),
@@ -1500,7 +1500,7 @@ fn done_activity_row(
         Progress::Running { .. } | Progress::Stopped => None,
     };
     let glyph = if seen {
-        Span::styled("●", dim())
+        Span::styled(symbol(Symbol::Idle), dim())
     } else {
         Span::styled(symbol(Symbol::Done), success().add_modifier(Modifier::BOLD))
     };
@@ -1535,7 +1535,7 @@ fn failed_activity_row(
     since: SystemTime,
 ) -> Vec<Span<'static>> {
     let spans = vec![
-        Span::styled("!", error().add_modifier(Modifier::BOLD)),
+        Span::styled(symbol(Symbol::Failed), error().add_modifier(Modifier::BOLD)),
         Span::raw(" failed"),
         Span::styled(" · ", dim()),
         Span::raw(tame(reason)),

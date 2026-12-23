@@ -6,6 +6,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::brand::says;
 use crate::visible;
 
 const ACCEPTED: &str = "ctrl-<letter>, ctrl-space, ctrl-\\ ctrl-] ctrl-^ ctrl-_, alt-<char>, f1 to f12, or with the kitty keyboard protocol ctrl-shift-<letter>, super-<char>, ctrl-h ctrl-i ctrl-j ctrl-m ctrl-[, alt-[ alt-O";
@@ -14,9 +15,9 @@ const ACCEPTED: &str = "ctrl-<letter>, ctrl-space, ctrl-\\ ctrl-] ctrl-^ ctrl-_,
 pub enum InvalidKeySpec {
     #[error("is empty, use {ACCEPTED}")]
     Empty,
-    #[error("{spec:?} is a key on its own, which the agent needs, use {ACCEPTED}")]
+    #[error("{spec:?} is a key on its own, {needed}, use {ACCEPTED}", needed = says("which the agent needs"))]
     Bare { spec: String },
-    #[error("{spec:?} is a key agents use, use {ACCEPTED}")]
+    #[error("{spec:?} is {used}, use {ACCEPTED}", used = says("a key agents use"))]
     DoubleEscape { spec: String },
     #[error("{spec:?} isn't a key, use {ACCEPTED}")]
     Unknown { spec: String },

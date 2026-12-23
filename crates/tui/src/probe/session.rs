@@ -11,7 +11,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::classify::{Verdict, classify};
 use super::decode::RawKey;
-use super::known::{ATTRIBUTION, Collision};
+use super::known::{Collision, attribution};
 use crate::keyspec::Keyboard;
 
 /// The digit that picks each field.
@@ -187,7 +187,7 @@ fn kitty_note(spec: KeySpec) -> Option<String> {
 }
 
 pub(super) fn claim_lines(heading: &str, collision: &Collision) -> Vec<String> {
-    let mut lines = vec![format!("{heading} ({ATTRIBUTION}):")];
+    let mut lines = vec![format!("{heading} ({}):", attribution())];
     lines.extend(
         collision
             .claims()

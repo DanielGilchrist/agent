@@ -57,6 +57,8 @@ Distilled from two research briefs (interaction, visual) on lazygit, helix, k9s,
 
 `⌁` is a single cell in WezTerm's font chain (`wezterm ls-fonts --text '⌁'` resolves it through the system fallback, Menlo, at the same advance as JetBrainsMono NF), so it needs no Nerd Font glyph. A background command is something the agent started and isn't waiting on, often a server or a watcher that never ends, so commands annotate a state and never make one: a finished activity stays `✓ done` while its commands run, and an idle agent stays `●`. They are drawn only for an agent with a live session, since a crash leaves its last listing behind.
 
+`[brand]` (owner) can replace the glyphs for asking, failed, done, interrupted, idle and exited with another single-cell character, wherever that state is drawn. The glyph of one call in the activity log (`●`, `!`) is not a state and stays. It also sets the window title and the word for an agent (`agent = ["minion", "minions"]`), which every label, message and help text follows. This doc uses the defaults. Commands, config keys, paths and backticked text never change.
+
 Never `✗`/`×` for exited (reads as "close"). Rows show the time in state right-aligned (`38s` `4m` `2h` `3d`) for working, asking, failed, done and interrupted, and since the activity ended for delegating. Green means only `✓` and added lines.
 
 ## Attention

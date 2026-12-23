@@ -17,7 +17,7 @@ use crossterm::event::{PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags
 use crossterm::execute;
 use crossterm::terminal::disable_raw_mode;
 use decode::{Decoder, ESC_WAIT};
-use known::ATTRIBUTION;
+use known::attribution;
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::unistd::read;
@@ -59,7 +59,7 @@ impl std::fmt::Display for Explained {
             writeln!(f, "any terminal can send it")?;
         }
         match known::claims_on(spec) {
-            None => write!(f, "no known uses ({ATTRIBUTION})"),
+            None => write!(f, "no known uses ({})", attribution()),
             Some(collision) => write!(f, "{}", claim_lines("known uses", &collision).join("\n")),
         }
     }

@@ -17,7 +17,7 @@ use std::sync::{LazyLock, OnceLock};
 use serde::Deserialize;
 use unicode_width::UnicodeWidthStr;
 
-use crate::command;
+use crate::{command, visible};
 
 static BRAND: OnceLock<Brand> = OnceLock::new();
 static UNBRANDED: LazyLock<Brand> = LazyLock::new(Brand::default);
@@ -75,7 +75,11 @@ impl Words {
     fn parse(raw: &str) -> Option<Self> {
         let text = raw.trim();
         let fits = (1..=Self::MAX_WIDTH).contains(&text.width());
-        (fits && !text.chars().any(char::is_control)).then(|| Self(text.to_owned()))
+        (fits
+            && !text
+                .chars()
+                .any(|c| c.is_control() || visible::is_hidden(c)))
+        .then(|| Self(text.to_owned()))
     }
 }
 
@@ -168,7 +172,9 @@ impl Noun {
 
     /// Turns the "an" that `out` ends in to "a" when the word needs it.
     fn agree(&self, out: &mut String) {
-        let sounds_like_a_vowel = self.one.starts_with(|c: char| "aeiouAEIOU".contains(c));
+        let sounds_like_a_vowel = self
+            .one
+            .starts_with(|c: char| "aeiouáàâäéèêëíìîïóòôöúùûü".contains(c.to_ascii_lowercase()));
         let article = ["an ", "An "].iter().any(|an| {
             out.strip_suffix(an)
                 .is_some_and(|before| !before.ends_with(char::is_alphanumeric))
@@ -204,7 +210,7 @@ struct Cell(Cow<'static, str>);
 
 impl Cell {
     fn parse(raw: &str) -> Option<Self> {
-        let one_cell = raw.width() == 1 && !raw.chars().any(|c| c.is_control() || c == ' ');
+        let one_cell = raw.width() == 1 && raw.chars().count() == 1 && raw != " ";
         one_cell.then(|| Self(Cow::Owned(raw.to_owned())))
     }
 }
@@ -350,6 +356,7 @@ mod tests {
         assert_eq!(minion("An agent's checkout"), "A minion's checkout");
         assert_eq!(minion("than agents, an hour"), "than minions, an hour");
         assert_eq!(said("imp", "imps", "an agent"), "an imp");
+        assert_eq!(said("élan", "élans", "an agent"), "an élan");
     }
 
     #[test]
@@ -392,6 +399,9 @@ mod tests {
             "symbols = { done = 'ok' }",
             "symbols = { done = '✅' }",
             "symbols = { done = ' ' }",
+            "symbols = { done = \"\\u202Ex\" }",
+            "symbols = { done = \"x\\u0301\" }",
+            "title = \"\\u202Eabc\"",
         ] {
             assert!(parsed(bad).is_err(), "{bad}");
         }

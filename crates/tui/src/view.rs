@@ -474,17 +474,15 @@ fn panel<'a>(
         .title_bottom(Line::from(corner).right_aligned())
 }
 
-/// The tab strip needs `[1] `, the repo name at its shortest, the three
-/// fixed tabs with their separators, and room for a two-digit Inbox count.
-const TABS_MIN: usize = 4 + NAME_MIN + FIXED_TABS + 3;
-
 /// `Inbox`, `Agents`, `Pinned` and the three ` · ` between the four tabs.
-const FIXED_TABS: usize = 26;
+fn fixed_tabs() -> usize {
+    "Inbox".len() + says("Agents").width() + "Pinned".len() + 3 * " · ".width()
+}
 
 /// `[1]` then the tabs, lazygit-style: the active one BOLD, the others
 /// plain with a DIM `·` between. The form follows the width alone, so
-/// moving the cursor never flips it: below `TABS_MIN` only the active tab
-/// shows, and above it the repo name yields to fit.
+/// moving the cursor never flips it: below the least width
+/// that holds every tab only the active one shows, and above it the repo name yields to fit.
 fn sidebar_title(m: &Model, width: usize) -> Vec<Span<'static>> {
     let Some(_) = m.snapshot() else {
         return vec![Span::raw("[1] "), Span::styled("Loading…", dim())];
@@ -498,7 +496,9 @@ fn sidebar_title(m: &Model, width: usize) -> Vec<Span<'static>> {
         Tab::Overview => Some(says("Agents").into_owned()),
         Tab::Pinned => Some("Pinned".into()),
     };
-    if width < TABS_MIN || repo.is_none() {
+    let fixed = fixed_tabs();
+    let two_digit_count = 3;
+    if width < 4 + NAME_MIN + fixed + two_digit_count || repo.is_none() {
         let mut title = vec![Span::raw("[1]")];
         if let Some(active) = name(m.view.tab(), width.saturating_sub(4)) {
             title.push(Span::raw(" "));
@@ -522,7 +522,7 @@ fn sidebar_title(m: &Model, width: usize) -> Vec<Span<'static>> {
         } else {
             Style::new().fg(Color::Reset)
         };
-        let room = width.saturating_sub(4 + FIXED_TABS + counted).max(1);
+        let room = width.saturating_sub(4 + fixed + counted).max(1);
         tabs.extend(name(tab, room).map(|n| Span::styled(n, style)));
     }
     tabs
@@ -873,12 +873,19 @@ fn draw_status_bar(frame: &mut Frame<'_>, m: &Model, area: Rect) {
 
     hints.sort_by_key(|hint| hint.spans[0].content == "?");
     let counts = status_counts(m, &focus, nav);
+    let label = match focus {
+        Focus::Agent(_) => says(" AGENT "),
+        _ if m.peeking() => " PEEK  ".into(),
+        Focus::Nav(_) | Focus::Overlay(_) => "  NAV  ".into(),
+    };
     // The counts sit between a space, the right edge's space and the
     // column `justify` keeps between the sides.
-    let badge_width = 9 + match line_width(&counts) {
-        0 => 0,
-        counts => counts + 3,
-    };
+    let badge_width = label.width()
+        + 2
+        + match line_width(&counts) {
+            0 => 0,
+            counts => counts + 3,
+        };
     let width = usize::from(area.width);
     drop_to_fit(&mut hints, width.saturating_sub(badge_width));
     let room_for_status = width.saturating_sub(badge_width + hints_width(&hints) + 3);
@@ -900,11 +907,6 @@ fn draw_status_bar(frame: &mut Frame<'_>, m: &Model, area: Rect) {
         status.extend(counts);
         status.push(Span::raw(" "));
     }
-    let label = match focus {
-        Focus::Agent(_) => says(" AGENT "),
-        _ if m.peeking() => " PEEK  ".into(),
-        Focus::Nav(_) | Focus::Overlay(_) => "  NAV  ".into(),
-    };
     let mut left = vec![badge(label), Span::raw("  ")];
     left.extend(hints.into_iter().flat_map(|h| h.spans));
     left.pop();
