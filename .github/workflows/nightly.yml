@@ -26,6 +26,8 @@ jobs:
       since: ${{ steps.compare.outputs.since }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - id: compare
         name: Compare main with the last nightly
         run: |

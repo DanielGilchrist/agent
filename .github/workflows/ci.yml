@@ -3,7 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+    # ci-passed.sh skips the same paths.
+    paths-ignore: ["**/*.md", "docs/**", "LICENSE"]
   pull_request:
+    paths-ignore: ["**/*.md", "docs/**", "LICENSE"]
 
 permissions:
   contents: read
