@@ -49,6 +49,10 @@ It installs to `~/.local/bin/agent`, or pass `--as intern` to call it `intern`, 
 
 To update, run `git pull` and the same command again. `agent update` only replaces a source build if you pass `--stable` or `--nightly`.
 
+### Uninstalling
+1. Remove each agent in `agent ls` with `agent rm <name>`, which refuses if any work would be lost
+2. Delete `~/.local/bin/agent`, `~/.local/state/agent` and `~/.config/agent`
+
 ## Usage
 Run `agent` inside a repo to open the TUI, then press `n` to start an agent.
 
@@ -87,19 +91,78 @@ agent prompt fix-login "Add a test for that too"
 agent rm fix-login
 ```
 
+### Where things live
+
+| | |
+|---|---|
+| `~/worktrees/<repo>/<agent>` | Each agent's worktree. Set `AGENT_WORKTREES` to keep them somewhere else |
+| `~/.local/state/agent` | What `agent` remembers, and each agent's temporary files |
+| `~/.config/agent/config.toml` | Your configuration |
+
+`XDG_STATE_HOME` and `XDG_CONFIG_HOME` are used if you set them.
+
 ## Configuration
 Everything is optional and lives in `~/.config/agent/config.toml`
+
+### Keys
 ```toml
 [keys]
+nav = "ctrl-]"
+detach = "ctrl-\\"
 focus_left = "alt-h"
 focus_right = "alt-l"
+actions = "alt-x"
+```
 
+| | |
+|---|---|
+| `nav` | Goes back to the list from an agent in the TUI. `ctrl-]` by default |
+| `detach` | Leaves an agent opened with `agent attach`, which keeps running. `ctrl-\` by default, `"none"` turns it off |
+| `focus_left` | Moves to the panels on the left, even while you're typing in an agent. Off by default |
+| `focus_right` | Moves to the panel on the right. Off by default |
+| `actions` | Opens the [actions](#actions) menu, even while you're typing in an agent. Off by default |
+
+Some terminals can't send every key. Run `agent keys` and press one to see if it works in yours.
+
+### Repos
+The TUI lists repos you have used. To have others offered when you start an agent, list them or the directories they're in
+```toml
+[repos]
+dirs = ["~/repos", "~/.config"]
+```
+
+### Claude Code
+```toml
 [harness.claude]
 permission_mode = "auto"
+add_dirs = ["~/notes"]
+quick_model = "haiku"
+```
 
+| | |
+|---|---|
+| `permission_mode` | Passed to `claude --permission-mode`. Claude Code's own setting by default |
+| `add_dirs` | Directories agents can use besides their worktree |
+| `quick_model` | The model for small jobs like naming an agent. `haiku` by default |
+
+### Colours
+```toml
 [theme]
 accent = "#89b4fa"
+dim = "faint"
+warning = "yellow"
+error = "bright-red"
+success = "green"
 ```
+Each is `#rrggbb`, `default` or one of your terminal's colours, like `cyan` or `bright-cyan`. `dim` can also be `faint`. Setting `NO_COLOR` turns colour off.
+
+### Clipboard
+Agents can copy to your clipboard through your terminal. To stop them
+```toml
+[host]
+osc52 = "off"
+```
+This applies to agents started or restarted afterwards.
 
 ### Actions
 Actions are your own commands for the selected agent. Press `x`, then the action's key. For example, to open an agent's pull request in the browser or its worktree in lazygit
@@ -137,11 +200,7 @@ You can use these in the command, `cwd` and a `terminal_event`'s value
 
 Write `{{` and `}}` for literal braces.
 
-To open the menu while you're typing in an agent, set a key for it
-```toml
-[keys]
-actions = "alt-x"
-```
+To open the menu while you're typing in an agent, set `actions` in [`[keys]`](#keys).
 
 #### Terminal events
 A `terminal_event` sets a [user variable](https://wezterm.org/recipes/passing-data.html#user-vars) in terminals that support them, such as WezTerm and iTerm2. Your terminal's config decides what happens next. For example, to open a tab in the agent's worktree with WezTerm
@@ -185,10 +244,12 @@ source <(agent completions zsh)
 
 ## Development
 ```sh
-cargo run -p agent
-cargo test --workspace
+./install.sh --as agent-dev
+cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
+`agent-dev` uses the same agents and state as `agent`. Don't use `cargo run`, because agents remember the program that started them and would break when `target/` is cleaned.
 
 ### Releasing
 1. Change `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and commit both to `main`
