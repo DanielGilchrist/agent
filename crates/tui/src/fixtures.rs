@@ -79,7 +79,7 @@ pub fn sighted(m: &mut Model, windows: &[(&str, Company)]) -> Vec<Effect> {
     let ticket = m.current_look().expect("a look was asked for");
     let found = windows
         .iter()
-        .map(|(agent, company)| (name(agent), company.clone()))
+        .map(|(agent, company)| (name(agent), Ok(company.clone())))
         .collect();
     update(
         m,

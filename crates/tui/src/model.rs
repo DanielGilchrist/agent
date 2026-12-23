@@ -952,8 +952,9 @@ impl Arrival {
 
 /// Whether the last look for other windows worked, so a failure is said once
 /// and not at every refresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CheckHealth {
+    #[default]
     Working,
     Failing,
 }
@@ -2601,7 +2602,15 @@ impl Model {
         if company == Company::Alone && !self.agents.contains_key(name) {
             return;
         }
-        self.track(name).company = company;
+        let tracked = self.track(name);
+        tracked.company = company;
+        tracked.look_health = CheckHealth::Working;
+    }
+
+    /// Notes that a look couldn't ask `name`, which leaves what was known of
+    /// its windows, and gives how the look before it went.
+    pub fn look_failed(&mut self, name: &SessionName) -> CheckHealth {
+        std::mem::replace(&mut self.track(name).look_health, CheckHealth::Failing)
     }
 
     /// Whether `name` is known to be shown in another window, which the pane

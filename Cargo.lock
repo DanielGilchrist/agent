@@ -78,6 +78,7 @@ dependencies = [
  "agent-host",
  "agent-places",
  "agent-session",
+ "nix 0.31.3",
  "tempfile",
 ]
 

@@ -11,7 +11,7 @@ use agent_core::ports::{ActivityDetail, Log, TranscriptStamp, WorktreeFacts};
 
 use crate::cause::Cause;
 use crate::log::Nav;
-use crate::model::{Company, Inspection, Ticket, Unreported};
+use crate::model::{CheckHealth, Company, Inspection, Ticket, Unreported};
 use crate::output::OutputWatch;
 use crate::touched::Baseline;
 use crate::tree::{ChangesScope, ChangesView, TreeRow};
@@ -120,6 +120,9 @@ pub struct Tracked {
     pub command_outputs: HashMap<TaskId, OutputWatch>,
     /// The other windows showing its session, as the newest look found them.
     pub company: Company,
+    /// Whether the newest look could ask its session, so a failure is said
+    /// once.
+    pub look_health: CheckHealth,
     /// Its current activity, as [0] last read it.
     pub activity_view: ActivityWatch,
     /// Where reading its transcript for an interrupt stands.

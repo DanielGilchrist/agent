@@ -873,12 +873,22 @@ impl WindowHandle {
     }
 }
 
+/// What a look found of one running session.
+#[derive(Debug)]
+pub struct Sighting {
+    pub session: SessionName,
+    /// Its windows, or why it couldn't be asked. A session that couldn't be
+    /// asked may be open elsewhere.
+    pub windows: Result<Vec<Window>, HostError>,
+}
+
 /// Hosts whose sessions accept several clients can report and detach them.
 pub trait ClientControl: Send + Sync {
-    /// Every window showing a session. Clients of `own` and of anything it
-    /// spawned are not windows, nor are the previews of any TUI. Closing
-    /// them (`detach`) is what moving the session here does.
-    fn windows(&self, own: Option<ClientId>) -> Result<Vec<Window>, HostError>;
+    /// The windows of every running session. Clients of `own` and of
+    /// anything it spawned are not windows, nor are the previews of any TUI.
+    /// Closing them (`detach`) is what moving the session here does. A
+    /// session that ends during the look is left out.
+    fn windows(&self, own: Option<ClientId>) -> Result<Vec<Sighting>, HostError>;
     /// Closes the windows.
     fn detach(&self, windows: &[Window]) -> Result<(), HostError>;
 }

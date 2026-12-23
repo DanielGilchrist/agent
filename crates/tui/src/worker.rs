@@ -19,7 +19,8 @@ use agent_core::ops::{
 use agent_core::paths::RepoRoot;
 use agent_core::ports::{
     ActivityDetail, BranchPullRequest, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint,
-    HostError, Log, Observation, Place, Probe, PullRequestHead, Rendering, TranscriptStamp, Window,
+    HostError, Log, Observation, Place, Probe, PullRequestHead, Rendering, Sighting,
+    TranscriptStamp,
 };
 use crossterm::event::{KeyEvent, MouseEvent};
 
@@ -848,8 +849,9 @@ fn spawn_one_at_a_time<V: Send + 'static>(
 
 type Lookout = Queue<(), Look>;
 
-/// What a scan for windows found, by session, or why it couldn't.
-type Sightings = Result<HashMap<SessionName, Company>, Cause>;
+/// What a scan for windows found of each running session, or why it
+/// couldn't scan at all.
+pub type Sightings = Result<HashMap<SessionName, Result<Company, Cause>>, Cause>;
 type Scan = Arc<dyn Fn(Option<ClientId>) -> Sightings + Send + Sync>;
 
 /// Looks for other windows on a thread each for the refresh's looks and for
@@ -870,17 +872,20 @@ impl Lookouts {
     }
 }
 
-/// The company of every session with a window, from the host's windows.
-fn companies(windows: Vec<Window>) -> HashMap<SessionName, Company> {
-    let mut places: HashMap<SessionName, Vec<Place>> = HashMap::new();
-    for window in windows {
-        places.entry(window.session).or_default().push(window.place);
-    }
-    places
+/// The company of every session the host answered for, and why it couldn't
+/// for the rest.
+fn companies(sightings: Vec<Sighting>) -> HashMap<SessionName, Result<Company, Cause>> {
+    sightings
         .into_iter()
-        .map(|(name, mut places)| {
-            places.sort();
-            (name, Company::of(places))
+        .map(|Sighting { session, windows }| {
+            let company = windows
+                .map(|windows| {
+                    let mut places: Vec<Place> = windows.into_iter().map(|w| w.place).collect();
+                    places.sort();
+                    Company::of(places)
+                })
+                .map_err(|e| Cause::of(&e));
+            (session, company)
         })
         .collect()
 }
@@ -1348,11 +1353,14 @@ fn close_elsewhere(
     let Some(clients) = svc.host.clients() else {
         return Ok(0);
     };
-    let others: Vec<Window> = clients
+    let Some(sighting) = clients
         .windows(own)?
         .into_iter()
-        .filter(|w| w.session == *name)
-        .collect();
+        .find(|sighting| sighting.session == *name)
+    else {
+        return Ok(0);
+    };
+    let others = sighting.windows?;
     clients.detach(&others)?;
     Ok(others.len())
 }
@@ -1544,22 +1552,43 @@ mod tests {
     }
 
     #[test]
-    fn windows_are_grouped_by_session_with_their_places_sorted() {
-        let window = |client, session: &str, place| Window {
+    fn a_look_gives_each_session_its_places_sorted_or_why_it_could_not_be_asked() {
+        let window = |client, session: &str, place| agent_core::ports::Window {
             client: ClientId::new(client),
             session: session.parse().expect("a name"),
             place,
             handle: agent_core::ports::WindowHandle::new(client),
         };
+        let sighting = |session: &str, windows| Sighting {
+            session: session.parse().expect("a name"),
+            windows,
+        };
         let found = companies(vec![
-            window(3, "fix", Place::Ssh),
-            window(1, "fix", Place::Nvim),
-            window(2, "other", Place::Tmux),
+            sighting(
+                "fix",
+                Ok(vec![
+                    window(3, "fix", Place::Ssh),
+                    window(1, "fix", Place::Nvim),
+                ]),
+            ),
+            sighting("other", Ok(vec![window(2, "other", Place::Tmux)])),
+            sighting("quiet", Ok(Vec::new())),
+            sighting(
+                "lost",
+                Err(HostError::Io {
+                    context: "reaching lost".into(),
+                    source: std::io::Error::other("no socket"),
+                }),
+            ),
         ]);
         let of = |name: &str| found.get(&name.parse::<SessionName>().expect("a name"));
-        assert_eq!(of("fix"), Some(&Company::of(vec![Place::Nvim, Place::Ssh])));
-        assert_eq!(of("other"), Some(&Company::of(vec![Place::Tmux])));
-        assert_eq!(of("idle"), None);
+        assert_eq!(
+            of("fix"),
+            Some(&Ok(Company::of(vec![Place::Nvim, Place::Ssh])))
+        );
+        assert_eq!(of("other"), Some(&Ok(Company::of(vec![Place::Tmux]))));
+        assert_eq!(of("quiet"), Some(&Ok(Company::Alone)));
+        assert!(matches!(of("lost"), Some(Err(_))), "never alone");
     }
 
     #[test]

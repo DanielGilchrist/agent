@@ -43,7 +43,7 @@ use crate::track::{Compose, Found, ImagePaste, Probed, Seen};
 use crate::tree::ChangesView;
 use crate::typed::{Columns, Message};
 use crate::worker::{
-    ImageError, Job, Msg, Outcome, OutputRead, OutputRequest, ScrollbackRead, SendError,
+    ImageError, Job, Msg, Outcome, OutputRead, OutputRequest, ScrollbackRead, SendError, Sightings,
 };
 
 mod marks;
@@ -1093,11 +1093,7 @@ fn reattach_preview(m: &mut Model, name: SessionName) -> Vec<Effect> {
 
 /// Notes what the newest look found of every agent, then lets the pane
 /// act on what that says of the session it is on.
-fn on_elsewhere(
-    m: &mut Model,
-    ticket: Ticket,
-    found: Result<HashMap<SessionName, Company>, Cause>,
-) -> Vec<Effect> {
+fn on_elsewhere(m: &mut Model, ticket: Ticket, found: Sightings) -> Vec<Effect> {
     if !m.is_latest_look(ticket) {
         return Vec::new();
     }
@@ -1114,9 +1110,20 @@ fn on_elsewhere(
         .flat_map(|s| s.entries().map(|(_, e)| e.name().clone()))
         .chain(m.pane.session().cloned())
         .collect();
+    let mut failures = Vec::new();
     for name in listed {
-        let company = sightings.get(&name).cloned().unwrap_or_default();
-        m.record_company(&name, company);
+        match sightings.get(&name) {
+            None => m.record_company(&name, Company::Alone),
+            Some(Ok(company)) => m.record_company(&name, company.clone()),
+            Some(Err(why)) => {
+                if m.look_failed(&name) == CheckHealth::Working {
+                    failures.push(format!("couldn't tell if {name} is open elsewhere: {why}"));
+                }
+            }
+        }
+    }
+    if !failures.is_empty() {
+        m.error(first_warning(&failures, ""));
     }
     let mut effects = watch_looked(m);
     effects.extend(pane_looked(m));

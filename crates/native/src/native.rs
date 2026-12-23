@@ -16,7 +16,7 @@ use agent_core::model::Running;
 use agent_core::names::{HostName, NameLimit, SessionName};
 use agent_core::ports::{
     Attachment, ClientControl, ClientId, Extent, HostError, Liveness, Observation, PaneCommand,
-    Rendering, SessionHost, SessionInfo, SessionStatus, Window, WindowHandle,
+    Rendering, SessionHost, SessionInfo, SessionStatus, Sighting, Window, WindowHandle,
 };
 use agent_core::process::{LaunchSpec, parallel_map};
 use agent_host::{ClientInfo, ClientRef, Purpose, Scrollback, Style};
@@ -38,6 +38,12 @@ const KILL_POLL: Duration = Duration::from_millis(25);
 /// How long a look for windows waits on any host. The hosts are asked at
 /// once, so it bounds the whole look.
 const LOOK_WITHIN: Duration = Duration::from_secs(2);
+
+/// How long a session that can't be reached is asked again. A host holds its
+/// lock for a moment before its socket is up and after it is gone.
+const LOOK_GRACE: Duration = Duration::from_millis(250);
+
+const LOOK_POLL: Duration = Duration::from_millis(25);
 
 pub struct Native {
     state: PathBuf,
@@ -138,13 +144,43 @@ impl Native {
         match self.control(name) {
             Ok(mut control) => control.kill().map_err(failed(format!("stopping {name}")))?,
             Err(error) => {
-                if probe(&record).is_ok_and(|now| now != agent_session::Liveness::Live) {
+                if self.ended(name) {
                     return Ok(());
                 }
                 return Err(error);
             }
         }
         self.wait_until_dead(name)
+    }
+
+    fn ended(&self, name: &SessionName) -> bool {
+        probe(&self.files.record(name)).is_ok_and(|now| now != agent_session::Liveness::Live)
+    }
+
+    /// What a look finds of `name`, or `None` when it has ended.
+    fn sighting(
+        &self,
+        name: &SessionName,
+        processes: &Processes,
+        own: Option<ClientId>,
+    ) -> Option<Sighting> {
+        let deadline = Instant::now() + LOOK_GRACE;
+        loop {
+            let windows = self.windows_of(name, processes, own);
+            if windows.is_err() {
+                if self.ended(name) {
+                    return None;
+                }
+                if Instant::now() < deadline {
+                    std::thread::sleep(LOOK_POLL);
+                    continue;
+                }
+            }
+            return Some(Sighting {
+                session: name.clone(),
+                windows,
+            });
+        }
     }
 
     fn host_command(&self, args: &[OsString]) -> Command {
@@ -395,20 +431,18 @@ impl SessionHost for Native {
 }
 
 impl ClientControl for Native {
-    fn windows(&self, own: Option<ClientId>) -> Result<Vec<Window>, HostError> {
+    fn windows(&self, own: Option<ClientId>) -> Result<Vec<Sighting>, HostError> {
         let live = self.live()?;
         if live.is_empty() {
             return Ok(Vec::new());
         }
         let processes = Processes::scan_shared();
-        let mut windows: Vec<Window> = parallel_map(&live, |name| {
-            self.windows_of(name, &processes, own).unwrap_or_default()
-        })
-        .into_iter()
-        .flatten()
-        .collect();
-        windows.sort_by_key(|window| window.client.get());
-        Ok(windows)
+        Ok(
+            parallel_map(&live, |name| self.sighting(name, &processes, own))
+                .into_iter()
+                .flatten()
+                .collect(),
+        )
     }
 
     fn detach(&self, windows: &[Window]) -> Result<(), HostError> {
@@ -426,9 +460,7 @@ impl ClientControl for Native {
             let control = match self.control(session) {
                 Ok(control) => control,
                 Err(error) => {
-                    let gone = probe(&self.files.record(session))
-                        .is_ok_and(|now| now != agent_session::Liveness::Live);
-                    if gone {
+                    if self.ended(session) {
                         continue;
                     }
                     return Err(error);
@@ -443,5 +475,33 @@ impl ClientControl for Native {
                 })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_that_ended_during_a_look_is_left_out_and_not_a_failure() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let native = Native::new(
+            dir.path().join("agent"),
+            RuntimeDir::locate(
+                Some(dir.path().join("run")),
+                None,
+                nix::unistd::Uid::current(),
+            ),
+            PathBuf::from("agent"),
+            Osc52::Off,
+            Detach::default(),
+            |_| false,
+        );
+        native.files.create_dir().expect("the host directory");
+        let ended: SessionName = "ended".parse().expect("a name");
+        let record = r#"{"program":"sh","args":[],"cwd":"/"}"#;
+        std::fs::write(native.files.record(&ended), record).expect("writes");
+        let sighting = native.sighting(&ended, &Processes::scan_shared(), None);
+        assert!(sighting.is_none(), "{sighting:?}");
     }
 }

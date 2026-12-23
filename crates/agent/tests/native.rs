@@ -107,6 +107,31 @@ impl Fixture {
             .find_map(|(listed, liveness)| (&listed == session).then_some(liveness))
     }
 
+    /// What a look finds of `session`, which has to answer.
+    fn windows_of(&self, session: &SessionName, own: Option<ClientId>) -> Vec<Window> {
+        self.native
+            .windows(own)
+            .expect("looks")
+            .into_iter()
+            .find(|sighting| &sighting.session == session)
+            .expect("a running session")
+            .windows
+            .expect("the session answers")
+    }
+
+    /// The same sessions seen by a program that looks for their sockets in
+    /// another runtime directory, `at`.
+    fn looking_in(&self, at: PathBuf) -> Native {
+        Native::new(
+            self.dir.path().join("s/agent"),
+            RuntimeDir::locate(Some(at), None, Uid::current()),
+            PathBuf::from(AGENT),
+            Osc52::Off,
+            agent_core::config::Detach::default(),
+            |_| false,
+        )
+    }
+
     fn screen_shows(&self, session: &SessionName, text: &str) -> bool {
         eventually(WAIT, || {
             self.native
@@ -199,14 +224,12 @@ fn only_windows_are_listed_and_closing_one_tells_it_and_leaves_a_preview_of_its_
         },
     )
     .expect("a watcher");
-    let windows = f.native.windows(None).expect("lists windows");
+    let windows = f.windows_of(&shown, None);
     assert_eq!(windows.len(), 1, "a watcher is no window: {windows:?}");
     assert_eq!(windows[0].session, shown);
     assert_eq!(windows[0].client.get(), std::process::id());
     assert!(
-        f.native
-            .windows(Some(ClientId::new(std::process::id())))
-            .expect("lists windows")
+        f.windows_of(&shown, Some(ClientId::new(std::process::id())))
             .is_empty(),
         "the caller's own client is not another window"
     );
@@ -344,6 +367,45 @@ fn a_record_whose_host_is_gone_is_an_exited_session_and_other_files_are_not_sess
 }
 
 #[test]
+fn a_running_session_that_cannot_be_asked_says_so_and_the_others_still_answer() {
+    let f = Fixture::new();
+    f.create("lost", ECHO);
+    f.create("shown", ECHO);
+    let (lost, shown) = (name("lost"), name("shown"));
+    let socket = f.socket(&shown);
+    let _window = Conn::open(
+        &socket,
+        Role::Window {
+            take: Take::Over,
+            size: size(24, 80),
+            colours: None,
+        },
+    )
+    .expect("a window");
+    let elsewhere = f.dir.path().join("e");
+    let native = f.looking_in(elsewhere.clone());
+    RuntimeDir::locate(Some(elsewhere.clone()), None, Uid::current())
+        .open(Creation::Create)
+        .expect("a runtime directory");
+    std::os::unix::fs::symlink(
+        f.dir.path().join("r/shown.sock"),
+        elsewhere.join("shown.sock"),
+    )
+    .expect("links the socket");
+
+    let sightings = native.windows(None).expect("looks");
+    let of = |session: &SessionName| {
+        &sightings
+            .iter()
+            .find(|sighting| &sighting.session == session)
+            .expect("every running session")
+            .windows
+    };
+    assert!(of(&lost).is_err(), "{:?}", of(&lost));
+    assert_eq!(of(&shown).as_ref().expect("answers").len(), 1);
+}
+
+#[test]
 fn a_session_with_no_state_directory_has_no_sessions() {
     let f = Fixture::new();
     assert_eq!(f.native.sessions().expect("lists"), Vec::new());
@@ -351,7 +413,7 @@ fn a_session_with_no_state_directory_has_no_sessions() {
         f.native.liveness(Duration::from_secs(1)).expect("lists"),
         Vec::new()
     );
-    assert_eq!(f.native.windows(None).expect("lists"), Vec::new());
+    assert!(f.native.windows(None).expect("lists").is_empty());
 }
 
 #[test]

@@ -135,8 +135,8 @@ fn an_answer_listing_the_held_agent_beside_another_keeps_it_held() {
     recheck_elsewhere(&mut m);
     let ticket = m.current_look().expect("asked");
     let found = HashMap::from([
-        (name(SHARED), crate::fixtures::in_nvim()),
-        (name("auth-refresh-2"), crate::fixtures::in_nvim()),
+        (name(SHARED), Ok(crate::fixtures::in_nvim())),
+        (name("auth-refresh-2"), Ok(crate::fixtures::in_nvim())),
     ]);
     let effects = update(
         &mut m,
@@ -331,7 +331,10 @@ fn a_look_from_before_a_close_cannot_bring_the_closed_window_back() {
         &mut m,
         Msg::Elsewhere {
             ticket: before,
-            found: Ok(HashMap::from([(name(SHARED), crate::fixtures::in_nvim())])),
+            found: Ok(HashMap::from([(
+                name(SHARED),
+                Ok(crate::fixtures::in_nvim()),
+            )])),
         },
     );
     assert_eq!(*m.company(&name(SHARED)), Company::Alone);
@@ -414,7 +417,10 @@ fn moving_here_notes_the_session_alone_once_connected_and_drops_looks_still_on_t
         &mut m,
         Msg::Elsewhere {
             ticket: before,
-            found: Ok(HashMap::from([(name(SHARED), crate::fixtures::in_nvim())])),
+            found: Ok(HashMap::from([(
+                name(SHARED),
+                Ok(crate::fixtures::in_nvim()),
+            )])),
         },
     );
     assert_eq!(*m.company(&name(SHARED)), Company::Alone, "no flash back");
@@ -928,6 +934,62 @@ fn a_first_look_that_fails_attaches_anyway_and_says_so() {
     );
 }
 
+/// Answers the newest look as unable to ask `agent`, with every other agent
+/// alone.
+fn unanswered(m: &mut Model, agent: &str) -> Vec<Effect> {
+    let ticket = m.current_look().expect("asked");
+    let why = Cause::message("no socket".into());
+    update(
+        m,
+        Msg::Elsewhere {
+            ticket,
+            found: Ok(HashMap::from([(name(agent), Err(why))])),
+        },
+    )
+}
+
+fn says_unanswered(m: &Model, agent: &str) -> bool {
+    m.status.as_ref().is_some_and(|s| {
+        s.kind == StatusKind::Error
+            && s.text == format!("couldn't tell if {agent} is open elsewhere: no socket")
+    })
+}
+
+#[test]
+fn an_agent_whose_session_cannot_be_asked_attaches_and_says_so_until_it_answers() {
+    let mut m = crate::fixtures::fleet(10);
+    m.set_cursor(Cursor::Entry(name(SHARED)));
+    previewed(&mut m);
+    let effects = unanswered(&mut m, SHARED);
+    assert_eq!(attaches(&m, &effects), [Landing::Preview]);
+    assert!(says_unanswered(&m, SHARED));
+
+    m.set_pane(Pane::Empty);
+    m.status = None;
+    recheck_elsewhere(&mut m);
+    unanswered(&mut m, SHARED);
+    assert!(m.status.is_none(), "said once");
+
+    recheck_elsewhere(&mut m);
+    crate::fixtures::sighted(&mut m, &[]);
+    recheck_elsewhere(&mut m);
+    unanswered(&mut m, SHARED);
+    assert!(
+        says_unanswered(&m, SHARED),
+        "said again once it had answered"
+    );
+}
+
+#[test]
+fn a_session_that_cannot_be_asked_keeps_its_known_window_and_holds_up_no_other_agent() {
+    let mut m = held_elsewhere_model();
+    m.record_company(&name("rate-limit-1"), one(Place::Ssh));
+    recheck_elsewhere(&mut m);
+    let effects = unanswered(&mut m, SHARED);
+    stays_held_elsewhere(&m, &effects, SHARED);
+    assert_eq!(*m.company(&name("rate-limit-1")), Company::Alone);
+}
+
 #[test]
 fn a_look_that_takes_too_long_attaches_without_it_and_says_nothing() {
     let mut m = crate::fixtures::fleet(10);
@@ -1016,7 +1078,7 @@ fn an_answer_to_an_older_look_changes_no_card() {
         &mut m,
         Msg::Elsewhere {
             ticket: old,
-            found: Ok(HashMap::from([(name(SHARED), one(Place::Nvim))])),
+            found: Ok(HashMap::from([(name(SHARED), Ok(one(Place::Nvim)))])),
         },
     );
     assert_eq!(*m.company(&name(SHARED)), Company::Alone);

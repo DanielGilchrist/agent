@@ -12,6 +12,7 @@ agent-session.workspace = true
 
 [dev-dependencies]
 agent-core = { workspace = true, features = ["testing"] }
+nix = { workspace = true, features = ["user"] }
 tempfile.workspace = true
 
 [lints]
