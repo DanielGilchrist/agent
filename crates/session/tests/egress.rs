@@ -446,19 +446,21 @@ fn a_snapshot_is_text_the_allowlist_would_forward() {
     assert!(!contains(&control.snapshot, b"1337"));
 }
 
-const QUERIES: usize = 300_000;
+const QUERIES: usize = 60_000;
 const REPLY_LEN: usize = b"\x1b[?62;22c".len();
-/// The host's reply budget and what a pty holds besides, which is far less
-/// than the 2.7 MB the program asked for.
-const REPLY_QUEUE_LIMIT: usize = 1024 * 1024;
+/// Well over the 64 KB of replies the host keeps and what a pty holds
+/// besides, and well under the 540 KB the program asked for.
+const REPLY_QUEUE_LIMIT: usize = 256 * 1024;
 
 #[test]
 fn a_program_that_asks_and_reads_no_answer_cannot_make_the_host_grow_or_stall() {
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(&sandbox.state).expect("state dir");
     let received = sandbox.state.join("received");
+    let read_now = sandbox.state.join("read-now");
     let script = format!(
-        "stty raw -echo; yes \"$(printf '\\033[c')\" | head -n {QUERIES}; echo FLOODED; stty min 0 time 10; dd bs=1024 of={} 2>/dev/null; echo DRAINED; sleep 30",
+        "stty raw -echo; yes \"$(printf '\\033[c')\" | head -n {QUERIES}; echo FLOODED; while [ ! -e {} ]; do sleep 0.05; done; stty min 0 time 10; dd bs=1024 of={} 2>/dev/null; echo DRAINED; sleep 30",
+        read_now.display(),
         received.display()
     );
     let name = session("noreader");
@@ -470,6 +472,7 @@ fn a_program_that_asks_and_reads_no_answer_cannot_make_the_host_grow_or_stall() 
         )),
         "the host stopped reading the program's output"
     );
+    std::fs::write(&read_now, "").expect("writes");
     let log = sandbox.files.log(&name);
     assert!(eventually(WAIT, || {
         std::fs::read_to_string(&log)
