@@ -12,7 +12,12 @@ export AGENT_WORKTREES="$home/wt" AGENT_RUNTIME_DIR="$home/run" AGENT_CLAUDE="$h
 unset AGENT_SESSION
 trap '"$newer" rm --force fix >/dev/null 2>&1 || true; rm -rf "$home"' EXIT
 
-printf '#!/bin/sh\nexec sleep 60\n' > "$AGENT_CLAUDE"
+cat > "$AGENT_CLAUDE" <<HARNESS
+#!/bin/sh
+echo '{"hook_event_name":"UserPromptSubmit","prompt":"go"}' | "$newer" event fix
+touch "$home/reported"
+exec sleep 60
+HARNESS
 chmod +x "$AGENT_CLAUDE"
 git init -q "$home/project"
 cd "$home/project"
@@ -24,7 +29,10 @@ git remote set-head origin --auto >/dev/null
 
 "$newer" attach fix --no-prompt </dev/null
 "$newer" pin fix
-printf '{"hook_event_name":"UserPromptSubmit","prompt":"go"}' | "$newer" event fix
+for _ in $(seq 100); do
+  [ -e "$home/reported" ] && break
+  sleep 0.1
+done
 
 listed="$("$older" ls)"
 echo "$listed"
@@ -33,6 +41,7 @@ if refused="$("$older" restart fix </dev/null 2>&1)"; then
   echo "the older build didn't see that fix is working" >&2
   exit 1
 fi
-echo "$refused" | grep -q working
+echo "$refused"
+echo "$refused" | grep -q "it is working"
 "$older" restart fix --force
 "$older" rm --force fix
