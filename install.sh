@@ -4,7 +4,7 @@
 # never point them at a target/ build.
 #
 #   ./install.sh              installs `agent`
-#   ./install.sh --as crew    installs it as `crew`, and it calls itself that
+#   ./install.sh --as intern  installs it as `intern`, and it calls itself that
 set -eu
 
 name=agent

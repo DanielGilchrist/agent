@@ -1,35 +1,53 @@
 # agent
 <img width="900" alt="The agent TUI, listing agents by repo with one agent's terminal open" src="docs/images/list.png">
 
-Run coding agents side by side. Each one gets its own git worktree and a session that keeps running after you close the terminal. The list shows which are working, which have finished and which are waiting on you.
+Allows you to run and orchestrate coding agents within a TUI and CLI. Each one gets its own git worktree with persisted sessions.
 
-It runs [Claude Code](https://code.claude.com) at the moment.
+Only [Claude Code](https://code.claude.com) is supported at the moment.
 
 ## Installation
 
-You will need `git`, `claude` and Rust 1.99.1 installed. I recommend using [`rustup`](https://rustup.rs/), which picks up the right Rust version by itself. [`gh`](https://cli.github.com/) is optional and is used for pull requests.
+You will need `git` and `claude`. [`gh`](https://cli.github.com/) is optional and is used for pull requests.
 
-Then
-1. Clone the repository
-2. Run `./install.sh`
-3. `agent` is now in `~/.local/bin`, so make sure that's on your `PATH`
-
-This project doesn't currently distribute to any package managers or release any binaries. I use it on macOS and it hasn't been tested on Linux yet.
-
-If you'd rather call it something else, install it under another name and its help, messages and completions will follow
+Download the [latest release](https://github.com/DanielGilchrist/agent/releases/latest) to somewhere on your `PATH`
 ```sh
-./install.sh --as crew
+mkdir -p ~/.local/bin
+curl -fL https://github.com/DanielGilchrist/agent/releases/latest/download/agent-macos-aarch64 -o ~/.local/bin/agent
+chmod +x ~/.local/bin/agent
 ```
+
+Swap `agent-macos-aarch64` for the build that matches your machine
+
+| Machine | Build |
+|---|---|
+| macOS (Apple silicon) | `agent-macos-aarch64` |
+| Linux (x86_64) | `agent-linux-x86_64` |
+| Linux (ARM) | `agent-linux-aarch64` |
+
+#### Calling it something else
+The file's name is the command's name, so save it as whatever you want. For example, to call it `intern`
+```sh
+curl -fL https://github.com/DanielGilchrist/agent/releases/latest/download/agent-macos-aarch64 -o ~/.local/bin/intern
+chmod +x ~/.local/bin/intern
+```
+You then run `intern` instead of `agent`, and `intern --help` and error messages say `intern` too. To change the title and wording inside the TUI, see [Branding](#branding).
 
 ### Updating
 ```sh
-git pull && ./install.sh
+agent update
 ```
-If you installed it under another name, pass the same `--as` again.
-
-Once there are releases, `agent update` will install the newest one. `--nightly` switches to builds of the latest commit and `--stable` switches back. A build from a checkout is only replaced if you pass one of them.
+`--nightly` switches to builds of the latest commit and `--stable` switches back.
 
 Agents that are already running carry on with the old version. Restart them with `R` in the TUI or `agent restart --all`, which resumes each conversation.
+
+### Building from source
+Install Rust with [`rustup`](https://rustup.rs/), which picks up the right version by itself, then clone the repository and run
+```sh
+./install.sh
+```
+It installs to `~/.local/bin/agent`, or pass `--as intern` to call it `intern`, for example.
+
+To update, run `git pull` and the same command again. `agent update` only replaces a source build if you pass `--stable` or `--nightly`.
 
 ## Usage
 Run `agent` inside a repo to open the TUI, then press `n` to start an agent.
@@ -81,8 +99,11 @@ permission_mode = "auto"
 
 [theme]
 accent = "#89b4fa"
+```
 
-# Call things whatever you want
+### Branding
+Call things whatever you want
+```toml
 [brand]
 title = "Mission Control"
 agent = ["minion", "minions"]
@@ -110,12 +131,16 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+### Releasing
+1. Change `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and commit both to `main`
+2. Tag that commit `v<version>` and push the tag
+
+CI tests it, builds it for macOS and Linux and publishes the release. `main` is also published as a nightly each day it has changed.
+
 ## Contributing
 
 1. Clone repo
 2. Implement your idea / fix bug
 3. Make a pull request
 
-## Contributors
-
-- [Daniel Gilchrist](https://github.com/DanielGilchrist) - creator and maintainer
+For significant features, please first make an issue with a proposal.

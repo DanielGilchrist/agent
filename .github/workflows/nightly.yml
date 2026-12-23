@@ -1,0 +1,62 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 15 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+
+jobs:
+  changed:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      since: ${{ steps.compare.outputs.since }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: compare
+        name: Compare main with the last nightly
+        run: |
+          last="$(git ls-remote origin refs/tags/nightly | cut -f1)"
+          if [ "$last" != "$GITHUB_SHA" ]; then
+            echo "since=true" >> "$GITHUB_OUTPUT"
+          fi
+  check:
+    needs: changed
+    if: needs.changed.outputs.since == 'true'
+    uses: ./.github/workflows/ci.yml
+  build:
+    needs: changed
+    if: needs.changed.outputs.since == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      channel: nightly
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum agent-* > SHA256SUMS
+      - name: Replace the nightly release, moving its tag once the files are up
+        run: |
+          if ! gh release view nightly >/dev/null 2>&1; then
+            gh release create nightly --prerelease --target "$GITHUB_SHA" --title Nightly \
+              --notes "The newest build of main that passed its tests, replaced each night."
+          fi
+          gh release upload nightly dist/* --clobber
+          git tag --force nightly "$GITHUB_SHA"
+          git push --force origin refs/tags/nightly

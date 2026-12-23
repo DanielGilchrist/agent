@@ -4,12 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  check:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
     strategy:
       fail-fast: false
       matrix:
@@ -25,8 +34,25 @@ jobs:
             brew install fish
           fi
       - run: rustup toolchain install
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
         env:
           AGENT_TEST_SHELLS: 1
+
+  downgrade:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - name: The last stable release works on state this build writes
+        run: |
+          if ! gh release view >/dev/null 2>&1; then
+            echo "no stable release yet"
+            exit 0
+          fi
+          gh release download --pattern agent-linux-x86_64
+          chmod +x agent-linux-x86_64
+          cargo build --locked --package agent
+          .github/scripts/reads-newer-state.sh ./agent-linux-x86_64 target/debug/agent
