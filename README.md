@@ -104,7 +104,7 @@ agent rm fix-login
 
 ### Where things live
 
-Each path includes the name you installed it as
+Where files are stored depends on the name you installed it as
 
 | | `agent` | Installed as `intern` |
 |---|---|---|
