@@ -198,7 +198,7 @@ fn a_spawned_host_outlives_its_spawner_serves_a_client_and_leaves_no_zombie() {
 fn a_host_killed_with_sigkill_leaves_a_lock_that_reads_dead_and_a_new_host_starts() {
     let scratch = Scratch::new();
     let script = format!(
-        "echo $PPID > {host}; echo $$ > {child}; trap '' HUP; echo up; while :; do sleep 0.1; done",
+        "trap '' HUP; echo $PPID > {host}; echo $$ > {child}; echo up; while :; do sleep 0.1; done",
         host = scratch.path("host.pid").display(),
         child = scratch.path("child.pid").display()
     );
