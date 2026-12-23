@@ -16,9 +16,8 @@ use crate::names::{
 use crate::paths::{AgentWorktree, Layout, PathError, RepoRoot, WorktreeState};
 use crate::ports::{
     AgentRecord, Attachment, BranchPullRequest, CommandOutput, Fetch, Forge, Harness, HarnessError,
-    HarnessId, Harnesses, HostError, LaunchCtx, ListError, Listing, PaneCommand, Probe,
-    SessionHost, SessionInfo, SessionStatus, Store, StoreError, TranscriptStamp, Unlisting, Vcs,
-    WorktreeStart,
+    HarnessId, Harnesses, HostError, LaunchCtx, ListError, Listing, Probe, Replaced, SessionHost,
+    SessionInfo, SessionStatus, Store, StoreError, TranscriptStamp, Unlisting, Vcs, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec, can_run};
 
@@ -71,6 +70,8 @@ pub enum Error {
     NoImagePaste(SessionName),
     #[error("would lose work: {}", removal::describe_hazards(.0))]
     Hazards(Vec<Hazard>),
+    #[error("{0} changed while it was starting. Try again")]
+    ChangedWhileStarting(SessionName),
     #[error("{0} is the session this runs in. Remove it from somewhere else")]
     OwnSession(SessionName),
     #[error("{0} changed since the removal was confirmed. Check it again")]
@@ -927,31 +928,12 @@ fn start_then(
     then: impl FnOnce() -> Result<()>,
 ) -> Result<Launch> {
     let name = at.name();
-    let existing = svc.store.record(&name)?;
-    let new = |prompt| AgentRecord::new(harness.id().clone(), prompt);
-    let (record, delivery) = match (existing, prompt) {
-        (None, None) => (new(None), Delivery::None),
-        (None, Some(p)) => (new(Some(p)), Delivery::AtLaunch),
-        (Some(r), None) => (r.relaunched(None), Delivery::None),
-        (Some(r), Some(p)) => (r.relaunched(Some(p)), Delivery::AtLaunch),
+    let before = svc.store.record(&name)?;
+    let delivery = match prompt {
+        None => Delivery::None,
+        Some(_) => Delivery::AtLaunch,
     };
-
-    let pane = PaneCommand {
-        program: svc.exe.into(),
-        args: vec!["exec".into(), name.to_string()],
-        cwd: at.cwd().into(),
-    };
-    let mark = mark_launch(svc, &name)?;
-    let created = svc
-        .host
-        .create(at.host_name(), &pane, svc.attachment)
-        .map_err(Error::from)
-        .and_then(|spec| {
-            svc.store.put_record(&name, &record)?;
-            then()?;
-            Ok(spec)
-        });
-    let spec = mark.settle(created)?;
+    let spec = Recorded::store(svc, at, before, harness.id(), prompt)?.create(then)?;
     Ok(Launch {
         session: name,
         spec,
@@ -1030,8 +1012,12 @@ fn launch_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<
         .pending()
         .and_then(|p| harness.acknowledged(workdir, p).ok().flatten())
     {
+        let before = record.clone();
         record.acknowledge(seen);
-        svc.store.put_record(name, &record)?;
+        match svc.store.replace_record(name, Some(&before), &record)? {
+            // Another start's record isn't this launch's to acknowledge.
+            Replaced::Done | Replaced::Changed => {}
+        }
     }
     let bootstrap = record.pending().map(|p| &p.prompt);
     // A scratch directory that can't be made leaves the system's temporary
@@ -1282,6 +1268,8 @@ pub fn spawn_sweep(svc: Services<'_>, removed: &[AgentWorktree]) -> Result<()> {
     Ok(())
 }
 
+mod recorded;
+use recorded::Recorded;
 mod removal;
 pub use removal::{
     Approved, BranchLoss, Consent, Deletes, Doom, DoomedBranch, Hazard, Hazardous, RemovalPlan,

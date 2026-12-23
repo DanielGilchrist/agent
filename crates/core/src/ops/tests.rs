@@ -262,7 +262,158 @@ fn new_agents_get_a_worktree_a_record_and_a_bootstrap_for_launch() {
             .ends_with("fix ci")
     );
     let created = w.host.created.lock().expect("lock");
-    assert_eq!(created[0].1.args, ["exec", "fix"]);
+    assert_eq!(created[0].pane.args(), ["exec", "fix"]);
+}
+
+/// The prompt the last session's `agent exec` would read as it starts.
+fn launched_with(w: &World) -> Option<String> {
+    let created = w.host.created.lock().expect("lock");
+    let record = created.last().expect("a session").record.clone();
+    pending_text(&record.expect("a record stored before the session is created"))
+}
+
+fn stored(w: &World) -> AgentRecord {
+    w.store
+        .record(&session("fix"))
+        .expect("succeeds")
+        .expect("recorded")
+}
+
+fn pending_text(record: &AgentRecord) -> Option<String> {
+    record.pending().map(|p| p.prompt.as_str().to_owned())
+}
+
+fn start_fix(w: &World, at: &Startable, task: Option<&str>) -> Result<Launch> {
+    start(w.svc(), at, w.harness(), task.map(prompt))
+}
+
+fn create_fails(w: &World, fails: bool) {
+    *w.host.create_fails.lock().expect("lock") = fails;
+}
+
+#[test]
+fn an_agents_record_is_stored_before_the_session_that_reads_it_is_created() {
+    let w = World::new();
+    let repo = w.vcs.root.clone();
+    attach(
+        w.svc(),
+        &agent("fix"),
+        Some(&prompt("go")),
+        Some(&repo),
+        w.harness(),
+    )
+    .expect("succeeds");
+    assert!(launched_with(&w).expect("a prompt").ends_with("go"));
+}
+
+#[test]
+fn an_exited_agent_started_again_with_a_prompt_launches_with_that_one() {
+    let w = World::new();
+    let at = w.exited("fix");
+    start_fix(&w, &at, Some("first")).expect("starts");
+    start_fix(&w, &at, Some("second")).expect("starts");
+    assert_eq!(launched_with(&w).as_deref(), Some("second"));
+}
+
+#[test]
+fn a_failed_start_keeps_the_record_and_its_prompt_is_not_sent_by_a_later_one() {
+    let w = World::new();
+    let at = w.exited("fix");
+    w.store.records.lock().expect("lock").clear();
+    create_fails(&w, true);
+    assert!(matches!(
+        start_fix(&w, &at, Some("go")),
+        Err(Error::Host(_))
+    ));
+    assert_eq!(pending_text(&stored(&w)), None);
+    create_fails(&w, false);
+    start_fix(&w, &at, None).expect("starts");
+    assert_eq!(launched_with(&w), None);
+}
+
+#[test]
+fn a_failed_start_puts_back_the_prompt_that_was_pending_before_it() {
+    let w = World::new();
+    let at = w.exited("fix");
+    start_fix(&w, &at, Some("first")).expect("starts");
+    let before = stored(&w);
+    create_fails(&w, true);
+    assert!(start_fix(&w, &at, Some("second")).is_err());
+    assert_eq!(stored(&w), before);
+    assert_eq!(pending_text(&before).as_deref(), Some("first"));
+}
+
+fn overtaken_by(w: &World, prompt_text: &str) -> AgentRecord {
+    let theirs = stored(w).relaunched(Some(prompt(prompt_text)));
+    *w.store.overtaking.lock().expect("lock") = Some(theirs.clone());
+    theirs
+}
+
+#[test]
+fn a_start_that_read_the_record_before_another_replaced_it_is_refused_and_changes_nothing() {
+    let w = World::new();
+    let at = w.exited("fix");
+    let activity = w.store.activity(&session("fix")).expect("reads");
+    let steps = w.journal().steps();
+    let winners = overtaken_by(&w, "winner");
+    let loser = start_fix(&w, &at, Some("loser"));
+    assert!(matches!(
+        loser,
+        Err(Error::ChangedWhileStarting(name)) if name == session("fix")
+    ));
+    assert_eq!(stored(&w), winners);
+    assert_eq!(w.store.activity(&session("fix")).expect("reads"), activity);
+    assert_eq!(w.journal().steps(), steps);
+}
+
+#[test]
+fn a_start_that_cannot_mark_its_launch_withdraws_its_prompt_and_creates_nothing() {
+    let w = World::new();
+    let at = w.exited("fix");
+    let before = stored(&w);
+    *w.store.report_fails.lock().expect("lock") = true;
+    assert!(matches!(
+        start_fix(&w, &at, Some("go")),
+        Err(Error::Store(StoreError::Io { .. }))
+    ));
+    assert_eq!(stored(&w), before);
+    assert!(w.host.created.lock().expect("lock").is_empty());
+}
+
+#[test]
+fn a_launch_leaves_a_record_replaced_before_it_could_acknowledge_the_prompt() {
+    let w = World::new();
+    record_for_fix(&w);
+    let pending = stored(&w).relaunched(Some(prompt("seen")));
+    w.store
+        .records
+        .lock()
+        .expect("lock")
+        .insert(session("fix"), pending);
+    w.harnesses.0.active.store(true, Ordering::SeqCst);
+    let winners = overtaken_by(&w, "winner");
+    let spec = exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("launches");
+    assert!(spec.arguments().is_empty(), "{spec:?}");
+    assert_eq!(stored(&w), winners);
+}
+
+#[test]
+fn a_failed_start_leaves_a_record_that_changed_after_it_was_stored() {
+    let w = World::new();
+    let at = w.exited("fix");
+    let recorded = Recorded::store(
+        w.svc(),
+        &at,
+        Some(stored(&w)),
+        w.harness().id(),
+        Some(prompt("loser")),
+    )
+    .expect("stores");
+    start_fix(&w, &at, Some("winner")).expect("starts");
+    let winners = stored(&w);
+    create_fails(&w, true);
+    assert!(recorded.create(|| Ok(())).is_err());
+    assert_eq!(stored(&w), winners);
 }
 
 #[test]
@@ -371,8 +522,10 @@ fn restarts_keep_the_agents_recorded_harness() {
     let wt = w.existing_worktree("fix");
     let record = AgentRecord::new("codex".parse().expect("parses"), None);
     w.store
-        .put_record(&session("fix"), &record)
-        .expect("succeeds");
+        .records
+        .lock()
+        .expect("lock")
+        .insert(session("fix"), record);
     let result = start(
         w.svc(),
         &Startable::worktree(
@@ -1053,12 +1206,10 @@ fn no_catalogue() -> discover::Catalogue {
 fn a_pin_for_an_agent_deleted_outside_agent_is_dropped_and_pruned_even_with_a_record() {
     let w = World::new();
     w.existing_worktree("fix");
-    w.store
-        .put_record(
-            &session("by-hand"),
-            &AgentRecord::new("claude".parse().expect("parses"), None),
-        )
-        .expect("succeeds");
+    w.store.records.lock().expect("lock").insert(
+        session("by-hand"),
+        AgentRecord::new("claude".parse().expect("parses"), None),
+    );
     pin_in(&w, "gone");
     pin_in(&w, "by-hand");
     pin_in(&w, "fix");
@@ -1469,7 +1620,7 @@ fn attaching_here_starts_the_worktrees_agent_and_never_creates_one() {
     assert_eq!(launch.session.as_str(), "fix");
     let created = world.host.created.lock().expect("lock");
     assert_eq!(created.len(), 1);
-    assert_eq!(created[0].1.cwd, fix.path());
+    assert_eq!(created[0].pane.cwd(), fix.path());
     drop(created);
 
     let gone = world
@@ -1561,12 +1712,10 @@ fn a_record_from_an_earlier_run_reads_as_booting_as_soon_as_the_session_starts()
 }
 
 fn record_for_fix(w: &World) {
-    w.store
-        .put_record(
-            &session("fix"),
-            &AgentRecord::new(w.harness().id().clone(), None),
-        )
-        .expect("stores");
+    w.store.records.lock().expect("lock").insert(
+        session("fix"),
+        AgentRecord::new(w.harness().id().clone(), None),
+    );
 }
 
 #[test]

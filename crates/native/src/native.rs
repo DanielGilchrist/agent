@@ -212,9 +212,9 @@ impl Native {
         let mut args: Vec<OsString> = vec![name.as_str().into(), "--spawn".into()];
         args.extend(["--osc52".into(), self.osc52.word().into()]);
         if let Some(pane) = command {
-            args.extend(["--cwd".into(), pane.cwd.clone().into(), "--".into()]);
-            args.push(pane.program.clone());
-            args.extend(pane.args.iter().map(OsString::from));
+            args.extend(["--cwd".into(), pane.cwd().into(), "--".into()]);
+            args.push(pane.program().into());
+            args.extend(pane.args().iter().map(OsString::from));
         }
         let output = self
             .host_command(&args)
@@ -361,7 +361,7 @@ impl SessionHost for Native {
     ) -> Result<LaunchSpec, HostError> {
         let name = name.session();
         self.spawn(name, Some(pane))?;
-        Ok(self.attach(name, how).cwd(&pane.cwd))
+        Ok(self.attach(name, how).cwd(pane.cwd()))
     }
 
     fn start_detached(&self, name: &SessionName) -> Result<(), HostError> {

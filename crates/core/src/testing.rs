@@ -20,9 +20,9 @@ use crate::ports::{
     Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase, Extent, Fetch, FileDiff,
     Forge, Harness, HarnessError, HarnessId, Harnesses, Hint, HostError, LaunchCtx, ListError,
     Listing, Liveness, LocalBranch, Lookup, Observation, PaneCommand, PendingPrompt, Probe,
-    PullRequestHead, RemoteBranch, RemoteRef, Rendering, RepoWorktrees, Seen, SessionHost,
-    SessionInfo, SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState, TranscriptStamp,
-    Unlisted, Unlisting, Vcs, WorktreeFacts, WorktreeStart,
+    PullRequestHead, RemoteBranch, RemoteRef, Rendering, Replaced, RepoWorktrees, Seen,
+    SessionHost, SessionInfo, SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState,
+    TranscriptStamp, Unlisted, Unlisting, Vcs, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 
@@ -404,7 +404,7 @@ impl Forge for FakeForge {
 pub struct FakeHost {
     pub sessions: Mutex<Vec<SessionInfo>>,
     /// The panes sessions were created with. The journal says when.
-    pub created: Mutex<Vec<(SessionName, PaneCommand)>>,
+    pub created: Mutex<Vec<Created>>,
     pub deleted: Mutex<Vec<SessionName>>,
     pub written: Mutex<Vec<(SessionName, Vec<u8>)>>,
     /// Creating a session fails, as when the host can't be reached.
@@ -422,7 +422,24 @@ pub struct FakeHost {
     /// How many listings go by before a session started detached shows.
     pub start_lag: Mutex<usize>,
     lagging: Mutex<Vec<Lag>>,
+    records: Records,
     pub journal: Journal,
+}
+
+type Records = Arc<Mutex<HashMap<SessionName, AgentRecord>>>;
+
+/// A session a [`FakeHost`] created.
+#[derive(Debug, Clone)]
+pub struct Created {
+    pub pane: PaneCommand,
+    /// What the store held for the session as it was created, which its
+    /// `agent exec` reads. Only a [`World`] wires the host to its store.
+    pub record: Option<AgentRecord>,
+}
+
+/// A pane running any command, for tests of a session host.
+pub fn pane(program: &str, args: &[&str], cwd: &Path) -> PaneCommand {
+    PaneCommand::new(program, args.iter().map(ToString::to_string).collect(), cwd)
 }
 
 /// A session the host lists as it was for a few more listings.
@@ -539,10 +556,10 @@ impl SessionHost for FakeHost {
         }
         let name = name.session();
         self.journal.push(Step::Create(name.clone()));
-        self.created
-            .lock()
-            .expect("succeeds")
-            .push((name.clone(), pane.clone()));
+        self.created.lock().expect("succeeds").push(Created {
+            pane: pane.clone(),
+            record: self.records.lock().expect("lock").get(name).cloned(),
+        });
         Ok(LaunchSpec::new("create").arg(name.as_str()))
     }
 
@@ -645,7 +662,10 @@ impl SessionHost for FakeHost {
 #[derive(Default)]
 pub struct MemStore {
     pub pins: Mutex<Vec<SessionName>>,
-    pub records: Mutex<HashMap<SessionName, AgentRecord>>,
+    pub records: Records,
+    /// Another writer's record for the same agent, which lands just before
+    /// the next replace.
+    pub overtaking: Mutex<Option<AgentRecord>>,
     pub last_selected: Mutex<Option<SessionName>>,
     pub activities: Mutex<HashMap<SessionName, Activity>>,
     pub repos: Mutex<Vec<RepoRoot>>,
@@ -709,12 +729,21 @@ impl Store for MemStore {
         Ok(self.records.lock().expect("lock").get(name).cloned())
     }
 
-    fn put_record(&self, name: &SessionName, record: &AgentRecord) -> Result<(), StoreError> {
-        self.records
-            .lock()
-            .expect("succeeds")
-            .insert(name.clone(), record.clone());
-        Ok(())
+    fn replace_record(
+        &self,
+        name: &SessionName,
+        before: Option<&AgentRecord>,
+        record: &AgentRecord,
+    ) -> Result<Replaced, StoreError> {
+        let mut records = self.records.lock().expect("lock");
+        if let Some(theirs) = self.overtaking.lock().expect("lock").take() {
+            records.insert(name.clone(), theirs);
+        }
+        if records.get(name) != before {
+            return Ok(Replaced::Changed);
+        }
+        records.insert(name.clone(), record.clone());
+        Ok(Replaced::Done)
     }
 
     fn recorded(&self) -> Result<Vec<SessionName>, StoreError> {
@@ -1075,9 +1104,13 @@ impl World {
         let root = dir.path().join("src/api");
         std::fs::create_dir_all(&root).expect("creates");
         let journal = Journal::default();
+        let store = MemStore::with(journal.clone());
         Self {
-            host: FakeHost::with(journal.clone()),
-            store: MemStore::with(journal.clone()),
+            host: FakeHost {
+                records: store.records.clone(),
+                ..FakeHost::with(journal.clone())
+            },
+            store,
             harnesses: FakeHarnesses(FakeHarness::with(journal)),
             vcs: FakeVcs::new(&root),
             forge: FakeForge::default(),
@@ -1131,12 +1164,10 @@ impl World {
     pub fn agent(&self, name: &str, doing: Doing) -> Startable {
         let wt = self.existing_worktree(name);
         let session: SessionName = name.parse().expect("parses");
-        self.store
-            .put_record(
-                &session,
-                &AgentRecord::new(self.harness().id().clone(), None),
-            )
-            .expect("stores");
+        self.store.records.lock().expect("lock").insert(
+            session.clone(),
+            AgentRecord::new(self.harness().id().clone(), None),
+        );
         self.add_session(name, SessionStatus::Live { cwd: None });
         let event = match doing {
             Doing::Idle => MainEvent::Finished {

@@ -75,11 +75,7 @@ impl Fixture {
     }
 
     fn pane(&self, script: &str) -> PaneCommand {
-        PaneCommand {
-            program: "sh".into(),
-            args: vec!["-c".into(), script.into()],
-            cwd: self.dir.path().to_path_buf(),
-        }
+        agent_core::testing::pane("sh", &["-c", script], self.dir.path())
     }
 
     fn create(&self, session: &str, script: &str) -> agent_core::process::LaunchSpec {

@@ -382,12 +382,10 @@ mod tests {
     fn every_session_agent_ls_shows_is_offered_even_one_matching_no_repo() {
         let w = World::new();
         w.store.pin(&session("pinned")).expect("pins");
-        w.store
-            .put_record(
-                &session("recorded"),
-                &AgentRecord::new("claude".parse().expect("parses"), None),
-            )
-            .expect("puts");
+        w.store.records.lock().expect("lock").insert(
+            session("recorded"),
+            AgentRecord::new("claude".parse().expect("parses"), None),
+        );
         w.store.list_repo(&w.vcs.root).expect("lists");
         host_session(&w, "stray", SessionStatus::Exited { cwd: None });
         host_session(&w, "recorded", SessionStatus::Live { cwd: None });

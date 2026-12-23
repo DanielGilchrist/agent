@@ -95,6 +95,8 @@ Launching, stopping and removing:
 - A harness is launched only through an `Installed`, which is made by finding its program. It is made before a worktree is created or a session is stopped.
 - A session is killed only through a `Running`, a worktree removed only through an `Approved` and an agent restarted only through a `Restart`. Only `core` builds them, and none can be built for the session the caller runs in.
 - `ops::remove` and `ops::restart` look again before they touch anything, and refuse when more would be lost or stopped than the user was shown.
+- Only `core` can build the `PaneCommand` a session is created with. `Recorded::create` marks the launch and builds it, using up a `Recorded`, which is made by storing the record of the `Startable` it starts. The program starts before the host's `create` returns, and reads the record at once. A mark or a `create` that fails takes this start's prompt back and leaves the record.
+- A record is written only through `Store::replace_record`, which refuses when it is no longer the one the writer read.
 - A launch is recorded through a `LaunchMark`, whose `settle` ends the record when the launch fails.
 - Text is typed into an agent only when `Activity::hold` says it can't land in a menu. Nothing waits to be sent later.
 

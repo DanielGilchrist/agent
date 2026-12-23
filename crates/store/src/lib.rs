@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use agent_core::activity::{Activity, Going, Reported, Stopped};
 use agent_core::names::{AgentName, SessionName};
 use agent_core::paths::{PathError, RepoRoot, home};
-use agent_core::ports::{AgentRecord, Hint, Listing, Store, StoreError, Unlisting};
+use agent_core::ports::{AgentRecord, Hint, Listing, Replaced, Store, StoreError, Unlisting};
 use nix::fcntl::{Flock, FlockArg};
 
 /// Pins and agent records under `$XDG_STATE_HOME/<name>`, by the
@@ -326,10 +326,19 @@ impl Store for FsStore {
             })
     }
 
-    fn put_record(&self, name: &SessionName, record: &AgentRecord) -> Result<(), StoreError> {
+    fn replace_record(
+        &self,
+        name: &SessionName,
+        before: Option<&AgentRecord>,
+        record: &AgentRecord,
+    ) -> Result<Replaced, StoreError> {
         let _lock = self.lock()?;
+        if self.record(name)?.as_ref() != before {
+            return Ok(Replaced::Changed);
+        }
         let json = serde_json::to_vec_pretty(record).expect("records serialize");
-        write_atomic(&self.record_path(name), &json)
+        write_atomic(&self.record_path(name), &json)?;
+        Ok(Replaced::Done)
     }
 
     fn recorded(&self) -> Result<Vec<SessionName>, StoreError> {
@@ -373,6 +382,7 @@ impl Store for FsStore {
 
     fn forget(&self, name: &SessionName) -> Result<(), StoreError> {
         self.unpin(name)?;
+        let _lock = self.lock()?;
         for path in [self.record_path(name), self.activity_path(name)] {
             match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_err(&path)(e)),
@@ -486,8 +496,8 @@ mod tests {
         let store = FsStore::new(dir.path().to_path_buf());
         assert_eq!(store.recorded().expect("reads"), Vec::new());
         let record = AgentRecord::new("claude".parse().expect("parses"), None);
-        store.put_record(&name("b"), &record).expect("puts");
-        store.put_record(&name("a"), &record).expect("puts");
+        put(&store, "b", &record);
+        put(&store, "a", &record);
         std::fs::write(dir.path().join("records/notes.txt"), "x").expect("writes");
         std::fs::write(dir.path().join("records/bad name.json"), "x").expect("writes");
         assert_eq!(store.recorded().expect("reads"), [name("a"), name("b")]);
@@ -559,7 +569,7 @@ mod tests {
             "claude".parse().expect("parses"),
             Some("go".parse().expect("parses")),
         );
-        store.put_record(&name("a"), &record).expect("succeeds");
+        put(&store, "a", &record);
         store.pin(&name("a")).expect("succeeds");
         assert_eq!(store.record(&name("a")).expect("succeeds"), Some(record));
         store.forget(&name("a")).expect("succeeds");
@@ -570,9 +580,85 @@ mod tests {
         );
     }
 
+    fn put(store: &dyn Store, agent: &str, record: &AgentRecord) {
+        let replaced = store.replace_record(&name(agent), None, record);
+        assert_eq!(replaced.expect("writes"), Replaced::Done);
+    }
+
+    fn asking(prompt: &str) -> AgentRecord {
+        AgentRecord::new(
+            "claude".parse().expect("parses"),
+            Some(prompt.parse().expect("parses")),
+        )
+    }
+
+    fn a_record_is_replaced_only_while_it_is_the_one_that_was_read(store: &dyn Store) {
+        let (first, second, third) = (asking("first"), asking("second"), asking("third"));
+        let replace = |before: Option<&AgentRecord>, record| {
+            store
+                .replace_record(&name("a"), before, record)
+                .expect("writes")
+        };
+        assert_eq!(replace(Some(&first), &second), Replaced::Changed);
+        assert_eq!(store.record(&name("a")).expect("reads"), None);
+        assert_eq!(replace(None, &first), Replaced::Done);
+        assert_eq!(replace(Some(&first), &second), Replaced::Done);
+        for stale in [None, Some(&first)] {
+            assert_eq!(replace(stale, &third), Replaced::Changed);
+        }
+        assert_eq!(store.record(&name("a")).expect("reads"), Some(second));
+    }
+
+    #[test]
+    fn both_stores_refuse_to_replace_a_record_that_changed() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        a_record_is_replaced_only_while_it_is_the_one_that_was_read(&FsStore::new(
+            dir.path().to_path_buf(),
+        ));
+        a_record_is_replaced_only_while_it_is_the_one_that_was_read(
+            &agent_core::testing::MemStore::default(),
+        );
+    }
+
+    #[test]
+    fn of_several_writers_that_read_the_same_record_exactly_one_replaces_it() {
+        const WRITERS: usize = 8;
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = FsStore::new(dir.path().to_path_buf());
+        let together = std::sync::Barrier::new(WRITERS);
+        for _ in 0..50 {
+            let before = store.record(&name("a")).expect("reads");
+            let won: Vec<AgentRecord> = std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..WRITERS)
+                    .map(|i| {
+                        let (store, together, before) = (&store, &together, before.as_ref());
+                        scope.spawn(move || {
+                            let record = asking(&format!("writer {i}"));
+                            together.wait();
+                            let replaced = store.replace_record(&name("a"), before, &record);
+                            match replaced.expect("writes") {
+                                Replaced::Done => Some(record),
+                                Replaced::Changed => None,
+                            }
+                        })
+                    })
+                    .collect();
+                writers
+                    .into_iter()
+                    .filter_map(|writer| writer.join().expect("joins"))
+                    .collect()
+            });
+            assert_eq!(won.len(), 1, "{won:?}");
+            assert_eq!(
+                store.record(&name("a")).expect("reads").as_ref(),
+                won.first()
+            );
+        }
+    }
+
     fn forgetting_unpins_and_drops_the_record(store: &dyn Store) {
         let record = AgentRecord::new("claude".parse().expect("parses"), None);
-        store.put_record(&name("a"), &record).expect("succeeds");
+        put(store, "a", &record);
         store.pin(&name("a")).expect("succeeds");
         store.pin(&name("b")).expect("succeeds");
         store.forget(&name("a")).expect("succeeds");

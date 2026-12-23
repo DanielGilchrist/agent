@@ -894,12 +894,40 @@ pub trait ClientControl: Send + Sync {
 }
 
 /// The command a new session's pane runs. Hosts store it to re-run when a
-/// session is resurrected, so it carries no environment of its own.
+/// session is resurrected, so it carries no environment of its own. Only
+/// `core` builds one, so a host is never handed an `agent exec` whose agent
+/// has no record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneCommand {
-    pub program: OsString,
-    pub args: Vec<String>,
-    pub cwd: PathBuf,
+    program: OsString,
+    args: Vec<String>,
+    cwd: PathBuf,
+}
+
+impl PaneCommand {
+    pub(crate) fn new(
+        program: impl Into<OsString>,
+        args: Vec<String>,
+        cwd: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            program: program.into(),
+            args,
+            cwd: cwd.into(),
+        }
+    }
+
+    pub fn program(&self) -> &OsStr {
+        &self.program
+    }
+
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
 }
 
 /// A read-only view of a live session. It isn't a client, so it resizes
@@ -1700,7 +1728,14 @@ pub trait Store: Send + Sync {
     /// Unpinned already is fine.
     fn unpin(&self, name: &SessionName) -> Result<(), StoreError>;
     fn record(&self, name: &SessionName) -> Result<Option<AgentRecord>, StoreError>;
-    fn put_record(&self, name: &SessionName, record: &AgentRecord) -> Result<(), StoreError>;
+    /// Stores `record` for `name` if its record is still `before`, in one step
+    /// no other write can come between. Otherwise nothing is written.
+    fn replace_record(
+        &self,
+        name: &SessionName,
+        before: Option<&AgentRecord>,
+        record: &AgentRecord,
+    ) -> Result<Replaced, StoreError>;
     fn forget(&self, name: &SessionName) -> Result<(), StoreError>;
     /// `name`'s own directory for temporary files, made if missing. It
     /// outlives the session, and only [`remove_scratch`](Self::remove_scratch)
@@ -1740,6 +1775,14 @@ pub trait Store: Send + Sync {
     /// Lists `repo` last.
     fn list_repo(&self, repo: &RepoRoot) -> Result<Listing, StoreError>;
     fn unlist_repo(&self, repo: &RepoRoot) -> Result<Unlisting, StoreError>;
+}
+
+/// What replacing a record did.
+#[must_use = "a record that had changed was not replaced"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replaced {
+    Done,
+    Changed,
 }
 
 /// What listing a repo did.
