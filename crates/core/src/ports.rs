@@ -951,7 +951,7 @@ pub trait SessionHost: Send + Sync {
     /// variable the host sets for its programs. `var` reads one variable.
     fn own_session(&self, var: &dyn Fn(&str) -> Option<String>) -> Option<SessionName>;
     /// Environment variables to drop so a client can run inside the host.
-    fn nesting_env(&self) -> Vec<&'static str>;
+    fn nesting_env(&self) -> Vec<String>;
 }
 
 /// What an attach is for, which decides who owns the session's size and

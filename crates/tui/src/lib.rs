@@ -65,7 +65,9 @@ const FRAME: Duration = Duration::from_millis(16);
 const REFRESH_EVERY: Duration = Duration::from_secs(3);
 const INPUT_POLL: Duration = Duration::from_millis(50);
 /// Where actions are configured, for messages.
-pub const CONFIG_HINT: &str = "~/.config/agent/config.toml";
+pub fn config_hint() -> String {
+    format!("~/.config/{}/config.toml", agent_core::command::installed())
+}
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub struct Options {

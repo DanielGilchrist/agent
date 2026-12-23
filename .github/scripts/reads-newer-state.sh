@@ -4,9 +4,12 @@
 #
 #   reads-newer-state.sh <older> <newer>
 set -euo pipefail
-older="$(realpath "$1")" newer="$(realpath "$2")"
-
 home="$(mktemp -d /tmp/downgrade.XXXXXX)"
+# Where a build keeps its state goes by its file's name.
+mkdir "$home/older" "$home/newer"
+older="$home/older/agent" newer="$home/newer/agent"
+cp "$1" "$older"
+cp "$2" "$newer"
 export HOME="$home" XDG_STATE_HOME="$home/state" XDG_CONFIG_HOME="$home/config"
 export AGENT_WORKTREES="$home/wt" AGENT_RUNTIME_DIR="$home/run" AGENT_CLAUDE="$home/harness"
 unset AGENT_SESSION

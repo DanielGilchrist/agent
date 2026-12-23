@@ -3,6 +3,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::command;
 use crate::complete::{SOURCE_BUDGET, bounded};
 use crate::names::AgentName;
 
@@ -209,6 +210,14 @@ pub enum WorktreeState {
     Gone,
 }
 
+fn default_root(installed: &str) -> String {
+    if installed == command::APP {
+        "worktrees".into()
+    } else {
+        format!("{installed}-worktrees")
+    }
+}
+
 /// Where agent worktrees live on disk.
 #[derive(Debug, Clone)]
 pub struct Layout {
@@ -222,11 +231,12 @@ impl Layout {
         })
     }
 
-    /// `$AGENT_WORKTREES`, defaulting to `~/worktrees`.
+    /// `$AGENT_WORKTREES`, defaulting to `~/worktrees`, or for an install
+    /// under another name `$<NAME>_WORKTREES` and `~/<name>-worktrees`.
     pub fn from_env() -> Result<Self, PathError> {
-        let root = match std::env::var_os("AGENT_WORKTREES") {
+        let root = match std::env::var_os(command::variable("WORKTREES")) {
             Some(root) => PathBuf::from(root),
-            None => home()?.join("worktrees"),
+            None => home()?.join(default_root(command::installed())),
         };
         Self::linked(root)
     }

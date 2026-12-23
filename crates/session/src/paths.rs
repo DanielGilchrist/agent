@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use agent_core::command::APP;
+use agent_core::command;
 use agent_core::names::SessionName;
 use nix::unistd::Uid;
 
@@ -22,7 +22,7 @@ const SUN_PATH: usize = if cfg!(any(target_os = "linux", target_os = "android"))
 pub enum RuntimeError {
     #[error("the runtime directory {path} {problem}")]
     Unfit { path: PathBuf, problem: Unfit },
-    #[error("AGENT_RUNTIME_DIR is {0}, which isn't an absolute path")]
+    #[error("{variable} is {0}, which isn't an absolute path", variable = runtime_variable())]
     Relative(PathBuf),
     #[error("the runtime directory {path}: {source}")]
     Io { path: PathBuf, source: io::Error },
@@ -48,8 +48,14 @@ pub struct SocketPathTooLong {
     pub max: usize,
 }
 
+/// `AGENT_RUNTIME_DIR`, or its equivalent for an install under another name.
+pub fn runtime_variable() -> String {
+    command::variable("RUNTIME_DIR")
+}
+
 /// Where a runtime directory is wanted: `AGENT_RUNTIME_DIR` as given, else
-/// `$XDG_RUNTIME_DIR/agent`, else `/tmp/agent-<uid>`.
+/// `$XDG_RUNTIME_DIR/<name>`, else `/tmp/<name>-<uid>`, by the name the
+/// program is installed under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeDir(PathBuf);
 
@@ -65,7 +71,7 @@ impl RuntimeDir {
     /// ignored, as the XDG specification says.
     pub fn from_env() -> Result<Self, RuntimeError> {
         Self::from_vars(
-            std::env::var_os("AGENT_RUNTIME_DIR"),
+            std::env::var_os(runtime_variable()),
             std::env::var_os("XDG_RUNTIME_DIR"),
         )
     }
@@ -85,8 +91,8 @@ impl RuntimeDir {
     pub fn locate(explicit: Option<PathBuf>, xdg: Option<PathBuf>, uid: Uid) -> Self {
         Self(match (explicit, xdg) {
             (Some(explicit), _) => explicit,
-            (None, Some(xdg)) => xdg.join(APP),
-            (None, None) => PathBuf::from(format!("/tmp/{APP}-{uid}")),
+            (None, Some(xdg)) => xdg.join(command::installed()),
+            (None, None) => PathBuf::from(format!("/tmp/{}-{uid}", command::installed())),
         })
     }
 

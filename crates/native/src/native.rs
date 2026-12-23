@@ -56,7 +56,7 @@ pub struct Native {
 }
 
 impl Native {
-    /// `state` is the directory `FsStore` keeps, `<XDG_STATE_HOME>/agent`.
+    /// `state` is the directory `FsStore` keeps, `<XDG_STATE_HOME>/<name>`.
     /// The host processes this starts find it again by that variable, so
     /// they read the same records.
     pub fn new(
@@ -188,7 +188,7 @@ impl Native {
         command
             .args(["session", "host"])
             .args(args)
-            .env("AGENT_RUNTIME_DIR", self.runtime.path())
+            .env(agent_session::runtime_variable(), self.runtime.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -425,8 +425,8 @@ impl SessionHost for Native {
         agent_session::own_session(var)
     }
 
-    fn nesting_env(&self) -> Vec<&'static str> {
-        vec![agent_session::SESSION_VAR]
+    fn nesting_env(&self) -> Vec<String> {
+        vec![agent_session::session_variable()]
     }
 }
 

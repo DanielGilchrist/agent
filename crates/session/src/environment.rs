@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+use agent_core::command;
 use agent_core::names::SessionName;
 use nix::unistd::Uid;
 
@@ -52,13 +53,17 @@ const DENIED: [Denied; 21] = [
 
 const TERM: &str = "xterm-256color";
 const COLORTERM: &str = "truecolor";
-pub const SESSION: &str = "AGENT_SESSION";
+/// `AGENT_SESSION`, or its equivalent for an install under another name.
+pub fn session_variable() -> String {
+    command::variable("SESSION")
+}
+
 const AUTH_SOCK: &str = "SSH_AUTH_SOCK";
 
 /// The session whose program the caller runs in, from the `AGENT_SESSION` the
 /// host sets for it, read through `var`.
 pub fn own_session(var: &dyn Fn(&str) -> Option<String>) -> Option<SessionName> {
-    var(SESSION)?.parse().ok()
+    var(&session_variable())?.parse().ok()
 }
 
 /// What the program's `SSH_AUTH_SOCK` is, decided once from the spawner's
@@ -153,10 +158,11 @@ impl ChildEnvironment {
     }
 
     pub(crate) fn build(self) -> Vec<(OsString, OsString)> {
+        let session = session_variable();
         let mut set: Vec<(&str, OsString)> = vec![
             ("TERM", TERM.into()),
             ("COLORTERM", COLORTERM.into()),
-            (SESSION, self.session.as_str().into()),
+            (&session, self.session.as_str().into()),
         ];
         if let AgentSocket::Use(path) = &self.agent {
             set.push((AUTH_SOCK, path.clone().into_os_string()));

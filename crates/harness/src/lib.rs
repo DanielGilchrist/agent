@@ -88,7 +88,7 @@ const TEMP_ROOT_ENV: &str = "CLAUDE_CODE_TMPDIR";
 
 pub struct Claude {
     id: HarnessId,
-    /// The `claude` executable: `$AGENT_CLAUDE`, or `claude` on the PATH.
+    /// The `claude` executable: `$AGENT_CLAUDE` (see [`agent_core::command::variable`]), or `claude` on the PATH.
     program: Arc<OsString>,
     projects: PathBuf,
     /// Where Claude Code registers its live sessions, one JSON per process.
@@ -113,7 +113,8 @@ impl Claude {
             settings,
             ..Self::with_program(
                 home,
-                std::env::var_os("AGENT_CLAUDE").unwrap_or_else(|| "claude".into()),
+                std::env::var_os(agent_core::command::variable("CLAUDE"))
+                    .unwrap_or_else(|| "claude".into()),
             )
         }
     }

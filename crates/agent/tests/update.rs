@@ -21,7 +21,7 @@ struct Machine {
 }
 
 impl Machine {
-    /// With a copy of this build installed as `crew`.
+    /// With a copy of this build installed as `intern`.
     fn new() -> Self {
         let home = tempfile::Builder::new()
             .prefix("update")
@@ -34,7 +34,7 @@ impl Machine {
     }
 
     fn installed(&self) -> PathBuf {
-        self.home.path().join("bin/crew")
+        self.home.path().join("bin/intern")
     }
 
     fn publish(&self, at: &str, program: &[u8], described: &[u8]) {
@@ -63,13 +63,13 @@ impl Machine {
             .env("HOME", home)
             .env("XDG_STATE_HOME", home.join("state"))
             .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("AGENT_WORKTREES", home.join("wt"))
-            .env("AGENT_RUNTIME_DIR", home.join("run"))
+            .env("INTERN_WORKTREES", home.join("wt"))
+            .env("INTERN_RUNTIME_DIR", home.join("run"))
             .env(
-                "AGENT_RELEASES",
+                "INTERN_RELEASES",
                 format!("file://{}", home.join("releases").display()),
             )
-            .env_remove("AGENT_SESSION")
+            .env_remove("INTERN_SESSION")
             .current_dir(home)
             .output()
             .expect("runs");
@@ -103,7 +103,7 @@ fn a_channel_replaces_the_program_under_the_name_it_was_installed_as() {
         let (done, said) = machine.update(&[flag]);
         assert!(done, "{said}");
         assert!(
-            said.contains("crew update: installed 0.9.0, was dev"),
+            said.contains("intern update: installed 0.9.0, was dev"),
             "{said}"
         );
         assert!(!said.contains("restart"), "nothing is running: {said}");

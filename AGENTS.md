@@ -86,6 +86,7 @@ workers ──────┴─▶ Msg ──▶ update(&mut Model) ──▶ V
 Boundaries:
 
 - `core` names no harness, no session host and no terminal. A Claude hook name, a session host's flag or a wezterm variable in `core` or `tui` is a bug. Terminal-specific behaviour is user config (`terminal_event` actions).
+- Directories and environment variables go by the name the program is installed under, through `command::installed` and `command::variable`. Never write `AGENT_` or `agent` into one.
 - `tui` reaches the world only through `Backend` on worker threads, and never imports an adapter crate.
 - A host's limits, such as its session name length, are declared by its adapter. `core` and `tui` speak of "the session host's limit".
 

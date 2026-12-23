@@ -11,7 +11,8 @@ use agent_core::paths::{PathError, RepoRoot, home};
 use agent_core::ports::{AgentRecord, Hint, Listing, Store, StoreError, Unlisting};
 use nix::fcntl::{Flock, FlockArg};
 
-/// Pins and agent records under `$XDG_STATE_HOME/agent`. Read-modify-write
+/// Pins and agent records under `$XDG_STATE_HOME/<name>`, by the
+/// name the program is installed under. Read-modify-write
 /// cycles hold one advisory lock for the whole store, so the CLI and a
 /// running TUI don't lose each other's updates. It is global because a hold
 /// is one small read and an atomic rename, and a lock per session would
@@ -46,7 +47,7 @@ impl FsStore {
             Some(dir) if dir.is_absolute() => dir,
             _ => home()?.join(".local/state"),
         };
-        Ok(Self::new(base.join(agent_core::command::APP)))
+        Ok(Self::new(base.join(agent_core::command::installed())))
     }
 
     pub fn dir(&self) -> &Path {

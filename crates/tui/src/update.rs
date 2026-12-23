@@ -2970,7 +2970,7 @@ fn open_actions(m: &mut Model, target: Option<&Entry>) {
         }
         _ if m.actions.is_empty() => m.info(format!(
             "no actions · add [[action]] to {}",
-            crate::CONFIG_HINT
+            crate::config_hint()
         )),
         Some(entry) => m.overlay = Overlay::Actions(entry.name().clone()),
         None => m.info(says("select an agent to run an action on")),

@@ -32,6 +32,15 @@ chmod +x ~/.local/bin/intern
 ```
 You then run `intern` instead of `agent`, and `intern --help` and error messages say `intern` too. To change the title and wording inside the TUI, see [Branding](#branding).
 
+Everything it keeps goes by that name as well, so it can't clash with another program called `agent`. See [Where things live](#where-things-live).
+
+> [!CAUTION]
+> Pick a name before you start any agents. If you rename the file later, it starts from scratch: **your existing agents won't be listed, and your config won't be read**. Agents that are running carry on under the old name but can't report what they're doing.
+>
+> Remove your agents with `agent rm` before renaming. If you've already renamed it, change the name back and they will be listed again.
+
+Names can use letters, digits, `-` and `_`, and have to start with a letter. A file with any other name uses the same places as `agent`.
+
 ### Updating
 ```sh
 agent update
@@ -52,6 +61,8 @@ To update, run `git pull` and the same command again. `agent update` only replac
 ### Uninstalling
 1. Remove each agent in `agent ls` with `agent rm <name>`, which refuses if any work would be lost
 2. Delete `~/.local/bin/agent`, `~/.local/state/agent` and `~/.config/agent`
+
+If you called it something else, use that name in each.
 
 ## Usage
 Run `agent` inside a repo to open the TUI, then press `n` to start an agent.
@@ -93,16 +104,32 @@ agent rm fix-login
 
 ### Where things live
 
-| | |
-|---|---|
-| `~/worktrees/<repo>/<agent>` | Each agent's worktree. Set `AGENT_WORKTREES` to keep them somewhere else |
-| `~/.local/state/agent` | What `agent` remembers, and each agent's temporary files |
-| `~/.config/agent/config.toml` | Your configuration |
+These go by the name of the file you installed
 
-`XDG_STATE_HOME` and `XDG_CONFIG_HOME` are used if you set them.
+| | `agent` | Installed as `intern` |
+|---|---|---|
+| Your configuration | `~/.config/agent/config.toml` | `~/.config/intern/config.toml` |
+| What it remembers, and agents' temporary files | `~/.local/state/agent` | `~/.local/state/intern` |
+| Agents' worktrees | `~/worktrees` | `~/intern-worktrees` |
+| Sockets | `/tmp/agent-<uid>` | `/tmp/intern-<uid>` |
+
+`XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_RUNTIME_DIR` are used if you set them.
+
+Two installs with different names are separate, and neither sees the other's agents. A symlink to an install shares everything with it. [Branding](#branding) only changes wording, so it doesn't move anything.
+
+Environment variables start with the name too, in capitals and with `-` as `_`
+
+| `agent` | Installed as `intern` | |
+|---|---|---|
+| `AGENT_WORKTREES` | `INTERN_WORKTREES` | Where to keep worktrees |
+| `AGENT_RUNTIME_DIR` | `INTERN_RUNTIME_DIR` | Where to keep sockets. Has to be a short path |
+| `AGENT_CLAUDE` | `INTERN_CLAUDE` | The `claude` to run, if it isn't the one on your `PATH` |
+| `AGENT_SESSION` | `INTERN_SESSION` | Set inside each agent to its name |
+
+Set the first two before you start any agents, since agents are only found where they were made.
 
 ## Configuration
-Everything is optional and lives in `~/.config/agent/config.toml`
+Everything is optional and lives in `~/.config/agent/config.toml`, or [under the name you installed it as](#where-things-live)
 
 ### Keys
 ```toml
@@ -249,7 +276,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
-`agent-dev` uses the same agents and state as `agent`. Don't use `cargo run`, because agents remember the program that started them and would break when `target/` is cleaned.
+`agent-dev` keeps its own agents, state and config, so it can't touch your real ones. Don't use `cargo run`, which is called `agent` and would use them. Its agents would also break when `target/` is cleaned, because they remember the program that started them.
 
 ### Releasing
 1. Change `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and commit both to `main`

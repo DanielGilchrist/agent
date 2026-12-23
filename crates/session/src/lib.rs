@@ -20,10 +20,11 @@ pub use client::{
 };
 pub use control::{ANSWER_WITHIN, Control, ControlError};
 pub use daemon::{DaemonError, detach_from_terminal};
-pub use environment::{SESSION as SESSION_VAR, own_session};
+pub use environment::{own_session, session_variable};
 pub use host::{HostConfig, HostError, Launch, Timing, serve};
 pub use paths::{
     Creation, HostFiles, Runtime, RuntimeDir, RuntimeError, SocketPath, SocketPathTooLong, Unfit,
+    runtime_variable,
 };
 pub use peer::Foreign;
 pub use record::{HostRecord, Liveness, LockError, RecordError, forget, probe};

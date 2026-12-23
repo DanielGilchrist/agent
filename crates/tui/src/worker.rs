@@ -1491,7 +1491,7 @@ mod tests {
         fn own_session(&self, var: &dyn Fn(&str) -> Option<String>) -> Option<SessionName> {
             self.0.own_session(var)
         }
-        fn nesting_env(&self) -> Vec<&'static str> {
+        fn nesting_env(&self) -> Vec<String> {
             self.0.nesting_env()
         }
     }

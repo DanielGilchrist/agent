@@ -637,7 +637,7 @@ impl SessionHost for FakeHost {
         None
     }
 
-    fn nesting_env(&self) -> Vec<&'static str> {
+    fn nesting_env(&self) -> Vec<String> {
         Vec::new()
     }
 }

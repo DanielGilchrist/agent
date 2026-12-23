@@ -361,7 +361,8 @@ fn backend(attachment: Attachment) -> Result<Backend> {
     })
 }
 
-/// `$XDG_CONFIG_HOME/agent/config.toml`, where `$XDG_CONFIG_HOME` defaults
+/// `$XDG_CONFIG_HOME/<name>/config.toml`, by the name the program is
+/// installed under, where `$XDG_CONFIG_HOME` defaults
 /// to `~/.config`.
 fn config_path() -> Result<PathBuf> {
     let dir = match std::env::var_os("XDG_CONFIG_HOME")
@@ -371,7 +372,7 @@ fn config_path() -> Result<PathBuf> {
         Some(dir) => dir,
         None => paths::home()?.join(".config"),
     };
-    Ok(dir.join(command::APP).join("config.toml"))
+    Ok(dir.join(command::installed()).join("config.toml"))
 }
 
 /// The config file's contents, or the defaults if there's no file.
@@ -720,7 +721,7 @@ fn remove(svc: Services<'_>, name: &SessionName, consent: Consent) -> Result<Str
 fn detached_self(args: &[&str]) -> Result<()> {
     Command::new(std::env::current_exe().context("finding this program")?)
         .args(args)
-        .env_remove(agent_session::SESSION_VAR)
+        .env_remove(agent_session::session_variable())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1162,9 +1163,16 @@ fn parsed() -> Cli {
     Cli::from_arg_matches(&grammar().get_matches()).unwrap_or_else(|e| e.exit())
 }
 
+/// Before anything reads the environment, the config or the state, which all
+/// go by the name.
+fn take_name(argv0: Option<&std::ffi::OsStr>) {
+    let file = std::env::current_exe().and_then(|exe| exe.canonicalize());
+    command::run_as(argv0, file.ok().as_deref());
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args_os();
-    command::run_as(args.next().as_deref());
+    take_name(args.next().as_deref());
     if args.next().is_some_and(|first| first == "event") {
         hook_event(args.next().as_ref());
     }

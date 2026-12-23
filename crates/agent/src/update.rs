@@ -14,8 +14,9 @@ use sha2::{Digest, Sha256};
 use crate::build::{Build, Channel, THIS};
 
 const RELEASES: &str = "https://github.com/DanielGilchrist/agent/releases";
-/// Somewhere else to download from, laid out like GitHub's releases.
-const RELEASES_ENV: &str = "AGENT_RELEASES";
+/// The [`command::variable`] naming somewhere else to download from, laid out
+/// like GitHub's releases.
+const RELEASES_SETTING: &str = "RELEASES";
 /// What a download is called until it replaces the program.
 const DOWNLOADING: &str = ".agent-update.";
 const CHECKSUMS: &str = "SHA256SUMS";
@@ -154,7 +155,8 @@ struct Published {
 
 impl Published {
     fn on(channel: Channel) -> Self {
-        let mut at = std::env::var_os(RELEASES_ENV).unwrap_or_else(|| RELEASES.into());
+        let mut at = std::env::var_os(command::variable(RELEASES_SETTING))
+            .unwrap_or_else(|| RELEASES.into());
         at.push(match channel {
             Channel::Stable => "/latest/download/",
             Channel::Nightly => "/download/nightly/",
