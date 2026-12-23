@@ -1,6 +1,6 @@
 //! The native session host as a [`SessionHost`]: records and locks in the
 //! state directory say what exists and what runs, a host's socket answers
-//! the rest (docs/host.md).
+//! the rest.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

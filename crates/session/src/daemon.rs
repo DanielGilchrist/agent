@@ -19,6 +19,9 @@ pub enum DaemonError {
 /// standard streams on `/dev/null`. It fails when the process leads its
 /// process group, as a command started in a shell's foreground does, so a
 /// host is started through [`spawn_host`](crate::spawn_host).
+///
+/// It doesn't leave the systemd login scope, so with `KillUserProcesses=yes`
+/// a logout still ends the host unless the user enabled lingering.
 pub fn detach_from_terminal() -> Result<(), DaemonError> {
     setsid().map_err(DaemonError::Session)?;
     let null = OpenOptions::new()

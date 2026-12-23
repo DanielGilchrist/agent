@@ -1,4 +1,4 @@
-//! The native session host and its clients (design in docs/host.md).
+//! The native session host and its clients.
 
 mod answer;
 mod client;

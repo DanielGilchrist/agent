@@ -577,9 +577,9 @@ impl Core {
         }
     }
 
-    /// A client that fell behind is closed, and one whose writer already
-    /// ended is just removed, which docs/host.md replaces with a resync for
-    /// the first.
+    /// A client that fell behind is closed instead of waited on, so a slow
+    /// one never holds up the program. One whose writer already ended is
+    /// just removed.
     fn drop_failed(&mut self, client: ClientRef, delivery: Delivery) {
         if delivery == Delivery::Full {
             self.shared.log.warn(format_args!(

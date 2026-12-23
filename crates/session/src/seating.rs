@@ -85,9 +85,8 @@ pub enum ClaimRefused {
     NotWatching,
 }
 
-/// Who owns a session and who watches (docs/host.md, D1), with what the host
-/// keeps for each client (`A`), so a client has one entry and not one in two
-/// maps. At most one client owns, and only the owner sizes the session. Every
+/// Who owns a session and who watches, with what the host keeps for each
+/// client (`A`), so a client has one entry and not one in two maps. At most one client owns, and only the owner sizes the session. Every
 /// change of owner is a [`Change`] that says who to tell and what size to
 /// apply, so the host can't change ownership without hearing about it.
 #[derive(Debug)]

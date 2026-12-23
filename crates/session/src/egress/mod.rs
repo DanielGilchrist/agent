@@ -1,8 +1,7 @@
 //! What the host does with a program's output before a client's terminal
-//! sees it (docs/host.md, "Queries, escape policy and clipboard"). One
-//! [`Parser`] reads the byte stream. Each item it reads is one of three
-//! things: forwarded to the clients it is meant for, a query the host
-//! answers itself, or dropped, and the table says which for every class.
+//! sees it. One [`Parser`] reads the byte stream. Each item it reads is one
+//! of three things: forwarded to the clients it is meant for, a query the
+//! host answers itself, or dropped, and the table says which for every class.
 //! What the screen and the ledger are fed is what was forwarded, never the
 //! program's own bytes.
 

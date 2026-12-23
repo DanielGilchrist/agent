@@ -243,6 +243,10 @@ impl Refusal {
 /// What a sequence is once the parser has read it whole. Every class that is
 /// has its verdict in [`Class::verdict`], an exhaustive match, so the
 /// allowlist is this table and nothing else.
+///
+/// It is an allowlist because a terminal can act on what it is sent. An OSC
+/// 1337 `SetUserVar`, for one, runs the Lua handlers of the user's wezterm
+/// config, so a program could reach them by printing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Text,

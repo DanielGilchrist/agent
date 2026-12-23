@@ -1,5 +1,5 @@
 //! The host process of a session: it runs the program in a pty, keeps its
-//! screen and serves clients on a unix socket (docs/host.md).
+//! screen and serves clients on a unix socket.
 //!
 //! Threads: a pty reader and a waiter for the program, an accept thread that
 //! also keeps the socket in place, a reader and a writer for each client,

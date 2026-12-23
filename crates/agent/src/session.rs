@@ -1,6 +1,5 @@
 //! The hidden `agent session` commands: the native session host and its raw
-//! client (docs/host.md). `Native` starts hosts and attaches clients through
-//! them when `[host] kind` is `native`.
+//! client. `Native` starts hosts and attaches clients through them.
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
