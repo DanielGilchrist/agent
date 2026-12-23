@@ -25,7 +25,7 @@ Swap `agent-macos-aarch64` for the build that matches your machine
 | Linux (ARM) | `agent-linux-aarch64` |
 
 #### Calling it something else
-The file's name is the command's name, so save it as whatever you want. For example, to call it `intern`
+You can save the download under any name, and that becomes the command. For example, to call it `intern`
 ```sh
 curl -fL https://github.com/DanielGilchrist/agent/releases/latest/download/agent-macos-aarch64 -o ~/.local/bin/intern
 chmod +x ~/.local/bin/intern
@@ -35,11 +35,11 @@ You then run `intern` instead of `agent`, and `intern --help` and error messages
 Its config, state and worktrees are stored under that name too, so they won't clash with another program called `agent`. See [Where things live](#where-things-live).
 
 > [!CAUTION]
-> Pick a name before you start any agents. If you rename the file later, it starts from scratch: **your existing agents won't be listed, and your config won't be read**. Agents that are running carry on under the old name but can't report what they're doing.
+> Choose the name before you start any agents. Renaming the command later, such as `mv ~/.local/bin/agent ~/.local/bin/intern`, is like a fresh install: **`intern` won't list the agents you made with `agent`, and won't read its config**. Agents that are running keep running, but stop reporting what they're doing.
 >
-> Remove your agents with `agent rm` before renaming. If you've already renamed it, change the name back and they will be listed again.
+> Remove your agents with `agent rm` before you rename it. If you've already renamed it, change the name back to get them back.
 
-Names can use letters, digits, `-` and `_`, and have to start with a letter. A file with any other name uses the same places as `agent`.
+Names can use letters, digits, `-` and `_`, and have to start with a letter. With any other name, it uses the same places as `agent`.
 
 ### Updating
 ```sh
