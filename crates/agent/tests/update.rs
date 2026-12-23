@@ -5,16 +5,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod support;
+
 const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 const RELEASE: &str = "#!/bin/sh\necho agent 0.9.0\n";
-
-/// Linked where it can be: a copy that is still open for writing in a
-/// process another test forked can't be run.
-fn put_this_build(at: &Path) {
-    if std::fs::hard_link(AGENT, at).is_err() {
-        std::fs::copy(AGENT, at).expect("copies");
-    }
-}
 
 struct Machine {
     home: tempfile::TempDir,
@@ -29,7 +23,7 @@ impl Machine {
             .expect("a temp dir");
         std::fs::create_dir(home.path().join("bin")).expect("creates");
         let machine = Self { home };
-        put_this_build(&machine.installed());
+        support::install(Path::new(AGENT), &machine.installed());
         machine
     }
 
@@ -147,7 +141,7 @@ fn a_program_in_a_build_directory_is_not_replaced() {
     let built = machine.home.path().join("target/debug/agent");
     std::fs::create_dir_all(built.parent().expect("a parent")).expect("creates");
     std::fs::write(machine.home.path().join("target/CACHEDIR.TAG"), "").expect("writes");
-    put_this_build(&built);
+    support::install(Path::new(AGENT), &built);
     let (done, said) = machine.run(&built, &["update", "--stable"]);
     assert!(!done);
     assert!(said.contains("is in a build directory"), "{said}");

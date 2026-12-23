@@ -4,13 +4,15 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod support;
+
 const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
 /// Installs the program as `name` in `home`.
 fn install(name: &str, home: &Path) -> PathBuf {
     let command = home.join(name);
     if !command.exists() {
-        std::fs::copy(AGENT, &command).expect("copies");
+        support::install(Path::new(AGENT), &command);
     }
     command
 }

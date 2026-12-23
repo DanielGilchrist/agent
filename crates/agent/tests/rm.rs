@@ -7,6 +7,8 @@ use std::process::{Command, Output};
 
 use agent_session::testing::{WAIT, eventually};
 
+mod support;
+
 const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
 struct Scratch {
@@ -175,8 +177,9 @@ fn restart_from_inside_the_agents_own_session_starts_it_again() {
     scratch.agent_with_branches();
     let starts = scratch.path("starts");
     let claude = scratch.path("claude");
+    let script = scratch.path("claude.sh");
     std::fs::write(
-        &claude,
+        &script,
         format!(
             "#!/bin/sh\necho start >> '{starts}'\n\
              [ $(wc -l < '{starts}') -eq 1 ] && '{AGENT}' restart --force\nsleep 60\n",
@@ -184,7 +187,8 @@ fn restart_from_inside_the_agents_own_session_starts_it_again() {
         ),
     )
     .expect("writes");
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).expect("chmods");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmods");
+    support::install(&script, &claude);
 
     let started = scratch
         .command(&["attach", "fix", "--no-prompt"])
