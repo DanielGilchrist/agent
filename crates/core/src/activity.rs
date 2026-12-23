@@ -1,7 +1,7 @@
 //! What each agent is doing, as its harness reports it through hooks
 //! (`agent event`), so the TUI can show it and say which agents need you.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, SystemTime};
 
@@ -87,7 +87,7 @@ impl ToolId {
 
 /// Where a harness keeps its record of the conversation, as it names it. Only
 /// the harness that produced it knows how to read it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TranscriptRef(String);
 
@@ -336,7 +336,11 @@ impl Event {
     fn takes_the_session_up(&self) -> bool {
         matches!(
             self,
-            Self::Main(MainEvent::Started | MainEvent::Prompted(Input::User(_)))
+            Self::Main(
+                MainEvent::Started
+                    | MainEvent::Prompted(Input::User(_))
+                    | MainEvent::Common(Common::Asked { .. })
+            ) | Self::Subagent(_, SubagentEvent::Common(Common::Asked { .. }))
         )
     }
 
@@ -1043,10 +1047,10 @@ pub struct Activity {
     pub session: Session,
     /// The latest transcript the harness reported.
     pub transcript: Option<TranscriptRef>,
-    /// The transcript the conversation left when it moved to a process that
-    /// wasn't launched for it, until the agent is seen back in it. What the
-    /// process it left still reports no longer speaks for the agent.
-    left: Option<TranscriptRef>,
+    /// The transcripts the conversation left when it moved to processes that
+    /// weren't launched for it, until the agent is seen back in one. What the
+    /// processes it left still report no longer speaks for the agent.
+    left_behind: BTreeSet<TranscriptRef>,
     pub interrupts: InterruptSignal,
 }
 
@@ -1186,7 +1190,7 @@ impl Activity {
                 join: Join::Untraced,
             },
             transcript: None,
-            left: None,
+            left_behind: BTreeSet::new(),
             interrupts: InterruptSignal::Reported,
         }
     }
@@ -1202,17 +1206,22 @@ impl Activity {
             (Some(previous), Sender::Replaced) => return previous,
             (Some(previous), Sender::Moved(to)) => Self {
                 session: previous.session.joined(),
-                left: previous.transcript,
+                left_behind: previous
+                    .left_behind
+                    .into_iter()
+                    .chain(previous.transcript)
+                    .filter(|left| *left != to)
+                    .collect(),
                 transcript: Some(to),
                 ..previous
             },
             (Some(previous), Sender::Current) => previous,
             (None, _) => Self::fresh(now),
         };
-        let at = reported.conversation.as_ref().map(|c| &c.at);
-        let launched = matches!(reported.event, Event::Main(MainEvent::Launched(_)));
-        if launched || (at.is_some() && activity.left.as_ref() == at) {
-            activity.left = None;
+        if matches!(reported.event, Event::Main(MainEvent::Launched(_))) {
+            activity.left_behind.clear();
+        } else if let Some(conversation) = &reported.conversation {
+            activity.left_behind.remove(&conversation.at);
         }
         if matches!(
             (&activity.session, &reported.event),
@@ -1265,11 +1274,14 @@ impl Activity {
     }
 
     /// The process a conversation moved away from can still finish what it
-    /// was doing. A session starting there, or the user's prompt, is the
-    /// agent having gone back to it.
+    /// was doing. A session starting there, the user's prompt or a question
+    /// for them is the agent having gone back to it.
     fn is_from_where_it_left(&self, reported: &Reported) -> bool {
-        let at = reported.conversation.as_ref().map(|c| &c.at);
-        self.left.is_some() && self.left.as_ref() == at && !reported.event.takes_the_session_up()
+        let left = reported
+            .conversation
+            .as_ref()
+            .is_some_and(|c| self.left_behind.contains(&c.at));
+        left && !reported.event.takes_the_session_up()
     }
 
     /// The process a conversation moved away from ends too, whether or not
@@ -1784,7 +1796,7 @@ struct Stored {
     #[serde(default)]
     transcript: Option<TranscriptRef>,
     #[serde(default)]
-    left: Option<TranscriptRef>,
+    left_behind: BTreeSet<TranscriptRef>,
     #[serde(default)]
     interrupts: InterruptSignal,
     #[serde(default)]
@@ -1813,7 +1825,7 @@ struct Written {
     stopped_early: BTreeMap<AgentId, SystemTime>,
     session: Session,
     transcript: Option<TranscriptRef>,
-    left: Option<TranscriptRef>,
+    left_behind: BTreeSet<TranscriptRef>,
     interrupts: InterruptSignal,
     booting: bool,
     launcher: Option<u32>,
@@ -1840,7 +1852,7 @@ impl From<Activity> for Written {
             stopped_early: activity.stopped_early,
             session: activity.session,
             transcript: activity.transcript,
-            left: activity.left,
+            left_behind: activity.left_behind,
             interrupts: activity.interrupts,
             booting: activity.session.is_booting(),
             launcher,
@@ -1962,7 +1974,7 @@ impl From<Stored> for Activity {
             stopped_early,
             session,
             transcript,
-            left,
+            left_behind,
             interrupts,
             booting,
             launcher,
@@ -1997,7 +2009,7 @@ impl From<Stored> for Activity {
             stopped_early,
             session: session.unwrap_or_else(|| legacy_session(booting, launcher, launched)),
             transcript,
-            left,
+            left_behind,
             interrupts,
         }
     }
@@ -3243,6 +3255,29 @@ mod tests {
         reports.push((21, main(fresh(8))));
         reports.push((22, sent_by(8, "old", main(finished(&[])))));
         assert_eq!(run(reports).heard, at(22));
+    }
+
+    #[test]
+    fn the_first_process_cannot_finish_a_conversation_that_moved_twice() {
+        let mut reports = moved_to_a_worker();
+        reports.push((
+            21,
+            sent_by(98, "newer", main(user("more"))).continuing(TranscriptRef::new("new")),
+        ));
+        reports.push((22, sent_by(7, "old", main(finished(&[])))));
+        reports.push((23, sent_by(99, "new", main(finished(&[])))));
+        assert_eq!(run(reports).heard, at(21));
+    }
+
+    #[test]
+    fn a_question_from_the_transcript_it_left_is_shown() {
+        let mut reports = moved_to_a_worker();
+        let asked = Common::Asked {
+            question: "which?".into(),
+            about: About::Tool(ToolId::new("q")),
+        };
+        reports.push((21, sent_by(7, "old", main(asked))));
+        assert_eq!(run(reports).asks.len(), 1);
     }
 
     #[test]
