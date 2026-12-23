@@ -1,6 +1,6 @@
 # Native session host
 
-Design for replacing zellij with a session host that lives in this repo. The wire protocol (P1, `crates/host`), the host with a raw client (P2a), the query answers and escape filter (P2b, both in `crates/session`), the `Native` adapter and router (P3) and the clients (P4) are built. The host and client are reachable through the hidden `agent session` commands, and `[host] kind` picks which host makes new sessions. Zellij stays the default until a phase says otherwise.
+The design of the session host, `crates/host`, `crates/session` and `crates/native`. It is built, and is the only host. It replaced zellij, whose adapter, the router between the two and `[host] kind` have been removed, so what this says about zellij, the cutover and the phases is the record of how it got here. Not built: resync for slow clients (P2c).
 
 `agent attach` already exists: it creates an agent's worktree and session. It keeps that meaning. The native host and client are `agent session host <name>` and `agent session attach <name>`, hidden, so nothing user-facing changes. A later phase gives `agent attach` a native path. The planned names below (`agent host`, `agent attach --watch`) are written as `agent session ...` where P2a built them.
 
