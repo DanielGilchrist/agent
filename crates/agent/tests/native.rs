@@ -497,7 +497,12 @@ fn the_name_limit_is_forty_eight_or_what_the_runtime_directory_leaves() {
     let long = format!("/tmp/{}", "d".repeat(70));
     let budget = limit(&long);
     assert!(budget < 48, "{budget}");
-    assert_eq!(budget, 103 - long.len() - "/.sock".len());
+    let fits = |name: usize| {
+        let socket = format!("{long}/{}.sock", "n".repeat(name));
+        std::os::unix::net::SocketAddr::from_pathname(socket).is_ok()
+    };
+    assert!(fits(budget), "{budget}");
+    assert!(!fits(budget + 1), "{budget}");
 }
 
 #[test]

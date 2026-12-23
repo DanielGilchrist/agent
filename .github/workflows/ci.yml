@@ -38,7 +38,7 @@ jobs:
             brew install fish
           fi
       - run: rustup toolchain install
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
         env:
           AGENT_TEST_SHELLS: 1
 
