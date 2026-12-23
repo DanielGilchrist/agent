@@ -101,6 +101,65 @@ permission_mode = "auto"
 accent = "#89b4fa"
 ```
 
+### Actions
+Actions are your own commands for the selected agent. Press `x`, then the action's key. For example, to open an agent's pull request in the browser or its worktree in lazygit
+```toml
+[[action]]
+key = "o"
+label = "open PR"
+run = ["gh", "pr", "view", "--web"]
+cwd = "{path}"
+
+[[action]]
+key = "g"
+label = "lazygit"
+interactive = ["lazygit"]
+cwd = "{path}"
+```
+
+Each action has a `key` (one character), a `label` and one of these
+
+| | |
+|---|---|
+| `run` | Runs a command in the background. If it fails, the status bar says why |
+| `interactive` | Runs a command in the TUI's place until it exits, for things like editors and lazygit |
+| `terminal_event` | Tells your terminal to do something, like open a tab |
+
+Commands are a list of the program and its arguments. They don't go through a shell, so use `["sh", "-c", "..."]` if you need pipes or `&&`. `cwd` is where the command runs, and defaults to the directory you started `agent` in.
+
+You can use these in the command, `cwd` and a `terminal_event`'s value
+
+| | |
+|---|---|
+| `{name}` | The agent's name |
+| `{path}` | The agent's worktree |
+| `{repo}` | The repo's main checkout |
+
+Write `{{` and `}}` for literal braces.
+
+To open the menu while you're typing in an agent, set a key for it
+```toml
+[keys]
+actions = "alt-x"
+```
+
+#### Terminal events
+A `terminal_event` sets a [user variable](https://wezterm.org/recipes/passing-data.html#user-vars) in terminals that support them, such as WezTerm and iTerm2. Your terminal's config decides what happens next. For example, to open a tab in the agent's worktree with WezTerm
+```toml
+[[action]]
+key = "t"
+label = "new tab"
+terminal_event = { name = "agent-tab", value = "{path}" }
+```
+```lua
+-- wezterm.lua
+wezterm.on("user-var-changed", function(window, pane, name, value)
+  if name == "agent-tab" then
+    window:mux_window():spawn_tab({ cwd = value })
+  end
+end)
+```
+
 ### Branding
 Call things whatever you want
 ```toml
