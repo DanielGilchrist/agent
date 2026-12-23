@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::num::NonZeroUsize;
@@ -1132,6 +1132,9 @@ pub trait Harness: Send + Sync {
     fn id(&self) -> &HarnessId;
     /// A short human name, e.g. "claude".
     fn label(&self) -> &'static str;
+    /// The program `launch` starts, as a path or a name to find on the
+    /// `PATH`. Nothing is created or stopped for a launch it is missing for.
+    fn program(&self) -> &OsStr;
     /// Resume the worktree's conversation if there is one, otherwise start
     /// fresh. Either way `bootstrap`, if any, is sent as the next prompt.
     fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<LaunchSpec, HarnessError>;

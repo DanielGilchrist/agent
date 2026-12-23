@@ -1,5 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
@@ -46,6 +48,20 @@ pub fn quiet(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.env("LC_ALL", "C").stdin(Stdio::null());
     cmd
+}
+
+/// Whether the shell's rules find `program` as something that can be run: by
+/// its path when it has a slash, else in the directories of `path`, which is
+/// the `PATH` it will be started with.
+pub fn can_run(program: &OsStr, path: Option<&OsStr>) -> bool {
+    let runnable = |file: &Path| {
+        file.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if program.as_bytes().contains(&b'/') {
+        return runnable(Path::new(program));
+    }
+    path.is_some_and(|path| std::env::split_paths(path).any(|dir| runnable(&dir.join(program))))
 }
 
 /// What a pipe held: at most the cap's worth of bytes, and whether the
@@ -379,6 +395,29 @@ impl LaunchSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_can_run_when_it_is_an_executable_file_on_the_path_or_where_it_says() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let put = |name: &str, mode| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, "").expect("writes");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("chmods");
+            file
+        };
+        let tool = put("tool", 0o755);
+        let notes = put("notes", 0o644);
+        let path = std::env::join_paths([Path::new("/nonexistent"), dir.path()]).expect("joins");
+        let found = |program: &OsStr| can_run(program, Some(&path));
+
+        assert!(found("tool".as_ref()));
+        assert!(found(tool.as_os_str()));
+        assert!(!found("notes".as_ref()));
+        assert!(!found(notes.as_os_str()));
+        assert!(!found("absent".as_ref()));
+        assert!(!found(dir.path().as_os_str()));
+        assert!(!can_run("tool".as_ref(), None));
+    }
 
     #[test]
     fn overrunning_commands_are_killed() {

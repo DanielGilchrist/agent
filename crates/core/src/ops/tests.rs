@@ -10,7 +10,7 @@ use crate::ports::{
     BranchState, LocalBranch, Probe, PullRequestHead, RemoteRef, SessionStatus, TranscriptStamp,
 };
 use crate::several::Several;
-use crate::testing::World;
+use crate::testing::{Doing, World};
 
 fn agent(s: &str) -> AgentName {
     s.parse().expect("parses")
@@ -39,7 +39,7 @@ fn checkout_fetches_a_branch_it_doesnt_know_and_refuses_one_it_cant_find() {
     w.vcs.deleted.lock().expect("lock").push(branch("pushed"));
     w.vcs.deleted.lock().expect("lock").push(branch("nowhere"));
     w.vcs.on_origin.lock().expect("lock").push(branch("pushed"));
-    let name = checkout(w.svc(), &repo, &on_branch("pushed"), None).expect("succeeds");
+    let name = checkout(w.svc(), &repo, &on_branch("pushed"), None, w.harness()).expect("succeeds");
     assert_eq!(name, agent("pushed"));
     assert_eq!(
         w.vcs
@@ -48,7 +48,7 @@ fn checkout_fetches_a_branch_it_doesnt_know_and_refuses_one_it_cant_find() {
         Head::Branch(branch("pushed"))
     );
     assert!(matches!(
-        checkout(w.svc(), &repo, &on_branch("nowhere"), None),
+        checkout(w.svc(), &repo, &on_branch("nowhere"), None, w.harness()),
         Err(Error::BranchNotFound(b)) if b == branch("nowhere")
     ));
 }
@@ -60,8 +60,8 @@ fn checkout_of_an_already_fetched_branch_works_offline() {
     w.vcs.deleted.lock().expect("lock").push(branch("pushed"));
     w.vcs.fetched.lock().expect("lock").push(branch("pushed"));
     *w.vcs.offline.lock().expect("lock") = true;
-    let name =
-        checkout(w.svc(), &repo, &on_branch("pushed"), None).expect("origin/pushed is local");
+    let name = checkout(w.svc(), &repo, &on_branch("pushed"), None, w.harness())
+        .expect("origin/pushed is local");
     assert_eq!(name, agent("pushed"));
 }
 
@@ -71,17 +71,31 @@ fn checkout_cuts_long_branches_to_a_name_and_refuses_a_name_on_another_branch() 
     let repo = w.vcs.root.clone();
     let long = branch("axel-chargebee-webhook-handler-classes");
     assert_eq!(
-        checkout(w.svc(), &repo, &Checkout::Branch(long.clone()), None).expect("succeeds"),
+        checkout(
+            w.svc(),
+            &repo,
+            &Checkout::Branch(long.clone()),
+            None,
+            w.harness()
+        )
+        .expect("succeeds"),
         agent("axel-chargebee")
     );
     assert_eq!(
-        checkout(w.svc(), &repo, &Checkout::Branch(long.clone()), None).expect("succeeds"),
+        checkout(
+            w.svc(),
+            &repo,
+            &Checkout::Branch(long.clone()),
+            None,
+            w.harness()
+        )
+        .expect("succeeds"),
         agent("axel-chargebee"),
         "a branch already checked out attaches to its worktree"
     );
     let other = branch("axel-chargebee-refund-flow");
     assert!(matches!(
-        checkout(w.svc(), &repo, &Checkout::Branch(other), None),
+        checkout(w.svc(), &repo, &Checkout::Branch(other), None, w.harness()),
         Err(Error::NameTaken { name, on: Some(on) }) if name == agent("axel-chargebee") && on == long
     ));
 }
@@ -144,7 +158,7 @@ fn a_pull_request_with_no_name_given_is_named_by_its_number_and_branch() {
             cross_repository: false,
         },
     );
-    let name = checkout(w.svc(), &repo, &target, None).expect("succeeds");
+    let name = checkout(w.svc(), &repo, &target, None, w.harness()).expect("succeeds");
     assert_eq!(name, agent("pr-69181-chore-enum"));
     assert_eq!(
         w.vcs
@@ -201,7 +215,13 @@ fn a_branch_checked_out_by_another_repos_agent_is_not_this_repos() {
         .lock()
         .expect("lock")
         .insert(wt.path().to_path_buf(), other);
-    let result = checkout(w.svc(), &w.vcs.root, &on_branch("develop"), None);
+    let result = checkout(
+        w.svc(),
+        &w.vcs.root,
+        &on_branch("develop"),
+        None,
+        w.harness(),
+    );
     assert!(
         matches!(result, Err(Error::NameTaken { .. })),
         "web's develop is not api's develop: {result:?}"
@@ -1432,7 +1452,8 @@ fn an_agent_name_over_the_hosts_limit_is_refused_before_any_worktree_is_made() {
             svc,
             &world.vcs.root,
             &on_branch("main-2"),
-            Some(long.clone())
+            Some(long.clone()),
+            world.harness(),
         ),
         Err(Error::Name(NameError::TooLong { .. }))
     ));
@@ -1798,4 +1819,100 @@ fn only_the_default_branch_asks_the_forge_nothing() {
         []
     );
     assert!(w.forge.asked.lock().expect("lock").is_empty());
+}
+
+fn not_installed<T>(result: &Result<T>) -> bool {
+    matches!(result, Err(Error::NotInstalled { label: "fake", .. }))
+}
+
+#[test]
+fn an_agent_whose_harness_is_missing_leaves_no_worktree_and_no_session() {
+    let w = World::new();
+    w.harnesses.0.missing.store(true, Ordering::SeqCst);
+    let repo = w.vcs.root.clone();
+    let (svc, harness) = (w.svc(), w.harness());
+
+    assert!(not_installed(&create(
+        svc,
+        &agent("fix"),
+        &repo,
+        None,
+        harness
+    )));
+    assert!(not_installed(&attach(
+        svc,
+        &agent("fix"),
+        None,
+        Some(&repo),
+        harness
+    )));
+    assert!(not_installed(&checkout(
+        svc,
+        &repo,
+        &on_branch("develop"),
+        None,
+        harness
+    )));
+    assert!(not_installed(&open_repo(svc, &repo, harness)));
+
+    assert!(!w.layout.worktree(&repo, agent("fix")).path().exists());
+    assert!(!w.layout.worktree(&repo, agent("develop")).path().exists());
+    assert_eq!(w.journal().steps(), Vec::new());
+}
+
+#[test]
+fn a_running_agent_can_be_attached_while_its_harness_is_missing_and_an_exited_one_cannot() {
+    let w = World::new();
+    w.agent("live", Doing::Idle);
+    w.agent("ended", Doing::Idle);
+    for listed in w.host.sessions.lock().expect("lock").iter_mut() {
+        if listed.name == session("ended") {
+            listed.status = SessionStatus::Exited { cwd: None };
+        }
+    }
+    w.harnesses.0.missing.store(true, Ordering::SeqCst);
+
+    attach(w.svc(), &agent("live"), None, None, w.harness()).expect("attaches");
+    assert!(not_installed(&attach(
+        w.svc(),
+        &agent("ended"),
+        None,
+        None,
+        w.harness()
+    )));
+    assert!(not_installed(&resurrect(w.svc(), &session("ended"))));
+    assert_eq!(w.journal().steps(), Vec::new());
+}
+
+#[test]
+fn a_launch_that_finds_its_harness_missing_ends_the_record() {
+    let w = World::new();
+    w.agent("fix", Doing::Idle);
+    w.harnesses.0.missing.store(true, Ordering::SeqCst);
+    assert!(not_installed(&exec_spec(
+        w.svc(),
+        &session("fix"),
+        Path::new("/x")
+    )));
+    let activities = w.store.activities().expect("reads");
+    assert_eq!(activities[&session("fix")].state, State::Exited);
+}
+
+#[test]
+fn a_missing_harness_is_named_with_where_it_was_looked_for() {
+    let missing = |program: &str| {
+        Error::NotInstalled {
+            label: "claude",
+            program: program.into(),
+        }
+        .to_string()
+    };
+    assert_eq!(
+        missing("claude"),
+        "claude isn't installed: there is no `claude` on your PATH"
+    );
+    assert_eq!(
+        missing("/opt/claude"),
+        "claude isn't installed: /opt/claude isn't a program that can be run"
+    );
 }

@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -367,7 +367,7 @@ impl Claude {
     }
 }
 
-fn command(program: &std::ffi::OsStr) -> std::process::Command {
+fn command(program: &OsStr) -> std::process::Command {
     let mut cmd = quiet(program);
     for key in INHERITED_SESSION_ENV {
         cmd.env_remove(key);
@@ -375,7 +375,7 @@ fn command(program: &std::ffi::OsStr) -> std::process::Command {
     cmd
 }
 
-fn stop_command(program: &std::ffi::OsStr, job: &JobId) -> std::process::Command {
+fn stop_command(program: &OsStr, job: &JobId) -> std::process::Command {
     let mut cmd = command(program);
     cmd.args(["stop", job.as_str()]);
     cmd
@@ -485,6 +485,10 @@ impl Harness for Claude {
 
     fn label(&self) -> &'static str {
         "claude"
+    }
+
+    fn program(&self) -> &OsStr {
+        &self.program
     }
 
     fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<LaunchSpec, HarnessError> {
@@ -2022,7 +2026,7 @@ mod tests {
             else {
                 panic!("a valid job id")
             };
-            let stop = stop_command(std::ffi::OsStr::new("claude"), &job);
+            let stop = stop_command(OsStr::new("claude"), &job);
             assert_eq!(stop.get_program(), "claude");
             assert_eq!(stop.get_args().collect::<Vec<_>>(), ["stop", "470bb73a"]);
             let pid = agent_core::activity::Pid::new(4242).expect("a pid");

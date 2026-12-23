@@ -1,6 +1,6 @@
 use std::time::{Duration, SystemTime};
 
-use super::{Error, Own, Planned, Result, Services, find_session, snapshot, start_then};
+use super::{Error, Installed, Own, Planned, Result, Services, find_session, snapshot, start_then};
 use crate::activity::{Activity, BackgroundCommands, Busy, counted_commands};
 use crate::model::{Presence, Running, Startable};
 use crate::names::SessionName;
@@ -207,6 +207,22 @@ enum Was {
     },
 }
 
+impl Was {
+    fn end(&self) -> End {
+        match self {
+            Self::Live { .. }
+            | Self::Down {
+                then: OnExited::Start,
+                ..
+            } => End::Started,
+            Self::Down {
+                then: OnExited::Leave,
+                ..
+            } => End::LeftExited,
+        }
+    }
+}
+
 /// What is known of restarting the caller's own session, which can't be
 /// done from inside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,17 +242,7 @@ impl RestartPlan {
     }
 
     pub fn end(&self) -> End {
-        match &self.was {
-            Was::Live { .. }
-            | Was::Down {
-                then: OnExited::Start,
-                ..
-            } => End::Started,
-            Was::Down {
-                then: OnExited::Leave,
-                ..
-            } => End::LeftExited,
-        }
+        self.was.end()
     }
 
     pub fn label(&self) -> &'static str {
@@ -423,6 +429,12 @@ fn plan_for(
             then,
         }
     };
+    match was.end() {
+        End::Started => {
+            Installed::find(harness)?;
+        }
+        End::LeftExited => {}
+    }
     let stops = would_stop(activity.as_ref(), Seen::of(&was, &lookup));
     if matches!(was, Was::Live { .. }) && svc.own == Some(&name) {
         return Ok(Planned::Own(Own::new(name, OwnRestart { stops })));
@@ -468,6 +480,11 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
     };
     let name = plan.at.name();
     let harness = svc.harness(&plan.harness)?;
+    let end = plan.end();
+    let installed = match end {
+        End::Started => Some(Installed::find(harness)?),
+        End::LeftExited => None,
+    };
     let activity = svc.store.activities()?.remove(&name);
     let transcript = activity.as_ref().and_then(|a| a.transcript.as_ref());
     let looked = || match harness.survivor(plan.at.cwd(), transcript)? {
@@ -509,19 +526,15 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
             });
         }
     }
-    let end = plan.end();
-    match end {
-        End::Started => {
-            start_then(svc, &plan.at, harness, None, || {
-                svc.host.start_detached(&name)?;
-                if patience.wait(|| is_live(svc, &name))? {
-                    Ok(())
-                } else {
-                    Err(Error::NotStarted(name.clone()))
-                }
-            })?;
-        }
-        End::LeftExited => {}
+    if let Some(installed) = installed {
+        start_then(svc, &plan.at, installed, None, || {
+            svc.host.start_detached(&name)?;
+            if patience.wait(|| is_live(svc, &name))? {
+                Ok(())
+            } else {
+                Err(Error::NotStarted(name.clone()))
+            }
+        })?;
     }
     Ok(Restarted {
         end,

@@ -688,3 +688,20 @@ fn a_restart_confirmed_on_working_goes_ahead_when_the_agent_is_asking_by_then() 
     run(&w, forced).expect("the activity was shown, whatever it became");
     assert_eq!(steps(&w).first(), Some(&Step::Kill(session("fix"))));
 }
+
+#[test]
+fn a_restart_stops_nothing_when_the_harness_is_missing() {
+    let w = World::new();
+    let at = w.agent("fix", Doing::Idle);
+    let approved = go(&w, &at);
+    w.harnesses.0.missing.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        run(&w, approved),
+        Err(Error::NotInstalled { label: "fake", .. })
+    ));
+    assert!(matches!(
+        plan_restart(w.svc(), at),
+        Err(Error::NotInstalled { label: "fake", .. })
+    ));
+    assert_eq!(steps(&w), Vec::new());
+}

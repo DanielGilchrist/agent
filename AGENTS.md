@@ -91,6 +91,7 @@ Boundaries:
 
 Launching, stopping and removing:
 
+- A harness is launched only through an `Installed`, which is made by finding its program. It is made before a worktree is created or a session is stopped.
 - A session is killed only through a `Running`, a worktree removed only through an `Approved` and an agent restarted only through a `Restart`. Only `core` builds them, and none can be built for the session the caller runs in.
 - `ops::remove` and `ops::restart` look again before they touch anything, and refuse when more would be lost or stopped than the user was shown.
 - A launch is recorded through a `LaunchMark`, whose `settle` ends the record when the launch fails.

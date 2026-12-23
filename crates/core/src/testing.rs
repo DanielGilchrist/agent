@@ -1,6 +1,7 @@
 //! In-memory ports for exercising use cases without git, a session host or a disk store.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -877,6 +878,8 @@ pub struct FakeHarness {
     pub lookup_fails: AtomicBool,
     /// The harness has no key for pasting an image.
     pub no_image_paste: AtomicBool,
+    /// Its program isn't installed.
+    pub missing: AtomicBool,
     /// The scratch directory each read of a command's output was given.
     pub outputs_read_in: Mutex<Vec<Option<PathBuf>>>,
     pub journal: Journal,
@@ -898,6 +901,7 @@ impl FakeHarness {
             stop: Arc::new(Mutex::new(Stopping::Works)),
             lookup_fails: AtomicBool::new(false),
             no_image_paste: AtomicBool::new(false),
+            missing: AtomicBool::new(false),
             outputs_read_in: Mutex::new(Vec::new()),
             journal,
         }
@@ -950,6 +954,14 @@ impl Harness for FakeHarness {
 
     fn label(&self) -> &'static str {
         "fake"
+    }
+
+    fn program(&self) -> &OsStr {
+        OsStr::new(if self.missing.load(Ordering::SeqCst) {
+            "/nonexistent/fake"
+        } else {
+            "/bin/sh"
+        })
     }
 
     fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<LaunchSpec, HarnessError> {

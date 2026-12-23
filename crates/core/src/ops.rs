@@ -1,6 +1,8 @@
 use crate::brand::says;
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
@@ -18,7 +20,7 @@ use crate::ports::{
     SessionHost, SessionInfo, SessionStatus, Store, StoreError, TranscriptStamp, Unlisting, Vcs,
     WorktreeStart,
 };
-use crate::process::{CommandError, LaunchSpec};
+use crate::process::{CommandError, LaunchSpec, can_run};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -112,9 +114,23 @@ pub enum Error {
     NoRecord(SessionName),
     #[error("unknown harness {0}")]
     UnknownHarness(HarnessId),
+    #[error("{label} isn't installed: {}", not_found(.program))]
+    NotInstalled {
+        label: &'static str,
+        program: OsString,
+    },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+fn not_found(program: &OsStr) -> String {
+    let shown = program.display();
+    if program.as_bytes().contains(&b'/') {
+        format!("{shown} isn't a program that can be run")
+    } else {
+        format!("there is no `{shown}` on your PATH")
+    }
+}
 
 fn display_paths(paths: &[PathBuf]) -> String {
     paths
@@ -613,11 +629,52 @@ pub fn inject(svc: Services<'_>, name: &SessionName, injection: Injection<'_>) -
 /// start.
 pub fn harness_for<'a>(svc: Services<'a>, name: &SessionName) -> Result<&'a dyn Harness> {
     match svc.store.record(name)? {
-        Some(record) => svc
-            .harnesses
-            .get(record.harness())
-            .ok_or_else(|| Error::UnknownHarness(record.harness().clone())),
+        Some(record) => harness_of(svc, &record),
         None => Ok(svc.harnesses.default_harness()),
+    }
+}
+
+/// A harness whose program was found. A launch takes one, so what comes before
+/// it (a new worktree, stopping the old session) isn't done for an agent that
+/// can't start.
+#[derive(Clone, Copy)]
+struct Installed<'a>(&'a dyn Harness);
+
+impl<'a> Installed<'a> {
+    fn find(harness: &'a dyn Harness) -> Result<Self> {
+        let program = harness.program();
+        if can_run(program, std::env::var_os("PATH").as_deref()) {
+            Ok(Self(harness))
+        } else {
+            Err(Error::NotInstalled {
+                label: harness.label(),
+                program: program.to_owned(),
+            })
+        }
+    }
+
+    /// The harness `name` would start with: its own when it has a record,
+    /// else `harness`.
+    fn for_agent(svc: Services<'a>, name: &SessionName, harness: &'a dyn Harness) -> Result<Self> {
+        Self::find(match svc.store.record(name)? {
+            Some(record) => harness_of(svc, &record)?,
+            None => harness,
+        })
+    }
+}
+
+fn harness_of<'a>(svc: Services<'a>, record: &AgentRecord) -> Result<&'a dyn Harness> {
+    svc.harnesses
+        .get(record.harness())
+        .ok_or_else(|| Error::UnknownHarness(record.harness().clone()))
+}
+
+/// Refuses when `plan` would start a harness that isn't installed, for a
+/// caller about to ask the user for something first.
+pub fn check_installed(svc: Services<'_>, plan: &AttachPlan, harness: &dyn Harness) -> Result<()> {
+    match &plan.0 {
+        Plan::Start(_) => Installed::for_agent(svc, &plan.session(), harness).map(|_| ()),
+        Plan::Attach { .. } | Plan::Recreate { .. } => Ok(()),
     }
 }
 
@@ -708,7 +765,8 @@ fn mark_launch<'a>(svc: Services<'a>, name: &SessionName) -> Result<LaunchMark<'
 /// nothing else can fail, and it is `exec_spec` that ends the record if the
 /// launch then fails.
 fn mark_resurrection(svc: Services<'_>, name: &SessionName) -> Result<()> {
-    if svc.store.record(name)?.is_some() {
+    if let Some(record) = svc.store.record(name)? {
+        Installed::find(harness_of(svc, &record)?)?;
         svc.store
             .report(name, Reported::main(MainEvent::Launched(Join::Untraced)))?;
     }
@@ -818,9 +876,10 @@ pub fn execute(
             })
         }
         Plan::Start(Start::New { worktree, repo }) => {
+            let installed = Installed::for_agent(svc, &session, harness)?;
             create_worktree(svc, &repo, &worktree, &WorktreeStart::DefaultBase)?;
             let at = Startable::worktree(worktree);
-            start(svc, &at, harness, Some(bootstrap_prompt(task)))
+            start_then(svc, &at, installed, Some(bootstrap_prompt(task)), || Ok(()))
         }
         Plan::Start(Start::Existing(at)) => start(svc, &at, harness, task.cloned()),
     }
@@ -854,27 +913,25 @@ pub fn start(
     harness: &dyn Harness,
     prompt: Option<Prompt>,
 ) -> Result<Launch> {
-    start_then(svc, at, harness, prompt, || Ok(()))
+    let installed = Installed::for_agent(svc, &at.name(), harness)?;
+    start_then(svc, at, installed, prompt, || Ok(()))
 }
 
-/// [`start`], with `then` run while the launch is still marked, so a failure
+/// [`start`] with the harness already found, and `then` run while the launch is still marked, so a failure
 /// in it ends the record like any other failed launch.
 fn start_then(
     svc: Services<'_>,
     at: &Startable,
-    harness: &dyn Harness,
+    Installed(harness): Installed<'_>,
     prompt: Option<Prompt>,
     then: impl FnOnce() -> Result<()>,
 ) -> Result<Launch> {
     let name = at.name();
     let existing = svc.store.record(&name)?;
-    let harness_id = existing
-        .as_ref()
-        .map_or_else(|| harness.id().clone(), |r| r.harness().clone());
-    svc.harness(&harness_id)?;
+    let new = |prompt| AgentRecord::new(harness.id().clone(), prompt);
     let (record, delivery) = match (existing, prompt) {
-        (None, None) => (AgentRecord::new(harness_id, None), Delivery::None),
-        (None, Some(p)) => (AgentRecord::new(harness_id, Some(p)), Delivery::AtLaunch),
+        (None, None) => (new(None), Delivery::None),
+        (None, Some(p)) => (new(Some(p)), Delivery::AtLaunch),
         (Some(r), None) => (r.relaunched(None), Delivery::None),
         (Some(r), Some(p)) => (r.relaunched(Some(p)), Delivery::AtLaunch),
     };
@@ -967,7 +1024,7 @@ fn launch_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<
         .store
         .record(name)?
         .ok_or_else(|| Error::NoRecord(name.clone()))?;
-    let harness = svc.harness(record.harness())?;
+    let Installed(harness) = Installed::find(svc.harness(record.harness())?)?;
     // If activity can't be read, keep the prompt: resending beats losing it.
     if let Some(seen) = record
         .pending()
@@ -1018,6 +1075,7 @@ pub fn checkout(
     repo: &RepoRoot,
     target: &Checkout,
     name: Option<AgentName>,
+    harness: &dyn Harness,
 ) -> Result<AgentName> {
     let (fetch, name) = match target {
         Checkout::Branch(branch) => (Fetch::Branch(branch.clone()), name),
@@ -1029,7 +1087,7 @@ pub fn checkout(
             (head.fetch(pr.number), name)
         }
     };
-    checkout_from(svc, repo, &fetch, name)
+    checkout_from(svc, repo, &fetch, name, harness)
 }
 
 /// The agent for `fetch`'s branch in `repo`: the worktree already on it,
@@ -1042,6 +1100,7 @@ fn checkout_from(
     repo: &RepoRoot,
     fetch: &Fetch,
     name: Option<AgentName>,
+    harness: &dyn Harness,
 ) -> Result<AgentName> {
     let branch = fetch.branch();
     let worktrees = svc.vcs.worktrees(repo)?;
@@ -1095,6 +1154,7 @@ fn checkout_from(
         });
     }
     let new = HostedWorktree::admit(svc.host.name_limit(), at)?;
+    Installed::for_agent(svc, new.host().session(), harness)?;
     let start = match fetch {
         Fetch::PullRequest(_) => {
             svc.vcs.fetch(repo, fetch)?;
@@ -1135,7 +1195,7 @@ pub fn checkout_launch(
     name: Option<AgentName>,
     harness: &dyn Harness,
 ) -> Result<Launch> {
-    let name = checkout(svc, repo, target, name)?;
+    let name = checkout(svc, repo, target, name, harness)?;
     let plan = plan(svc, &name, Some(repo))?;
     execute(svc, plan, None, harness)
 }

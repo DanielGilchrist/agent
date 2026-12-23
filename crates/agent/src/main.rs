@@ -621,6 +621,7 @@ fn attach(
         (Seed::Text(prompt), ..) => Some(prompt),
         (Seed::File(file), ..) => Some(read_prompt(&file)?),
         (Seed::Editor(editor), Frontend::Foreground, Some(worktree)) => {
+            ops::check_installed(svc, &plan, harness)?;
             let Some(prompt) = edit_prompt(worktree.name(), &editor?)? else {
                 println!("{me}: cancelled (empty prompt)", me = command::name());
                 return Ok(());
@@ -1091,7 +1092,7 @@ fn checkout_command(
     harness: &dyn Harness,
 ) -> Result<()> {
     let repo = repo_arg(svc, repo)?.ok_or(ops::Error::NoRepo)?;
-    let name = ops::checkout(svc, &repo, branch, name)?;
+    let name = ops::checkout(svc, &repo, branch, name, harness)?;
     attach(
         svc,
         &Attachable::Agent(name),
