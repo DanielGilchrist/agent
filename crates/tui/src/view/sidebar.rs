@@ -1,6 +1,7 @@
 //! The sidebar, three panels stacked lazygit-style: [1] the fleet as
 //! cards, [2] the selected agent's activity, [3] its work in git.
 
+use agent_core::brand::{Symbol, symbol};
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -547,13 +548,13 @@ impl<'m> Deck<'m> {
         };
         let strong = |style: Style| style.add_modifier(Modifier::BOLD);
         let waiting = [
-            (counts.asking, "◆", strong(warning())),
-            (counts.failed, "!", strong(error())),
-            (counts.done, "✓", strong(success())),
+            (counts.asking, symbol(Symbol::Asking), strong(warning())),
+            (counts.failed, symbol(Symbol::Failed), strong(error())),
+            (counts.done, symbol(Symbol::Done), strong(success())),
         ];
         let settled = [
-            (counts.live, "●", Style::new()),
-            (counts.exited, "○", dim()),
+            (counts.live, symbol(Symbol::Idle), Style::new()),
+            (counts.exited, symbol(Symbol::Exited), dim()),
         ];
         let name = Span::styled(
             repo.name().into_owned(),
@@ -838,7 +839,7 @@ fn tree(
             };
             let (glyph, since) = match liveness {
                 Liveness::Finished { at } => (
-                    Span::styled("✓", success().add_modifier(Modifier::BOLD)),
+                    Span::styled(symbol(Symbol::Done), success().add_modifier(Modifier::BOLD)),
                     ago(subagent.since, *at),
                 ),
                 Liveness::Running { .. } => (Span::raw(spinner(now)), ago(subagent.since, now)),

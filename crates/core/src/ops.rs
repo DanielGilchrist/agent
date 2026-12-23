@@ -1,3 +1,4 @@
+use crate::brand::says;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -46,7 +47,7 @@ pub enum Error {
         name: AgentName,
         paths: Vec<PathBuf>,
     },
-    #[error("no agent or session named {0}")]
+    #[error("{none} named {0}", none = says("no agent or session"))]
     NotFound(SessionName),
     #[error("{0} is still being created. Try again in a moment")]
     Creating(AgentName),
@@ -98,16 +99,16 @@ pub enum Error {
     NotStarted(SessionName),
     #[error("{0} appeared since it was checked. Try again")]
     Appeared(AgentName),
-    #[error("{branch} is checked out at {}, outside the agent worktrees", .path.display())]
+    #[error("{branch} is checked out at {}, {}", .path.display(), says("outside the agent worktrees"))]
     CheckedOutElsewhere { branch: BranchName, path: PathBuf },
     #[error("branch {0} not found locally or on origin")]
     BranchNotFound(BranchName),
-    #[error("{name} is already an agent on {}", .on.as_ref().map_or("a detached HEAD".to_string(), ToString::to_string))]
+    #[error("{name} is {} {}", says("already an agent on"), .on.as_ref().map_or("a detached HEAD".to_string(), ToString::to_string))]
     NameTaken {
         name: AgentName,
         on: Option<BranchName>,
     },
-    #[error("no agent record for {0}, so {me} didn't start it", me = crate::command::name())]
+    #[error("{none} for {0}, so {me} didn't start it", none = says("no agent record"), me = crate::command::name())]
     NoRecord(SessionName),
     #[error("unknown harness {0}")]
     UnknownHarness(HarnessId),

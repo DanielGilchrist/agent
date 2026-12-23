@@ -52,6 +52,15 @@ fn main() -> anyhow::Result<()> {
                 println!("===== {label} =====");
                 println!("{}", parser.lock().unwrap().screen().contents());
             }
+            Some(("styled", path)) => {
+                let rows: Vec<Vec<u8>> = parser
+                    .lock()
+                    .unwrap()
+                    .screen()
+                    .rows_formatted(0, cols)
+                    .collect();
+                std::fs::write(path, rows.join(&b'\n'))?;
+            }
             Some(("raw", path)) => std::fs::write(path, &*raw.lock().unwrap())?,
             _ => panic!("bad step {step}"),
         }

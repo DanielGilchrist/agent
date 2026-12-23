@@ -7,6 +7,7 @@
 //! `{focus_right}` and `{actions}` placeholders in a key are the configured
 //! keys.
 
+use agent_core::brand::says;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
@@ -42,14 +43,14 @@ pub enum Ctx {
 }
 
 impl Ctx {
-    pub fn name(self) -> &'static str {
-        match self {
+    pub fn name(self) -> Cow<'static, str> {
+        says(match self {
             Self::Agents => "[1] Agents",
             Self::Activity => "[2] Activity",
             Self::Changes => "[3] Changes",
             Self::Main => "[0] Main",
             Self::Peek => "Peek",
-        }
+        })
     }
 }
 
@@ -575,11 +576,11 @@ impl Binding {
             return None;
         }
         match &self.label {
-            Label::Fixed(label) => Some(Cow::Borrowed(label)),
-            Label::By(f) => f(s).map(Cow::Borrowed),
+            Label::Fixed(label) => Some(says(label)),
+            Label::By(f) => f(s).map(says),
             Label::Bulk { verb, single } => match s.bulk() {
                 Some(n) => Some(Cow::Owned(format!("{verb} {n}"))),
-                None => single(s).map(Cow::Borrowed),
+                None => single(s).map(says),
             },
         }
     }
@@ -847,7 +848,7 @@ pub const BINDINGS: &[Binding] = &[
             Some(crate::log::Jump::File(_)) => Some("open diff"),
             None => s.reads_entries().then_some("fold"),
         }),
-        "Expand or collapse the log entry under the cursor: the whole prompt or text, a call's input and result, or a run of calls. On an Agent call that started a subagent it opens the subagent's log, and on an edit or a touched file it opens the file's diff in [3]. Esc goes back to the activity.",
+        "Expand or collapse the log entry under the cursor: the whole prompt or text, a call's input and result, or a run of calls. On a call that started a subagent it opens the subagent's log, and on an edit or a touched file it opens the file's diff in [3]. Esc goes back to the activity.",
     ),
     Binding::new(
         &["=", "-"],
@@ -1191,7 +1192,7 @@ pub const BINDINGS: &[Binding] = &[
 pub struct Row {
     pub keys: String,
     pub label: Cow<'static, str>,
-    pub long: &'static str,
+    pub long: Cow<'static, str>,
 }
 
 /// Every key the table binds in `ctx`, for the test that presses them.
@@ -1267,7 +1268,7 @@ pub fn help(s: &Situation, spelling: &Spelling, filter: &str) -> Help {
         let row = Row {
             keys,
             label,
-            long: b.long,
+            long: says(b.long),
         };
         if b.local() {
             help.local.push(row);

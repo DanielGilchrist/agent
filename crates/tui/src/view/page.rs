@@ -2,6 +2,7 @@
 //! terminal.
 
 use agent_core::activity::{AgentId, TaskId};
+use agent_core::brand::{Symbol, symbol};
 use agent_core::model::{Head, RepoKey};
 use agent_core::names::{CarriageReturn, SessionName, clean};
 use agent_core::ports::{
@@ -208,7 +209,10 @@ fn question_lines(question: &str, columns: usize) -> Vec<Line<'static>> {
     vec![
         justify(
             vec![
-                Span::styled("◆ ", warning().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("{} ", symbol(Symbol::Asking)),
+                    warning().add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(truncate_end(&text, room), warning()),
             ],
             vec![Span::raw(ask)],

@@ -1,3 +1,4 @@
+use agent_core::brand::says;
 use std::io::Write;
 
 use agent_core::command;
@@ -83,10 +84,13 @@ fn startable(svc: Services<'_>, name: &SessionName) -> Result<Startable> {
     let (snapshot, _) = ops::snapshot(svc)?;
     let (_, entry) = snapshot
         .entry(name)
-        .with_context(|| format!("no agent or session named {name}"))?;
+        .with_context(|| format!("{} named {name}", says("no agent or session")))?;
     entry.startable().map_err(|why| match why {
         Unstartable::NotOurs => {
-            anyhow::anyhow!("{name} wasn't started by agent, so it can't be restarted")
+            anyhow::anyhow!(
+                "{name} wasn't started by {me}, so it can't be restarted",
+                me = command::name()
+            )
         }
         Unstartable::Unhosted(why) => anyhow::anyhow!("{name} can't be restarted: {why}"),
     })
@@ -253,7 +257,7 @@ pub fn all(svc: Services<'_>, policy: Policy, console: &mut Console<'_>) -> Resu
         }
     }
     if failed > 0 {
-        bail!("{failed} agent(s) not restarted");
+        bail!("{failed} {}", says("agent(s) not restarted"));
     }
     Ok(())
 }

@@ -1,3 +1,4 @@
+use crate::brand::says;
 use std::fmt;
 use std::io;
 use std::num::NonZeroUsize;
@@ -567,7 +568,7 @@ pub fn remove(svc: Services<'_>, approved: Approved) -> Result<Removed> {
     );
     let branches = delete_branches(svc, &repo, planned.branches, &mut warn);
     warn(
-        "forgetting the agent",
+        &says("forgetting the agent"),
         svc.store.forget(&name).map_err(Error::from),
     );
     warn(

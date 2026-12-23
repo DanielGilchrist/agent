@@ -1,5 +1,6 @@
 //! The one-time pointer to `agent keys`, for a user who never chose keys.
 
+use agent_core::brand::says;
 use agent_core::config::KeysTable;
 use agent_core::ports::{Hint, Store};
 
@@ -48,8 +49,9 @@ pub fn announce(m: &mut Model, hint: KeysHint) -> Vec<Effect> {
 
 fn text(spelling: &Spelling) -> String {
     format!(
-        "keys: {} leaves an agent · `{me} keys` to change them",
+        "keys: {} {} · `{me} keys` to change them",
         spelling.nav(),
+        says("leaves an agent"),
         me = agent_core::command::name()
     )
 }

@@ -6,6 +6,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use agent_core::activity::{Reported, TranscriptRef};
+use agent_core::brand::{self, says};
 use agent_core::command;
 use agent_core::config::Config;
 use agent_core::editor::{Editor, EditorError, Target};
@@ -463,7 +464,7 @@ fn infer_name(svc: Services<'_>, name: Option<SessionName>) -> Result<SessionNam
     snapshot
         .containing(&cwd)
         .map(|(_, e)| e.name().clone())
-        .context("not inside an agent's checkout (pass a name)")
+        .context(says("not inside an agent's checkout (pass a name)"))
 }
 
 fn read_prompt(file: &Path) -> Result<Prompt> {
@@ -718,7 +719,7 @@ fn detached_self(args: &[&str]) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .process_group(0)
         .spawn()
-        .with_context(|| format!("starting agent {}", args.join(" ")))?;
+        .with_context(|| format!("starting {} {}", command::name(), args.join(" ")))?;
     Ok(())
 }
 
@@ -816,7 +817,7 @@ fn rm_all(svc: Services<'_>, consent: Consent) -> Result<()> {
         }
     }
     if failed > 0 {
-        bail!("{failed} agent(s) not removed");
+        bail!("{failed} {}", says("agent(s) not removed"));
     }
     Ok(())
 }
@@ -851,7 +852,7 @@ fn ls(svc: Services<'_>) -> Result<()> {
         })
         .collect();
     if rows.is_empty() {
-        println!("no agents");
+        println!("{}", says("no agents"));
         return Ok(());
     }
     let header = ["REPO", "NAME", "STATE", "PIN", "PATH"].map(String::from);
@@ -1069,7 +1070,7 @@ fn attachment_for(args: &[String]) -> Attachment {
 /// The command line under the name the user runs it by.
 fn grammar() -> clap::Command {
     let me = command::name();
-    Cli::command()
+    in_the_users_words(Cli::command())
         .name(me)
         .bin_name(me)
         .mut_subcommand("completions", |completions| {
@@ -1077,6 +1078,38 @@ fn grammar() -> clap::Command {
                 "Print shell completions (load with `{me} completions fish | source`)"
             ))
         })
+}
+
+/// `command` with the user's word for an agent in every description.
+fn in_the_users_words(command: clap::Command) -> clap::Command {
+    let said = |text: &clap::builder::StyledStr| says(&text.to_string()).into_owned();
+    let about = command.get_about().map(said);
+    let long_about = command.get_long_about().map(said);
+    let subcommands: Vec<String> = command
+        .get_subcommands()
+        .map(|sub| sub.get_name().to_owned())
+        .collect();
+    let mut command = command.mut_args(|arg| {
+        let help = arg.get_help().map(said);
+        let long_help = arg.get_long_help().map(said);
+        let arg = match help {
+            Some(help) => arg.help(help),
+            None => arg,
+        };
+        match long_help {
+            Some(help) => arg.long_help(help),
+            None => arg,
+        }
+    });
+    if let Some(about) = about {
+        command = command.about(about);
+    }
+    if let Some(about) = long_about {
+        command = command.long_about(about);
+    }
+    subcommands.into_iter().fold(command, |command, name| {
+        command.mut_subcommand(name, in_the_users_words)
+    })
 }
 
 fn parsed() -> Cli {
@@ -1088,6 +1121,9 @@ fn main() -> Result<()> {
     command::run_as(args.next().as_deref());
     if args.next().is_some_and(|first| first == "event") {
         hook_event(args.next().as_ref());
+    }
+    if let Ok(config) = config() {
+        brand::use_brand(config.brand);
     }
     let cli = parsed();
     if let Some(Cmd::Session { command }) = cli.command {

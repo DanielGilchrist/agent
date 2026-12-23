@@ -15,6 +15,10 @@
 //! [theme]
 //! accent = "#89b4fa"
 //!
+//! [brand]
+//! title = "Mission Control"
+//! agent = ["minion", "minions"]
+//!
 //! [host]
 //! osc52 = "off"
 //!
@@ -29,6 +33,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::actions::{Actions, RawAction};
+use crate::brand::{Brand, BrandError, RawBrand};
 use crate::keyspec::{Binding, Control, Detachable, FunctionKey, InvalidKeySpec, KeySpec};
 use crate::paths::{self, Typed};
 use crate::ports::HarnessId;
@@ -316,6 +321,7 @@ pub struct Config {
     pub keys_table: KeysTable,
     pub sources: Sources,
     pub theme: Theme,
+    pub brand: Brand,
     pub host: HostSettings,
     pub detach: Detach,
     pub harnesses: HarnessTables,
@@ -352,6 +358,8 @@ pub enum ConfigError {
     Source { path: String, reason: SourceError },
     #[error(transparent)]
     Theme(#[from] ThemeError),
+    #[error(transparent)]
+    Brand(#[from] BrandError),
 }
 
 /// Why a `[repos] dirs` entry can't be used.
@@ -375,6 +383,8 @@ struct RawConfig {
     repos: RawRepos,
     #[serde(default)]
     theme: RawTheme,
+    #[serde(default)]
+    brand: RawBrand,
     #[serde(default)]
     host: RawHost,
     #[serde(default)]
@@ -518,6 +528,7 @@ impl std::str::FromStr for Config {
             keys_table,
             sources: raw.repos.parse()?,
             theme: raw.theme.parse()?,
+            brand: raw.brand.parse()?,
             harnesses: raw.harness,
             host: HostSettings {
                 osc52: raw.host.osc52,

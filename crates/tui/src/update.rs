@@ -1,3 +1,4 @@
+use agent_core::brand::says;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::num::NonZeroUsize;
@@ -563,7 +564,7 @@ fn paste_in_nav(m: &mut Model, text: &str) {
         return;
     }
     let Some(name) = talk_target(m) else {
-        return m.info("select an agent to paste into");
+        return m.info(says("select an agent to paste into"));
     };
     match open_talk(m, &name, None) {
         None => {}
@@ -932,7 +933,7 @@ fn starting(m: &mut Model, name: &SessionName) -> Ticket {
 /// editor opens when the read comes back, and only the newest read counts.
 fn read_scrollback(m: &mut Model, selected: Option<&Entry>) -> Vec<Effect> {
     let Some(entry) = selected else {
-        m.info("select an agent to read its scrollback");
+        m.info(says("select an agent to read its scrollback"));
         return Vec::new();
     };
     let name = entry.name().clone();
@@ -2646,17 +2647,20 @@ fn focus_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
         }
         (KeyCode::Char('1'), Listed::Agents) => {}
         (KeyCode::Char('2'), _) if m.selected_entry().is_none() => {
-            m.info("select an agent to see it");
+            m.info(says("select an agent to see it"));
         }
         (KeyCode::Char('2'), _)
             if m.selected_entry()
                 .is_some_and(|e| m.activity(e.name()).is_none()) =>
         {
-            m.info("no activity recorded · r restarts it through agent");
+            m.info(format!(
+                "no activity recorded · r restarts it through {}",
+                agent_core::command::name()
+            ));
         }
         (KeyCode::Char('2'), _) => m.panel = Panel::activity(),
         (KeyCode::Char('3'), _) if m.selected_entry().is_none() => {
-            m.info("select an agent to see its changes");
+            m.info(says("select an agent to see its changes"));
         }
         (KeyCode::Char('3'), _) if m.require_room().is_err() => {
             m.info(Missing::Room.to_string());
@@ -2915,10 +2919,14 @@ fn view_key(m: &mut Model, key: &KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Char('+') => m.screen = Screen::Full,
         KeyCode::Char('_') => m.screen = Screen::Split,
         KeyCode::Char('.') if m.view == View::Pinned => {
-            m.info("pinned lists every pin · . filters the repo and agents tabs");
+            m.info(says(
+                "pinned lists every pin · . filters the repo and agents tabs",
+            ));
         }
         KeyCode::Char('.') if matches!(m.view, View::NeedsYou(_)) => {
-            m.info("the inbox lists every waiting agent · . filters the repo and agents tabs");
+            m.info(says(
+                "the inbox lists every waiting agent · . filters the repo and agents tabs",
+            ));
         }
         KeyCode::Char('.') => m.visibility = m.visibility.toggled(),
         _ => return None,
@@ -2958,7 +2966,7 @@ fn open_actions(m: &mut Model, target: Option<&Entry>) {
             crate::CONFIG_HINT
         )),
         Some(entry) => m.overlay = Overlay::Actions(entry.name().clone()),
-        None => m.info("select an agent to run an action on"),
+        None => m.info(says("select an agent to run an action on")),
     }
 }
 
@@ -3258,7 +3266,7 @@ fn open_talk(
 /// first. A paused one is watched read-only for as long as the float is open.
 fn open_peek(m: &mut Model) -> Vec<Effect> {
     let Some(entry) = m.selected_entry() else {
-        m.info("select an agent to peek at");
+        m.info(says("select an agent to peek at"));
         return Vec::new();
     };
     let name = entry.name().clone();

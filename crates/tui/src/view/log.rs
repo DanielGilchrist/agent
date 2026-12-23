@@ -1,6 +1,7 @@
 //! A subagent's log as rows: a pinned status row, then the prompt, what it
 //! said and its calls, or for a finished one its report first.
 
+use agent_core::brand::{Symbol, symbol};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -335,9 +336,10 @@ impl Rows<'_, '_> {
 
     fn glyph(&self, call: &Call, last: bool) -> Span<'static> {
         match &call.state {
-            CallState::Running if self.asks(call) => {
-                Span::styled("◆", warning().add_modifier(Modifier::BOLD))
-            }
+            CallState::Running if self.asks(call) => Span::styled(
+                symbol(Symbol::Asking),
+                warning().add_modifier(Modifier::BOLD),
+            ),
             CallState::Running
                 if self.is_live(call, last) && self.standing == Standing::Going(Pace::Stalled) =>
             {
@@ -699,7 +701,7 @@ fn elapsed(took: Option<String>, preposition: &str) -> String {
 
 fn finished_row(figures: Figures) -> Vec<Span<'static>> {
     let spans = vec![
-        Span::styled("✓", success().add_modifier(Modifier::BOLD)),
+        Span::styled(symbol(Symbol::Done), success().add_modifier(Modifier::BOLD)),
         Span::raw(format!(" finished{}", elapsed(figures.took, "in"))),
     ];
     with_tail(
@@ -1425,7 +1427,10 @@ fn asking_activity_row(
 ) -> Vec<Span<'static>> {
     let ctx = figures.ctx;
     let mut spans = vec![
-        Span::styled("◆", warning().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            symbol(Symbol::Asking),
+            warning().add_modifier(Modifier::BOLD),
+        ),
         Span::raw(format!(" asking {}", ago(since, ctx.now))),
         Span::styled(" · ", dim()),
     ];
@@ -1497,7 +1502,7 @@ fn done_activity_row(
     let glyph = if seen {
         Span::styled("●", dim())
     } else {
-        Span::styled("✓", success().add_modifier(Modifier::BOLD))
+        Span::styled(symbol(Symbol::Done), success().add_modifier(Modifier::BOLD))
     };
     let narrow = figures.ctx.width() == Width::Narrow;
     let preposition = if narrow { "" } else { " in" };
@@ -1546,7 +1551,10 @@ fn interrupted_activity_row(
     figures: &ActivityFigures<'_>,
     since: SystemTime,
 ) -> Vec<Span<'static>> {
-    let spans = vec![Span::styled("■", dim()), Span::raw(" interrupted")];
+    let spans = vec![
+        Span::styled(symbol(Symbol::Interrupted), dim()),
+        Span::raw(" interrupted"),
+    ];
     let mut extras = vec![Some(Span::styled(ago(since, figures.ctx.now), dim()))];
     if figures.ctx.width() == Width::Wide {
         extras.extend([Some(figures.calls.clone()), figures.errors(None)]);

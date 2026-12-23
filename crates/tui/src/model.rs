@@ -1,3 +1,4 @@
+use agent_core::brand::{Symbol, brand, says, symbol};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -1312,9 +1313,9 @@ pub enum Waiting {
 impl Waiting {
     pub fn glyph(self) -> &'static str {
         match self {
-            Self::Asking => "◆",
-            Self::Failed => "!",
-            Self::Done => "✓",
+            Self::Asking => symbol(Symbol::Asking),
+            Self::Failed => symbol(Symbol::Failed),
+            Self::Done => symbol(Symbol::Done),
         }
     }
 }
@@ -1348,8 +1349,8 @@ impl Attention {
             .map(|(kind, n)| format!("{}{n}", kind.glyph()))
             .collect();
         match counts.as_slice() {
-            [] => agent_core::command::name().into(),
-            _ => format!("{} · {}", counts.join(" "), agent_core::command::name()),
+            [] => brand().title().into(),
+            _ => format!("{} · {}", counts.join(" "), brand().title()),
         }
     }
 }
@@ -1840,7 +1841,7 @@ impl Planning {
         match self {
             Self::Removal(name) => format!("Remove {name}"),
             Self::Restart(name) => format!("Restart {name}"),
-            Self::Restarts => "Restart every agent".to_string(),
+            Self::Restarts => says("Restart every agent").into_owned(),
         }
     }
 

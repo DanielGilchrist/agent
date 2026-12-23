@@ -129,7 +129,7 @@ pub struct Context<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("this agent has no {0}")]
+#[error("this {one} has no {0}", one = crate::brand::brand().agent().one())]
 pub struct Missing(pub Field);
 
 impl Template {

@@ -1,6 +1,7 @@
 //! The configured keys resolved against the terminal, and what each one
 //! matches among the events crossterm reports in that terminal.
 
+use agent_core::brand::says;
 use std::fmt;
 
 use agent_core::config::{KeyField, Keys};
@@ -149,7 +150,7 @@ impl Sendable {
     pub fn notes(&self) -> Vec<String> {
         let hatch = self
             .escape_hatch()
-            .map(|hatch| format!("{hatch} also leaves AGENT"));
+            .map(|hatch| format!("{hatch} {}", says("also leaves AGENT")));
         self.fallbacks
             .iter()
             .map(ToString::to_string)

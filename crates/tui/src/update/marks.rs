@@ -1,3 +1,4 @@
+use agent_core::brand::says;
 use agent_core::model::Entry;
 use agent_core::names::{InvalidPrompt, Prompt, SessionName};
 use agent_core::ops::{RemovalPlan, Restart, RestartApproval};
@@ -19,8 +20,8 @@ pub(super) fn toggle(m: &mut Model) {
             let tracked = m.track(&name);
             tracked.mark = tracked.mark.toggled();
         }
-        Some(Cursor::Repo(_)) => m.info("only agents can be marked"),
-        None => m.info("select an agent to mark"),
+        Some(Cursor::Repo(_)) => m.info(says("only agents can be marked")),
+        None => m.info(says("select an agent to mark")),
     }
 }
 

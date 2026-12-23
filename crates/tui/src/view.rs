@@ -1,3 +1,5 @@
+use agent_core::brand::{Symbol, says, symbol};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
@@ -161,8 +163,8 @@ fn justify<'a>(left: Vec<Span<'a>>, right: Vec<Span<'a>>, width: usize) -> Line<
 fn glyph(status: &AgentStatus, now: SystemTime) -> Span<'static> {
     match status {
         AgentStatus::NoSession => Span::styled("·", dim()),
-        AgentStatus::Exited => Span::styled("○", dim()),
-        AgentStatus::Idle => Span::raw("●"),
+        AgentStatus::Exited => Span::styled(symbol(Symbol::Exited), dim()),
+        AgentStatus::Idle => Span::raw(symbol(Symbol::Idle)),
         AgentStatus::Starting { .. }
         | AgentStatus::Restarting
         | AgentStatus::Working {
@@ -173,10 +175,17 @@ fn glyph(status: &AgentStatus, now: SystemTime) -> Span<'static> {
             pulse: Pulse::Stale,
             ..
         } => Span::styled(SPINNER[0], dim()),
-        AgentStatus::Asking { .. } => Span::styled("◆", warning().add_modifier(Modifier::BOLD)),
-        AgentStatus::Failed { .. } => Span::styled("!", error().add_modifier(Modifier::BOLD)),
-        AgentStatus::Done { .. } => Span::styled("✓", success().add_modifier(Modifier::BOLD)),
-        AgentStatus::Interrupted { .. } => Span::styled("■", dim()),
+        AgentStatus::Asking { .. } => Span::styled(
+            symbol(Symbol::Asking),
+            warning().add_modifier(Modifier::BOLD),
+        ),
+        AgentStatus::Failed { .. } => {
+            Span::styled(symbol(Symbol::Failed), error().add_modifier(Modifier::BOLD))
+        }
+        AgentStatus::Done { .. } => {
+            Span::styled(symbol(Symbol::Done), success().add_modifier(Modifier::BOLD))
+        }
+        AgentStatus::Interrupted { .. } => Span::styled(symbol(Symbol::Interrupted), dim()),
     }
 }
 
@@ -250,7 +259,7 @@ fn scroll(offset: usize, selected: usize, height: usize, len: usize) -> usize {
     offset.min(len.saturating_sub(height))
 }
 
-fn badge(text: &'static str) -> Span<'static> {
+fn badge(text: impl Into<Cow<'static, str>>) -> Span<'static> {
     Span::styled(
         text,
         Style::new()
@@ -486,7 +495,7 @@ fn sidebar_title(m: &Model, width: usize) -> Vec<Span<'static>> {
         Tab::NeedsYou if waiting > 0 => Some(format!("Inbox {waiting}")),
         Tab::NeedsYou => Some("Inbox".into()),
         Tab::Focus => repo.as_deref().map(|r| truncate_end(r, room)),
-        Tab::Overview => Some("Agents".into()),
+        Tab::Overview => Some(says("Agents").into_owned()),
         Tab::Pinned => Some("Pinned".into()),
     };
     if width < TABS_MIN || repo.is_none() {
@@ -689,7 +698,7 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
         (Load::Pending, ..) => Line::styled("Loading…", dim()),
         (_, _, None) => match nothing_listed(&m.view) {
             Some(said) => Line::styled(said, dim()),
-            None => action("n", "new agent".into()),
+            None => action("n", says("new agent").into_owned()),
         },
         (_, _, Some((repo, None))) => action("⏎", format!("focus {}", repo.name())),
         (_, _, Some((_, Some(entry)))) => match m.reach(entry) {
@@ -892,9 +901,9 @@ fn draw_status_bar(frame: &mut Frame<'_>, m: &Model, area: Rect) {
         status.push(Span::raw(" "));
     }
     let label = match focus {
-        Focus::Agent(_) => " AGENT ",
-        _ if m.peeking() => " PEEK  ",
-        Focus::Nav(_) | Focus::Overlay(_) => "  NAV  ",
+        Focus::Agent(_) => says(" AGENT "),
+        _ if m.peeking() => " PEEK  ".into(),
+        Focus::Nav(_) | Focus::Overlay(_) => "  NAV  ".into(),
     };
     let mut left = vec![badge(label), Span::raw("  ")];
     left.extend(hints.into_iter().flat_map(|h| h.spans));
@@ -1070,7 +1079,7 @@ fn draw_switcher(frame: &mut Frame<'_>, m: &Model, switcher: &Switcher) -> Optio
             )),
             SwitchRow::Checkout(pr) => Some((
                 vec![Span::raw(format!("check out #{}", pr.number))],
-                vec![Span::styled("no agent on it", dim())],
+                vec![Span::styled(says("no agent on it"), dim())],
             )),
         })
         .collect();
@@ -1156,7 +1165,7 @@ fn draw_picker(frame: &mut Frame<'_>, m: &Model, query: &Query) -> usize {
                     let live = repo.counts().live;
                     let mut right = Vec::new();
                     if live > 0 {
-                        right.push(Span::raw(format!("● {live}  ")));
+                        right.push(Span::raw(format!("{} {live}  ", symbol(Symbol::Idle))));
                     }
                     right.push(Span::styled(
                         repo.key()
@@ -1397,18 +1406,19 @@ fn name_message(
                     target: Checkout::PullRequest(_),
                     ..
                 }) => (
-                    "already an agent · ⏎ shows it if its branch is the PR's".to_string(),
+                    says("already an agent · ⏎ shows it if its branch is the PR's").into_owned(),
                     yellow,
                 ),
                 Submission::Blocked(Blocked::InAnotherRepo(repo)) => {
-                    (format!("already an agent in {repo}"), red)
+                    (format!("{} {repo}", says("already an agent in")), red)
                 }
                 Submission::Blocked(Blocked::OnAnotherBranch(Some(on))) => {
-                    (format!("already an agent on {on}"), red)
+                    (format!("{} {on}", says("already an agent on")), red)
                 }
-                Submission::Blocked(Blocked::OnAnotherBranch(None)) => {
-                    ("already an agent on a detached HEAD".to_string(), red)
-                }
+                Submission::Blocked(Blocked::OnAnotherBranch(None)) => (
+                    says("already an agent on a detached HEAD").into_owned(),
+                    red,
+                ),
                 Submission::Ready(Launchable::Attach { task: Some(_), .. }) => (
                     "already running: the prompt will be typed into it".to_string(),
                     yellow,
@@ -1478,10 +1488,10 @@ fn finish_form(
     let area = overlay_area(frame, width, height);
     clear_around(frame, area);
     let title = match form.kind {
-        FormKind::New => "New agent",
-        FormKind::Checkout => "Check out for review",
+        FormKind::New => says("New agent"),
+        FormKind::Checkout => "Check out for review".into(),
     };
-    let block = overlay_block(title, keys, dim()).padding(Padding::horizontal(1));
+    let block = overlay_block(&title, keys, dim()).padding(Padding::horizontal(1));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -1750,8 +1760,9 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
             "Quit with unsent work".to_string(),
             vec![
                 Line::raw(format!(
-                    "{} would be lost. Agents keep running.",
-                    unsent_words(*unsent)
+                    "{} would be lost. {}",
+                    unsent_words(*unsent),
+                    says("Agents keep running.")
                 )),
                 Line::styled("They live in this TUI, not on disk.", dim()),
             ],
@@ -1824,9 +1835,10 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
 
 fn interrupt_glyph(stops: &Stops, now: SystemTime) -> Span<'static> {
     match stops.activity() {
-        Some(Interrupts::Session(Busy::Asking)) => {
-            Span::styled("◆", warning().add_modifier(Modifier::BOLD))
-        }
+        Some(Interrupts::Session(Busy::Asking)) => Span::styled(
+            symbol(Symbol::Asking),
+            warning().add_modifier(Modifier::BOLD),
+        ),
         Some(Interrupts::Session(Busy::Delegating)) => Span::raw("↳"),
         Some(Interrupts::Session(Busy::Working | Busy::Booting) | Interrupts::Survivor) => {
             Span::raw(spinner(now))
@@ -2696,7 +2708,7 @@ fn draw_help(frame: &mut Frame<'_>, m: &Model, state: &HelpState) -> usize {
         Vec::new()
     };
     let (lines, selected_line) =
-        help_lines(&help, &notes, situation.ctx.name(), selected, inner.width);
+        help_lines(&help, &notes, &situation.ctx.name(), selected, inner.width);
     let visible = usize::from(inner.height);
     let offset = scroll(state.offset, selected_line, visible, lines.len());
     frame.render_widget(
@@ -2711,7 +2723,7 @@ fn draw_help(frame: &mut Frame<'_>, m: &Model, state: &HelpState) -> usize {
     );
 
     if describe > 0 {
-        let text = help.get(selected).map_or("", |row| row.long);
+        let text = help.get(selected).map_or("", |row| row.long.as_ref());
         draw_description(frame, describe_area, state, text);
     }
     offset
