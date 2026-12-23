@@ -614,6 +614,14 @@ impl Harness for Claude {
         claude_event(payload).map(Reported::interrupted_in_transcript)
     }
 
+    fn continued(&self, from: &TranscriptRef, to: &TranscriptRef) -> bool {
+        let Some(to) = session_of(to.path()) else {
+            return false;
+        };
+        self.conversation_at(from)
+            .is_ok_and(|found| found.is_some_and(|c| c.ids().any(|id| *id == to)))
+    }
+
     fn acknowledged(
         &self,
         workdir: &Path,
@@ -2352,6 +2360,20 @@ mod tests {
                 "a",
                 "the fork's transcript changed, so the chain is read again"
             );
+        }
+
+        #[test]
+        fn a_transcript_is_continued_only_by_the_forks_made_from_it() {
+            let project = Project::new();
+            project.transcript("a", &[user_line(), continued("a", "b")], 2);
+            project.transcript("b", &[user_line()], 1);
+            project.transcript("other", &[user_line()], 1);
+            let at = |id: &str| {
+                TranscriptRef::new(project.dir.join(format!("{id}.jsonl")).to_string_lossy())
+            };
+            assert!(project.claude.continued(&at("a"), &at("b")));
+            assert!(!project.claude.continued(&at("a"), &at("other")));
+            assert!(!project.claude.continued(&at("b"), &at("a")));
         }
 
         fn prompted(text: &str) -> String {

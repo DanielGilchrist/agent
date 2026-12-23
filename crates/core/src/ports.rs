@@ -1130,6 +1130,12 @@ pub trait Harness: Send + Sync {
     fn event(&self, _payload: &str) -> Option<Reported> {
         None
     }
+    /// Whether the conversation recorded at `from` went on at `to`, for a
+    /// harness that can move one to another process. Reads files.
+    fn continued(&self, from: &TranscriptRef, to: &TranscriptRef) -> bool {
+        let _ = (from, to);
+        false
+    }
     /// Evidence the agent was active after `pending` was recorded, so it has
     /// seen the prompt.
     fn acknowledged(
