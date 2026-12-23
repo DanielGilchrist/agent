@@ -195,7 +195,7 @@ pub enum Osc52 {
 }
 
 impl Osc52 {
-    /// The word the config and `agent session host --osc52` spell it with.
+    /// The word the config and `punt session host --osc52` spell it with.
     pub const fn word(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -223,7 +223,7 @@ impl std::str::FromStr for Osc52 {
     }
 }
 
-/// The key `agent attach` leaves a session with, `[keys] detach`. A person's
+/// The key `punt attach` leaves a session with, `[keys] detach`. A person's
 /// terminal has it and the TUI's pane never does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Detach {

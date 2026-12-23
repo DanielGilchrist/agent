@@ -3,15 +3,15 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
-use agent_core::activity::{
+use punt_core::activity::{
     Activity, AgentId, Answer, Ask, Join, Launch, ListedCommand, Origin, Session, State, Subagent,
     Tool, ToolId,
 };
-use agent_core::discover::{Observation, assemble};
-use agent_core::model::{Head, Worktree};
-use agent_core::names::SessionName;
-use agent_core::paths::{Layout, RepoRoot};
-use agent_core::ports::{
+use punt_core::discover::{Observation, assemble};
+use punt_core::model::{Head, Worktree};
+use punt_core::names::SessionName;
+use punt_core::paths::{Layout, RepoRoot};
+use punt_core::ports::{
     Added, Change, Checkout, Compared, Lines, Place, RepoWorktrees, SessionInfo, SessionStatus,
     TrackedState, WorktreeFacts,
 };
@@ -64,7 +64,7 @@ pub fn arrival_for(
 
 /// The keys a `[keys]` table with these lines resolves to in a terminal.
 pub fn sendable(keys: &str, keyboard: crate::keyspec::Keyboard) -> crate::keyspec::Sendable {
-    let config: agent_core::config::Config = format!("[keys]\n{keys}").parse().expect("parses");
+    let config: punt_core::config::Config = format!("[keys]\n{keys}").parse().expect("parses");
     crate::keyspec::Sendable::resolve(config.keys, keyboard)
 }
 
@@ -99,27 +99,27 @@ fn connect_with(
     m: &mut Model,
     agent: &str,
     mode: Mode,
-    term: agent_term::Terminal<Box<dyn agent_term::Emulator>>,
+    term: punt_term::Terminal<Box<dyn punt_term::Emulator>>,
 ) {
     m.pane = Pane::Connected(Connection {
         name: name(agent),
         term,
         mode,
         opened: std::time::Instant::now(),
-        id: agent_core::ports::ClientId::new(1),
+        id: punt_core::ports::ClientId::new(1),
     });
 }
 
 /// A terminal whose program has asked for SGR mouse reports.
-pub fn mouse_cat() -> agent_term::Terminal<Box<dyn agent_term::Emulator>> {
+pub fn mouse_cat() -> punt_term::Terminal<Box<dyn punt_term::Emulator>> {
     let mut term = spawn(
-        &agent_core::process::LaunchSpec::new("sh")
+        &punt_core::process::LaunchSpec::new("sh")
             .arg("-c")
             .arg("printf '\\033[?1000h\\033[?1006h'; exec sleep 30"),
     );
     for _ in 0..200 {
         let _ = term.pump();
-        if term.modes().mouse == agent_term::MouseReporting::Sgr {
+        if term.modes().mouse == punt_term::MouseReporting::Sgr {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -134,25 +134,25 @@ pub fn connect_mouse(m: &mut Model, agent: &str, mode: Mode) {
 /// Connects the pane to `sh -c script`.
 pub fn connect_sh(m: &mut Model, agent: &str, script: &str) {
     let term = spawn(
-        &agent_core::process::LaunchSpec::new("sh")
+        &punt_core::process::LaunchSpec::new("sh")
             .arg("-c")
             .arg(script),
     );
     connect_with(m, agent, Mode::Nav, term);
 }
 
-pub fn cat() -> agent_term::Terminal<Box<dyn agent_term::Emulator>> {
-    spawn(&agent_core::process::LaunchSpec::new("cat"))
+pub fn cat() -> punt_term::Terminal<Box<dyn punt_term::Emulator>> {
+    spawn(&punt_core::process::LaunchSpec::new("cat"))
 }
 
 fn spawn(
-    spec: &agent_core::process::LaunchSpec,
-) -> agent_term::Terminal<Box<dyn agent_term::Emulator>> {
-    let size = agent_term::area_size(ratatui::layout::Rect::new(0, 0, 80, 24)).expect("size");
-    agent_term::Terminal::spawn(
+    spec: &punt_core::process::LaunchSpec,
+) -> punt_term::Terminal<Box<dyn punt_term::Emulator>> {
+    let size = punt_term::area_size(ratatui::layout::Rect::new(0, 0, 80, 24)).expect("size");
+    punt_term::Terminal::spawn(
         spec,
         size,
-        Box::new(agent_term::Vt100::new(size)) as Box<dyn agent_term::Emulator>,
+        Box::new(punt_term::Vt100::new(size)) as Box<dyn punt_term::Emulator>,
     )
     .expect("a pty")
 }
@@ -161,7 +161,7 @@ fn spawn(
 /// at 200 by 50.
 pub fn watch(m: &mut Model, agent: &str) {
     let size = |n| std::num::NonZeroU16::new(n).expect("nonzero");
-    let seen = agent_term::TermSize {
+    let seen = punt_term::TermSize {
         cols: size(200),
         rows: size(50),
     };
@@ -258,7 +258,7 @@ pub fn run_commands(
         .remove(&name(agent))
         .unwrap_or_else(|| reported(State::Idle, 1));
     let after =
-        agent_core::activity::testing::with_commands(before, commands, for_how_long, m.clock.wall);
+        punt_core::activity::testing::with_commands(before, commands, for_how_long, m.clock.wall);
     activities.insert(name(agent), after);
 }
 
@@ -268,7 +268,7 @@ pub fn heard_output(
     m: &mut Model,
     agent: &str,
     task: &str,
-    result: Result<agent_core::ports::CommandOutput, crate::cause::Cause>,
+    result: Result<punt_core::ports::CommandOutput, crate::cause::Cause>,
 ) {
     let ticket = m.ticket();
     let moment = m.clock;
@@ -435,7 +435,7 @@ pub fn model(start_dir: &str) -> Model {
         None,
         "claude".parse().expect("parses"),
         "claude".into(),
-        agent_core::testing::NAME_LIMIT,
+        punt_core::testing::NAME_LIMIT,
         None,
     )
 }
@@ -526,7 +526,7 @@ pub fn fleet(n: usize) -> Model {
         &observation,
         &Layout::new("/w".into()).expect("absolute"),
         &pins,
-        agent_core::testing::NAME_LIMIT,
+        punt_core::testing::NAME_LIMIT,
     )
     .0;
     let mut m = model("/elsewhere");
@@ -557,19 +557,19 @@ pub fn booting() -> Session {
 
 /// What restarting `agent` comes to, which `world` gets, which `world` gets doing `doing`.
 pub fn restart_approval(
-    world: &agent_core::testing::World,
+    world: &punt_core::testing::World,
     agent: &str,
-    doing: agent_core::testing::Doing,
-) -> agent_core::ops::RestartApproval {
+    doing: punt_core::testing::Doing,
+) -> punt_core::ops::RestartApproval {
     let at = world.agent(agent, doing);
-    agent_core::ops::plan_restart(world.svc(), at)
+    punt_core::ops::plan_restart(world.svc(), at)
         .expect("plans")
         .elsewhere()
         .expect("not own")
 }
 
-pub fn restart_fleet(world: &agent_core::testing::World) -> agent_core::ops::Fleet {
-    agent_core::ops::plan_restarts(world.svc()).expect("plans")
+pub fn restart_fleet(world: &punt_core::testing::World) -> punt_core::ops::Fleet {
+    punt_core::ops::plan_restarts(world.svc()).expect("plans")
 }
 
 fn on_branch(path: &str, branch: &str) -> Worktree {
@@ -600,7 +600,7 @@ pub fn on_branches() -> Model {
 }
 
 /// [`on_branches`]'s fleet, with `auth` on `auth_branch`.
-pub fn branches_with_auth_on(auth_branch: &str) -> agent_core::model::Snapshot {
+pub fn branches_with_auth_on(auth_branch: &str) -> punt_core::model::Snapshot {
     let observation = Observation {
         sessions: vec![
             live("auth", "/w/api/auth"),
@@ -634,7 +634,7 @@ pub fn branches_with_auth_on(auth_branch: &str) -> agent_core::model::Snapshot {
         &observation,
         &Layout::new("/w".into()).expect("absolute"),
         &[],
-        agent_core::testing::NAME_LIMIT,
+        punt_core::testing::NAME_LIMIT,
     )
     .0
 }
@@ -656,7 +656,7 @@ pub fn main_checkout_on_a_feature_branch() -> Model {
         &observation,
         &Layout::new("/w".into()).expect("absolute"),
         &[],
-        agent_core::testing::NAME_LIMIT,
+        punt_core::testing::NAME_LIMIT,
     )
     .0;
     let mut m = model("/elsewhere");
@@ -687,7 +687,7 @@ pub fn pinned_main_checkouts() -> Model {
         &observation,
         &Layout::new("/w".into()).expect("absolute"),
         &[name("api"), name("web")],
-        agent_core::testing::NAME_LIMIT,
+        punt_core::testing::NAME_LIMIT,
     )
     .0;
     let mut m = model("/elsewhere");
@@ -701,12 +701,12 @@ pub fn open_pull_request(
     branch: &str,
     cross_repository: bool,
     title: &str,
-) -> agent_core::ports::BranchPullRequest {
+) -> punt_core::ports::BranchPullRequest {
     pull_request(
         number,
         branch,
         cross_repository,
-        agent_core::ports::PullRequestState::Open,
+        punt_core::ports::PullRequestState::Open,
         title,
     )
 }
@@ -716,16 +716,16 @@ pub fn pull_request(
     number: u64,
     branch: &str,
     cross_repository: bool,
-    state: agent_core::ports::PullRequestState,
+    state: punt_core::ports::PullRequestState,
     title: &str,
-) -> agent_core::ports::BranchPullRequest {
-    agent_core::ports::BranchPullRequest {
-        pr: agent_core::names::PullRequest {
+) -> punt_core::ports::BranchPullRequest {
+    punt_core::ports::BranchPullRequest {
+        pr: punt_core::names::PullRequest {
             owner: "acme".into(),
             repo: "api".into(),
             number,
         },
-        head: agent_core::ports::PullRequestHead {
+        head: punt_core::ports::PullRequestHead {
             branch: branch.parse().expect("parses"),
             cross_repository,
         },

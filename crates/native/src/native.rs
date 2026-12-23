@@ -10,18 +10,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use agent_core::complete::bounded;
-use agent_core::config::{Detach, Osc52};
-use agent_core::model::Running;
-use agent_core::names::{HostName, NameLimit, SessionName};
-use agent_core::ports::{
+use punt_core::complete::bounded;
+use punt_core::config::{Detach, Osc52};
+use punt_core::model::Running;
+use punt_core::names::{HostName, NameLimit, SessionName};
+use punt_core::ports::{
     Attachment, ClientControl, ClientId, Extent, HostError, Liveness, Observation, PaneCommand,
     Rendering, SessionHost, SessionInfo, SessionStatus, Window, WindowHandle,
 };
-use agent_core::process::{LaunchSpec, parallel_map};
-use agent_host::{ClientInfo, ClientRef, Purpose, Scrollback, Style};
-use agent_places::Processes;
-use agent_session::{
+use punt_core::process::{LaunchSpec, parallel_map};
+use punt_host::{ClientInfo, ClientRef, Purpose, Scrollback, Style};
+use punt_places::Processes;
+use punt_session::{
     Control, ControlError, Creation, HostFiles, HostRecord, RuntimeDir, forget, probe,
 };
 
@@ -72,7 +72,7 @@ impl Native {
         }
     }
 
-    fn socket(&self, name: &SessionName) -> Result<agent_session::SocketPath, HostError> {
+    fn socket(&self, name: &SessionName) -> Result<punt_session::SocketPath, HostError> {
         let runtime = self
             .runtime
             .open(Creation::Existing)
@@ -113,8 +113,8 @@ impl Native {
         let deadline = Instant::now() + KILL_WITHIN;
         loop {
             match probe(&record).map_err(failed(format!("probing {name}")))? {
-                agent_session::Liveness::Live => {}
-                agent_session::Liveness::Dead | agent_session::Liveness::Unrecorded => {
+                punt_session::Liveness::Live => {}
+                punt_session::Liveness::Dead | punt_session::Liveness::Unrecorded => {
                     return Ok(());
                 }
             }
@@ -131,14 +131,14 @@ impl Native {
     fn stop(&self, name: &SessionName) -> Result<(), HostError> {
         let record = self.files.record(name);
         if probe(&record).map_err(failed(format!("probing {name}")))?
-            != agent_session::Liveness::Live
+            != punt_session::Liveness::Live
         {
             return Ok(());
         }
         match self.control(name) {
             Ok(mut control) => control.kill().map_err(failed(format!("stopping {name}")))?,
             Err(error) => {
-                if probe(&record).is_ok_and(|now| now != agent_session::Liveness::Live) {
+                if probe(&record).is_ok_and(|now| now != punt_session::Liveness::Live) {
                     return Ok(());
                 }
                 return Err(error);
@@ -152,7 +152,7 @@ impl Native {
         command
             .args(["session", "host"])
             .args(args)
-            .env("AGENT_RUNTIME_DIR", self.runtime.path())
+            .env("PUNT_RUNTIME_DIR", self.runtime.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -235,9 +235,9 @@ fn recorded(dir: &Path) -> Result<Vec<(SessionName, Liveness)>, HostError> {
             continue;
         };
         let liveness = match probe(&path).map_err(failed(format!("probing {name}")))? {
-            agent_session::Liveness::Live => Liveness::Live,
-            agent_session::Liveness::Dead => Liveness::Exited,
-            agent_session::Liveness::Unrecorded => continue,
+            punt_session::Liveness::Live => Liveness::Live,
+            punt_session::Liveness::Dead => Liveness::Exited,
+            punt_session::Liveness::Unrecorded => continue,
         };
         found.push((name, liveness));
     }
@@ -331,9 +331,9 @@ impl SessionHost for Native {
     fn start_detached(&self, name: &SessionName) -> Result<(), HostError> {
         let record = self.files.record(name);
         match probe(&record).map_err(failed(format!("probing {name}")))? {
-            agent_session::Liveness::Live => Ok(()),
-            agent_session::Liveness::Dead => self.spawn(name, None),
-            agent_session::Liveness::Unrecorded => Err(HostError::Io {
+            punt_session::Liveness::Live => Ok(()),
+            punt_session::Liveness::Dead => self.spawn(name, None),
+            punt_session::Liveness::Unrecorded => Err(HostError::Io {
                 context: format!("starting {name} detached"),
                 source: io::Error::new(
                     io::ErrorKind::NotFound,
@@ -386,11 +386,11 @@ impl SessionHost for Native {
     }
 
     fn own_session(&self, var: &dyn Fn(&str) -> Option<String>) -> Option<SessionName> {
-        agent_session::own_session(var)
+        punt_session::own_session(var)
     }
 
     fn nesting_env(&self) -> Vec<&'static str> {
-        vec![agent_session::SESSION_VAR]
+        vec![punt_session::SESSION_VAR]
     }
 }
 
@@ -427,7 +427,7 @@ impl ClientControl for Native {
                 Ok(control) => control,
                 Err(error) => {
                     let gone = probe(&self.files.record(session))
-                        .is_ok_and(|now| now != agent_session::Liveness::Live);
+                        .is_ok_and(|now| now != punt_session::Liveness::Live);
                     if gone {
                         continue;
                     }

@@ -1,14 +1,14 @@
 //! Shell completion: the static script clap generates, plus glue that asks
-//! `agent complete` for the words clap can't know (agent names, branches,
+//! `punt complete` for the words clap can't know (agent names, branches,
 //! repos, harness ids).
 
-use agent_core::complete::{self, Completion};
-use agent_core::config::Sources;
-use agent_core::ops::Services;
 use clap::{Command, ValueEnum};
 use clap_complete::Shell;
+use punt_core::complete::{self, Completion};
+use punt_core::config::Sources;
+use punt_core::ops::Services;
 
-/// What `agent complete` lists.
+/// What `punt complete` lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CompleteKind {
     Agents,
@@ -73,11 +73,15 @@ impl Glue {
     }
 
     pub fn render(self, grammar: &Grammar) -> String {
-        match self {
-            Self::Fish => fish(grammar),
-            Self::Bash => bash(grammar),
-            Self::Zsh => zsh(grammar),
-        }
+        let (script, clap) = match self {
+            Self::Fish => (fish(grammar), grammar.me.clone()),
+            Self::Bash => (bash(grammar), grammar.me.replace('-', "__")),
+            Self::Zsh => (zsh(grammar), grammar.me.clone()),
+        };
+        script
+            .replace("@ME@", &grammar.me)
+            .replace("@FN@", &grammar.me.replace('-', "_"))
+            .replace("@CLAP@", &clap)
     }
 }
 
@@ -85,6 +89,9 @@ impl Glue {
 /// clap's own definition so a new flag can't be missed.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Grammar {
+    /// The command completed. The templates write it `@ME@`, the part it
+    /// plays in their functions' names `@FN@`, and in clap's `@CLAP@`.
+    me: String,
     /// Every flag that takes a value, as `(long, short)`.
     value_flags: Vec<(String, Option<char>)>,
     /// The subcommands that take `--repo`.
@@ -112,6 +119,7 @@ impl Grammar {
             }
         }
         Self {
+            me: cli.get_name().to_owned(),
             value_flags,
             repo_subcommands,
         }
@@ -150,7 +158,7 @@ fn kinds() -> impl Iterator<Item = CompleteKind> {
 fn fish(grammar: &Grammar) -> String {
     let helper = format!(
         r#"
-function __fish_agent_words
+function __fish_@FN@_words
     set -l positionals 0
     set -l value 0
     set -l literal 0
@@ -176,11 +184,11 @@ function __fish_agent_words
     echo $positionals
 end
 
-function __fish_agent_wants_word
-    test (__fish_agent_words) -eq 1
+function __fish_@FN@_wants_word
+    test (__fish_@FN@_words) -eq 1
 end
 
-function __fish_agent_branches
+function __fish_@FN@_branches
     set -l tokens (commandline -opc)
     set -l repo
     for index in (seq (count $tokens))
@@ -192,9 +200,9 @@ function __fish_agent_branches
         end
     end
     if test -n "$repo"
-        agent complete branches --notes --repo $repo 2>/dev/null
+        @ME@ complete branches --notes --repo $repo 2>/dev/null
     else
-        agent complete branches --notes 2>/dev/null
+        @ME@ complete branches --notes 2>/dev/null
     end
 end
 
@@ -204,13 +212,13 @@ end
     let entries = kinds().flat_map(|kind| {
         let word = kind.word();
         let source = match kind {
-            CompleteKind::Branches => "__fish_agent_branches".to_string(),
-            _ => format!("agent complete {word} --notes 2>/dev/null"),
+            CompleteKind::Branches => "__fish_@FN@_branches".to_string(),
+            _ => format!("@ME@ complete {word} --notes 2>/dev/null"),
         };
         let positional = kind.first_positional_of();
         let words = (!positional.is_empty()).then(|| {
             format!(
-                "complete -c agent -n \"__fish_agent_using_subcommand {}; and __fish_agent_wants_word\" -f -k -a \"({source})\"\n",
+                "complete -c @ME@ -n \"__fish_@FN@_using_subcommand {}; and __fish_@FN@_wants_word\" -f -k -a \"({source})\"\n",
                 positional.join(" ")
             )
         });
@@ -218,7 +226,7 @@ end
             let (condition, takes) = match flag {
                 "repo" => (
                     format!(
-                        "-n \"__fish_agent_using_subcommand {}\" ",
+                        "-n \"__fish_@FN@_using_subcommand {}\" ",
                         grammar.repo_subcommands.join(" ")
                     ),
                     "-r",
@@ -226,7 +234,7 @@ end
                 _ => (String::new(), "-x"),
             };
             format!(
-                "complete -c agent {condition}-l {flag} {takes} -a \"(agent complete {word} --notes 2>/dev/null)\"\n"
+                "complete -c @ME@ {condition}-l {flag} {takes} -a \"(@ME@ complete {word} --notes 2>/dev/null)\"\n"
             )
         });
         words.into_iter().chain(value)
@@ -286,12 +294,12 @@ fn scan(grammar: &Grammar) -> String {
 fn bash(grammar: &Grammar) -> String {
     format!(
         r#"
-_agent_dynamic() {{
+_@FN@_dynamic() {{
     local cur="${{COMP_WORDS[COMP_CWORD]}}" subcommand= positionals=0 pending= literal= word kind= index
     for ((index = 1; index < COMP_CWORD; index++)); do
         word="${{COMP_WORDS[index]}}"
 {scan}    done
-    [[ $cur == -* && -z $literal && -z $pending ]] && {{ _agent "$@"; return; }}
+    [[ $cur == -* && -z $literal && -z $pending ]] && {{ _@CLAP@ "$@"; return; }}
     if [[ -n $pending ]]; then
         case $pending in
 {flag_arms}        esac
@@ -299,24 +307,24 @@ _agent_dynamic() {{
         case $subcommand in
 {subcommand_arms}        esac
     fi
-    [[ -n $kind ]] || {{ _agent "$@"; return; }}
+    [[ -n $kind ]] || {{ _@CLAP@ "$@"; return; }}
     local plain="${{cur//\\/}}" noglob=1 candidate
     plain="${{plain#[\'\"]}}"
     [[ $- == *f* ]] && noglob=0
     set -f
     local IFS=$'\n'
     COMPREPLY=()
-    for candidate in $(agent complete "$kind" 2>/dev/null); do
+    for candidate in $(@ME@ complete "$kind" 2>/dev/null); do
         [[ $candidate == "$plain"* ]] && COMPREPLY+=("$(printf '%q' "$candidate")")
     done
     (( noglob )) && set +f
-    (( ${{#COMPREPLY[@]}} )) || _agent "$@"
+    (( ${{#COMPREPLY[@]}} )) || _@CLAP@ "$@"
 }}
 
 if [[ "${{BASH_VERSINFO[0]}}" -eq 4 && "${{BASH_VERSINFO[1]}}" -ge 4 || "${{BASH_VERSINFO[0]}}" -gt 4 ]]; then
-    complete -F _agent_dynamic -o nosort -o bashdefault -o default agent
+    complete -F _@FN@_dynamic -o nosort -o bashdefault -o default @ME@
 else
-    complete -F _agent_dynamic -o bashdefault -o default agent
+    complete -F _@FN@_dynamic -o bashdefault -o default @ME@
 fi
 "#,
         scan = scan(grammar),
@@ -328,13 +336,13 @@ fi
 fn zsh(grammar: &Grammar) -> String {
     format!(
         r#"
-_agent_dynamic() {{
+_@FN@_dynamic() {{
     local subcommand= positionals=0 pending= literal= word kind=
     local -a candidates
     for word in "${{(@)words[2,CURRENT-1]}}"; do
 {scan}    done
     if [[ $words[CURRENT] == -* && -z $literal && -z $pending ]]; then
-        _agent "$@"
+        _@CLAP@ "$@"
         return
     fi
     if [[ -n $pending ]]; then
@@ -345,22 +353,22 @@ _agent_dynamic() {{
 {subcommand_arms}        esac
     fi
     if [[ -z $kind ]]; then
-        _agent "$@"
+        _@CLAP@ "$@"
         return
     fi
-    candidates=("${{(@f)$(agent complete $kind --notes 2>/dev/null)}}")
+    candidates=("${{(@f)$(@ME@ complete $kind --notes 2>/dev/null)}}")
     candidates=("${{(@)candidates:#}}")
     if (( $#candidates == 0 )); then
-        _agent "$@"
+        _@CLAP@ "$@"
         return
     fi
     candidates=("${{(@)candidates//:/\\:}}")
     candidates=("${{(@)candidates/$'\t'/:}}")
-    _describe -V -t "$kind" "$kind" candidates || _agent "$@"
+    _describe -V -t "$kind" "$kind" candidates || _@CLAP@ "$@"
 }}
 
-if [ "$funcstack[1]" != "_agent" ]; then
-    compdef _agent_dynamic agent
+if [ "$funcstack[1]" != "_@CLAP@" ]; then
+    compdef _@FN@_dynamic @ME@
 fi
 "#,
         scan = scan(grammar),
@@ -371,7 +379,7 @@ fi
 
 /// `cli` without its hidden subcommands: `clap_complete` lists them anyway.
 fn without_hidden(cli: &Command) -> Command {
-    let mut pruned = Command::new("agent")
+    let mut pruned = Command::new(cli.get_name().to_owned())
         .args(cli.get_arguments().cloned())
         .subcommands(cli.get_subcommands().filter(|c| !c.is_hide_set()).cloned());
     if let Some(about) = cli.get_about() {
@@ -380,11 +388,12 @@ fn without_hidden(cli: &Command) -> Command {
     pruned.version(env!("CARGO_PKG_VERSION"))
 }
 
-/// The script `agent completions <shell>` prints.
+/// The script `punt completions <shell>` prints.
 pub fn script(shell: Shell, cli: &Command) -> String {
     let mut cli = without_hidden(cli);
     let mut buffer = Vec::new();
-    clap_complete::generate(shell, &mut cli, "agent", &mut buffer);
+    let me = cli.get_name().to_owned();
+    clap_complete::generate(shell, &mut cli, me, &mut buffer);
     let mut script = String::from_utf8_lossy(&buffer).into_owned();
     if let Some(glue) = Glue::of(shell) {
         script.push_str(&glue.render(&Grammar::of(&cli)));

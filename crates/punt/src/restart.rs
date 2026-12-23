@@ -1,12 +1,13 @@
 use std::io::Write;
 
-use agent_core::model::{Startable, Unstartable};
-use agent_core::names::SessionName;
-use agent_core::ops::{
+use anyhow::{Context, Result, bail};
+use punt_core::command;
+use punt_core::model::{Startable, Unstartable};
+use punt_core::names::SessionName;
+use punt_core::ops::{
     self, Error, Fleet, Planned, Restart, RestartApproval, Services, StopPolicy, Stops, WouldStop,
 };
-use agent_term::{CommandsShown, skipped_because};
-use anyhow::{Context, Result, bail};
+use punt_term::{CommandsShown, skipped_because};
 
 /// Whether a person can answer a question.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,7 +34,7 @@ pub enum Policy {
     IdleOnly,
 }
 
-/// What `agent restart` was asked to restart.
+/// What `punt restart` was asked to restart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     One(Option<SessionName>, OnStops),
@@ -94,7 +95,8 @@ fn startable(svc: Services<'_>, name: &SessionName) -> Result<Startable> {
 fn handed_over(out: &mut dyn Write, name: &SessionName) -> Result<()> {
     writeln!(
         out,
-        "agent restart: restarting {name} in the background. This session is about to end"
+        "{me} restart: restarting {name} in the background. This session is about to end",
+        me = command::name()
     )?;
     Ok(())
 }
@@ -131,8 +133,9 @@ pub fn one(
     let restarted = ops::restart(svc, go)?;
     writeln!(
         console.out,
-        "agent restart: {}",
-        restarted.end.says(name, label)
+        "{me} restart: {}",
+        restarted.end.says(name, label),
+        me = command::name()
     )?;
     Ok(())
 }
@@ -168,7 +171,7 @@ fn stops_list(fleet: &Fleet) -> Vec<String> {
         .collect()
 }
 
-/// What `agent restart --all` would do, with the caller's own session, which
+/// What `punt restart --all` would do, with the caller's own session, which
 /// goes last, counted in.
 fn said(fleet: &Fleet, own: bool) -> String {
     let summary = fleet.summary_counting(usize::from(own));
@@ -182,10 +185,18 @@ fn said(fleet: &Fleet, own: bool) -> String {
 pub fn all(svc: Services<'_>, policy: Policy, console: &mut Console<'_>) -> Result<()> {
     let fleet = ops::plan_restarts(svc)?;
     for (name, why) in fleet.unplanned() {
-        writeln!(console.err, "agent restart: {name}: {why}")?;
+        writeln!(
+            console.err,
+            "{me} restart: {name}: {why}",
+            me = command::name()
+        )?;
     }
     if fleet.is_empty() && fleet.own().is_none() {
-        writeln!(console.out, "agent restart: nothing to restart")?;
+        writeln!(
+            console.out,
+            "{me} restart: nothing to restart",
+            me = command::name()
+        )?;
         return Ok(());
     }
     let own = fleet
@@ -197,8 +208,9 @@ pub fn all(svc: Services<'_>, policy: Policy, console: &mut Console<'_>) -> Resu
         (Policy::Ask, Terminal::Attached, _) => {
             writeln!(
                 console.out,
-                "agent restart: {}",
-                said(&fleet, own.is_some())
+                "{me} restart: {}",
+                said(&fleet, own.is_some()),
+                me = command::name()
             )?;
             for line in stops_list(&fleet) {
                 writeln!(console.out, "{line}")?;
@@ -220,9 +232,10 @@ pub fn all(svc: Services<'_>, policy: Policy, console: &mut Console<'_>) -> Resu
     for skipped in &approvals.skipped {
         writeln!(
             console.out,
-            "agent restart: skipped {}: {}",
+            "{me} restart: skipped {}: {}",
             skipped.plan().name(),
-            describe(skipped.stops())
+            describe(skipped.stops()),
+            me = command::name()
         )?;
     }
     let failed = restart_each(svc, approvals.restarts, console)?;
@@ -230,8 +243,9 @@ pub fn all(svc: Services<'_>, policy: Policy, console: &mut Console<'_>) -> Resu
         if let (Policy::IdleOnly, Some(stops)) = (policy, stops) {
             writeln!(
                 console.out,
-                "agent restart: skipped {name}: {}",
-                describe(&stops)
+                "{me} restart: skipped {name}: {}",
+                describe(&stops),
+                me = command::name()
             )?;
         } else {
             (console.hand_over)(&name)?;
@@ -258,20 +272,26 @@ fn restart_each(
             Ok(restarted) => {
                 writeln!(
                     console.out,
-                    "agent restart: {}",
-                    restarted.end.says(&name, label)
+                    "{me} restart: {}",
+                    restarted.end.says(&name, label),
+                    me = command::name()
                 )?;
             }
             Err(Error::WouldStop { name, stops }) => {
                 writeln!(
                     console.out,
-                    "agent restart: skipped {name}: {}",
-                    skipped_because(&stops)
+                    "{me} restart: skipped {name}: {}",
+                    skipped_because(&stops),
+                    me = command::name()
                 )?;
             }
             Err(e) => {
                 failed += 1;
-                writeln!(console.err, "agent restart: {name}: {e}")?;
+                writeln!(
+                    console.err,
+                    "{me} restart: {name}: {e}",
+                    me = command::name()
+                )?;
             }
         }
     }
@@ -280,7 +300,7 @@ fn restart_each(
 
 #[cfg(test)]
 mod tests {
-    use agent_core::testing::{Doing, Lurking, Stopping, World};
+    use punt_core::testing::{Doing, Lurking, Stopping, World};
 
     use super::*;
 
@@ -343,7 +363,7 @@ mod tests {
         w.agent("fix", Doing::Idle);
         let r = one_of(&w, "fix", OnStops::Ask, Terminal::Absent, false);
         assert!(r.result.is_ok(), "{:?}", r.result);
-        assert_eq!(r.out, "agent restart: restarted fix\n");
+        assert_eq!(r.out, "punt restart: restarted fix\n");
         assert_eq!(r.asked.len(), 0);
         assert_eq!(w.host.detached().len(), 1);
     }
@@ -381,7 +401,7 @@ mod tests {
         let at = w.agent("fix", Doing::Idle);
         w.harnesses.0.lurk(
             at.cwd(),
-            Lurking::Survivor(agent_core::ports::SurvivorState::Idle),
+            Lurking::Survivor(punt_core::ports::SurvivorState::Idle),
         );
         *w.harnesses.0.stop.lock().expect("lock") = Stopping::Fails;
         let r = one_of(&w, "fix", OnStops::Ask, Terminal::Absent, false);
@@ -448,7 +468,7 @@ mod tests {
         let only_stops = World::new();
         only_stops.ghost(
             "ghost",
-            Lurking::Survivor(agent_core::ports::SurvivorState::Idle),
+            Lurking::Survivor(punt_core::ports::SurvivorState::Idle),
         );
         let asked = all_of(&only_stops, Policy::Ask, Terminal::Attached, false);
         assert_eq!(asked.asked, ["stop 1 exited? [y/N] "]);
@@ -461,7 +481,7 @@ mod tests {
         w.agent("me", Doing::Idle);
         w.ghost(
             "ghost",
-            Lurking::Survivor(agent_core::ports::SurvivorState::Idle),
+            Lurking::Survivor(punt_core::ports::SurvivorState::Idle),
         );
         *w.harnesses.0.stop.lock().expect("lock") = Stopping::Fails;
         let r = all_of(&w, Policy::Ask, Terminal::Absent, false);
@@ -483,7 +503,7 @@ mod tests {
         assert_eq!(r.asked, ["restart 1 · this session last? [y/N] "]);
         assert!(
             r.out
-                .starts_with("agent restart: restart 1 · this session last"),
+                .starts_with("punt restart: restart 1 · this session last"),
             "{}",
             r.out
         );
@@ -716,7 +736,7 @@ mod tests {
     fn restart_flags_are_parsed_so_idle_needs_all_and_excludes_force() {
         use clap::Parser;
         let parse = |args: &[&str]| {
-            crate::Cli::try_parse_from(["agent", "restart"].iter().chain(args)).is_ok()
+            crate::Cli::try_parse_from(["punt", "restart"].iter().chain(args)).is_ok()
         };
         assert!(parse(&["fix"]));
         assert!(parse(&["fix", "--force"]));

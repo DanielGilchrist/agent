@@ -5,11 +5,11 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use agent_core::activity::{Activity, Going, Reported, Stopped};
-use agent_core::names::{AgentName, SessionName};
-use agent_core::paths::{PathError, RepoRoot, home};
-use agent_core::ports::{AgentRecord, Hint, Listing, Store, StoreError, Unlisting};
 use nix::fcntl::{Flock, FlockArg};
+use punt_core::activity::{Activity, Going, Reported, Stopped};
+use punt_core::names::{AgentName, SessionName};
+use punt_core::paths::{PathError, RepoRoot, home};
+use punt_core::ports::{AgentRecord, Hint, Listing, Store, StoreError, Unlisting};
 
 /// Pins and agent records under `$XDG_STATE_HOME/agent`. Read-modify-write
 /// cycles hold one advisory lock for the whole store, so the CLI and a
@@ -46,7 +46,7 @@ impl FsStore {
             Some(dir) if dir.is_absolute() => dir,
             _ => home()?.join(".local/state"),
         };
-        Ok(Self::new(base.join("agent")))
+        Ok(Self::new(base.join(punt_core::command::APP)))
     }
 
     pub fn dir(&self) -> &Path {
@@ -561,7 +561,7 @@ mod tests {
         assert_eq!(store.record(&name("a")).expect("succeeds"), None);
         assert_eq!(
             store.pinned().expect("succeeds"),
-            [] as [agent_core::names::SessionName; 0]
+            [] as [punt_core::names::SessionName; 0]
         );
     }
 
@@ -630,7 +630,7 @@ mod tests {
     fn the_in_memory_store_forgets_like_the_file_store() {
         let dir = tempfile::tempdir().expect("a temp dir");
         forgetting_unpins_and_drops_the_record(&FsStore::new(dir.path().to_path_buf()));
-        forgetting_unpins_and_drops_the_record(&agent_core::testing::MemStore::default());
+        forgetting_unpins_and_drops_the_record(&punt_core::testing::MemStore::default());
     }
 
     #[test]
@@ -674,7 +674,7 @@ mod tests {
 
     #[test]
     fn corrupt_activity_files_are_replaced_but_set_aside_and_logged() {
-        use agent_core::activity::MainEvent;
+        use punt_core::activity::MainEvent;
         let dir = tempfile::tempdir().expect("a temp dir");
         let store = FsStore::new(dir.path().to_path_buf());
         let activity = dir.path().join("activity");
@@ -695,7 +695,7 @@ mod tests {
 
     #[test]
     fn an_interrupt_is_written_only_for_the_activity_it_was_proved_for_and_can_be_undone() {
-        use agent_core::activity::{Input, MainEvent, State};
+        use punt_core::activity::{Input, MainEvent, State};
         let dir = tempfile::tempdir().expect("a temp dir");
         let store = FsStore::new(dir.path().to_path_buf());
         let prompt = || Reported::main(MainEvent::Prompted(Input::User("go".into())));

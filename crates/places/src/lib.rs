@@ -6,13 +6,22 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use agent_core::ports::{Place, TerminalApp};
+use punt_core::command;
+use punt_core::ports::{Place, TerminalApp};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub fn program_is(argv: &[String], program: &str) -> bool {
     argv.first()
         .and_then(|exe| Path::new(exe).file_name())
         .is_some_and(|n| n == program)
+}
+
+/// Whether an argv runs this program, by its own name or the one this
+/// process was run as.
+fn is_ours(argv: &[String]) -> bool {
+    [command::APP, command::name()]
+        .iter()
+        .any(|name| program_is(argv, name))
 }
 
 /// What the scan keeps of a process: its parent, the program it was started
@@ -88,7 +97,7 @@ impl Processes {
                     .iter()
                     .map(|a| a.to_string_lossy().into_owned())
                     .collect();
-                let keeps = program_is(&argv, "agent");
+                let keeps = is_ours(&argv);
                 let comm = program_name(&p.name().to_string_lossy()).to_string();
                 let process = Process {
                     parent: p.parent().map(sysinfo::Pid::as_u32),
@@ -123,11 +132,11 @@ impl Processes {
         self.all.get(&pid).map_or(&[], |p| &p.argv)
     }
 
-    /// Whether any of `lineage` is an `agent` that `is_tui` says runs a TUI.
+    /// Whether any of `lineage` is this program and `is_tui` says runs a TUI.
     pub fn under_tui(&self, lineage: &[u32], is_tui: fn(&[String]) -> bool) -> bool {
         lineage.iter().any(|pid| {
             let argv = self.argv(*pid);
-            program_is(argv, "agent") && is_tui(&argv[1..])
+            is_ours(argv) && is_tui(&argv[1..])
         })
     }
 
@@ -182,7 +191,7 @@ const TERMINALS: &[(&str, Matching, &str)] = &[
 ];
 
 /// The place a program of this name is, if it is one. Shells and
-/// `agent` name none, so the walk goes on past them.
+/// `punt` name none, so the walk goes on past them.
 pub fn place_named(program: &str) -> Option<Place> {
     match program {
         "nvim" | "vim" => Some(Place::Nvim),
@@ -242,7 +251,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use agent_core::ports::{Place, TerminalApp};
+    use punt_core::ports::{Place, TerminalApp};
 
     use super::*;
 
@@ -256,7 +265,7 @@ mod tests {
             ),
             (11, 10, "-fish"),
             (12, 11, "nvim"),
-            (13, 12, "agent attach fix"),
+            (13, 12, "punt attach fix"),
         ])
     }
 
@@ -276,7 +285,7 @@ mod tests {
 
     #[test]
     fn a_process_with_no_shell_above_it_was_left_behind() {
-        let procs = Processes::from_lines(&[(1, 0, "launchd"), (11, 1, "agent attach fix")]);
+        let procs = Processes::from_lines(&[(1, 0, "launchd"), (11, 1, "punt attach fix")]);
         assert_eq!(procs.place_of(11), Place::Detached);
     }
 
@@ -285,7 +294,7 @@ mod tests {
         assert_eq!(program_name("sshd: tester@pts/0"), "sshd");
         assert_eq!(program_name("-fish"), "fish");
         let mut procs =
-            Processes::from_lines(&[(1, 0, "launchd"), (10, 1, "x"), (11, 10, "agent a")]);
+            Processes::from_lines(&[(1, 0, "launchd"), (10, 1, "x"), (11, 10, "punt a")]);
         procs.retitle(10, Some("unrelated"), "sshd-session");
         assert_eq!(procs.place_of(11), Place::Ssh);
     }
@@ -294,10 +303,10 @@ mod tests {
     fn only_an_agent_running_a_tui_is_a_tui_in_the_lineage() {
         let procs = Processes::from_lines(&[
             (1, 0, "launchd"),
-            (10, 1, "/bin/agent tui"),
-            (11, 10, "agent attach fix"),
-            (20, 1, "/bin/agent attach fix"),
-            (21, 20, "agent attach fix"),
+            (10, 1, "/bin/punt tui"),
+            (11, 10, "punt attach fix"),
+            (20, 1, "/bin/punt attach fix"),
+            (21, 20, "punt attach fix"),
         ]);
         let is_tui = |args: &[String]| args.first().is_some_and(|a| a == "tui");
         assert!(procs.under_tui(&procs.lineage(11), is_tui));

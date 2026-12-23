@@ -1,4 +1,4 @@
-//! `agent keys` in a pty of its own, answering its terminal queries the way
+//! `punt keys` in a pty of its own, answering its terminal queries the way
 //! a legacy or a kitty terminal would. Nothing here touches the user's
 //! terminal, config or state.
 
@@ -32,7 +32,7 @@ impl Probe {
                 pixel_height: 0,
             })
             .expect("a pty");
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_agent"));
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_punt"));
         command.arg("keys");
         command.env_clear();
         command.env("TERM", "xterm-256color");
@@ -40,7 +40,7 @@ impl Probe {
         command.env("HOME", scratch.path());
         command.env("XDG_CONFIG_HOME", scratch.path().join("config"));
         command.env("XDG_STATE_HOME", scratch.path().join("state"));
-        command.env("AGENT_WORKTREES", scratch.path().join("worktrees"));
+        command.env("PUNT_WORKTREES", scratch.path().join("worktrees"));
         let child = pair.slave.spawn_command(command).expect("spawns");
         drop(pair.slave);
         let heard = Arc::new(Mutex::new(Vec::new()));
@@ -96,7 +96,7 @@ impl Probe {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        panic!("agent keys never quit");
+        panic!("punt keys never quit");
     }
 }
 

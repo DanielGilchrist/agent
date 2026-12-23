@@ -6,16 +6,16 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use agent_core::model::{Head, Worktree};
-use agent_core::names::{self, BranchName, NameError, PullRequest};
-use agent_core::paths::{AgentWorktree, RepoRoot};
-use agent_core::ports::{
+use punt_core::model::{Head, Worktree};
+use punt_core::names::{self, BranchName, NameError, PullRequest};
+use punt_core::paths::{AgentWorktree, RepoRoot};
+use punt_core::ports::{
     Added, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change, ChangeKind,
     Checkout, Compared, DiffBase, Edit, Fetch, FileDiff, FileState, Forge, Lines, ListError,
     LocalBranch, PullRequestHead, PullRequestState, RemoteBranch, RemoteRef, RepoWorktrees,
     TrackedState, Uncommitted, Unlisted, Vcs, WorktreeFacts, WorktreeStart, reviewed_pull_request,
 };
-use agent_core::process::{self, Capped, CommandError};
+use punt_core::process::{self, Capped, CommandError};
 use serde_json::Value;
 
 mod reflog;
@@ -776,7 +776,7 @@ impl Vcs for Git {
                 let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 name.parse()
                     .map(Head::Branch)
-                    .map_err(|e: agent_core::names::NameError| parse_error(&cmd, e.to_string()))
+                    .map_err(|e: punt_core::names::NameError| parse_error(&cmd, e.to_string()))
             }
             Some(1) => Ok(Head::Detached),
             _ => Err(process::failed(&cmd, &out)),
@@ -1207,7 +1207,7 @@ fn parse_diff(out: &str, keep: usize, cut: bool) -> Option<FileDiff> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::ports::Readiness;
+    use punt_core::ports::Readiness;
 
     fn branch(name: &str) -> BranchName {
         name.parse().expect("parses")
@@ -1601,7 +1601,7 @@ mod tests {
         run_git(&work, &["branch", "mine"]);
         let repo = RepoRoot::new(work).expect("absolute");
         let branches = Git.branches(&repo).expect("lists");
-        let names = |list: Vec<agent_core::names::BranchName>| -> Vec<String> {
+        let names = |list: Vec<punt_core::names::BranchName>| -> Vec<String> {
             list.iter().map(ToString::to_string).collect()
         };
         assert_eq!(names(branches.local), ["main", "mine"]);
@@ -1617,8 +1617,8 @@ mod tests {
         assert_eq!(parsed.on_origin.len(), 1);
     }
 
-    fn stat(added: usize, removed: usize, files: usize) -> agent_core::ports::DiffStat {
-        agent_core::ports::DiffStat {
+    fn stat(added: usize, removed: usize, files: usize) -> punt_core::ports::DiffStat {
+        punt_core::ports::DiffStat {
             files,
             added,
             removed,

@@ -1,13 +1,13 @@
-//! The conversation `agent keys` has: which field is being chosen, what
+//! The conversation `punt keys` has: which field is being chosen, what
 //! each key press is worth and what to print for it. It reads no terminal,
 //! so it is tested with keys built from bytes.
 
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use agent_core::config::{Config, KeyField};
-use agent_core::keyspec::KeySpec;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use punt_core::config::{Config, KeyField};
+use punt_core::keyspec::KeySpec;
 
 use super::classify::{Verdict, classify};
 use super::decode::RawKey;
@@ -227,7 +227,7 @@ mod tests {
     use super::*;
 
     fn session(keyboard: Keyboard) -> Session {
-        Session::new(keyboard, PathBuf::from("/cfg/agent/config.toml"))
+        Session::new(keyboard, PathBuf::from("/cfg/punt/config.toml"))
     }
 
     fn keys(bytes: &[u8]) -> RawKey {
@@ -281,7 +281,7 @@ mod tests {
                 "bytes 1b 3b",
                 "event Char(';') with ALT",
                 "usable",
-                "add to /cfg/agent/config.toml:",
+                "add to /cfg/punt/config.toml:",
                 "[keys]",
                 "focus_left = \"alt-;\"",
             ]

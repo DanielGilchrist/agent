@@ -1,6 +1,6 @@
-use agent_core::activity::Pid;
-use agent_core::size::TermSize;
-use agent_host::{ClientInfo, ClientRef, Purpose, Role, Standing, Take};
+use punt_core::activity::Pid;
+use punt_core::size::TermSize;
+use punt_host::{ClientInfo, ClientRef, Purpose, Role, Standing, Take};
 
 /// Where a client sits. What only some places have is in them: an owner and
 /// a client that waits to own have the size they would give the session.
@@ -284,7 +284,7 @@ impl<A> Seating<A> {
 
 #[cfg(test)]
 mod tests {
-    use agent_host::Take;
+    use punt_host::Take;
 
     use super::*;
     use crate::testing::size;

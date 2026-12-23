@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use agent_core::ports::{CommandOutput, Cut};
+use punt_core::ports::{CommandOutput, Cut};
 
 use crate::cause::Cause;
 use crate::model::{Moment, Presence, Ticket};
@@ -29,7 +29,7 @@ pub struct Shown {
 /// `text` as printable lines with each run of blank ones made one.
 fn collapsed(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    for line in agent_term::output_lines(text) {
+    for line in punt_term::output_lines(text) {
         let blank = line.trim().is_empty();
         if blank && lines.last().is_some_and(String::is_empty) {
             continue;

@@ -1,16 +1,16 @@
 [package]
-name = "agent-store"
+name = "punt-store"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-agent-core.workspace = true
+punt-core.workspace = true
 nix.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
-agent-core = { workspace = true, features = ["testing"] }
+punt-core = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

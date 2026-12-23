@@ -5,8 +5,8 @@ use std::io;
 use std::path::Path;
 use std::time::SystemTime;
 
-use agent_core::activity::TranscriptRef;
-use agent_core::ports::{
+use punt_core::activity::TranscriptRef;
+use punt_core::ports::{
     ActivityDetail, ActivityMark, Asked, Log, Outcome, Progress, ends_with_report,
 };
 use serde_json::Value;
@@ -236,8 +236,8 @@ pub(crate) fn read(path: &Path) -> io::Result<Option<ActivityDetail>> {
 mod tests {
     use super::*;
     use crate::fixtures::{answer, ended, said, typed, use_of, user, write};
-    use agent_core::activity::ToolId;
-    use agent_core::ports::{CallState, LogEntry};
+    use punt_core::activity::ToolId;
+    use punt_core::ports::{CallState, LogEntry};
 
     /// An earlier activity, then every kind of user record that isn't a prompt,
     /// then the real one.

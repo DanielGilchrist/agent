@@ -3,152 +3,6 @@
 version = 4
 
 [[package]]
-name = "agent"
-version = "0.1.0"
-dependencies = [
- "agent-core",
- "agent-git",
- "agent-harness",
- "agent-host",
- "agent-native",
- "agent-session",
- "agent-store",
- "agent-term",
- "agent-tui",
- "anyhow",
- "clap",
- "clap_complete",
- "nix 0.31.3",
- "portable-pty",
- "sysinfo",
- "tempfile",
- "vt100",
-]
-
-[[package]]
-name = "agent-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "shell-words",
- "tempfile",
- "thiserror 2.0.21",
- "toml",
-]
-
-[[package]]
-name = "agent-git"
-version = "0.1.0"
-dependencies = [
- "agent-core",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "agent-harness"
-version = "0.1.0"
-dependencies = [
- "agent-core",
- "nix 0.31.3",
- "serde",
- "serde_json",
- "shell-words",
- "tempfile",
- "thiserror 2.0.21",
- "toml",
-]
-
-[[package]]
-name = "agent-host"
-version = "0.1.0"
-dependencies = [
- "agent-core",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "agent-native"
-version = "0.1.0"
-dependencies = [
- "agent-core",
- "agent-host",
- "agent-places",
- "agent-session",
- "tempfile",
-]
-
-[[package]]
-name = "agent-places"
-version = "0.1.0"
-dependencies = [
- "agent-core",
- "agent-places",
- "sysinfo",
-]
-
-[[package]]
-name = "agent-session"
-version = "0.1.0"
-dependencies = [
- "agent-core",
- "agent-host",
- "agent-session",
- "agent-term",
- "crossterm",
- "nix 0.31.3",
- "portable-pty",
- "serde",
- "serde_json",
- "signal-hook",
- "tempfile",
- "thiserror 2.0.21",
- "vt100",
- "vte",
-]
-
-[[package]]
-name = "agent-store"
-version = "0.1.0"
-dependencies = [
- "agent-core",
- "nix 0.31.3",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "agent-term"
-version = "0.1.0"
-dependencies = [
- "agent-core",
- "crossterm",
- "nix 0.31.3",
- "portable-pty",
- "ratatui",
- "tui-term",
- "unicode-width",
- "vt100",
-]
-
-[[package]]
-name = "agent-tui"
-version = "0.1.0"
-dependencies = [
- "agent-core",
- "agent-term",
- "anyhow",
- "crossterm",
- "nix 0.31.3",
- "portable-pty",
- "ratatui",
- "tempfile",
- "unicode-segmentation",
- "unicode-width",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1293,6 +1147,152 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "200b9ff220857e53e184257720a14553b2f4aa02577d2ed9842d45d4b9654810"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "punt"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "clap_complete",
+ "nix 0.31.3",
+ "portable-pty",
+ "punt-core",
+ "punt-git",
+ "punt-harness",
+ "punt-host",
+ "punt-native",
+ "punt-session",
+ "punt-store",
+ "punt-term",
+ "punt-tui",
+ "sysinfo",
+ "tempfile",
+ "vt100",
+]
+
+[[package]]
+name = "punt-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shell-words",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
+name = "punt-git"
+version = "0.1.0"
+dependencies = [
+ "punt-core",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "punt-harness"
+version = "0.1.0"
+dependencies = [
+ "nix 0.31.3",
+ "punt-core",
+ "serde",
+ "serde_json",
+ "shell-words",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
+name = "punt-host"
+version = "0.1.0"
+dependencies = [
+ "punt-core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "punt-native"
+version = "0.1.0"
+dependencies = [
+ "punt-core",
+ "punt-host",
+ "punt-places",
+ "punt-session",
+ "tempfile",
+]
+
+[[package]]
+name = "punt-places"
+version = "0.1.0"
+dependencies = [
+ "punt-core",
+ "punt-places",
+ "sysinfo",
+]
+
+[[package]]
+name = "punt-session"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "nix 0.31.3",
+ "portable-pty",
+ "punt-core",
+ "punt-host",
+ "punt-session",
+ "punt-term",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tempfile",
+ "thiserror 2.0.21",
+ "vt100",
+ "vte",
+]
+
+[[package]]
+name = "punt-store"
+version = "0.1.0"
+dependencies = [
+ "nix 0.31.3",
+ "punt-core",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "punt-term"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "nix 0.31.3",
+ "portable-pty",
+ "punt-core",
+ "ratatui",
+ "tui-term",
+ "unicode-width",
+ "vt100",
+]
+
+[[package]]
+name = "punt-tui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossterm",
+ "nix 0.31.3",
+ "portable-pty",
+ "punt-core",
+ "punt-term",
+ "ratatui",
+ "tempfile",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

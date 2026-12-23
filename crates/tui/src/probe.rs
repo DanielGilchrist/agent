@@ -1,4 +1,4 @@
-//! `agent keys`: press a key and learn whether it works as the leave key or
+//! `punt keys`: press a key and learn whether it works as the leave key or
 //! an always-on chord in this terminal, and what to write in the config for it.
 
 mod classify;
@@ -11,7 +11,6 @@ use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agent_core::keyspec::{InvalidKeySpec, KeySpec};
 use anyhow::{Result, bail};
 use crossterm::event::{PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use crossterm::execute;
@@ -21,6 +20,7 @@ use known::ATTRIBUTION;
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::unistd::read;
+use punt_core::keyspec::{InvalidKeySpec, KeySpec};
 use session::{Session, Step, claim_lines};
 
 use crate::keyspec::Keyboard;
@@ -39,7 +39,7 @@ impl Keyboard {
     }
 }
 
-/// What a config spec means, for `agent keys --explain`.
+/// What a config spec means, for `punt keys --explain`.
 pub struct Explained(KeySpec);
 
 pub fn explain(text: &str) -> Result<Explained, InvalidKeySpec> {
@@ -65,7 +65,7 @@ impl std::fmt::Display for Explained {
     }
 }
 
-/// Restores the terminal however `agent keys` ends, including by panic.
+/// Restores the terminal however `punt keys` ends, including by panic.
 struct Guard {
     keyboard: Keyboard,
 }
@@ -115,7 +115,10 @@ fn say(lines: &[String]) -> Result<()> {
 /// detection.
 pub fn run(options: Options) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        bail!("agent keys needs a terminal. `agent keys --explain <key>` works without one");
+        bail!(
+            "{me} keys needs a terminal. `{me} keys --explain <key>` works without one",
+            me = punt_core::command::name()
+        );
     }
     let guard = Guard::enter()?;
     let mut session = Session::new(guard.keyboard, options.config_path);

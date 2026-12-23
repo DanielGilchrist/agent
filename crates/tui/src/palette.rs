@@ -4,8 +4,8 @@ use std::io::{IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
-use agent_core::theme::{Ansi, Colour, Dim, Rgb, Share, Theme};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use punt_core::theme::{Ansi, Colour, Dim, Rgb, Share, Theme};
 use ratatui::style::{Color, Modifier, Style};
 
 /// How long to wait for the terminal's colours. A terminal answers the

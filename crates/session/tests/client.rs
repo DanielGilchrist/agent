@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use agent_host::{
+use punt_host::{
     ClientRef, Command, ExitStatus, Greeting, Hello, HelloRefusal, HostFrame, Payload, Purpose,
     Role, Standing, Take, VersionRange, Welcome, read_frame, write_frame,
 };
-use agent_session::testing::{Conn, RunningHost, Sandbox, WAIT, eventually, size};
-use agent_session::{ClientError, DetachKey, Ended, External, Options, Outer, Wiring, attach};
+use punt_session::testing::{Conn, RunningHost, Sandbox, WAIT, eventually, size};
+use punt_session::{ClientError, DetachKey, Ended, External, Options, Outer, Wiring, attach};
 
 const CTRL_BACKSLASH: &[u8] = b"\x1c";
 
@@ -51,7 +51,7 @@ struct Running {
 
 impl Running {
     fn start(
-        socket: &agent_session::SocketPath,
+        socket: &punt_session::SocketPath,
         role: Role,
         detach: impl Into<Option<DetachKey>>,
     ) -> Self {
@@ -268,9 +268,9 @@ fn the_outer_terminal_is_put_back_when_the_harness_exits() {
 
 fn fake_host(
     then: impl FnOnce(UnixStream) + Send + 'static,
-) -> (tempfile::TempDir, agent_session::SocketPath) {
+) -> (tempfile::TempDir, punt_session::SocketPath) {
     let sandbox = Sandbox::new();
-    let name = agent_session::testing::session("fake");
+    let name = punt_session::testing::session("fake");
     let socket = sandbox.socket(&name);
     let listener = UnixListener::bind(socket.as_path()).expect("binds");
     thread::spawn(move || {
@@ -288,7 +288,7 @@ fn fake_host(
 
 fn welcome(standing: Standing) -> Greeting {
     Greeting::Welcome(Welcome {
-        version: agent_host::PROTOCOL_VERSION,
+        version: punt_host::PROTOCOL_VERSION,
         size: size(24, 80),
         standing,
         you: ClientRef::new(1),
@@ -317,7 +317,7 @@ fn the_outer_terminal_is_put_back_when_the_host_goes_away() {
 #[test]
 fn a_host_that_speaks_another_version_is_reported_with_how_to_upgrade_it() {
     let (_keep, socket) = fake_host(|mut stream| {
-        let supported = VersionRange::new(agent_host::Version::new(7), agent_host::Version::new(8))
+        let supported = VersionRange::new(punt_host::Version::new(7), punt_host::Version::new(8))
             .expect("a range");
         write_frame(
             &mut stream,
@@ -337,7 +337,7 @@ fn a_host_that_speaks_another_version_is_reported_with_how_to_upgrade_it() {
 #[test]
 fn no_host_at_the_socket_is_an_error_not_a_hang() {
     let sandbox = Sandbox::new();
-    let socket = sandbox.socket(&agent_session::testing::session("absent"));
+    let socket = sandbox.socket(&punt_session::testing::session("absent"));
     let client = Running::start(&socket, owner(), ctrl_backslash());
     let (ended, _) = client.end();
     assert!(matches!(ended, Err(ClientError::Connect(_))));
@@ -588,7 +588,7 @@ fn a_host_that_stopped_reading_does_not_stop_the_client_from_detaching_or_ending
     for leave in [Leave::DetachKey, Leave::Signal] {
         let sandbox = Sandbox::new();
         let mut config = sandbox.config(
-            &agent_session::testing::session("deaf"),
+            &punt_session::testing::session("deaf"),
             "stty raw -echo; echo READY; sleep 600",
         );
         config.timing.input_wait = Duration::from_secs(120);
@@ -669,15 +669,15 @@ fn a_preview_that_attaches_after_the_program_asked_for_kitty_keys_types_ctrl_ent
     };
     let mut pane = Running::start(&host.socket, preview, None);
     assert!(pane.shows("up"));
-    let mut emulator = agent_term::Vt100::new(size(24, 80));
-    agent_term::Emulator::feed(&mut emulator, &pane.screen.bytes());
-    let modes = agent_term::Emulator::modes(&emulator);
+    let mut emulator = punt_term::Vt100::new(size(24, 80));
+    punt_term::Emulator::feed(&mut emulator, &pane.screen.bytes());
+    let modes = punt_term::Emulator::modes(&emulator);
     assert_eq!(modes.keyboard_flags, 5);
     let ctrl_enter = crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Enter,
         crossterm::event::KeyModifiers::CONTROL,
     );
-    pane.type_bytes(&agent_term::encode_key(ctrl_enter, modes));
+    pane.type_bytes(&punt_term::encode_key(ctrl_enter, modes));
     assert!(pane.shows("1b5b31333b3575"));
     pane.type_bytes(b"\n");
     pane.end().0.expect("attached");

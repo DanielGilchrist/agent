@@ -1,7 +1,7 @@
 use super::*;
 use crate::fixtures::fleet;
 use crate::marks::{Broadcast, Mark};
-use agent_core::testing::{Doing, World};
+use punt_core::testing::{Doing, World};
 
 fn on(m: &mut Model, agent: &str) {
     m.set_cursor(Cursor::Entry(name(agent)));
@@ -391,10 +391,10 @@ fn d_with_only_unkillable_marks_says_why_and_opens_nothing() {
     );
 }
 
-fn removal_plan(world: &World, agent: &str) -> agent_core::ops::RemovalPlan {
+fn removal_plan(world: &World, agent: &str) -> punt_core::ops::RemovalPlan {
     world.agent(agent, Doing::Idle);
-    let target = agent_core::ops::removable(world.svc(), &name(agent)).expect("removable");
-    agent_core::ops::plan_removal(world.svc(), target)
+    let target = punt_core::ops::removable(world.svc(), &name(agent)).expect("removable");
+    punt_core::ops::plan_removal(world.svc(), target)
         .expect("plans")
         .elsewhere()
         .expect("not own")

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use agent_core::config::Osc52;
-use agent_host::Standing;
+use punt_core::config::Osc52;
+use punt_host::Standing;
 
 /// Whose terminal an allowed sequence is written to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

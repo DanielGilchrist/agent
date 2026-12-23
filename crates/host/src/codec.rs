@@ -2,9 +2,9 @@ use std::io::{self, Read};
 use std::marker::PhantomData;
 use std::num::{NonZeroU8, NonZeroU16};
 
-use agent_core::activity::Pid;
-use agent_core::size::TermSize;
-use agent_core::theme::Rgb;
+use punt_core::activity::Pid;
+use punt_core::size::TermSize;
+use punt_core::theme::Rgb;
 
 use crate::frames::{Command, CommandKind, Greeting, Hello, HostFrame, Welcome};
 use crate::types::{

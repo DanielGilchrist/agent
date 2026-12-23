@@ -1,15 +1,35 @@
 #!/usr/bin/env sh
-# Builds `agent` and installs it to ~/.local/bin, replacing any previous
-# build. Sessions record this path in their records (`agent exec`),
-# so it must stay stable: never point them at a target/ build.
+# Builds `punt` and installs it to ~/.local/bin, replacing any previous
+# build. Sessions record the path it's installed at, so keep it stable:
+# never point them at a target/ build.
+#
+#   ./install.sh              installs `punt`
+#   ./install.sh --as agent   installs it as `agent`, and it calls itself that
 set -eu
 
-cd "$(dirname "$0")"
-root="$HOME/.local"
-cargo install --locked --path crates/agent --root "$root" --force
+name=punt
+case "${1-}" in
+  "") ;;
+  --as) name="${2:?--as needs a name}" ;;
+  *) echo "usage: $0 [--as <name>]" >&2; exit 2 ;;
+esac
+case "$name" in
+  [!a-zA-Z]* | *[!a-zA-Z0-9_-]*)
+    echo "$0: a name is letters, digits, - and _, starting with a letter: $name" >&2
+    exit 2
+    ;;
+esac
 
-installed="$root/bin/agent"
-echo "installed $("$installed" --version 2>/dev/null || echo agent) to $installed"
-if command -v fish >/dev/null 2>&1 && fish -c 'functions -q agent'; then
-  echo "note: a fish function named 'agent' still shadows the binary in fish"
-fi
+cd "$(dirname "$0")"
+cargo build --release --locked --package punt
+
+bin="$HOME/.local/bin"
+mkdir -p "$bin"
+built="${CARGO_TARGET_DIR:-target}/release/punt"
+fresh="$(mktemp "$bin/.$name.XXXXXX")"
+trap 'rm -f "$fresh"' EXIT
+cp "$built" "$fresh"
+chmod 755 "$fresh"
+mv -f "$fresh" "$bin/$name"
+trap - EXIT
+echo "installed $("$bin/$name" --version) to $bin/$name"

@@ -15,9 +15,9 @@ use crate::keyspec::Sendable;
 use crate::marks::Mark;
 use crate::model::{LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab, View, Visibility};
 use crate::tree::{ChangesScope, ChangesView, Node};
-use agent_core::config::KeyField;
-use agent_core::model::Entry;
-use agent_core::ports::Compared;
+use punt_core::config::KeyField;
+use punt_core::model::Entry;
+use punt_core::ports::Compared;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityDoc {
@@ -1347,7 +1347,7 @@ mod tests {
     #[test]
     fn enter_in_the_activity_names_where_it_goes_and_e_edits_its_transcript_not_the_checkout() {
         use crate::log::Jump;
-        use agent_core::activity::AgentId;
+        use punt_core::activity::AgentId;
         let on_an_activity = |jump| Situation {
             reading: Reading::Activity(ActivityDoc::Log),
             jump,
@@ -1471,7 +1471,7 @@ mod tests {
     #[test]
     fn the_help_names_the_configured_nav_key_and_no_other() {
         let s = situation(Ctx::Agents);
-        let configured: agent_core::config::Config =
+        let configured: punt_core::config::Config =
             "[keys]\nnav = 'alt-x'".parse().expect("parses");
         let spelling = Spelling::of(&Sendable::resolve(configured.keys, Keyboard::Legacy));
         let listed = help(&s, &spelling, "");
@@ -1489,7 +1489,7 @@ mod tests {
     }
 
     fn spelt(keys: &str) -> Spelling {
-        let config: agent_core::config::Config = format!("[keys]\n{keys}").parse().expect("parses");
+        let config: punt_core::config::Config = format!("[keys]\n{keys}").parse().expect("parses");
         Spelling::of(&Sendable::resolve(config.keys, Keyboard::Legacy))
     }
 

@@ -1,14 +1,14 @@
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use agent_host::{
+use punt_host::{
     ClientInfo, Command, ExitStatus, Greeting, HelloRefusal, HostFrame, Payload, Purpose, Role,
     Scrollback, Standing, Style, Take, Version,
 };
-use agent_session::testing::{
+use punt_session::testing::{
     Conn, Heard, Sandbox, WAIT, eventually, screen_differences, session, size,
 };
-use agent_session::{HostError, Launch, Liveness, LockError, probe};
+use punt_session::{HostError, Launch, Liveness, LockError, probe};
 
 const SLEEPS: &str = "while :; do sleep 0.05; done";
 
@@ -33,7 +33,7 @@ fn watch() -> Role {
     }
 }
 
-fn open(host: &agent_session::testing::RunningHost, role: Role) -> Conn {
+fn open(host: &punt_session::testing::RunningHost, role: Role) -> Conn {
     Conn::open(&host.socket, role).expect("the host welcomes it")
 }
 
@@ -186,7 +186,7 @@ fn a_preview_cannot_claim_from_a_window() {
     assert_eq!(
         preview.next_event(WAIT),
         Some(HostFrame::Forbidden {
-            command: agent_host::CommandKind::Claim
+            command: punt_host::CommandKind::Claim
         })
     );
 }
@@ -223,13 +223,13 @@ fn a_watcher_cannot_resize_or_type_and_the_owner_can() {
     assert_eq!(
         watcher.next_event(WAIT),
         Some(HostFrame::Forbidden {
-            command: agent_host::CommandKind::Resize
+            command: punt_host::CommandKind::Resize
         })
     );
     assert_eq!(
         watcher.next_event(WAIT),
         Some(HostFrame::Forbidden {
-            command: agent_host::CommandKind::Input
+            command: punt_host::CommandKind::Input
         })
     );
     owner.send(&Command::Resize(size(31, 101)));
@@ -497,7 +497,7 @@ fn a_connection_that_never_says_hello_is_refused_after_the_timeout() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("timeout");
     let started = Instant::now();
-    let greeting = agent_host::read_frame::<Greeting>(&mut stream).expect("a frame");
+    let greeting = punt_host::read_frame::<Greeting>(&mut stream).expect("a frame");
     assert_eq!(
         greeting,
         Some(Greeting::Refused(HelloRefusal::HelloTimeout))
@@ -513,7 +513,7 @@ fn a_malformed_hello_is_refused_and_a_malformed_command_closes_the_connection() 
     stream.set_read_timeout(Some(WAIT)).expect("timeout");
     std::io::Write::write_all(&mut stream, &[0, 0, 0, 1, 0x7f]).expect("writes");
     assert_eq!(
-        agent_host::read_frame::<Greeting>(&mut stream).expect("a frame"),
+        punt_host::read_frame::<Greeting>(&mut stream).expect("a frame"),
         Some(Greeting::Refused(HelloRefusal::Malformed))
     );
 
@@ -533,16 +533,16 @@ fn a_malformed_hello_is_refused_and_a_malformed_command_closes_the_connection() 
 fn a_hello_for_another_protocol_version_is_refused_with_the_versions_the_host_speaks() {
     let sandbox = Sandbox::new();
     let host = sandbox.host("version", SLEEPS);
-    let hello = agent_host::Hello {
+    let hello = punt_host::Hello {
         version: Version::new(9),
         role: Role::Control,
     };
-    let Err(agent_session::testing::OpenError::Refused(HelloRefusal::Version { supported })) =
+    let Err(punt_session::testing::OpenError::Refused(HelloRefusal::Version { supported })) =
         Conn::open_with(&host.socket, &hello)
     else {
         panic!("refused for its version");
     };
-    assert_eq!(supported, agent_host::SUPPORTED);
+    assert_eq!(supported, punt_host::SUPPORTED);
 }
 
 #[test]
@@ -551,7 +551,7 @@ fn a_second_host_for_a_running_session_is_refused() {
     let host = sandbox.host("twice", SLEEPS);
     let again = sandbox.config(&session("twice"), "true");
     assert!(matches!(
-        agent_session::serve(again),
+        punt_session::serve(again),
         Err(HostError::Lock(LockError::Held))
     ));
     assert!(Conn::open(&host.socket, Role::Control).is_ok());
@@ -562,7 +562,7 @@ fn the_program_gets_the_declared_environment_and_not_the_spawners_terminal() {
     let sandbox = Sandbox::new();
     let mut config = sandbox.config(
         &session("envs"),
-        r#"echo "T=$TERM C=$COLORTERM S=$AGENT_SESSION F=$FOO"; echo "SSH=[${SSH_CONNECTION-unset}] TMUX=[${TMUX-unset}] KITTY=[${KITTY_PID-unset}] WEZ=[${WEZTERM_PANE-unset}]"; read x"#,
+        r#"echo "T=$TERM C=$COLORTERM S=$PUNT_SESSION F=$FOO"; echo "SSH=[${SSH_CONNECTION-unset}] TMUX=[${TMUX-unset}] KITTY=[${KITTY_PID-unset}] WEZ=[${WEZTERM_PANE-unset}]"; read x"#,
     );
     config.inherited.extend(
         [
@@ -689,13 +689,13 @@ fn a_size_over_the_cap_is_refused_at_every_entry_point_and_the_host_stays_small_
         size: size(20000, 20000),
         colours: None,
     };
-    let hello = agent_host::Hello {
-        version: agent_host::PROTOCOL_VERSION,
+    let hello = punt_host::Hello {
+        version: punt_host::PROTOCOL_VERSION,
         role: huge,
     };
     assert!(matches!(
         Conn::open_with(&host.socket, &hello),
-        Err(agent_session::testing::OpenError::Refused(
+        Err(punt_session::testing::OpenError::Refused(
             HelloRefusal::Malformed
         ))
     ));
@@ -710,8 +710,8 @@ fn a_size_over_the_cap_is_refused_at_every_entry_point_and_the_host_stays_small_
         &host,
         window(
             Take::Over,
-            agent_host::MAX_DIMENSION,
-            agent_host::MAX_DIMENSION,
+            punt_host::MAX_DIMENSION,
+            punt_host::MAX_DIMENSION,
         ),
     );
     assert_eq!(biggest.welcome.size, size(1000, 1000));
@@ -725,7 +725,7 @@ fn a_host_never_unlinks_a_socket_it_did_not_bind_and_a_second_state_directory_ca
     let host = sandbox.host("shared", SLEEPS);
     let other = sandbox.beside();
     let twin = other.config(&session("shared"), "true");
-    let refused = agent_session::serve(twin);
+    let refused = punt_session::serve(twin);
     assert!(
         matches!(&refused, Err(error) if error.already_running()),
         "{refused:?}"
@@ -764,7 +764,7 @@ fn readiness_comes_from_the_host_and_a_failed_start_leaves_nothing_behind() {
     let mut config = sandbox.config(&session("readies"), SLEEPS);
     config.ready = Some(std::fs::File::from(std::os::fd::OwnedFd::from(pipe)));
     let socket = sandbox.socket(&session("readies"));
-    let thread = std::thread::spawn(move || agent_session::serve(config));
+    let thread = std::thread::spawn(move || punt_session::serve(config));
     let mut said = [0u8; 1];
     told.read_exact(&mut said)
         .expect("the host says it is ready");
@@ -784,7 +784,7 @@ fn readiness_comes_from_the_host_and_a_failed_start_leaves_nothing_behind() {
     }
     config.ready = Some(std::fs::File::from(std::os::fd::OwnedFd::from(pipe)));
     let socket = sandbox.socket(&session("broken"));
-    assert!(agent_session::serve(config).is_err());
+    assert!(punt_session::serve(config).is_err());
     let mut said = String::new();
     told.read_to_string(&mut said).expect("reads");
     assert!(
@@ -802,9 +802,9 @@ fn readiness_comes_from_the_host_and_a_failed_start_leaves_nothing_behind() {
 fn starting_a_session_that_has_no_record_makes_none() {
     let sandbox = Sandbox::new();
     let mut config = sandbox.config(&session("nothing"), "true");
-    config.launch = agent_session::Launch::Recorded;
+    config.launch = punt_session::Launch::Recorded;
     assert!(matches!(
-        agent_session::serve(config),
+        punt_session::serve(config),
         Err(HostError::Unrecorded)
     ));
     assert_eq!(
@@ -843,9 +843,9 @@ fn a_large_paste_reaches_the_program_whole_because_the_sender_waits_instead_of_b
 
 const BIG_SCROLLBACK: &str = "yes abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456 | head -n 60000; echo scrollback-complete; read x";
 
-fn with_big_scrollback(sandbox: &Sandbox, name: &str) -> agent_session::HostConfig {
+fn with_big_scrollback(sandbox: &Sandbox, name: &str) -> punt_session::HostConfig {
     let mut config = sandbox.config(&session(name), BIG_SCROLLBACK);
-    config.scrollback = agent_session::ScrollbackCap::bytes(
+    config.scrollback = punt_session::ScrollbackCap::bytes(
         std::num::NonZeroU64::new(64 * 1024 * 1024).expect("non-zero"),
     );
     config
@@ -882,7 +882,7 @@ fn exactly_two_snapshots_are_in_flight_at_once() {
         assert_eq!(
             refused.next_event(WAIT),
             Some(HostFrame::Forbidden {
-                command: agent_host::CommandKind::Snapshot
+                command: punt_host::CommandKind::Snapshot
             }),
             "two permits are held by clients that read nothing"
         );
@@ -918,7 +918,7 @@ fn clients_that_never_read_their_snapshots_are_closed_and_free_the_permits() {
     assert_eq!(
         third.next_event(WAIT),
         Some(HostFrame::Forbidden {
-            command: agent_host::CommandKind::Snapshot
+            command: punt_host::CommandKind::Snapshot
         }),
         "both permits are held while the clients don't read"
     );
@@ -972,19 +972,19 @@ fn a_control_client_is_not_held_for_a_synchronized_update_and_a_command_sent_wit
 
     let mut stream = UnixStream::connect(host.socket.as_path()).expect("connects");
     stream.set_read_timeout(Some(WAIT)).expect("timeout");
-    let mut bytes = agent_host::Frame::encode(&agent_host::Hello {
-        version: agent_host::PROTOCOL_VERSION,
+    let mut bytes = punt_host::Frame::encode(&punt_host::Hello {
+        version: punt_host::PROTOCOL_VERSION,
         role: watch(),
     });
-    bytes.extend(agent_host::Frame::encode(&Command::Inject(
+    bytes.extend(punt_host::Frame::encode(&Command::Inject(
         Payload::new(b"pipelined text".to_vec()).expect("fits"),
     )));
     std::io::Write::write_all(&mut stream, &bytes).expect("writes");
-    let greeting = agent_host::read_frame::<Greeting>(&mut stream).expect("a frame");
+    let greeting = punt_host::read_frame::<Greeting>(&mut stream).expect("a frame");
     assert!(matches!(greeting, Some(Greeting::Welcome(_))));
     let mut mirror = vt100::Parser::new(24, 80, 0);
     let seen = eventually(WAIT, || {
-        match agent_host::read_frame::<HostFrame>(&mut stream) {
+        match punt_host::read_frame::<HostFrame>(&mut stream) {
             Ok(Some(HostFrame::Output(bytes))) => mirror.process(bytes.as_slice()),
             Ok(_) | Err(_) => return false,
         }
@@ -1033,12 +1033,12 @@ fn the_sender_of_a_paste_is_not_read_ahead_of_a_program_that_takes_none_of_it() 
     let mut owner = open(&host, window(Take::Over, 24, 80));
     assert!(owner.wait_screen(WAIT, |text| text.contains("READY")));
     let mut stream = UnixStream::connect(host.socket.as_path()).expect("connects");
-    let hello = agent_host::Frame::encode(&agent_host::Hello {
-        version: agent_host::PROTOCOL_VERSION,
+    let hello = punt_host::Frame::encode(&punt_host::Hello {
+        version: punt_host::PROTOCOL_VERSION,
         role: watch(),
     });
     stream.write_all(&hello).expect("hello");
-    let frame = agent_host::Frame::encode(&Command::Inject(
+    let frame = punt_host::Frame::encode(&Command::Inject(
         Payload::new(vec![b'q'; 60 * 1024]).expect("fits"),
     ));
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -1088,7 +1088,7 @@ fn two_hosts_starting_together_on_a_dead_socket_cannot_both_win() {
             let config = sandbox.config(&name, "sleep 600");
             std::thread::spawn(move || {
                 barrier.wait();
-                agent_session::serve(config)
+                punt_session::serve(config)
             })
         };
         let one = start(&first, std::sync::Arc::clone(&barrier));

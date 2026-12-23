@@ -1,5 +1,5 @@
 //! What each agent is doing, as its harness reports it through hooks
-//! (`agent event`), so the TUI can show it and say which agents need you.
+//! (`punt event`), so the TUI can show it and say which agents need you.
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -246,7 +246,7 @@ pub enum Common {
 /// Something the agent itself reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainEvent {
-    /// `agent exec` is about to start the harness: a new session, not yet
+    /// `punt exec` is about to start the harness: a new session, not yet
     /// reporting.
     Launched(Join),
     /// A session began (fresh, resumed or cleared).
@@ -833,7 +833,7 @@ pub enum Launch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Session {
-    /// Launched through `agent`, which records it before the harness
+    /// Launched through `punt`, which records it before the harness
     /// starts, and nothing has been reported since: still inside the boot
     /// window.
     Launched {
@@ -866,7 +866,7 @@ impl Session {
         }
     }
 
-    /// When the session was launched through `agent`, until it reports
+    /// When the session was launched through `punt`, until it reports
     /// starting or ending. Absent for sessions an older binary started.
     fn launched_at(self) -> Option<SystemTime> {
         match self {
@@ -1006,7 +1006,7 @@ pub const BOOT_QUIET: Duration = Duration::from_secs(5);
 /// How a session that is still coming up got there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boot {
-    /// Launched through `agent` and nothing reported since.
+    /// Launched through `punt` and nothing reported since.
     Launching { since: SystemTime },
     /// The harness reported starting, and a dialog may still be open.
     Starting { since: SystemTime },
@@ -1065,7 +1065,7 @@ pub enum Hold {
 }
 
 impl Hold {
-    /// What is wrong with typing into `agent`, as a sentence.
+    /// What is wrong with typing into the agent, as a sentence.
     pub fn says(self, agent: &impl std::fmt::Display) -> String {
         match self {
             Self::Asking => format!("{agent} is asking"),

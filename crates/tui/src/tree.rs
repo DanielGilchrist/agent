@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use agent_core::ports::{Added, Change, Count, FileState};
+use punt_core::ports::{Added, Change, Count, FileState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChangesView {
@@ -40,20 +40,20 @@ impl ChangesScope {
         }
     }
 
-    pub fn diff_base(self) -> agent_core::ports::DiffBase {
+    pub fn diff_base(self) -> punt_core::ports::DiffBase {
         match self {
-            Self::Uncommitted => agent_core::ports::DiffBase::Head,
-            Self::Since => agent_core::ports::DiffBase::Fork,
+            Self::Uncommitted => punt_core::ports::DiffBase::Head,
+            Self::Since => punt_core::ports::DiffBase::Fork,
         }
     }
 
     /// Whether this scope lists `path`.
-    pub fn lists(self, facts: &agent_core::ports::WorktreeFacts, path: &std::path::Path) -> bool {
+    pub fn lists(self, facts: &punt_core::ports::WorktreeFacts, path: &std::path::Path) -> bool {
         self.of(facts).iter().any(|c| c.path == path)
     }
 
     /// The files of `facts` in this scope.
-    pub fn of(self, facts: &agent_core::ports::WorktreeFacts) -> &[Change] {
+    pub fn of(self, facts: &punt_core::ports::WorktreeFacts) -> &[Change] {
         match self {
             Self::Uncommitted => &facts.pending,
             Self::Since => &facts.changed,
@@ -283,7 +283,7 @@ pub fn folders(changes: &[Change]) -> HashSet<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::ports::{Lines, TrackedState};
+    use punt_core::ports::{Lines, TrackedState};
 
     fn change(path: &str, added: usize, removed: usize) -> Change {
         Change::tracked(

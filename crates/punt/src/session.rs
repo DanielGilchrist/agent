@@ -1,4 +1,4 @@
-//! The hidden `agent session` commands: the native session host and its raw
+//! The hidden `punt session` commands: the native session host and its raw
 //! client (docs/host.md). `Native` starts hosts and attaches clients through
 //! them when `[host] kind` is `native`.
 
@@ -11,17 +11,18 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use agent_core::config::{Detach, Osc52};
-use agent_core::names::SessionName;
-use agent_core::size::TermSize;
-use agent_host::{ExitStatus, Purpose, Take};
-use agent_session::{
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand, ValueEnum};
+use punt_core::command;
+use punt_core::config::{Detach, Osc52};
+use punt_core::names::SessionName;
+use punt_core::size::TermSize;
+use punt_host::{ExitStatus, Purpose, Take};
+use punt_session::{
     Console, Creation, DetachKey, Ended, HostConfig, HostFiles, HostRecord, Launch, RuntimeDir,
     ScrollbackCap, Seat, Timing, detach_from_terminal, serve, spawn_host,
 };
-use agent_store::FsStore;
-use anyhow::{Context, Result, bail};
-use clap::{Args, Subcommand, ValueEnum};
+use punt_store::FsStore;
 
 /// How long `--spawn` waits for the host's socket.
 const READY_WITHIN: Duration = Duration::from_secs(10);
@@ -159,9 +160,9 @@ fn files() -> Result<HostFiles> {
 
 fn runs(name: &SessionName) -> Result<bool> {
     let record = files()?.record(name);
-    let liveness = agent_session::probe(&record)
-        .with_context(|| format!("looking at {}", record.display()))?;
-    Ok(liveness == agent_session::Liveness::Live)
+    let liveness =
+        punt_session::probe(&record).with_context(|| format!("looking at {}", record.display()))?;
+    Ok(liveness == punt_session::Liveness::Live)
 }
 
 fn host(args: HostArgs) -> Result<()> {
@@ -187,7 +188,7 @@ fn host(args: HostArgs) -> Result<()> {
             host_args.push("--".into());
             host_args.extend(args.command.iter().map(OsString::from));
         }
-        let exe = std::env::current_exe().context("locating the agent binary")?;
+        let exe = std::env::current_exe().context("locating this program")?;
         spawn_host(&exe, &host_args, &args.name, &files, READY_WITHIN)?;
         return Ok(());
     }
@@ -257,7 +258,7 @@ fn attach(args: &AttachArgs) -> Result<()> {
     } else {
         Console::Piped(args.size.0)
     };
-    let ended = agent_session::run(
+    let ended = punt_session::run(
         &socket,
         args.seat(),
         detach_for(args.detach_key, console),
@@ -279,11 +280,14 @@ fn finish(name: &SessionName, ended: Ended) -> Result<()> {
     match ended {
         Ended::Detached => Ok(()),
         Ended::DetachedBy(_) => {
-            eprintln!("agent: detached from {name} by another client");
+            eprintln!(
+                "{me}: detached from {name} by another client",
+                me = command::name()
+            );
             Ok(())
         }
         Ended::Exited(status) => {
-            eprintln!("agent: {name} exited");
+            eprintln!("{me}: {name} exited", me = command::name());
             std::process::exit(exit_code(status))
         }
         Ended::Terminated(signal) => std::process::exit(128 + signal),

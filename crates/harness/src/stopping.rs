@@ -5,8 +5,8 @@
 use std::io;
 use std::time::Duration;
 
-use agent_core::activity::Pid;
-use agent_core::ports::HarnessError;
+use punt_core::activity::Pid;
+use punt_core::ports::HarnessError;
 
 use crate::background::{JobId, ProcStart, Survivor};
 
@@ -99,7 +99,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use agent_core::ports::SurvivorState;
+    use punt_core::ports::SurvivorState;
 
     use super::*;
     use crate::background::JobField;

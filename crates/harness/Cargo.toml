@@ -1,11 +1,11 @@
 [package]
-name = "agent-harness"
+name = "punt-harness"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
 serde.workspace = true
-agent-core.workspace = true
+punt-core.workspace = true
 serde_json.workspace = true
 shell-words.workspace = true
 thiserror.workspace = true

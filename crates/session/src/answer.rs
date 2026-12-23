@@ -11,8 +11,8 @@
 
 use std::collections::BTreeSet;
 
-use agent_core::size::TermSize;
-use agent_host::Colours;
+use punt_core::size::TermSize;
+use punt_host::Colours;
 
 use crate::egress::{Mode, ModeQuery, Palette, Query};
 
@@ -92,7 +92,7 @@ pub fn reply(query: Query, facts: &Facts<'_>) -> Option<Vec<u8>> {
         Query::ExtendedCursorPosition => format!("\x1b[?{row};{col};1R").into_bytes(),
         Query::KeyboardFlags => format!("\x1b[?{}u", facts.keyboard_flags).into_bytes(),
         Query::Version => {
-            format!("\x1bP>|agent-host({})\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes()
+            format!("\x1bP>|punt-host({})\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes()
         }
         Query::ModeStatus(query) => {
             let state = mode_state(query, facts.modes).code();

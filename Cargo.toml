@@ -7,18 +7,18 @@ edition = "2024"
 version = "0.1.0"
 
 [workspace.dependencies]
-agent-core = { path = "crates/core" }
-agent-git = { path = "crates/git" }
-agent-native = { path = "crates/native" }
-agent-places = { path = "crates/places" }
-agent-harness = { path = "crates/harness" }
-agent-host = { path = "crates/host" }
-agent-session = { path = "crates/session" }
-agent-store = { path = "crates/store" }
-agent-term = { path = "crates/term" }
-agent-tui = { path = "crates/tui" }
+punt-core = { path = "crates/core" }
+punt-git = { path = "crates/git" }
+punt-native = { path = "crates/native" }
+punt-places = { path = "crates/places" }
+punt-harness = { path = "crates/harness" }
+punt-host = { path = "crates/host" }
+punt-session = { path = "crates/session" }
+punt-store = { path = "crates/store" }
+punt-term = { path = "crates/term" }
+punt-tui = { path = "crates/tui" }
 anyhow = "1.0.104"
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.7", features = ["derive", "string"] }
 clap_complete = "4.6.11"
 crossterm = "0.29.0"
 nix = { version = "0.31.3", features = ["signal", "fs"] }

@@ -1,7 +1,7 @@
-use agent_core::model::Entry;
-use agent_core::names::{InvalidPrompt, Prompt, SessionName};
-use agent_core::ops::{RemovalPlan, Restart, RestartApproval};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use punt_core::model::Entry;
+use punt_core::names::{InvalidPrompt, Prompt, SessionName};
+use punt_core::ops::{RemovalPlan, Restart, RestartApproval};
 
 use super::{Effect, Job, ctrl, drop_connection_to, edit, restart, unreachable_state};
 use crate::cause::Cause;
@@ -10,7 +10,7 @@ use crate::model::{
     Confirm, Cursor, Model, Overlay, Proposal, Reach, RestartAsk, Status, Ticket, Unrestartable,
 };
 use crate::worker::SendError;
-use agent_core::model::Unstartable;
+use punt_core::model::Unstartable;
 
 /// `V` in [1]: marks the agent under the cursor, or unmarks it.
 pub(super) fn toggle(m: &mut Model) {
@@ -308,7 +308,9 @@ fn request_restarts(m: &mut Model, marks: &Marks) -> Vec<Effect> {
 fn unrestartable(why: Unrestartable) -> String {
     match why {
         Unrestartable::NoSession => "no session".to_string(),
-        Unrestartable::Nowhere(Unstartable::NotOurs) => "agent didn't start it".to_string(),
+        Unrestartable::Nowhere(Unstartable::NotOurs) => {
+            format!("{} didn't start it", punt_core::command::name())
+        }
         Unrestartable::Nowhere(Unstartable::Unhosted(why)) => why.to_string(),
     }
 }
@@ -403,7 +405,7 @@ pub(super) fn on_confirm_key(m: &mut Model, confirm: Confirm, code: KeyCode) -> 
     match (confirm, code) {
         (Confirm::MarkedKills(bulk), KeyCode::Char('y') | KeyCode::Enter) => {
             let kills = bulk.go.into_vec();
-            m.unmark(kills.iter().map(agent_core::model::Running::name));
+            m.unmark(kills.iter().map(punt_core::model::Running::name));
             kills
                 .into_iter()
                 .map(|running| {
@@ -416,7 +418,7 @@ pub(super) fn on_confirm_key(m: &mut Model, confirm: Confirm, code: KeyCode) -> 
             let approved: Vec<_> = bulk.go.into_vec().into_iter().map(Proposal::go).collect();
             let names: Vec<SessionName> = approved
                 .iter()
-                .map(agent_core::ops::Approved::name)
+                .map(punt_core::ops::Approved::name)
                 .collect();
             m.unmark(&names);
             approved

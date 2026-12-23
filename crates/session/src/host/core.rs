@@ -4,13 +4,13 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use agent_core::size::TermSize;
-use agent_host::{
+use nix::sys::signal::Signal;
+use punt_core::size::TermSize;
+use punt_host::{
     Admitted, ClientList, ClientRef, Colours, Command, ControlCall, ExitStatus, Forbidden, Frame,
     Greeting, HostFrame, MAX_CLIENTS, OwnerCall, PROTOCOL_VERSION, Role, Scrollback,
     Shared as SharedCall, Style, WatcherCall, Welcome,
 };
-use nix::sys::signal::Signal;
 
 use super::Shared;
 use super::child::{Program, Typed};
@@ -429,7 +429,7 @@ impl Core {
                 Err(_) => self.tell(
                     client,
                     &HostFrame::Forbidden {
-                        command: agent_host::CommandKind::Clients,
+                        command: punt_host::CommandKind::Clients,
                     },
                 ),
             },
@@ -454,7 +454,7 @@ impl Core {
             self.tell(
                 client,
                 &HostFrame::Forbidden {
-                    command: agent_host::CommandKind::Snapshot,
+                    command: punt_host::CommandKind::Snapshot,
                 },
             );
             return;
@@ -483,7 +483,7 @@ impl Core {
             Err(_) => self.tell(
                 client,
                 &HostFrame::Forbidden {
-                    command: agent_host::CommandKind::Claim,
+                    command: punt_host::CommandKind::Claim,
                 },
             ),
         }
@@ -515,7 +515,7 @@ impl Core {
             self.tell(
                 by,
                 &HostFrame::Forbidden {
-                    command: agent_host::CommandKind::Detach,
+                    command: punt_host::CommandKind::Detach,
                 },
             );
             return;

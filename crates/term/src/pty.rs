@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
 
-use agent_core::process::LaunchSpec;
 use portable_pty::{Child, CommandBuilder, MasterPty, native_pty_system};
+use punt_core::process::LaunchSpec;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
@@ -289,7 +289,7 @@ impl<E> Drop for Terminal<E> {
 mod tests {
     use std::time::Duration;
 
-    use agent_core::process::LaunchSpec;
+    use punt_core::process::LaunchSpec;
 
     use super::{TAIL_KEPT, Terminal, keep_tail, last_line};
     use crate::{TermSize, Vt100, area_size};

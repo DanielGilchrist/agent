@@ -1,11 +1,11 @@
 use super::*;
 use crate::fixtures::{fleet, in_nvim, restart_approval, restart_fleet};
 use crate::model::{AgentStatus, Finish, Planning, Reach, StatusKind, Unsent};
-use agent_core::activity::Busy;
-use agent_core::ops::{End, Interrupts, Stops};
-use agent_core::ports::SurvivorState;
-use agent_core::ports::{SessionInfo, SessionStatus};
-use agent_core::testing::{Doing, Lurking, World};
+use punt_core::activity::Busy;
+use punt_core::ops::{End, Interrupts, Stops};
+use punt_core::ports::SurvivorState;
+use punt_core::ports::{SessionInfo, SessionStatus};
+use punt_core::testing::{Doing, Lurking, World};
 
 const AGENT: &str = "auth-refresh-2";
 
@@ -540,7 +540,7 @@ fn a_session_agent_did_not_start_says_so_and_plans_nothing() {
     assert!(press(&mut m, 'r').is_empty());
     assert_eq!(
         m.status.as_ref().map(|s| s.text.as_str()),
-        Some("can't restart stray: agent didn't start it")
+        Some("can't restart stray: punt didn't start it")
     );
 }
 
@@ -548,7 +548,7 @@ fn plan_with_commands(m: &mut Model, commands: &[(&str, &str)]) -> Vec<Effect> {
     let fakes = World::new();
     let at = fakes.agent(AGENT, Doing::Idle);
     fakes.runs_commands(AGENT, commands);
-    let plan = agent_core::ops::plan_restart(fakes.svc(), at)
+    let plan = punt_core::ops::plan_restart(fakes.svc(), at)
         .expect("plans")
         .elsewhere()
         .expect("not own");
@@ -608,7 +608,7 @@ fn a_restart_skipped_for_a_new_command_says_which_one() {
     let fakes = World::new();
     let at = fakes.agent("two", Doing::Idle);
     fakes.runs_commands("two", &[("b1", "npm run dev")]);
-    let stops = agent_core::ops::plan_restart(fakes.svc(), at)
+    let stops = punt_core::ops::plan_restart(fakes.svc(), at)
         .expect("plans")
         .elsewhere()
         .expect("not own")

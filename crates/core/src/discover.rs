@@ -76,8 +76,9 @@ impl fmt::Display for Warning {
             Self::NotARepo { path } => {
                 write!(
                     f,
-                    "{} isn't a git repo (agent forget drops it)",
-                    path.display()
+                    "{} isn't a git repo ({me} forget drops it)",
+                    path.display(),
+                    me = crate::command::name()
                 )
             }
             Self::Orphaned { path } => {

@@ -443,7 +443,7 @@ fn plan_for(
 }
 
 /// What restarting `at` would do. An agent that already exited is started
-/// again. Sessions `agent` didn't start have no record and are refused.
+/// again. Sessions `punt` didn't start have no record and are refused.
 pub fn plan_restart(
     svc: Services<'_>,
     at: Startable,
@@ -570,7 +570,7 @@ pub enum StopPolicy {
     Allow,
 }
 
-/// Every agent `agent` runs, as [`plan_restarts`] found them.
+/// Every agent `punt` runs, as [`plan_restarts`] found them.
 #[derive(Debug)]
 pub struct Fleet {
     idle: Vec<Restart>,
@@ -675,7 +675,7 @@ impl Fleet {
 }
 
 /// Every agent with a session, or an exited one whose harness left a process
-/// running. Agents `agent` didn't start have no record and aren't listed.
+/// running. Agents `punt` didn't start have no record and aren't listed.
 pub fn plan_restarts(svc: Services<'_>) -> Result<Fleet> {
     let (found, _) = snapshot(svc)?;
     let mut fleet = Fleet {

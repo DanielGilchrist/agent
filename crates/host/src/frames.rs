@@ -1,4 +1,4 @@
-use agent_core::size::TermSize;
+use punt_core::size::TermSize;
 
 use crate::types::{
     ClientInfo, ClientList, ClientRef, ExitStatus, HelloRefusal, Payload, Role, Scrollback,

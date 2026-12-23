@@ -173,7 +173,7 @@ impl AgentWorktree {
         // admin dir while it checks the files out (builtin/worktree.c,
         // add_worktree), so the directory fills in behind a `.git` file
         // that's already there. The reason is translated, so this holds
-        // for adds run under the C locale, which `agent`'s own are.
+        // for adds run under the C locale, which `punt`'s own are.
         let initialising = std::fs::read_to_string(admin.join("locked"))
             .is_ok_and(|reason| reason.trim() == "initializing");
         if initialising {
@@ -222,9 +222,9 @@ impl Layout {
         })
     }
 
-    /// `$AGENT_WORKTREES`, defaulting to `~/worktrees`.
+    /// `$PUNT_WORKTREES`, defaulting to `~/worktrees`.
     pub fn from_env() -> Result<Self, PathError> {
-        let root = match std::env::var_os("AGENT_WORKTREES") {
+        let root = match std::env::var_os("PUNT_WORKTREES") {
             Some(root) => PathBuf::from(root),
             None => home()?.join("worktrees"),
         };

@@ -1,8 +1,8 @@
 //! What a pressed key is worth as a leave key or an always-on chord.
 
-use agent_core::config::{KeyField, Keys};
-use agent_core::keyspec::KeySpec;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use punt_core::config::{KeyField, Keys};
+use punt_core::keyspec::KeySpec;
 
 use super::decode::RawKey;
 use super::known::{self, Collision};

@@ -10,14 +10,14 @@ use std::path::PathBuf;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use agent_core::config::Osc52;
-use agent_core::names::SessionName;
-use agent_core::size::TermSize;
-use agent_host::{
+use nix::unistd::Uid;
+use punt_core::config::Osc52;
+use punt_core::names::SessionName;
+use punt_core::size::TermSize;
+use punt_host::{
     Command, Decoder, ExitStatus, Frame, Greeting, Hello, HostFrame, PROTOCOL_VERSION, Progress,
     Role, Welcome, write_frame,
 };
-use nix::unistd::Uid;
 
 use crate::paths::{Creation, HostFiles, Runtime, RuntimeDir, SocketPath};
 use crate::record::HostRecord;
@@ -236,7 +236,7 @@ pub struct Conn {
 
 #[derive(Debug)]
 pub enum OpenError {
-    Refused(agent_host::HelloRefusal),
+    Refused(punt_host::HelloRefusal),
     Io(String),
 }
 
@@ -258,7 +258,7 @@ impl Conn {
         stream
             .set_read_timeout(Some(WAIT))
             .map_err(|e| OpenError::Io(e.to_string()))?;
-        match agent_host::read_frame::<Greeting>(&mut stream) {
+        match punt_host::read_frame::<Greeting>(&mut stream) {
             Ok(Some(Greeting::Welcome(welcome))) => {
                 let (rows, cols) = (welcome.size.rows.get(), welcome.size.cols.get());
                 Ok(Self {
@@ -409,8 +409,8 @@ impl Conn {
     }
 
     /// Asks for a snapshot and returns what it printed as text.
-    pub fn snapshot_text(&mut self, scrollback: agent_host::Scrollback) -> String {
-        let bytes = self.snapshot_bytes(scrollback, agent_host::Style::Styled);
+    pub fn snapshot_text(&mut self, scrollback: punt_host::Scrollback) -> String {
+        let bytes = self.snapshot_bytes(scrollback, punt_host::Style::Styled);
         let mut parser = vt100::Parser::new(500, self.welcome.size.cols.get(), 0);
         parser.process(&bytes);
         parser.screen().contents()
@@ -419,8 +419,8 @@ impl Conn {
     /// Asks for a snapshot and returns the bytes it printed.
     pub fn snapshot_bytes(
         &mut self,
-        scrollback: agent_host::Scrollback,
-        style: agent_host::Style,
+        scrollback: punt_host::Scrollback,
+        style: punt_host::Style,
     ) -> Vec<u8> {
         self.snapshot.clear();
         self.send(&Command::Snapshot { scrollback, style });

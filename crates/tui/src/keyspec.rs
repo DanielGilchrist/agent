@@ -3,9 +3,9 @@
 
 use std::fmt;
 
-use agent_core::config::{KeyField, Keys};
-use agent_core::keyspec::{Binding, Control, KeySpec, KittyKey};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use punt_core::config::{KeyField, Keys};
+use punt_core::keyspec::{Binding, Control, KeySpec, KittyKey};
 
 /// How the terminal reports keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

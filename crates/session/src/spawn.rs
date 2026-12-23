@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use agent_core::names::SessionName;
+use punt_core::names::SessionName;
 
 use crate::paths::HostFiles;
 use crate::record::{Liveness, probe};
@@ -26,13 +26,13 @@ pub enum SpawnError {
 }
 
 /// Starts `exe` with `host_args`, which runs a host for `name` (the hidden
-/// `agent session host`), and returns once the host says it is serving. The
+/// `punt session host`), and returns once the host says it is serving. The
 /// host tells it on its own standard output, which is a pipe made here, so
 /// readiness is the host's word and not a file it may have left behind.
 ///
 /// The host is a child of this process until this process exits, and then of
 /// init, so it is never left as a zombie of a long-lived process: run this in
-/// a short lived process, `agent session host --spawn`, and wait for that one.
+/// a short lived process, `punt session host --spawn`, and wait for that one.
 pub fn spawn_host(
     exe: &Path,
     host_args: &[OsString],
