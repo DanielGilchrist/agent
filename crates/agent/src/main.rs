@@ -29,16 +29,19 @@ use agent_session::RuntimeDir;
 use agent_store::FsStore;
 use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use update::Updated;
 
+mod build;
 mod completion;
 mod lineage;
 mod restart;
 mod session;
+mod update;
 
 #[derive(Parser)]
 #[command(
     name = command::APP,
-    version,
+    version = build::THIS.to_string(),
     about = "Coding agents in git worktrees, each in a session that outlives its terminal"
 )]
 struct Cli {
@@ -146,6 +149,9 @@ enum Cmd {
         #[arg(long, requires = "all", conflicts_with = "force")]
         idle: bool,
     },
+    /// Replace this program with the newest published build, from the channel this one came from
+    /// unless another is given
+    Update(update::Wanted),
     /// List agents by repo
     Ls,
     /// Keep a repo listed in the TUI with nothing running in it (defaults to the cwd's)
@@ -753,6 +759,45 @@ fn ask_line(question: &str) -> Result<String> {
     Ok(answer.trim().to_string())
 }
 
+/// Works without the backend up to the point of installing, so a build that
+/// can't read the state can still be replaced by one that can.
+fn update_command(wanted: &update::Wanted) -> Result<()> {
+    let program = match update::run(wanted.channel())? {
+        Updated::Already => return Ok(()),
+        Updated::Installed { program } => program,
+    };
+    let running = backend(Attachment::Window)
+        .and_then(|backend| Ok(ops::snapshot(backend.services())?.0))
+        .map(|snapshot| {
+            snapshot
+                .entries()
+                .filter(|(_, e)| e.presence() == Some(Presence::Live))
+                .count()
+        });
+    if matches!(running, Ok(0)) {
+        return Ok(());
+    }
+    let me = command::name();
+    println!(
+        "{}",
+        says("Agents that are running, and an open TUI, stay on the old build until restarted.")
+    );
+    let restart = std::io::stdin().is_terminal()
+        && matches!(
+            ask_line(&says("Restart the idle agents now? [y/N] "))?.as_str(),
+            "y" | "Y" | "yes"
+        );
+    if !restart {
+        println!("`{me} restart --all --idle` restarts the idle ones.");
+        return Ok(());
+    }
+    let failed = Command::new(program)
+        .arg0(me)
+        .args(["restart", "--all", "--idle"])
+        .exec();
+    Err(failed).context("running the new build")
+}
+
 fn restart_command(svc: Services<'_>, target: restart::Target) -> Result<()> {
     let terminal = if std::io::stdin().is_terminal() {
         restart::Terminal::Attached
@@ -1129,6 +1174,9 @@ fn main() -> Result<()> {
     if let Some(Cmd::Session { command }) = cli.command {
         return session::run(command);
     }
+    if let Some(Cmd::Update(wanted)) = &cli.command {
+        return update_command(wanted);
+    }
     let home = paths::home().ok();
     let editor = Editor::from_env();
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -1211,7 +1259,7 @@ fn main() -> Result<()> {
         Cmd::Pin { name } => Ok(ops::pin(svc, &infer_name(svc, name)?)?),
         Cmd::Unpin { name } => Ok(svc.store.unpin(&infer_name(svc, name)?)?),
         Cmd::Exec { name } => exec(svc, &name),
-        Cmd::Session { .. } => unreachable!("dispatched before the backend is built"),
+        Cmd::Session { .. } | Cmd::Update(_) => unreachable!("dispatched before the backend"),
         Cmd::Sweep { worktrees } => sweep(svc, &worktrees),
     }
 }

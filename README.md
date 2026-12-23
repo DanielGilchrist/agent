@@ -27,6 +27,8 @@ git pull && ./install.sh
 ```
 If you installed it under another name, pass the same `--as` again.
 
+Once there are releases, `agent update` will install the newest one. `--nightly` switches to builds of the latest commit and `--stable` switches back. A build from a checkout is only replaced if you pass one of them.
+
 Agents that are already running carry on with the old version. Restart them with `R` in the TUI or `agent restart --all`, which resumes each conversation.
 
 ## Usage

@@ -20,6 +20,7 @@ dependencies = [
  "clap_complete",
  "nix 0.31.3",
  "portable-pty",
+ "sha2",
  "sysinfo",
  "tempfile",
  "vt100",

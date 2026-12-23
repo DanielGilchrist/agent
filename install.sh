@@ -21,6 +21,13 @@ case "$name" in
 esac
 
 cd "$(dirname "$0")"
+commit="$(git rev-parse --short HEAD 2>/dev/null || true)"
+if [ -n "$commit" ] && [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+  commit="$commit+changes"
+fi
+if [ -n "$commit" ]; then
+  export AGENT_BUILD_COMMIT="$commit"
+fi
 cargo build --release --locked --package agent
 
 bin="$HOME/.local/bin"

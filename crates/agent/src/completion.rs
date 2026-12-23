@@ -385,7 +385,7 @@ fn without_hidden(cli: &Command) -> Command {
     if let Some(about) = cli.get_about() {
         pruned = pruned.about(about.clone());
     }
-    pruned.version(env!("CARGO_PKG_VERSION"))
+    pruned.version(crate::build::THIS.to_string())
 }
 
 /// The script `agent completions <shell>` prints.
