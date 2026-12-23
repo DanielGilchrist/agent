@@ -32,7 +32,7 @@ chmod +x ~/.local/bin/intern
 ```
 You then run `intern` instead of `agent`, and `intern --help` and error messages say `intern` too. To change the title and wording inside the TUI, see [Branding](#branding).
 
-Everything it keeps goes by that name as well, so it can't clash with another program called `agent`. See [Where things live](#where-things-live).
+Its config, state and worktrees are stored under that name too, so they won't clash with another program called `agent`. See [Where things live](#where-things-live).
 
 > [!CAUTION]
 > Pick a name before you start any agents. If you rename the file later, it starts from scratch: **your existing agents won't be listed, and your config won't be read**. Agents that are running carry on under the old name but can't report what they're doing.
@@ -62,7 +62,7 @@ To update, run `git pull` and the same command again. `agent update` only replac
 1. Remove each agent in `agent ls` with `agent rm <name>`, which refuses if any work would be lost
 2. Delete `~/.local/bin/agent`, `~/.local/state/agent` and `~/.config/agent`
 
-If you called it something else, use that name in each.
+If you installed it under another name, use that name instead of `agent`.
 
 ## Usage
 Run `agent` inside a repo to open the TUI, then press `n` to start an agent.
@@ -104,7 +104,7 @@ agent rm fix-login
 
 ### Where things live
 
-These go by the name of the file you installed
+Each path includes the name you installed it as
 
 | | `agent` | Installed as `intern` |
 |---|---|---|
@@ -117,7 +117,7 @@ These go by the name of the file you installed
 
 Two installs with different names are separate, and neither sees the other's agents. A symlink to an install shares everything with it. [Branding](#branding) only changes wording, so it doesn't move anything.
 
-Environment variables start with the name too, in capitals and with `-` as `_`
+Environment variables start with that name in capitals, with any `-` changed to `_`
 
 | `agent` | Installed as `intern` | |
 |---|---|---|
