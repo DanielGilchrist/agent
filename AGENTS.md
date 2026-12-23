@@ -1,6 +1,6 @@
 # agent
 
-A Rust workspace that runs coding agents in git worktrees, one session per agent that outlives its terminal, behind a ratatui TUI and a CLI. Users read `README.md`, `--help` and the TUI's `?`. The UI and interaction design is [docs/design.md](docs/design.md). This file covers the code.
+A Rust workspace that runs coding agents in git worktrees, one session per agent that outlives its terminal, behind a ratatui TUI and a CLI. Users read `README.md`, `--help` and the TUI's `?`. The rules the UI follows are in [docs/design.md](docs/design.md). This file covers the code.
 
 Type-driven design comes first. Every invariant the code relies on lives in a type, so the wrong call doesn't compile. Then responsiveness: the UI thread never waits on git, a process or the filesystem. Then harness independence: Claude Code is one harness, `agent-native` is one session host, and the core knows neither.
 
@@ -18,7 +18,7 @@ Every crate sets `[lints] workspace = true`: `unsafe_code` is forbidden and clip
 
 A bug fix ships with a regression test verified to fail without the fix. Run it against the unfixed code and see it fail before calling it done.
 
-A change to what the user sees updates, in the same change, `docs/design.md`, the command's `--help`, the `BINDINGS` table in `crates/tui/src/keymap.rs`, and `README.md` when it covers what changed. The TUI's help and footer read `BINDINGS`, so a key missing from it is missing from both. The README is an introduction, so don't list every key or behaviour there.
+A change to what the user sees updates, in the same change, the command's `--help` and the `BINDINGS` table in `crates/tui/src/keymap.rs`, and `README.md` when it covers what changed. `docs/design.md` changes only when a rule does. The TUI's help and footer read `BINDINGS`, so a key missing from it is missing from both. The README is an introduction, so don't list every key or behaviour there.
 
 ## Tools
 
@@ -106,7 +106,7 @@ workers ──────┴─▶ Msg ──▶ update(&mut Model) ──▶ V
 
 A comment explains a non-obvious why. A `///` doc comment may also state a contract the signature can't express: units, ordering, when it's called, what a failure means. A doc comment that only restates what an item is isn't allowed, and existing ones are pruned when their code is touched. If code needs a comment saying what it does, rename or restructure it until it doesn't. Comments in the examples below are teaching notes.
 
-UI copy (status messages, errors, help text) and docs say what happened or what a key does in the fewest words, with no clauses joined by `;` or a dash. Exact wording for surfaces is in `docs/design.md`.
+UI copy (status messages, errors, help text) and docs say what happened or what a key does in the fewest words, with no clauses joined by `;` or a dash.
 
 ```rust
 // Bad: says what the name and the signature already say
@@ -363,7 +363,7 @@ Span::styled(format!("the link is {}", pr.slug()), warning())
 - Colour never carries a state alone. Every state has a glyph, so it reads in monochrome.
 - `every_colour_comes_from_the_palette` draws every panel with a sentinel palette and fails on any other colour. A new surface is added to it.
 
-Which glyph, modifier or role a surface uses is `docs/design.md`'s decision.
+What each glyph and role means is in `docs/design.md`.
 
 ### Lints are met, not silenced
 
