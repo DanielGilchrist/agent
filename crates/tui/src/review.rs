@@ -1,8 +1,8 @@
 //! Reading a diff line by line: what each shown line is in its file, the
 //! cursor over them, and the comments a reviewer drafts for an agent.
 
-use punt_core::names::{CarriageReturn, clean};
-use punt_core::ports::FileState;
+use agent_core::names::{CarriageReturn, clean};
+use agent_core::ports::FileState;
 
 use crate::model::Direction;
 use std::num::NonZeroUsize;
@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(comment.quoted, ["+let x = 1;", "+a?[201~b\tc"]);
         let message = review_message("", &[comment]);
         assert!(
-            message.parse::<punt_core::names::Prompt>().is_ok(),
+            message.parse::<agent_core::names::Prompt>().is_ok(),
             "{message:?}"
         );
     }

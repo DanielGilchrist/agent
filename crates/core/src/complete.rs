@@ -147,7 +147,7 @@ pub fn bounded<T: Send + 'static>(
 
 /// The agents a command can name: worktrees under the worktrees root, the
 /// main-checkout sessions of listed repos, every stored record and every
-/// session the host lists, so whatever `punt ls` shows is offered, such as
+/// session the host lists, so whatever `agent ls` shows is offered, such as
 /// a session whose repo is gone. Live agents come first.
 pub fn agents(svc: Services<'_>) -> Completion {
     agents_within(svc, SOURCE_BUDGET)

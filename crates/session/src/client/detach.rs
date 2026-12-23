@@ -1,4 +1,4 @@
-use punt_core::keyspec::{Control, Detachable, KittyKey};
+use agent_core::keyspec::{Control, Detachable, KittyKey};
 
 /// The key a person presses to leave a session. A terminal sends one key as
 /// different bytes depending on its keyboard protocol, so this holds every
@@ -202,7 +202,7 @@ impl Scanner {
 
 #[cfg(test)]
 mod tests {
-    use punt_core::keyspec::KeySpec;
+    use agent_core::keyspec::KeySpec;
 
     use super::*;
 

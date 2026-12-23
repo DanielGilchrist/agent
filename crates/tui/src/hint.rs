@@ -1,7 +1,7 @@
-//! The one-time pointer to `punt keys`, for a user who never chose keys.
+//! The one-time pointer to `agent keys`, for a user who never chose keys.
 
-use punt_core::config::KeysTable;
-use punt_core::ports::{Hint, Store};
+use agent_core::config::KeysTable;
+use agent_core::ports::{Hint, Store};
 
 use crate::keymap::Spelling;
 use crate::model::Model;
@@ -50,13 +50,13 @@ fn text(spelling: &Spelling) -> String {
     format!(
         "keys: {} leaves an agent · `{me} keys` to change them",
         spelling.nav(),
-        me = punt_core::command::name()
+        me = agent_core::command::name()
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use punt_core::testing::MemStore;
+    use agent_core::testing::MemStore;
 
     use super::*;
     use crate::fixtures;
@@ -92,7 +92,7 @@ mod tests {
     fn the_text_names_the_nav_key_and_the_command() {
         let shown = text(&Spelling::default());
         assert!(shown.contains("⌃]"), "{shown}");
-        assert!(shown.contains("`punt keys`"), "{shown}");
+        assert!(shown.contains("`agent keys`"), "{shown}");
     }
 
     #[test]

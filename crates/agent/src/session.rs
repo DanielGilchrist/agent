@@ -1,4 +1,4 @@
-//! The hidden `punt session` commands: the native session host and its raw
+//! The hidden `agent session` commands: the native session host and its raw
 //! client (docs/host.md). `Native` starts hosts and attaches clients through
 //! them when `[host] kind` is `native`.
 
@@ -11,18 +11,18 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use clap::{Args, Subcommand, ValueEnum};
-use punt_core::command;
-use punt_core::config::{Detach, Osc52};
-use punt_core::names::SessionName;
-use punt_core::size::TermSize;
-use punt_host::{ExitStatus, Purpose, Take};
-use punt_session::{
+use agent_core::command;
+use agent_core::config::{Detach, Osc52};
+use agent_core::names::SessionName;
+use agent_core::size::TermSize;
+use agent_host::{ExitStatus, Purpose, Take};
+use agent_session::{
     Console, Creation, DetachKey, Ended, HostConfig, HostFiles, HostRecord, Launch, RuntimeDir,
     ScrollbackCap, Seat, Timing, detach_from_terminal, serve, spawn_host,
 };
-use punt_store::FsStore;
+use agent_store::FsStore;
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand, ValueEnum};
 
 /// How long `--spawn` waits for the host's socket.
 const READY_WITHIN: Duration = Duration::from_secs(10);
@@ -160,9 +160,9 @@ fn files() -> Result<HostFiles> {
 
 fn runs(name: &SessionName) -> Result<bool> {
     let record = files()?.record(name);
-    let liveness =
-        punt_session::probe(&record).with_context(|| format!("looking at {}", record.display()))?;
-    Ok(liveness == punt_session::Liveness::Live)
+    let liveness = agent_session::probe(&record)
+        .with_context(|| format!("looking at {}", record.display()))?;
+    Ok(liveness == agent_session::Liveness::Live)
 }
 
 fn host(args: HostArgs) -> Result<()> {
@@ -258,7 +258,7 @@ fn attach(args: &AttachArgs) -> Result<()> {
     } else {
         Console::Piped(args.size.0)
     };
-    let ended = punt_session::run(
+    let ended = agent_session::run(
         &socket,
         args.seat(),
         detach_for(args.detach_key, console),

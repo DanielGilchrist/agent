@@ -5,10 +5,10 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use punt_core::config::Osc52;
-use punt_core::theme::Rgb;
-use punt_host::{Colours, Command, Purpose, Role, Scrollback, Take};
-use punt_session::testing::{Conn, Sandbox, WAIT, eventually, session, size};
+use agent_core::config::Osc52;
+use agent_core::theme::Rgb;
+use agent_host::{Colours, Command, Purpose, Role, Scrollback, Take};
+use agent_session::testing::{Conn, Sandbox, WAIT, eventually, session, size};
 
 fn window(colours: Option<Colours>) -> Role {
     Role::Window {
@@ -90,7 +90,7 @@ impl Asking {
 }
 
 fn version_reply() -> Vec<u8> {
-    format!("\x1bP>|punt-host({})\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes()
+    format!("\x1bP>|agent-host({})\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes()
 }
 
 #[test]

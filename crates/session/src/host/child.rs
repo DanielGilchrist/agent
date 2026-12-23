@@ -3,13 +3,13 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
+use agent_core::activity::Pid;
+use agent_core::size::TermSize;
+use agent_host::ExitStatus;
+use agent_term::{HostedCommand, HostedPty, spawn_hosted};
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid as UnixPid;
-use punt_core::activity::Pid;
-use punt_core::size::TermSize;
-use punt_host::ExitStatus;
-use punt_term::{HostedCommand, HostedPty, spawn_hosted};
 
 use super::message::{Budget, Held, Message};
 
@@ -62,7 +62,7 @@ pub(super) fn start(
     inbox: &mpsc::SyncSender<Message>,
     budget: &Arc<Budget>,
 ) -> io::Result<Program> {
-    let punt_term::Hosted {
+    let agent_term::Hosted {
         pty,
         mut reader,
         mut writer,

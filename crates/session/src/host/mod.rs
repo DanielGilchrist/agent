@@ -23,11 +23,11 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use agent_core::config::Osc52;
+use agent_core::names::SessionName;
+use agent_core::size::TermSize;
+use agent_host::{ClientRef, ExitStatus};
 use nix::sys::resource::{Resource, getrlimit};
-use punt_core::config::Osc52;
-use punt_core::names::SessionName;
-use punt_core::size::TermSize;
-use punt_host::{ClientRef, ExitStatus};
 
 use crate::egress::Policy;
 use crate::environment::ChildEnvironment;
@@ -199,8 +199,8 @@ impl Shared {
 
     /// Whether a client of this role may be served, now that it has said
     /// what it is. The reserve is for control clients.
-    fn admits(&self, role: punt_host::Role) -> bool {
-        role == punt_host::Role::Control
+    fn admits(&self, role: agent_host::Role) -> bool {
+        role == agent_host::Role::Control
             || self.connections.load(Ordering::Acquire) <= self.max_connections
     }
 
@@ -387,7 +387,7 @@ fn launch_host(start: Start, mut lock: HostLock) -> Result<Running, HostError> {
         BindError::Io(e) => HostError::Bind(e),
     })?;
     let (inbox, messages) = mpsc::sync_channel(INBOX_DEPTH);
-    let command = punt_term::HostedCommand {
+    let command = agent_term::HostedCommand {
         program: OsString::from(&record.program),
         args: record.args.iter().map(OsString::from).collect(),
         cwd: record.cwd.clone(),

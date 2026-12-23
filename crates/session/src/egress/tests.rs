@@ -1,4 +1,4 @@
-use punt_core::config::Osc52;
+use agent_core::config::Osc52;
 
 use super::Egress;
 use super::classify::{self, Reading};

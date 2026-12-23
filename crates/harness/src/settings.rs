@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use punt_core::paths::{Typed, typed_path};
+use agent_core::paths::{Typed, typed_path};
 use serde::Deserialize;
 
 /// What an agent is launched with. The defaults add nothing to what Claude

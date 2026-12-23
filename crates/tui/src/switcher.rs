@@ -6,10 +6,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use punt_core::model::{Entry, Repo};
-use punt_core::names::{BranchName, Checkout, PullRequest, SessionName};
-use punt_core::paths::RepoRoot;
-use punt_core::ports::{BranchPullRequest, Unlisted};
+use agent_core::model::{Entry, Repo};
+use agent_core::names::{BranchName, Checkout, PullRequest, SessionName};
+use agent_core::paths::RepoRoot;
+use agent_core::ports::{BranchPullRequest, Unlisted};
 
 use crate::cause::Cause;
 use crate::model::{HeadLookup, Model, Query, fuzzy_match};
@@ -459,11 +459,11 @@ mod tests {
                 repo: "api".into(),
                 number,
             },
-            head: punt_core::ports::PullRequestHead {
+            head: agent_core::ports::PullRequestHead {
                 branch: branch.parse().expect("parses"),
                 cross_repository: false,
             },
-            state: punt_core::ports::PullRequestState::Open,
+            state: agent_core::ports::PullRequestState::Open,
             title: title.into(),
             url: format!("https://github.com/acme/api/pull/{number}"),
         }

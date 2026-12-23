@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 /// The program's own name, which its config, state and runtime directories
 /// go by whatever the command is installed as, so every install of it shares
 /// them.
-pub const APP: &str = "punt";
+pub const APP: &str = "agent";
 
 static NAME: OnceLock<String> = OnceLock::new();
 
@@ -46,7 +46,14 @@ mod tests {
         assert_eq!(named("/usr/local/bin/agent").as_deref(), Some("agent"));
         assert_eq!(named("my-agents").as_deref(), Some("my-agents"));
         for odd in [
-            "", "/", "a b", "x;rm", "9lives", "-punt", "punt.old", "$(x)",
+            "",
+            "/",
+            "a b",
+            "x;rm",
+            "9lives",
+            "-agent",
+            "agent.old",
+            "$(x)",
         ] {
             assert_eq!(named(odd), None, "{odd}");
         }

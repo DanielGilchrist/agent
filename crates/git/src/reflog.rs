@@ -4,8 +4,8 @@
 
 use std::collections::BTreeSet;
 
-use punt_core::names::BranchName;
-use punt_core::ports::BranchAge;
+use agent_core::names::BranchName;
+use agent_core::ports::BranchAge;
 
 /// What `git reflog show` prints per entry: the selector with its time
 /// (`HEAD@{1700000000}` under `--date=unix`), the commit, the subject.

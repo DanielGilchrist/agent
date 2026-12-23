@@ -1,15 +1,15 @@
 [package]
-name = "punt-git"
+name = "agent-git"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-punt-core.workspace = true
+agent-core.workspace = true
 serde_json.workspace = true
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-punt-core = { workspace = true, features = ["testing"] }
+agent-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

@@ -1,4 +1,4 @@
-use punt_core::size::TermSize;
+use agent_core::size::TermSize;
 
 use crate::frames::{Command, CommandKind};
 use crate::types::{ClientRef, Payload, Scrollback, Standing, Style};

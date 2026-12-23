@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::time::{Duration, SystemTime};
 
-use punt_core::activity::{AgentId, ToolId};
-use punt_core::ports::{
+use agent_core::activity::{AgentId, ToolId};
+use agent_core::ports::{
     Call, CallKind, CallState, Choice, Excerpt, LogEntry, Question, Summary, Target,
 };
 use serde_json::Value;
@@ -336,7 +336,7 @@ fn plain(text: &str) -> String {
 
 /// The first non-empty line of `text`, plain, cut to `max` characters.
 fn first_line(text: &str, max: usize) -> String {
-    plain(punt_core::names::first_line(text).unwrap_or_default())
+    plain(agent_core::names::first_line(text).unwrap_or_default())
         .chars()
         .take(max)
         .collect()

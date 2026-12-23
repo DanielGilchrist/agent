@@ -1,12 +1,12 @@
-use punt_core::names::SessionName;
-use punt_core::ops::{Fleet, Restart, RestartApproval, StopPolicy};
+use agent_core::names::SessionName;
+use agent_core::ops::{Fleet, Restart, RestartApproval, StopPolicy};
 
 use super::{Effect, Job, drop_connection_to, waiting_on};
 use crate::cause::Cause;
 use crate::model::{
     Confirm, Finish, FleetAsk, Model, Overlay, Planning, Reach, RestartAsk, Ticket, Unrestartable,
 };
-use punt_core::model::Unstartable;
+use agent_core::model::Unstartable;
 
 /// `r`: works out whether restarting the selected agent would interrupt it.
 pub(super) fn request_restart(m: &mut Model) -> Vec<Effect> {
@@ -36,7 +36,7 @@ pub(super) fn request_restart(m: &mut Model) -> Vec<Effect> {
             ..
         } => m.error(format!(
             "can't restart {name}: {me} didn't start it",
-            me = punt_core::command::name()
+            me = agent_core::command::name()
         )),
         Reach::Other {
             restart: Err(Unrestartable::Nowhere(Unstartable::Unhosted(why))),

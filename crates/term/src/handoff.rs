@@ -194,7 +194,7 @@ mod tests {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
     const PATIENCE: Duration = Duration::from_secs(10);
-    const PROBE: &str = "PUNT_HANDOFF_PROBE";
+    const PROBE: &str = "AGENT_HANDOFF_PROBE";
     const SIGNALLED: i32 = 100;
     const FOREGROUND_LOST: i32 = 99;
 

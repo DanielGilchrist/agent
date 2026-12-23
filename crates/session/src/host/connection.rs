@@ -5,7 +5,7 @@ use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use punt_host::{
+use agent_host::{
     Admission, Command, Decoder, Greeting, Hello, HelloRefusal, HostFrame, Payload, Progress,
     ReadError, SUPPORTED, read_frame, write_frame,
 };
@@ -150,7 +150,7 @@ pub(super) fn serve(
 /// Tells the core a client is gone however its reader thread ends, including
 /// by a panic, so the core never keeps a seat for a connection nobody serves.
 struct GoneGuard<'a> {
-    client: punt_host::ClientRef,
+    client: agent_host::ClientRef,
     inbox: &'a SyncSender<Message>,
 }
 
@@ -162,7 +162,7 @@ impl Drop for GoneGuard<'_> {
 
 fn read_commands(
     stream: &UnixStream,
-    client: punt_host::ClientRef,
+    client: agent_host::ClientRef,
     shared: &Shared,
     inbox: &SyncSender<Message>,
 ) {
@@ -237,7 +237,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use punt_host::ClientRef;
+    use agent_host::ClientRef;
 
     use super::*;
 

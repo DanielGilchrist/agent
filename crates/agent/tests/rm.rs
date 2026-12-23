@@ -1,13 +1,13 @@
-//! `punt rm` against a real repo and worktree, in a scratch home, state,
+//! `agent rm` against a real repo and worktree, in a scratch home, state,
 //! worktrees root and runtime directory.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use punt_session::testing::{WAIT, eventually};
+use agent_session::testing::{WAIT, eventually};
 
-const PUNT: &str = env!("CARGO_BIN_EXE_punt");
+const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
 struct Scratch {
     dir: tempfile::TempDir,
@@ -57,15 +57,15 @@ impl Scratch {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(PUNT);
+        let mut command = Command::new(AGENT);
         command
             .args(args)
             .env("HOME", self.path("home"))
             .env("XDG_STATE_HOME", self.path("state"))
             .env("XDG_CONFIG_HOME", self.path("config"))
-            .env("PUNT_WORKTREES", self.path("wt"))
-            .env("PUNT_RUNTIME_DIR", self.runtime.path())
-            .env_remove("PUNT_SESSION")
+            .env("AGENT_WORKTREES", self.path("wt"))
+            .env("AGENT_RUNTIME_DIR", self.runtime.path())
+            .env_remove("AGENT_SESSION")
             .current_dir(self.dir.path());
         command
     }
@@ -119,7 +119,7 @@ fn text(bytes: &[u8]) -> String {
 fn rm_names_every_branch_it_would_delete_and_deletes_them_with_the_scratch_directory() {
     let scratch = Scratch::new();
     let (work, worktree) = scratch.agent_with_branches();
-    let tmp = scratch.path("state/punt/scratch/fix");
+    let tmp = scratch.path("state/agent/scratch/fix");
     std::fs::create_dir_all(&tmp).expect("creates");
     std::fs::write(tmp.join("notes.txt"), "scratch").expect("writes");
 
@@ -136,7 +136,7 @@ fn rm_names_every_branch_it_would_delete_and_deletes_them_with_the_scratch_direc
     assert!(forced.status.success(), "{}", text(&forced.stderr));
     assert_eq!(
         text(&forced.stdout),
-        "punt rm: removed fix and its branches first-try, fix"
+        "agent rm: removed fix and its branches first-try, fix"
     );
     assert_eq!(text(&forced.stderr), "");
     assert!(!worktree.exists());
@@ -157,7 +157,7 @@ fn rm_names_every_branch_it_would_delete_and_deletes_them_with_the_scratch_direc
 fn rm_from_inside_the_agents_own_session_removes_it_in_the_background() {
     let scratch = Scratch::new();
     let (_, worktree) = scratch.agent_with_branches();
-    let script = format!("'{PUNT}' rm --force fix; sleep 60");
+    let script = format!("'{AGENT}' rm --force fix; sleep 60");
     let started = scratch.agent(&[
         "session", "host", "fix", "--spawn", "--", "sh", "-c", &script,
     ]);
@@ -179,7 +179,7 @@ fn restart_from_inside_the_agents_own_session_starts_it_again() {
         &claude,
         format!(
             "#!/bin/sh\necho start >> '{starts}'\n\
-             [ $(wc -l < '{starts}') -eq 1 ] && '{PUNT}' restart --force\nsleep 60\n",
+             [ $(wc -l < '{starts}') -eq 1 ] && '{AGENT}' restart --force\nsleep 60\n",
             starts = starts.display()
         ),
     )
@@ -188,7 +188,7 @@ fn restart_from_inside_the_agents_own_session_starts_it_again() {
 
     let started = scratch
         .command(&["attach", "fix", "--no-prompt"])
-        .env("PUNT_CLAUDE", &claude)
+        .env("AGENT_CLAUDE", &claude)
         .current_dir(scratch.path("work"))
         .output()
         .expect("runs");

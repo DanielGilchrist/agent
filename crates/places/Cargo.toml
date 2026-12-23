@@ -1,17 +1,17 @@
 [package]
-name = "punt-places"
+name = "agent-places"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-punt-core.workspace = true
+agent-core.workspace = true
 sysinfo.workspace = true
 
 [features]
 testing = []
 
 [dev-dependencies]
-punt-places = { path = ".", features = ["testing"] }
+agent-places = { path = ".", features = ["testing"] }
 
 [lints]
 workspace = true

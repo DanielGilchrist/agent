@@ -82,7 +82,7 @@ pub fn printable(text: &str, lines: Lines) -> String {
             ('\t', _) | ('\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}', Lines::Flatten) => {
                 Some(' ')
             }
-            (c, _) if c.is_control() || punt_core::visible::is_hidden(c) => None,
+            (c, _) if c.is_control() || agent_core::visible::is_hidden(c) => None,
             (c, _) => Some(c),
         })
         .collect()
@@ -215,7 +215,7 @@ mod tests {
                 "ab",
                 "{dropped:?}"
             );
-            assert!(!punt_core::visible::is_visible(dropped), "{dropped:?}");
+            assert!(!agent_core::visible::is_visible(dropped), "{dropped:?}");
         }
     }
 
@@ -224,7 +224,7 @@ mod tests {
         let plot = "\u{2800}\u{28ff}\u{2800}\u{17b4}\u{180b}";
         assert_eq!(printable(plot, Lines::Keep), plot);
         assert_eq!(output_lines(plot), [plot]);
-        assert!(!punt_core::visible::has_visible("\u{2800}\u{2800}"));
+        assert!(!agent_core::visible::has_visible("\u{2800}\u{2800}"));
     }
 
     #[test]

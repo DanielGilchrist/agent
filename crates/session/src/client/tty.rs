@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
+use agent_core::size::TermSize;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use punt_core::size::TermSize;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
 

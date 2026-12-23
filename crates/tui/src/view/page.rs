@@ -1,10 +1,10 @@
 //! The main view [0] when it reads a document instead of showing the
 //! terminal.
 
-use punt_core::activity::{AgentId, TaskId};
-use punt_core::model::{Head, RepoKey};
-use punt_core::names::{CarriageReturn, SessionName, clean};
-use punt_core::ports::{
+use agent_core::activity::{AgentId, TaskId};
+use agent_core::model::{Head, RepoKey};
+use agent_core::names::{CarriageReturn, SessionName, clean};
+use agent_core::ports::{
     Added, BranchLog, Change, CommandOutput, Compared, Count, Cut, Edit, FileDiff, FileState, Lines,
 };
 use ratatui::layout::Rect;
@@ -824,10 +824,10 @@ fn activity_body(m: &Model, name: &SessionName, columns: usize, height: usize) -
 /// What the status row says of the agent's state.
 fn activity_state<'a>(
     m: &Model,
-    activity: &'a punt_core::activity::Activity,
+    activity: &'a agent_core::activity::Activity,
     asking: Option<&'a Asking>,
 ) -> log::ActivityStage<'a> {
-    use punt_core::activity::State;
+    use agent_core::activity::State;
     let stale = activity.stale(m.clock.wall);
     if let Some(ask) = activity.waiting() {
         let by = match asking {
@@ -873,7 +873,7 @@ fn activity_state<'a>(
 /// the whole prompt, the whole message or question, and the subagents.
 fn plain_activity_body(
     m: &Model,
-    entry: &punt_core::model::Entry,
+    entry: &agent_core::model::Entry,
     title: Vec<Span<'static>>,
     failed: Option<String>,
     columns: usize,
@@ -996,7 +996,7 @@ fn command_head(
         format!("running at least {}", age(item.running_at_least)),
         format!("as of {} ago", ago(item.listed, m.clock.wall)),
     ];
-    facts.extend(punt_term::printable_id(item.id).map(|id| format!("id {id}")));
+    facts.extend(agent_term::printable_id(item.id).map(|id| format!("id {id}")));
     if item.presence == Presence::Ended {
         facts.insert(0, "no longer listed".to_string());
     }
@@ -1079,7 +1079,7 @@ fn output_rows(m: &Model, name: &SessionName, id: &TaskId, columns: usize) -> Ou
 
 /// `text` as printable lines wrapped to `columns`, keeping its blank lines.
 fn wrapped_lines(text: &str, columns: usize) -> Vec<String> {
-    punt_term::printable(text, punt_term::Lines::Keep)
+    agent_term::printable(text, agent_term::Lines::Keep)
         .lines()
         .flat_map(|line| {
             if line.trim().is_empty() {

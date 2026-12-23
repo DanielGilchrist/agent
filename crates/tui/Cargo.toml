@@ -1,11 +1,11 @@
 [package]
-name = "punt-tui"
+name = "agent-tui"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-punt-core.workspace = true
-punt-term.workspace = true
+agent-core.workspace = true
+agent-term.workspace = true
 anyhow.workspace = true
 crossterm.workspace = true
 nix = { workspace = true, features = ["poll"] }
@@ -15,7 +15,7 @@ unicode-segmentation.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
-punt-core = { workspace = true, features = ["testing"] }
+agent-core = { workspace = true, features = ["testing"] }
 portable-pty.workspace = true
 
 [lints]

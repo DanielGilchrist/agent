@@ -14,8 +14,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use punt_core::size::TermSize;
-use punt_host::{
+use agent_core::size::TermSize;
+use agent_host::{
     ClientInfo, Command, ExitStatus, Frame, Greeting, Hello, HelloRefusal, HostFrame,
     PROTOCOL_VERSION, Payload, Purpose, ReadError, Role, Standing, Take, Welcome, read_frame,
     write_frame,

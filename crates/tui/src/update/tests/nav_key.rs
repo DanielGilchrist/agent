@@ -2,12 +2,12 @@ use super::*;
 use crate::fixtures::{connect, fleet};
 use crate::keyspec::{Keyboard, Sendable};
 use crate::model::Mode;
-use punt_core::config::Config;
+use agent_core::config::Config;
 
 const WHO: &str = "auth-refresh-2";
 const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 
-fn config_keys(nav: &str) -> punt_core::config::Keys {
+fn config_keys(nav: &str) -> agent_core::config::Keys {
     let config: Config = format!("[keys]\nnav = '{nav}'").parse().expect("parses");
     config.keys
 }

@@ -4,14 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use punt_core::model::Removable;
-use punt_core::names::BranchName;
-use punt_core::ops::{self, Deletes, Doom, Error, RemovalPlan, Removed, Services};
-use punt_core::paths::{AgentWorktree, Layout, RepoRoot};
-use punt_core::ports::Attachment;
-use punt_core::several::Several;
-use punt_core::testing::World;
-use punt_git::Git;
+use agent_core::model::Removable;
+use agent_core::names::BranchName;
+use agent_core::ops::{self, Deletes, Doom, Error, RemovalPlan, Removed, Services};
+use agent_core::paths::{AgentWorktree, Layout, RepoRoot};
+use agent_core::ports::Attachment;
+use agent_core::several::Several;
+use agent_core::testing::World;
+use agent_git::Git;
 
 /// Runs git in `dir` as if at `secs` past the epoch, which is the time its
 /// reflog entries record.
@@ -51,7 +51,7 @@ struct Fixture {
 
 impl Fixture {
     /// A clone with a branch `pre` made before the agent's worktree, which
-    /// starts detached at origin's default branch as `punt` makes them.
+    /// starts detached at origin's default branch as `agent` makes them.
     fn new() -> Self {
         let tmp = tempfile::tempdir().expect("a temp dir");
         let base = tmp.path().canonicalize().expect("canonical");
@@ -241,7 +241,7 @@ fn a_change_in_the_branches_between_plan_and_removal_is_refused() {
 
 #[test]
 fn the_branch_a_worktree_was_made_on_and_a_renamed_branch_count_as_created_there() {
-    use punt_core::ports::Vcs;
+    use agent_core::ports::Vcs;
 
     let f = Fixture::new();
     let born = f

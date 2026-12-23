@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use punt_host::{ClientRef, Command, ExitStatus, Frame, HostFrame, Payload, Role};
+use agent_host::{ClientRef, Command, ExitStatus, Frame, HostFrame, Payload, Role};
 
 use crate::peer::Peer;
 
@@ -330,7 +330,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use punt_host::{Decoder, MAX_FRAME, Progress};
+    use agent_host::{Decoder, MAX_FRAME, Progress};
 
     use super::*;
 

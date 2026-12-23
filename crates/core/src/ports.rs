@@ -1125,7 +1125,7 @@ pub trait Harness: Send + Sync {
     /// Resume the worktree's conversation if there is one, otherwise start
     /// fresh. Either way `bootstrap`, if any, is sent as the next prompt.
     fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<LaunchSpec, HarnessError>;
-    /// What a hook payload reported through `punt event` means, if it's
+    /// What a hook payload reported through `agent event` means, if it's
     /// anything the TUI shows.
     fn event(&self, _payload: &str) -> Option<Reported> {
         None

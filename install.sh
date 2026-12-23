@@ -1,13 +1,13 @@
 #!/usr/bin/env sh
-# Builds `punt` and installs it to ~/.local/bin, replacing any previous
+# Builds `agent` and installs it to ~/.local/bin, replacing any previous
 # build. Sessions record the path it's installed at, so keep it stable:
 # never point them at a target/ build.
 #
-#   ./install.sh              installs `punt`
-#   ./install.sh --as agent   installs it as `agent`, and it calls itself that
+#   ./install.sh              installs `agent`
+#   ./install.sh --as crew    installs it as `crew`, and it calls itself that
 set -eu
 
-name=punt
+name=agent
 case "${1-}" in
   "") ;;
   --as) name="${2:?--as needs a name}" ;;
@@ -21,11 +21,11 @@ case "$name" in
 esac
 
 cd "$(dirname "$0")"
-cargo build --release --locked --package punt
+cargo build --release --locked --package agent
 
 bin="$HOME/.local/bin"
 mkdir -p "$bin"
-built="${CARGO_TARGET_DIR:-target}/release/punt"
+built="${CARGO_TARGET_DIR:-target}/release/agent"
 fresh="$(mktemp "$bin/.$name.XXXXXX")"
 trap 'rm -f "$fresh"' EXIT
 cp "$built" "$fresh"

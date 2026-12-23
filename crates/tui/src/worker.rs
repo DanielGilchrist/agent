@@ -6,22 +6,22 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use punt_core::actions::CommandLine;
+use agent_core::actions::CommandLine;
 
-use crossterm::event::{KeyEvent, MouseEvent};
-use punt_core::activity::{Activity, AgentId, Hold, Standing, TaskId, TranscriptRef};
-use punt_core::config::Sources;
-use punt_core::discover;
-use punt_core::model::{Removable, Running, Snapshot, Startable};
-use punt_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
-use punt_core::ops::{
+use agent_core::activity::{Activity, AgentId, Hold, Standing, TaskId, TranscriptRef};
+use agent_core::config::Sources;
+use agent_core::discover;
+use agent_core::model::{Removable, Running, Snapshot, Startable};
+use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
+use agent_core::ops::{
     self, Approved, Backend, Fleet, Launch, RemovalPlan, Removed, Restart, RestartApproval,
 };
-use punt_core::paths::RepoRoot;
-use punt_core::ports::{
+use agent_core::paths::RepoRoot;
+use agent_core::ports::{
     ActivityDetail, BranchPullRequest, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint,
     HostError, Log, Observation, Place, Probe, PullRequestHead, Rendering, TranscriptStamp, Window,
 };
+use crossterm::event::{KeyEvent, MouseEvent};
 
 use crate::cause::Cause;
 use crate::document::{Doc, Key, assemble};
@@ -345,7 +345,7 @@ pub struct ScrollbackRead {
 }
 
 fn read_scrollback(
-    svc: punt_core::ops::Services<'_>,
+    svc: agent_core::ops::Services<'_>,
     name: SessionName,
     root: PathBuf,
     ticket: Ticket,
@@ -982,13 +982,13 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
         spawn_namer(
             move |prompt, harness| {
                 let limit = backend.host.name_limit();
-                let question = punt_core::naming::question(prompt, limit);
+                let question = agent_core::naming::question(prompt, limit);
                 backend
                     .harnesses
                     .get(harness)
                     .and_then(|h| h.ask(&question).ok().flatten())
                     .as_deref()
-                    .and_then(|reply| punt_core::naming::from_model(reply, limit))
+                    .and_then(|reply| agent_core::naming::from_model(reply, limit))
             },
             &msgs,
         )
@@ -1414,70 +1414,70 @@ mod tests {
         assert_eq!(ticket_of(&second), slow);
     }
 
-    struct SharedHost(Arc<punt_core::testing::FakeHost>);
+    struct SharedHost(Arc<agent_core::testing::FakeHost>);
 
-    impl punt_core::ports::SessionHost for SharedHost {
-        fn name_limit(&self) -> punt_core::names::NameLimit {
+    impl agent_core::ports::SessionHost for SharedHost {
+        fn name_limit(&self) -> agent_core::names::NameLimit {
             self.0.name_limit()
         }
         fn sessions(
             &self,
-        ) -> Result<Vec<punt_core::ports::SessionInfo>, punt_core::ports::HostError> {
+        ) -> Result<Vec<agent_core::ports::SessionInfo>, agent_core::ports::HostError> {
             self.0.sessions()
         }
         fn liveness(
             &self,
             within: std::time::Duration,
-        ) -> Result<Vec<(SessionName, punt_core::ports::Liveness)>, punt_core::ports::HostError>
+        ) -> Result<Vec<(SessionName, agent_core::ports::Liveness)>, agent_core::ports::HostError>
         {
             self.0.liveness(within)
         }
         fn attach(
             &self,
             name: &SessionName,
-            how: punt_core::ports::Attachment,
-        ) -> punt_core::process::LaunchSpec {
+            how: agent_core::ports::Attachment,
+        ) -> agent_core::process::LaunchSpec {
             self.0.attach(name, how)
         }
         fn observe(
             &self,
             name: &SessionName,
-        ) -> Result<punt_core::ports::Observation, punt_core::ports::HostError> {
+        ) -> Result<agent_core::ports::Observation, agent_core::ports::HostError> {
             self.0.observe(name)
         }
         fn create(
             &self,
-            name: &punt_core::names::HostName,
-            pane: &punt_core::ports::PaneCommand,
-            how: punt_core::ports::Attachment,
-        ) -> Result<punt_core::process::LaunchSpec, punt_core::ports::HostError> {
+            name: &agent_core::names::HostName,
+            pane: &agent_core::ports::PaneCommand,
+            how: agent_core::ports::Attachment,
+        ) -> Result<agent_core::process::LaunchSpec, agent_core::ports::HostError> {
             self.0.create(name, pane, how)
         }
-        fn start_detached(&self, name: &SessionName) -> Result<(), punt_core::ports::HostError> {
+        fn start_detached(&self, name: &SessionName) -> Result<(), agent_core::ports::HostError> {
             self.0.start_detached(name)
         }
-        fn kill(&self, session: &Running) -> Result<(), punt_core::ports::HostError> {
+        fn kill(&self, session: &Running) -> Result<(), agent_core::ports::HostError> {
             self.0.kill(session)
         }
-        fn delete(&self, name: &SessionName) -> Result<(), punt_core::ports::HostError> {
+        fn delete(&self, name: &SessionName) -> Result<(), agent_core::ports::HostError> {
             self.0.delete(name)
         }
         fn write(
             &self,
             name: &SessionName,
             bytes: &[u8],
-        ) -> Result<(), punt_core::ports::HostError> {
+        ) -> Result<(), agent_core::ports::HostError> {
             self.0.write(name, bytes)
         }
         fn screen(
             &self,
             name: &SessionName,
-            extent: punt_core::ports::Extent,
-            rendering: punt_core::ports::Rendering,
-        ) -> Result<String, punt_core::ports::HostError> {
+            extent: agent_core::ports::Extent,
+            rendering: agent_core::ports::Rendering,
+        ) -> Result<String, agent_core::ports::HostError> {
             self.0.screen(name, extent, rendering)
         }
-        fn clients(&self) -> Option<&dyn punt_core::ports::ClientControl> {
+        fn clients(&self) -> Option<&dyn agent_core::ports::ClientControl> {
             self.0.clients()
         }
         fn own_session(&self, var: &dyn Fn(&str) -> Option<String>) -> Option<SessionName> {
@@ -1490,8 +1490,8 @@ mod tests {
 
     #[test]
     fn an_image_paste_and_a_message_run_on_one_queue_in_the_order_they_were_sent() {
-        use punt_core::ports::SessionHost;
-        use punt_core::testing::{
+        use agent_core::ports::SessionHost;
+        use agent_core::testing::{
             FakeForge, FakeHarness, FakeHarnesses, FakeHost, FakeVcs, Journal, MemStore,
         };
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -1504,10 +1504,10 @@ mod tests {
             host: Box::new(SharedHost(Arc::clone(&host))),
             store: Box::new(MemStore::default()),
             harnesses: Box::new(FakeHarnesses(FakeHarness::default())),
-            layout: punt_core::paths::Layout::new(dir.path().join("w")).expect("absolute"),
+            layout: agent_core::paths::Layout::new(dir.path().join("w")).expect("absolute"),
             exe: "/bin/agent".into(),
             own: None,
-            attachment: punt_core::ports::Attachment::Window,
+            attachment: agent_core::ports::Attachment::Window,
         });
         let (msgs, replies) = mpsc::channel();
         let (refresh, _) = mpsc::channel();
@@ -1549,7 +1549,7 @@ mod tests {
             client: ClientId::new(client),
             session: session.parse().expect("a name"),
             place,
-            handle: punt_core::ports::WindowHandle::new(client),
+            handle: agent_core::ports::WindowHandle::new(client),
         };
         let found = companies(vec![
             window(3, "fix", Place::Ssh),

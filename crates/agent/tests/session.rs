@@ -1,4 +1,4 @@
-//! The hidden `punt session` commands as real processes. Every run has a
+//! The hidden `agent session` commands as real processes. Every run has a
 //! scratch runtime and state directory, and never touches a user's sessions.
 
 use std::io::{Read, Write};
@@ -8,15 +8,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_host::{Command as HostCommand, Role};
+use agent_session::testing::{Conn, WAIT, eventually};
+use agent_session::{Creation, Liveness, RuntimeDir, probe};
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, Uid};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use punt_host::{Command as HostCommand, Role};
-use punt_session::testing::{Conn, WAIT, eventually};
-use punt_session::{Creation, Liveness, RuntimeDir, probe};
 
-const PUNT: &str = env!("CARGO_BIN_EXE_punt");
+const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
 struct Scratch {
     dir: tempfile::TempDir,
@@ -61,19 +61,19 @@ impl Scratch {
 
     fn record(&self, session: &str) -> PathBuf {
         self.path("s")
-            .join("punt/hosts")
+            .join("agent/hosts")
             .join(format!("{session}.json"))
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(PUNT);
+        let mut command = Command::new(AGENT);
         command
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", self.path("h"))
             .env("XDG_STATE_HOME", self.path("s"))
-            .env("PUNT_RUNTIME_DIR", self.path("r"))
-            .env("PUNT_WORKTREES", self.path("w"))
+            .env("AGENT_RUNTIME_DIR", self.path("r"))
+            .env("AGENT_WORKTREES", self.path("w"))
             .env("TERM", "xterm-256color");
         command
     }
@@ -262,7 +262,7 @@ fn a_socket_path_over_the_platform_limit_is_refused_with_the_lengths() {
     let long = scratch.path(&"d".repeat(100));
     let out = scratch
         .command()
-        .env("PUNT_RUNTIME_DIR", long)
+        .env("AGENT_RUNTIME_DIR", long)
         .args(["session", "host", "toolong", "--spawn", "--", "true"])
         .stdin(Stdio::null())
         .output()
@@ -280,7 +280,7 @@ fn a_symlinked_runtime_directory_is_refused() {
     std::os::unix::fs::symlink(scratch.path("real"), scratch.path("link")).expect("symlink");
     let out = scratch
         .command()
-        .env("PUNT_RUNTIME_DIR", scratch.path("link"))
+        .env("AGENT_RUNTIME_DIR", scratch.path("link"))
         .args(["session", "host", "linked", "--spawn", "--", "true"])
         .stdin(Stdio::null())
         .output()
@@ -310,7 +310,7 @@ fn the_program_runs_in_the_declared_environment_when_started_from_a_terminal_ses
         .env("WEZTERM_PANE", "4")
         .env("KEEP_ME", "yes")
         .args(["session", "host", "env", "--spawn", "--size", "80x24", "--", "sh", "-c"])
-        .arg(r#"echo "T=$TERM S=$PUNT_SESSION K=$KEEP_ME SSH=${SSH_CONNECTION-unset} TMUX=${TMUX-unset} WEZ=${WEZTERM_PANE-unset}"; read x"#)
+        .arg(r#"echo "T=$TERM S=$AGENT_SESSION K=$KEEP_ME SSH=${SSH_CONNECTION-unset} TMUX=${TMUX-unset} WEZ=${WEZTERM_PANE-unset}"; read x"#)
         .stdin(Stdio::null())
         .output()
         .expect("runs");
@@ -340,7 +340,7 @@ fn attach_on_pty(scratch: &Scratch, session: &str, flags: &[&str]) -> OnPty {
             pixel_height: 0,
         })
         .expect("a pty");
-    let mut command = CommandBuilder::new(PUNT);
+    let mut command = CommandBuilder::new(AGENT);
     command.args(["session", "attach", session]);
     command.args(flags);
     command.cwd(scratch.path(""));
@@ -349,7 +349,7 @@ fn attach_on_pty(scratch: &Scratch, session: &str, flags: &[&str]) -> OnPty {
         ("PATH", std::env::var_os("PATH").unwrap_or_default()),
         ("HOME", scratch.path("h").into()),
         ("XDG_STATE_HOME", scratch.path("s").into()),
-        ("PUNT_RUNTIME_DIR", scratch.path("r").into()),
+        ("AGENT_RUNTIME_DIR", scratch.path("r").into()),
         ("TERM", "xterm-256color".into()),
     ] {
         command.env(name, value);
@@ -445,7 +445,7 @@ fn the_sandbox_the_tests_use_is_not_the_users() {
     let scratch = Scratch::new();
     let command = scratch.command();
     let envs: Vec<_> = command.get_envs().collect();
-    assert!(envs.iter().any(|(name, _)| *name == "PUNT_RUNTIME_DIR"));
+    assert!(envs.iter().any(|(name, _)| *name == "AGENT_RUNTIME_DIR"));
     assert!(
         !Path::new("/tmp")
             .join("agent-501")
@@ -497,7 +497,7 @@ fn a_relative_runtime_directory_is_an_error() {
     let scratch = Scratch::new();
     let out = scratch
         .command()
-        .env("PUNT_RUNTIME_DIR", "relative/dir")
+        .env("AGENT_RUNTIME_DIR", "relative/dir")
         .args(["session", "host", "rel", "--spawn", "--", "true"])
         .stdin(Stdio::null())
         .output()
@@ -561,24 +561,24 @@ fn a_host_stays_small_when_clients_state_huge_terminal_sizes() {
     let socket = runtime
         .socket(&"small".parse().expect("a name"))
         .expect("fits");
-    let huge = punt_session::testing::size(20000, 20000);
-    let hello = punt_host::Hello {
-        version: punt_host::PROTOCOL_VERSION,
+    let huge = agent_session::testing::size(20000, 20000);
+    let hello = agent_host::Hello {
+        version: agent_host::PROTOCOL_VERSION,
         role: Role::Window {
-            take: punt_host::Take::Over,
+            take: agent_host::Take::Over,
             size: huge,
             colours: None,
         },
     };
     assert!(matches!(
         Conn::open_with(&socket, &hello),
-        Err(punt_session::testing::OpenError::Refused(_))
+        Err(agent_session::testing::OpenError::Refused(_))
     ));
     let mut owner = Conn::open(
         &socket,
         Role::Window {
-            take: punt_host::Take::Over,
-            size: punt_session::testing::size(24, 80),
+            take: agent_host::Take::Over,
+            size: agent_session::testing::size(24, 80),
             colours: None,
         },
     )
@@ -664,7 +664,7 @@ impl Scratch {
         let output = self.run(args);
         assert!(
             output.status.success(),
-            "punt {args:?}: {}",
+            "agent {args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).into_owned()
@@ -784,7 +784,7 @@ fn piped_input_holding_the_detach_byte_reaches_the_program_and_does_not_detach()
 #[test]
 fn a_host_starts_whatever_the_users_config_file_says() {
     let scratch = Scratch::new();
-    let config = scratch.path("h/.config/punt");
+    let config = scratch.path("h/.config/agent");
     std::fs::create_dir_all(&config).expect("creates the config dir");
     std::fs::write(
         config.join("config.toml"),

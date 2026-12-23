@@ -3,27 +3,27 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use punt_core::actions::Actions;
-use punt_core::activity::{
+use agent_core::actions::Actions;
+use agent_core::activity::{
     Activity, AgentId, Answer as AskedBy, BackgroundCommands, CommandLine, Hold, Origin as Asker,
     Running as RunningCommand, State, Subagent, TaskId, ToolId,
 };
-use punt_core::model::{
+use agent_core::model::{
     Entry, EntryKind, EntryState, Removable, Repo, RepoKey, Revival, Running, Snapshot, Startable,
     Unstartable,
 };
-use punt_core::names::{
+use agent_core::names::{
     AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName,
 };
-use punt_core::ops::{
+use agent_core::ops::{
     Approved, End, Fleet, Hazardous, RemovalPlan, Restart, RestartApproval, RestartPlan, Stops,
 };
-use punt_core::paths::{RepoRoot, Typed, typed_path};
-use punt_core::ports::{
+use agent_core::paths::{RepoRoot, Typed, typed_path};
+use agent_core::ports::{
     ActivityDetail, CallKind, Change, ClientId, FileState, HarnessId, Observation, Place, Progress,
     Readiness, Uncommitted, WorktreeFacts,
 };
-use punt_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal};
+use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal};
 use ratatui::layout::Rect;
 
 use crate::cause::Cause;
@@ -1192,7 +1192,7 @@ pub enum AgentStatus {
     /// Live, with nothing to report: waiting for a prompt, seen, or a
     /// harness without hooks.
     Idle,
-    /// Launched through `punt` and nothing reported yet.
+    /// Launched through `agent` and nothing reported yet.
     Starting {
         since: SystemTime,
     },
@@ -1348,8 +1348,8 @@ impl Attention {
             .map(|(kind, n)| format!("{}{n}", kind.glyph()))
             .collect();
         match counts.as_slice() {
-            [] => punt_core::command::name().into(),
-            _ => format!("{} · {}", counts.join(" "), punt_core::command::name()),
+            [] => agent_core::command::name().into(),
+            _ => format!("{} · {}", counts.join(" "), agent_core::command::name()),
         }
     }
 }
@@ -1437,7 +1437,7 @@ impl Reach {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Enter {
     Attach,
-    /// Start an exited agent again through `punt`, resuming its
+    /// Start an exited agent again through `agent`, resuming its
     /// conversation.
     Restart(Startable),
     /// Let the session host replay a session we don't own the checkout of.
@@ -1636,7 +1636,7 @@ impl Batch {
                 Finish::Skipped(stops) => {
                     skipped.push(format!(
                         "skipped {name}: {}",
-                        punt_term::skipped_because(stops)
+                        agent_term::skipped_because(stops)
                     ));
                 }
                 Finish::Failed(cause) => failures.push(format!("{name}: {}", cause.first_line())),
@@ -2138,7 +2138,7 @@ pub enum Asking {
     /// A call that puts questions to the user.
     Choice {
         call: ToolId,
-        questions: Vec<punt_core::ports::Question>,
+        questions: Vec<agent_core::ports::Question>,
     },
     /// Leave to run `call`.
     Permission { call: ToolId },
@@ -2741,7 +2741,7 @@ impl Model {
                 Some(Contents {
                     entries: crate::log::entries(detail),
                     source: Source::Subagent(detail),
-                    running: !matches!(detail.outcome, punt_core::ports::Outcome::Finished { .. }),
+                    running: !matches!(detail.outcome, agent_core::ports::Outcome::Finished { .. }),
                 })
             }
             LogKey::Activity(name) => {
@@ -2843,7 +2843,7 @@ impl Model {
             .log
             .iter()
             .find_map(|e| match e {
-                punt_core::ports::LogEntry::Called(c) if c.id == *call => Some(c),
+                agent_core::ports::LogEntry::Called(c) if c.id == *call => Some(c),
                 _ => None,
             })
             .filter(|c| c.kind != CallKind::Ask)
@@ -2855,7 +2855,7 @@ impl Model {
     /// the activity's log.
     pub fn closing(&self, name: &SessionName) -> Option<&str> {
         let reported = || match &self.activity_detail(name)?.log.outcome {
-            punt_core::ports::Outcome::Finished { report } => report.as_deref(),
+            agent_core::ports::Outcome::Finished { report } => report.as_deref(),
             _ => None,
         };
         match &self.activity(name)?.state {
@@ -3302,7 +3302,7 @@ impl Model {
                         path: path.clone(),
                         state: *state,
                     }),
-                    base: punt_core::ports::DiffBase::Head,
+                    base: agent_core::ports::DiffBase::Head,
                     epoch,
                 }),
             };
@@ -3660,11 +3660,11 @@ impl Model {
         by: &SessionName,
         id: &AgentId,
         subagent: &'a Subagent,
-    ) -> punt_core::activity::Liveness<'a> {
+    ) -> agent_core::activity::Liveness<'a> {
         let now = self.clock.wall;
         self.activity(by)
             .and_then(|activity| activity.liveness(id, now))
-            .unwrap_or_else(|| subagent.liveness(now, punt_core::activity::Waiting::Off))
+            .unwrap_or_else(|| subagent.liveness(now, agent_core::activity::Waiting::Off))
     }
 
     /// The activity of a live agent. A session that has ended has none to show.
@@ -4763,7 +4763,7 @@ impl NameCheck {
         snapshot: Option<&Snapshot>,
         own: Option<&SessionName>,
     ) -> Self {
-        use punt_core::model::EntryKind;
+        use agent_core::model::EntryKind;
         if text.is_empty() {
             return Self::Empty;
         }
@@ -5077,7 +5077,7 @@ pub enum HeadLookup {
     },
     Found {
         pr: PullRequest,
-        head: punt_core::ports::PullRequestHead,
+        head: agent_core::ports::PullRequestHead,
     },
     Failed {
         pr: PullRequest,
@@ -5098,7 +5098,7 @@ impl HeadLookup {
     pub fn answered(
         &mut self,
         ticket: Ticket,
-        result: Result<punt_core::ports::PullRequestHead, Cause>,
+        result: Result<agent_core::ports::PullRequestHead, Cause>,
     ) {
         let Self::Asking { pr, ticket: asked } = self else {
             return;
@@ -5118,7 +5118,7 @@ impl HeadLookup {
     fn name(&self, pr: &PullRequest, stub: AgentName, limit: NameLimit) -> (AgentName, PrBranch) {
         match self {
             Self::Found { pr: p, head } if p == pr => {
-                match punt_core::naming::for_pull_request(pr.number, &head.branch, limit) {
+                match agent_core::naming::for_pull_request(pr.number, &head.branch, limit) {
                     Some(name) => (name, PrBranch::Found),
                     None => (stub, PrBranch::Found),
                 }
@@ -5262,13 +5262,13 @@ impl NewAgent {
     /// the prompt is prose worth naming, ask again once typing pauses.
     pub fn prompt_changed(&mut self, now: Instant, limit: NameLimit) {
         self.naming.edit = self.naming.edit.next();
-        let source = punt_core::naming::suggest(&self.task, limit).map(|s| s.source);
+        let source = agent_core::naming::suggest(&self.task, limit).map(|s| s.source);
         let words = self.task.split_whitespace().count();
         self.naming.state = match (self.kind, source) {
             (FormKind::Checkout, _)
             | (
                 _,
-                Some(punt_core::naming::Source::Link | punt_core::naming::Source::PullRequest(_)),
+                Some(agent_core::naming::Source::Link | agent_core::naming::Source::PullRequest(_)),
             ) => NamingState::Idle,
             _ if words < NAMING_MIN_WORDS => NamingState::Idle,
             _ => NamingState::Due(now + NAMING_DEBOUNCE),
@@ -5293,13 +5293,13 @@ impl NewAgent {
     /// The pull request whose branch names the agent, if the first field
     /// links one and nothing else names it first.
     pub fn linked_pull_request(&self, limit: NameLimit) -> Option<PullRequest> {
-        use punt_core::naming::Source;
+        use agent_core::naming::Source;
         match self.kind {
             FormKind::Checkout => match self.task.trim().parse() {
                 Ok(Checkout::PullRequest(pr)) => Some(pr),
                 Ok(Checkout::Branch(_)) | Err(_) => None,
             },
-            FormKind::New => match punt_core::naming::suggest(&self.task, limit)?.source {
+            FormKind::New => match agent_core::naming::suggest(&self.task, limit)?.source {
                 Source::PullRequest(pr) => Some(pr),
                 Source::Link | Source::Words => None,
             },
@@ -5315,7 +5315,7 @@ impl NewAgent {
         home: Option<&Path>,
         limit: NameLimit,
     ) -> Derived {
-        use punt_core::naming::{Source, Suggestion, for_checkout, suggest};
+        use agent_core::naming::{Source, Suggestion, for_checkout, suggest};
         let target = self.task.trim().parse::<Checkout>().ok();
         let suggestion = match self.kind {
             FormKind::Checkout => target.as_ref().and_then(|target| {
@@ -5576,7 +5576,11 @@ impl Model {
     }
 
     /// `key`'s transcript as if it had been read.
-    pub fn set_log(&mut self, key: SubagentKey, log: Result<Option<punt_core::ports::Log>, Cause>) {
+    pub fn set_log(
+        &mut self,
+        key: SubagentKey,
+        log: Result<Option<agent_core::ports::Log>, Cause>,
+    ) {
         self.track(&key.0)
             .subagents
             .entry(key.1)

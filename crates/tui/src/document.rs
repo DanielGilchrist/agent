@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use punt_core::activity::{AgentId, TaskId};
-use punt_core::model::RepoKey;
-use punt_core::names::SessionName;
-use punt_core::ports::{BranchLog, Change, Compared, DiffBase, FileDiff};
+use agent_core::activity::{AgentId, TaskId};
+use agent_core::model::RepoKey;
+use agent_core::names::SessionName;
+use agent_core::ports::{BranchLog, Change, Compared, DiffBase, FileDiff};
 use ratatui::text::Line;
 
 use crate::cause::Cause;
@@ -625,7 +625,7 @@ impl Documents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punt_core::ports::{Checkout, Lines, TrackedState};
+    use agent_core::ports::{Checkout, Lines, TrackedState};
 
     fn key(path: &str, added: usize) -> DiffKey {
         DiffKey {

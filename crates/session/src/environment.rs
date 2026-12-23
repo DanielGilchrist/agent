@@ -2,8 +2,8 @@ use std::ffi::OsString;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+use agent_core::names::SessionName;
 use nix::unistd::Uid;
-use punt_core::names::SessionName;
 
 /// A variable the spawner may have, which would mislead the program about
 /// the terminal or the login it runs in.
@@ -25,7 +25,7 @@ impl Denied {
 /// `SSH_AUTH_SOCK` is not here: it is decided by [`AgentSocket`]. Other `SSH_`
 /// variables (`SSH_ASKPASS`) are the user's configuration and stay. This list
 /// is about terminals and logins. The variables Claude Code sets in its own
-/// children are the harness's, and `punt exec` removes them.
+/// children are the harness's, and `agent exec` removes them.
 const DENIED: [Denied; 21] = [
     Denied::Exactly("SSH_CONNECTION"),
     Denied::Exactly("SSH_CLIENT"),
@@ -52,10 +52,10 @@ const DENIED: [Denied; 21] = [
 
 const TERM: &str = "xterm-256color";
 const COLORTERM: &str = "truecolor";
-pub const SESSION: &str = "PUNT_SESSION";
+pub const SESSION: &str = "AGENT_SESSION";
 const AUTH_SOCK: &str = "SSH_AUTH_SOCK";
 
-/// The session whose program the caller runs in, from the `PUNT_SESSION` the
+/// The session whose program the caller runs in, from the `AGENT_SESSION` the
 /// host sets for it, read through `var`.
 pub fn own_session(var: &dyn Fn(&str) -> Option<String>) -> Option<SessionName> {
     var(SESSION)?.parse().ok()
@@ -132,7 +132,7 @@ fn stable_agents(inherited: &[(OsString, OsString)]) -> Vec<PathBuf> {
 
 /// The environment of a session's program: the host's own with what names a
 /// terminal or login the program isn't in removed, then `TERM`, `COLORTERM`,
-/// `PUNT_SESSION` and the decided agent socket set. It is built here and
+/// `AGENT_SESSION` and the decided agent socket set. It is built here and
 /// not inherited from whoever spawned the host, which may be a TUI in one
 /// terminal or an ssh login.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,7 +278,11 @@ mod tests {
 
     #[test]
     fn the_terminal_is_declared_whatever_the_spawner_had() {
-        let environment = built(&[("TERM", "dumb"), ("COLORTERM", "no"), ("PUNT_SESSION", "x")]);
+        let environment = built(&[
+            ("TERM", "dumb"),
+            ("COLORTERM", "no"),
+            ("AGENT_SESSION", "x"),
+        ]);
         let value = |name: &str| {
             environment
                 .iter()
@@ -288,7 +292,7 @@ mod tests {
         };
         assert_eq!(value("TERM"), ["xterm-256color"]);
         assert_eq!(value("COLORTERM"), ["truecolor"]);
-        assert_eq!(value("PUNT_SESSION"), ["fix-bug"]);
+        assert_eq!(value("AGENT_SESSION"), ["fix-bug"]);
     }
 
     #[test]

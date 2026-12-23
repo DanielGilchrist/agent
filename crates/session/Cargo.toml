@@ -1,12 +1,12 @@
 [package]
-name = "punt-session"
+name = "agent-session"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-punt-core.workspace = true
-punt-host.workspace = true
-punt-term.workspace = true
+agent-core.workspace = true
+agent-host.workspace = true
+agent-term.workspace = true
 crossterm.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "process", "resource", "signal", "socket", "user"] }
 serde.workspace = true
@@ -21,7 +21,7 @@ vte.workspace = true
 testing = ["dep:tempfile"]
 
 [dev-dependencies]
-punt-session = { workspace = true, features = ["testing"] }
+agent-session = { workspace = true, features = ["testing"] }
 portable-pty.workspace = true
 tempfile.workspace = true
 

@@ -1,14 +1,14 @@
 //! Shell completion: the static script clap generates, plus glue that asks
-//! `punt complete` for the words clap can't know (agent names, branches,
+//! `agent complete` for the words clap can't know (agent names, branches,
 //! repos, harness ids).
 
+use agent_core::complete::{self, Completion};
+use agent_core::config::Sources;
+use agent_core::ops::Services;
 use clap::{Command, ValueEnum};
 use clap_complete::Shell;
-use punt_core::complete::{self, Completion};
-use punt_core::config::Sources;
-use punt_core::ops::Services;
 
-/// What `punt complete` lists.
+/// What `agent complete` lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CompleteKind {
     Agents,
@@ -388,7 +388,7 @@ fn without_hidden(cli: &Command) -> Command {
     pruned.version(env!("CARGO_PKG_VERSION"))
 }
 
-/// The script `punt completions <shell>` prints.
+/// The script `agent completions <shell>` prints.
 pub fn script(shell: Shell, cli: &Command) -> String {
     let mut cli = without_hidden(cli);
     let mut buffer = Vec::new();

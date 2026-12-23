@@ -1,4 +1,4 @@
-//! Reports from a conversation that moved to a process `punt` didn't launch,
+//! Reports from a conversation that moved to a process `agent` didn't launch,
 //! through the program its hooks run.
 
 use std::io::Write;
@@ -25,7 +25,7 @@ impl Home {
     }
 
     fn activity_dir(&self) -> PathBuf {
-        self.path().join("state/punt/activity")
+        self.path().join("state/agent/activity")
     }
 
     fn transcript(&self, id: &str, line: &str) -> String {
@@ -44,14 +44,14 @@ impl Home {
     }
 
     fn prompted_in(&self, transcript: &str) {
-        let mut hook = Command::new(env!("CARGO_BIN_EXE_punt"))
+        let mut hook = Command::new(env!("CARGO_BIN_EXE_agent"))
             .args(["event", "fix"])
             .env("HOME", self.path())
             .env("XDG_STATE_HOME", self.path().join("state"))
             .env("XDG_CONFIG_HOME", self.path().join("config"))
-            .env("PUNT_WORKTREES", self.path().join("wt"))
-            .env("PUNT_RUNTIME_DIR", self.path().join("run"))
-            .env_remove("PUNT_SESSION")
+            .env("AGENT_WORKTREES", self.path().join("wt"))
+            .env("AGENT_RUNTIME_DIR", self.path().join("run"))
+            .env_remove("AGENT_SESSION")
             .stdin(Stdio::piped())
             .spawn()
             .expect("runs");

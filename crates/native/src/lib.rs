@@ -1,4 +1,4 @@
-//! The native session host as a [`punt_core::ports::SessionHost`].
+//! The native session host as a [`agent_core::ports::SessionHost`].
 
 mod native;
 

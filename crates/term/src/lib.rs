@@ -26,7 +26,7 @@ use std::num::NonZeroU16;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-pub use punt_core::size::TermSize;
+pub use agent_core::size::TermSize;
 
 pub fn area_size(area: Rect) -> Option<TermSize> {
     Some(TermSize {

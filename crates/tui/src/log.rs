@@ -9,12 +9,12 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use punt_core::ports::{
+use agent_core::ports::{
     ActivityDetail, Call, CallKind, CallState, Log, LogEntry, Outcome, Target, ends_with_report,
 };
 
-use punt_core::activity::{AgentId, TranscriptRef};
-use punt_core::names::first_line;
+use agent_core::activity::{AgentId, TranscriptRef};
+use agent_core::names::first_line;
 
 use crate::touched::{Now, Roots, TouchedFile};
 
@@ -630,11 +630,11 @@ impl Quote {
 /// The first line with something printable on it, so a line of only escape
 /// sequences doesn't hide the real one under it.
 pub(crate) fn first_printable_line(text: &str) -> Option<String> {
-    first_line(&punt_term::printable(text, punt_term::Lines::Keep)).map(str::to_string)
+    first_line(&agent_term::printable(text, agent_term::Lines::Keep)).map(str::to_string)
 }
 
 fn scrub(text: &str) -> String {
-    punt_term::printable(text, punt_term::Lines::Flatten)
+    agent_term::printable(text, agent_term::Lines::Flatten)
         .trim()
         .to_string()
 }
@@ -750,7 +750,7 @@ fn entry_markdown(entry: &Entry<'_>) -> String {
 }
 
 fn touched_note(file: &TouchedFile) -> String {
-    use punt_core::ports::{Added, Count};
+    use agent_core::ports::{Added, Count};
     let change = match &file.now {
         Now::Changed(change) => change,
         Now::Clean => return " (no difference now)".into(),
@@ -917,8 +917,8 @@ pub fn target_text(target: &Target) -> String {
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
-    use punt_core::activity::ToolId;
-    use punt_core::ports::{ActivityDetail, Excerpt, Outcome, Summary};
+    use agent_core::activity::ToolId;
+    use agent_core::ports::{ActivityDetail, Excerpt, Outcome, Summary};
 
     pub fn call(tool: &str, target: Target, state: CallState) -> Call {
         Call {
@@ -959,7 +959,7 @@ pub(crate) mod fixtures {
     pub fn delegate(task: &str, agent: Option<&str>) -> LogEntry {
         LogEntry::Called(Box::new(Call {
             kind: CallKind::Delegate {
-                spawned: agent.map(punt_core::activity::AgentId::new),
+                spawned: agent.map(agent_core::activity::AgentId::new),
             },
             ..call(
                 "Agent",
@@ -1016,14 +1016,14 @@ pub(crate) mod fixtures {
         }
     }
 
-    pub fn activity_of(log: Vec<LogEntry>) -> punt_core::ports::ActivityDetail {
-        punt_core::ports::ActivityDetail {
+    pub fn activity_of(log: Vec<LogEntry>) -> agent_core::ports::ActivityDetail {
+        agent_core::ports::ActivityDetail {
             log: Log {
                 prompt: Some("Fix the statusline.".into()),
                 ..detail(log)
             },
-            mark: Some(punt_core::ports::ActivityMark::new("p1")),
-            progress: punt_core::ports::Progress::Running { asked: None },
+            mark: Some(agent_core::ports::ActivityMark::new("p1")),
+            progress: agent_core::ports::Progress::Running { asked: None },
         }
     }
 
@@ -1169,7 +1169,7 @@ pub(crate) mod fixtures {
     ) -> ActivityDetail {
         log.extend(tail);
         ActivityDetail {
-            log: punt_core::ports::Log {
+            log: agent_core::ports::Log {
                 prompt: Some(
                     "Are you able to run manual QA/UX/quality tests?\nOr have the adversarial agent do so."
                         .into(),
@@ -1186,7 +1186,7 @@ pub(crate) mod fixtures {
         Log {
             prompt: Some("Do it.".into()),
             log,
-            transcript: punt_core::activity::TranscriptRef::new(""),
+            transcript: agent_core::activity::TranscriptRef::new(""),
             outcome: Outcome::Running,
             model: None,
             started: None,
@@ -1200,7 +1200,7 @@ pub(crate) mod fixtures {
 mod tests {
     #[test]
     fn a_touched_new_file_says_new_with_its_lines_or_binary() {
-        use punt_core::ports::{Added, Change};
+        use agent_core::ports::{Added, Change};
         let note = |added| {
             touched_note(&TouchedFile {
                 path: "f".into(),
@@ -1215,7 +1215,7 @@ mod tests {
 
     use super::fixtures::*;
     use super::*;
-    use punt_core::ports::{Outcome, Summary};
+    use agent_core::ports::{Outcome, Summary};
 
     #[test]
     fn three_explore_calls_fold_and_two_do_not() {
@@ -1263,11 +1263,11 @@ mod tests {
 
     #[test]
     fn three_failures_of_one_call_since_it_last_succeeded_read_as_failing() {
-        let build = || bash("cargo build -p punt-tui", failed());
+        let build = || bash("cargo build -p agent-tui", failed());
         let d = detail(vec![build(), said("again"), build(), build()]);
         assert_eq!(failing(&d).as_deref(), Some("cargo build failed 3 times"));
         let ok = bash(
-            "cargo build -p punt-tui",
+            "cargo build -p agent-tui",
             CallState::Done {
                 summary: Summary::NoOutput,
                 took: None,

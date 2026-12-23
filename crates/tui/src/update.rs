@@ -4,20 +4,20 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
-use punt_core::actions::{Action, CommandLine, Context, EventName, Invocation};
-use punt_core::activity::{
+use agent_core::actions::{Action, CommandLine, Context, EventName, Invocation};
+use agent_core::activity::{
     Activity, AgentId, Hold, InterruptSignal, Standing, State, TranscriptRef,
 };
-use punt_core::config::KeyField;
-use punt_core::model::{Entry, EntryState, RepoKey, Snapshot};
-use punt_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
-use punt_core::ops::{Approved, Launch, RemovalPlan};
-use punt_core::paths::{RepoRoot, Typed, typed_path};
-use punt_core::ports::{
+use agent_core::config::KeyField;
+use agent_core::model::{Entry, EntryState, RepoKey, Snapshot};
+use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
+use agent_core::ops::{Approved, Launch, RemovalPlan};
+use agent_core::paths::{RepoRoot, Typed, typed_path};
+use agent_core::ports::{
     ActivityDetail, ClientId, Listing, Observation, Probe, TranscriptStamp, Unlisted,
 };
-use punt_term::{CellPos, encode_key, encode_mouse};
+use agent_term::{CellPos, encode_key, encode_mouse};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
 
 use crate::cause::Cause;
@@ -123,7 +123,7 @@ pub enum Background {
 pub enum Effect {
     Job(Job),
     /// Hand restarts to the restart thread, which runs them in order.
-    Restart(Vec<punt_core::ops::Restart>),
+    Restart(Vec<agent_core::ops::Restart>),
     /// Read git facts about an agent's worktree.
     Inspect {
         name: SessionName,
@@ -136,7 +136,7 @@ pub enum Effect {
         key: Key,
         worktree: PathBuf,
         /// Diffs already read, for a folder's to take.
-        reuse: Vec<(PathBuf, punt_core::ports::FileDiff)>,
+        reuse: Vec<(PathBuf, agent_core::ports::FileDiff)>,
     },
     /// Read what a subagent of an agent working in `workdir` has done.
     ReadSubagent {
@@ -183,7 +183,7 @@ pub enum Effect {
     /// Ask the harness's model to name the form's prompt.
     SuggestName {
         prompt: Prompt,
-        harness: punt_core::ports::HarnessId,
+        harness: agent_core::ports::HarnessId,
         edit: PromptEdit,
     },
     /// Ask for the pull requests of the agents' branches in a repo.
@@ -473,7 +473,7 @@ fn probe_interrupts(m: &mut Model) -> Vec<Effect> {
 }
 
 /// A paste as the terminal wants it, with its text already cleaned.
-fn paste_bytes(text: &str, modes: punt_term::Modes) -> Vec<u8> {
+fn paste_bytes(text: &str, modes: agent_term::Modes) -> Vec<u8> {
     if modes.bracketed_paste {
         format!("\x1b[200~{text}\x1b[201~").into_bytes()
     } else {
@@ -534,7 +534,7 @@ fn forward_paste(m: &Model, text: &str) -> Option<Vec<Effect>> {
 /// whole, other controls dropped, newlines normalised.
 fn pasted_text(text: &str) -> String {
     clean(
-        &punt_term::strip_escapes(text),
+        &agent_term::strip_escapes(text),
         CarriageReturn::Newline,
         None,
     )
@@ -639,7 +639,7 @@ fn on_snapshot(m: &mut Model, snapshot: Snapshot, warnings: Vec<String>) {
     if !warnings.is_empty() && warnings != m.last_warnings {
         let line = first_warning(
             &warnings,
-            &format!(" in `{} ls`", punt_core::command::name()),
+            &format!(" in `{} ls`", agent_core::command::name()),
         );
         m.error(format!("discovery: {line}"));
     }
@@ -687,7 +687,7 @@ fn ask_for_name(m: &mut Model) -> Option<Effect> {
         return None;
     }
     form.naming.state = NamingState::Idle;
-    let prompt = form.task.parse::<punt_core::names::Prompt>().ok()?;
+    let prompt = form.task.parse::<agent_core::names::Prompt>().ok()?;
     form.naming.state = NamingState::Asking;
     let edit = form.naming.edit;
     Some(Effect::SuggestName {
@@ -1480,7 +1480,7 @@ fn read_subagent(m: &mut Model) -> Option<Effect> {
     let events = m.activity(&name)?.events;
     let now = m.clock.mono;
     let watched = m.watched(&(name.clone(), id.clone()));
-    if matches!(watched.and_then(|w| w.watch.log.as_ref()), Some(Ok(Some(detail))) if matches!(detail.outcome, punt_core::ports::Outcome::Finished { .. }))
+    if matches!(watched.and_then(|w| w.watch.log.as_ref()), Some(Ok(Some(detail))) if matches!(detail.outcome, agent_core::ports::Outcome::Finished { .. }))
     {
         return None;
     }
@@ -2077,7 +2077,7 @@ fn add_comment(
     let Some(comment) = crate::review::Comment::on(&refs, rev.as_ref(), text.trim()) else {
         return;
     };
-    if let Some(c) = punt_core::names::first_control(text) {
+    if let Some(c) = agent_core::names::first_control(text) {
         m.info(format!(
             "the comment has a control character ({c:?}) · Esc closes"
         ));
@@ -3074,7 +3074,7 @@ fn action_key(m: &mut Model, key: &KeyEvent, selected: Option<Entry>) -> Option<
         KeyCode::Char('e') => {
             let path = m.selected().and_then(|(repo, e)| {
                 e.and_then(|e| e.path())
-                    .or_else(|| repo.key().root().map(punt_core::paths::RepoRoot::path))
+                    .or_else(|| repo.key().root().map(agent_core::paths::RepoRoot::path))
                     .map(PathBuf::from)
             });
             if let Some(path) = path {
@@ -3143,7 +3143,7 @@ fn run_action(m: &mut Model, target: &SessionName, action: &Action) -> Vec<Effec
     let ctx = Context {
         name: entry.name(),
         path: entry.path().filter(|_| readable),
-        repo: repo.key().root().map(punt_core::paths::RepoRoot::path),
+        repo: repo.key().root().map(agent_core::paths::RepoRoot::path),
     };
     match action.invoke(ctx) {
         Ok(Invocation::Run(launch)) => {
@@ -3841,7 +3841,7 @@ fn list_pull_requests(m: &mut Model, max_age: Duration) -> Vec<Effect> {
 fn on_pull_requests(
     m: &mut Model,
     repo: RepoRoot,
-    result: Result<Vec<punt_core::ports::BranchPullRequest>, Unavailable>,
+    result: Result<Vec<agent_core::ports::BranchPullRequest>, Unavailable>,
 ) {
     let name = repo.name().into_owned();
     if let Some(failed) = m.pulls.answered(repo, m.clock.mono, result)
@@ -3859,7 +3859,7 @@ fn on_pull_requests(
 fn on_pull_request_branch(
     m: &mut Model,
     ticket: Ticket,
-    result: Result<punt_core::ports::PullRequestHead, Cause>,
+    result: Result<agent_core::ports::PullRequestHead, Cause>,
 ) -> Vec<Effect> {
     if let Overlay::Switcher(switcher) = &mut m.overlay {
         switcher.head.answered(ticket, result);
@@ -4275,18 +4275,18 @@ mod tests {
 
     use crate::model::{Found, Unsent};
 
+    use agent_core::activity::Hold;
+    use agent_core::discover::{Observation, assemble};
+    use agent_core::paths::{Layout, RepoRoot};
+    use agent_core::ports::{RepoWorktrees, SessionInfo, SessionStatus};
     use crossterm::event::KeyEvent;
-    use punt_core::activity::Hold;
-    use punt_core::discover::{Observation, assemble};
-    use punt_core::paths::{Layout, RepoRoot};
-    use punt_core::ports::{RepoWorktrees, SessionInfo, SessionStatus};
 
     use super::*;
     use crate::fixtures::{asking, name, reported, wt};
     use crate::model::{Blocked, CheckoutNaming, Launchable, NameCheck, PrBranch, Row, Visibility};
 
-    fn own_head(branch: &str) -> punt_core::ports::PullRequestHead {
-        punt_core::ports::PullRequestHead {
+    fn own_head(branch: &str) -> agent_core::ports::PullRequestHead {
+        agent_core::ports::PullRequestHead {
             branch: branch.parse().expect("parses"),
             cross_repository: false,
         }
@@ -4304,7 +4304,7 @@ mod tests {
             .collect()
     }
 
-    fn snapshot(sessions: Vec<SessionInfo>, pins: &[&str]) -> punt_core::model::Snapshot {
+    fn snapshot(sessions: Vec<SessionInfo>, pins: &[&str]) -> agent_core::model::Snapshot {
         let obs = Observation {
             sessions,
             repos: vec![
@@ -4330,7 +4330,7 @@ mod tests {
             &obs,
             &Layout::new("/w".into()).expect("absolute"),
             &pins,
-            punt_core::testing::NAME_LIMIT,
+            agent_core::testing::NAME_LIMIT,
         )
         .0
     }
@@ -4340,7 +4340,7 @@ mod tests {
     }
 
     /// A snapshot with `extra` repos (main checkout only) beyond `api` and `web`.
-    fn snapshot_with(extra: &[&str]) -> punt_core::model::Snapshot {
+    fn snapshot_with(extra: &[&str]) -> agent_core::model::Snapshot {
         let mut obs = Observation {
             sessions: Vec::new(),
             repos: vec![
@@ -4374,7 +4374,7 @@ mod tests {
             &obs,
             &Layout::new("/w".into()).expect("absolute"),
             &[],
-            punt_core::testing::NAME_LIMIT,
+            agent_core::testing::NAME_LIMIT,
         )
         .0
     }
@@ -4498,7 +4498,7 @@ mod tests {
 
         update(
             &mut m,
-            Msg::Done(Ok(Outcome::Listed(punt_core::ops::Listed {
+            Msg::Done(Ok(Outcome::Listed(agent_core::ops::Listed {
                 repo: root("/srv/code/tools"),
                 listing: Listing::Added,
             }))),
@@ -4550,7 +4550,7 @@ mod tests {
         let mut m = model(&[]);
         update(
             &mut m,
-            Msg::Done(Ok(Outcome::Listed(punt_core::ops::Listed {
+            Msg::Done(Ok(Outcome::Listed(agent_core::ops::Listed {
                 repo: root("/srv/code/tools"),
                 listing: Listing::Added,
             }))),
@@ -4574,7 +4574,7 @@ mod tests {
         });
         update(
             &mut m,
-            Msg::Done(Ok(Outcome::Listed(punt_core::ops::Listed {
+            Msg::Done(Ok(Outcome::Listed(agent_core::ops::Listed {
                 repo: root("/srv/code/tools"),
                 listing: Listing::AlreadyListed,
             }))),
@@ -4636,7 +4636,7 @@ mod tests {
             &obs,
             &Layout::new("/w".into()).expect("absolute"),
             &[],
-            punt_core::testing::NAME_LIMIT,
+            agent_core::testing::NAME_LIMIT,
         )
         .0;
         let mut m = crate::fixtures::model("/elsewhere");
@@ -4737,7 +4737,7 @@ mod tests {
             &obs,
             &Layout::new("/w".into()).expect("absolute"),
             &[],
-            punt_core::testing::NAME_LIMIT,
+            agent_core::testing::NAME_LIMIT,
         )
         .0;
         update(&mut m, Msg::Snapshot(Ok((snap, Vec::new()))));
@@ -4762,24 +4762,27 @@ mod tests {
         for agent in ["fix", "api"] {
             all.insert(
                 name(agent),
-                reported(punt_core::activity::State::Working { tools: Vec::new() }, 5),
+                reported(
+                    agent_core::activity::State::Working { tools: Vec::new() },
+                    5,
+                ),
             );
         }
         m.activities = Some(all);
     }
 
     fn with_changes(m: &mut Model, files: usize) {
-        let changed: Vec<punt_core::ports::Change> = (0..files)
+        let changed: Vec<agent_core::ports::Change> = (0..files)
             .map(|i| {
-                punt_core::ports::Change::untracked(
+                agent_core::ports::Change::untracked(
                     format!("src/f{i}.rs"),
-                    punt_core::ports::Added::Unread,
+                    agent_core::ports::Added::Unread,
                 )
             })
             .collect();
         m.set_test_facts(
             &name("fix"),
-            Ok(punt_core::ports::WorktreeFacts {
+            Ok(agent_core::ports::WorktreeFacts {
                 pending: changed.clone(),
                 changed,
                 ..crate::fixtures::unchanged()
@@ -4789,22 +4792,22 @@ mod tests {
     }
 
     fn with_paths(m: &mut Model, paths: &[&str]) {
-        let changed: Vec<punt_core::ports::Change> = paths
+        let changed: Vec<agent_core::ports::Change> = paths
             .iter()
             .map(|p| {
-                punt_core::ports::Change::tracked(
+                agent_core::ports::Change::tracked(
                     *p,
-                    punt_core::ports::Lines::Counted {
+                    agent_core::ports::Lines::Counted {
                         added: 2,
                         removed: 1,
                     },
-                    punt_core::ports::TrackedState::Committed,
+                    agent_core::ports::TrackedState::Committed,
                 )
             })
             .collect();
         m.set_test_facts(
             &name("fix"),
-            Ok(punt_core::ports::WorktreeFacts {
+            Ok(agent_core::ports::WorktreeFacts {
                 pending: changed.clone(),
                 changed,
                 ..crate::fixtures::unchanged()
@@ -4848,16 +4851,16 @@ mod tests {
     }
 
     fn with_scopes(m: &mut Model) {
-        use punt_core::ports::{Change, Edit, Lines, TrackedState};
+        use agent_core::ports::{Change, Edit, Lines, TrackedState};
         let change = |path: &str, added, state| {
             Change::tracked(path, Lines::Counted { added, removed: 0 }, state)
         };
         let edited = TrackedState::Unstaged(Edit::Modified);
         m.set_test_facts(
             &name("fix"),
-            Ok(punt_core::ports::WorktreeFacts {
+            Ok(agent_core::ports::WorktreeFacts {
                 ahead: 3,
-                compared: punt_core::ports::Compared::Branch {
+                compared: agent_core::ports::Compared::Branch {
                     branch: "fix".parse().expect("parses"),
                     base: "origin/main".parse().expect("parses"),
                 },
@@ -4884,8 +4887,8 @@ mod tests {
         assert_eq!(m.changes_scope, crate::tree::ChangesScope::Since);
         assert_eq!(tree_labels(&m), ["a/old.rs", "a/hot.rs"]);
         assert_eq!(
-            m.change_at(1).map(punt_core::ports::Change::state),
-            Some(punt_core::ports::FileState::Committed),
+            m.change_at(1).map(agent_core::ports::Change::state),
+            Some(agent_core::ports::FileState::Committed),
             "committed files carry no uncommitted state"
         );
         assert_eq!(
@@ -4908,7 +4911,7 @@ mod tests {
 
     #[test]
     fn the_bracket_hint_names_the_second_tab_for_where_the_checkout_is() {
-        use punt_core::ports::Compared;
+        use agent_core::ports::Compared;
         let mut m = model(&[]);
         with_scopes(&mut m);
         m.set_cursor(crate::model::Cursor::Entry(name("fix")));
@@ -4943,7 +4946,7 @@ mod tests {
 
     #[test]
     fn the_diff_under_the_cursor_is_read_against_the_tab_it_is_in() {
-        use punt_core::ports::DiffBase;
+        use agent_core::ports::DiffBase;
         let mut m = model(&[]);
         m.changes_view = ChangesView::Flat;
         with_scopes(&mut m);
@@ -5111,15 +5114,15 @@ mod tests {
         let on = |m: &Model| m.file_under_cursor().map(|(_, f)| f);
         assert_eq!(on(&m), Some("c.rs".into()));
         let refreshed = |m: &mut Model, paths: &[&str]| {
-            let changed: Vec<punt_core::ports::Change> = paths
+            let changed: Vec<agent_core::ports::Change> = paths
                 .iter()
-                .map(|p| punt_core::ports::Change::untracked(*p, punt_core::ports::Added::Unread))
+                .map(|p| agent_core::ports::Change::untracked(*p, agent_core::ports::Added::Unread))
                 .collect();
             update(
                 m,
                 Msg::Inspected {
                     name: name("fix"),
-                    read: Ok(Inspected::of(punt_core::ports::WorktreeFacts {
+                    read: Ok(Inspected::of(agent_core::ports::WorktreeFacts {
                         pending: changed.clone(),
                         changed,
                         ..crate::fixtures::unchanged()
@@ -5694,7 +5697,7 @@ mod tests {
         assert!(matches!(
             d.submission,
             Submission::Ready(Launchable::Checkout {
-                target: punt_core::names::Checkout::Branch(_),
+                target: agent_core::names::Checkout::Branch(_),
                 ..
             })
         ));
@@ -5908,9 +5911,9 @@ mod tests {
 
     #[test]
     fn a_name_already_an_agent_attaches_on_its_branch_and_is_refused_on_another() {
-        let on_branch = |path: &str, branch: &str| punt_core::model::Worktree {
+        let on_branch = |path: &str, branch: &str| agent_core::model::Worktree {
             path: path.into(),
-            head: punt_core::model::Head::Branch(branch.parse().expect("parses")),
+            head: agent_core::model::Head::Branch(branch.parse().expect("parses")),
         };
         let obs = Observation {
             sessions: vec![SessionInfo {
@@ -5932,7 +5935,7 @@ mod tests {
             &obs,
             &Layout::new("/w".into()).expect("absolute"),
             &[],
-            punt_core::testing::NAME_LIMIT,
+            agent_core::testing::NAME_LIMIT,
         )
         .0;
         let mut m = crate::fixtures::model("/w/api/fix/src");
@@ -6078,8 +6081,8 @@ mod tests {
                 ticket,
                 result: Ok(Launch {
                     session: name("idle"),
-                    spec: punt_core::process::LaunchSpec::new("punt"),
-                    delivery: punt_core::ops::Delivery::None,
+                    spec: agent_core::process::LaunchSpec::new("agent"),
+                    delivery: agent_core::ops::Delivery::None,
                 }),
             },
         );
@@ -6159,7 +6162,7 @@ mod tests {
 
     mod interrupts {
         use super::*;
-        use punt_core::ports::{Probe, TranscriptStamp};
+        use agent_core::ports::{Probe, TranscriptStamp};
 
         const WORKER: &str = "auth-refresh-2";
 
@@ -6732,7 +6735,7 @@ mod tests {
             label = "dev server"
             terminal_event = { name = "agent-spawn-dev", value = "{path}" }
         "#
-        .parse::<punt_core::config::Config>()
+        .parse::<agent_core::config::Config>()
         .expect("succeeds")
         .actions;
     }
@@ -6983,7 +6986,7 @@ mod tests {
         assert_eq!(inspected(&mut m), [""; 0]);
         m.activities
             .get_or_insert_default()
-            .insert(name("fix"), reported(punt_core::activity::State::Idle, 0));
+            .insert(name("fix"), reported(agent_core::activity::State::Idle, 0));
         assert_eq!(
             inspected(&mut m),
             [""; 0],
@@ -7035,7 +7038,7 @@ mod tests {
 
     #[test]
     fn blocked_agents_come_before_finished_ones() {
-        use punt_core::activity::State;
+        use agent_core::activity::State;
         let mut m = two_live();
         m.activities
             .get_or_insert_default()
@@ -7048,7 +7051,7 @@ mod tests {
             [name("fix"), name("web")],
             "asking beats an older done"
         );
-        assert_eq!(m.attention().title(), "◆1 ✓1 · punt");
+        assert_eq!(m.attention().title(), "◆1 ✓1 · agent");
     }
 
     #[test]
@@ -7074,7 +7077,7 @@ mod tests {
 
     #[test]
     fn the_selection_stays_on_an_agent_as_it_comes_to_need_you_and_stops() {
-        use punt_core::activity::State;
+        use agent_core::activity::State;
         let mut m = two_live();
         update(&mut m, key(KeyCode::Char('[')));
         m.set_cursor(Cursor::Entry(name("fix")));
@@ -7328,7 +7331,7 @@ mod tests {
 
     #[test]
     fn an_unpinned_agent_being_seen_never_moves_the_user_off_the_pinned_tab() {
-        use punt_core::activity::State;
+        use agent_core::activity::State;
         let mut m = model(&["api"]);
         update(
             &mut m,
@@ -7350,7 +7353,7 @@ mod tests {
     }
 
     fn waiting_on_fix_and_web() -> Model {
-        use punt_core::activity::State;
+        use agent_core::activity::State;
         let mut m = two_live();
         update(
             &mut m,
@@ -7387,7 +7390,7 @@ mod tests {
 
     #[test]
     fn a_row_stays_put_in_the_needs_you_tab_when_its_agent_stops_needing_you() {
-        use punt_core::activity::State;
+        use agent_core::activity::State;
         let mut m = waiting_on_fix_and_web();
         update(&mut m, key(KeyCode::Char('[')));
         update(&mut m, key(KeyCode::Char('[')));
@@ -7406,7 +7409,7 @@ mod tests {
 
     #[test]
     fn an_agent_that_comes_to_need_you_in_the_needs_you_tab_is_added_at_the_bottom() {
-        use punt_core::activity::State;
+        use agent_core::activity::State;
         let mut m = two_live();
         update(
             &mut m,
@@ -7435,7 +7438,7 @@ mod tests {
 
     #[test]
     fn leaving_the_needs_you_tab_and_coming_back_lists_it_afresh() {
-        use punt_core::activity::State;
+        use agent_core::activity::State;
         let mut m = two_live();
         update(
             &mut m,
@@ -7518,7 +7521,7 @@ mod tests {
         assert_eq!(m.cursor(), Some(&Cursor::Entry(name("web"))));
     }
 
-    fn snapshot_with_tools(with_tools: bool) -> punt_core::model::Snapshot {
+    fn snapshot_with_tools(with_tools: bool) -> agent_core::model::Snapshot {
         let mut repos = vec![
             (
                 root("/src/api"),
@@ -7559,7 +7562,7 @@ mod tests {
             &obs,
             &Layout::new("/w".into()).expect("absolute"),
             &pins,
-            punt_core::testing::NAME_LIMIT,
+            agent_core::testing::NAME_LIMIT,
         )
         .0
     }
@@ -7599,7 +7602,7 @@ mod tests {
 
     #[test]
     fn a_goes_to_the_most_urgent_agent_and_says_when_nothing_waits() {
-        use punt_core::activity::State;
+        use agent_core::activity::State;
         let mut m = two_live();
         update(&mut m, key(KeyCode::Char('a')));
         assert!(
@@ -7630,7 +7633,7 @@ mod tests {
 
     #[test]
     fn a_long_activity_finishing_elsewhere_rings_once() {
-        use punt_core::activity::State;
+        use agent_core::activity::State;
         let mut m = two_live();
         m.activities.get_or_insert_default().insert(
             name("fix"),
@@ -7742,7 +7745,7 @@ mod tests {
             &observation,
             &Layout::new("/w".into()).expect("absolute"),
             &[],
-            punt_core::testing::NAME_LIMIT,
+            agent_core::testing::NAME_LIMIT,
         )
         .0;
         let mut m = crate::fixtures::model("/elsewhere");
@@ -7987,7 +7990,7 @@ mod tests {
         assert!(
             m.watched(&(by.clone(), id.clone()))
                 .and_then(|w| w.held.as_ref())
-                .is_some_and(punt_core::activity::Subagent::is_finished),
+                .is_some_and(agent_core::activity::Subagent::is_finished),
             "nothing will say it finished afterwards"
         );
 
@@ -8074,7 +8077,7 @@ mod tests {
         }
         assert_eq!(reads(tick(&mut m)).len(), 1, "after it");
 
-        let detail = punt_core::ports::Log {
+        let detail = agent_core::ports::Log {
             prompt: Some("do it".into()),
             ..crate::log::fixtures::detail(Vec::new())
         };
@@ -8408,7 +8411,7 @@ mod tests {
         assert_eq!(m.screen, Screen::Split);
     }
 
-    fn set_state(m: &mut Model, agent: &str, state: punt_core::activity::State, events: u64) {
+    fn set_state(m: &mut Model, agent: &str, state: agent_core::activity::State, events: u64) {
         let mut activity = reported(state, 5);
         activity.events = events;
         m.activities
@@ -8416,12 +8419,12 @@ mod tests {
             .insert(name(agent), activity);
     }
 
-    fn working() -> punt_core::activity::State {
-        punt_core::activity::State::Working { tools: Vec::new() }
+    fn working() -> agent_core::activity::State {
+        agent_core::activity::State::Working { tools: Vec::new() }
     }
 
-    fn done() -> punt_core::activity::State {
-        punt_core::activity::State::Done { summary: None }
+    fn done() -> agent_core::activity::State {
+        agent_core::activity::State::Done { summary: None }
     }
 
     fn replies(effects: &[Effect]) -> Vec<String> {
@@ -8542,7 +8545,7 @@ mod tests {
         set_state(
             &mut m,
             "auth-refresh-2",
-            punt_core::activity::State::Delegating,
+            agent_core::activity::State::Delegating,
             1,
         );
         assert_eq!(
@@ -8598,8 +8601,8 @@ mod tests {
         let mut m = crate::fixtures::fleet(10);
         let mut activity = reported(working(), 5);
         activity.state = State::Working {
-            tools: vec![punt_core::activity::Tool {
-                id: punt_core::activity::ToolId::new("t1"),
+            tools: vec![agent_core::activity::Tool {
+                id: agent_core::activity::ToolId::new("t1"),
                 name: "Bash".into(),
                 target: None,
                 since: m.clock.wall,
@@ -8681,7 +8684,7 @@ mod tests {
     #[test]
     fn a_launched_agent_shows_as_starting_until_it_reports_or_the_launch_is_given_up_on() {
         use crate::model::AgentStatus;
-        use punt_core::activity::{Join, MainEvent, Reported};
+        use agent_core::activity::{Join, MainEvent, Reported};
         let status_of = |m: &Model| {
             let (_, entry) = m
                 .snapshot()
@@ -8703,7 +8706,7 @@ mod tests {
             status_of(&m)
         );
 
-        let expired = later(&m, punt_core::activity::LAUNCH_GRACE);
+        let expired = later(&m, agent_core::activity::LAUNCH_GRACE);
         tick_at(&mut m, expired);
         assert_eq!(
             status_of(&m),
@@ -8727,10 +8730,10 @@ mod tests {
         assert!(matches!(m.status(entry), AgentStatus::Starting { .. }));
         assert_eq!(
             m.hold(&name(AGENT)),
-            Some(punt_core::activity::Hold::Booting)
+            Some(agent_core::activity::Hold::Booting)
         );
 
-        let quiet = later(&m, punt_core::activity::BOOT_QUIET);
+        let quiet = later(&m, agent_core::activity::BOOT_QUIET);
         tick_at(&mut m, quiet);
         let (_, entry) = m
             .snapshot()
@@ -8743,7 +8746,7 @@ mod tests {
     #[test]
     fn an_agent_delegating_to_subagents_that_all_went_quiet_says_so_not_handing_back() {
         use crate::model::{AgentStatus, Doing};
-        use punt_core::activity::{Launch, Subagent};
+        use agent_core::activity::{Launch, Subagent};
         let mut m = crate::fixtures::fleet(10);
         let mut a = reported(State::Delegating, 700);
         a.subagents.insert(
@@ -9494,7 +9497,7 @@ mod tests {
 
         m.set_log(
             key_of,
-            Ok(Some(punt_core::ports::Log {
+            Ok(Some(agent_core::ports::Log {
                 transcript: TranscriptRef::new("/p/s/subagents/agent-a1.jsonl"),
                 ..crate::log::fixtures::detail(Vec::new())
             })),
@@ -9509,7 +9512,7 @@ mod tests {
 
     fn with_log(m: &mut Model, finished: bool) -> (SessionName, AgentId) {
         use crate::log::fixtures::{bash, detail, said};
-        use punt_core::ports::{CallState, Summary};
+        use agent_core::ports::{CallState, Summary};
         let (name, id) = m.subagent_selected().expect("a subagent is selected");
         let ok = || CallState::Done {
             summary: Summary::NoOutput,
@@ -9522,7 +9525,7 @@ mod tests {
             bash("pwd", ok()),
         ]);
         if finished {
-            d.outcome = punt_core::ports::Outcome::Finished { report: None };
+            d.outcome = agent_core::ports::Outcome::Finished { report: None };
         }
         m.set_log((name.clone(), id.clone()), Ok(Some(d)));
         (name, id)
@@ -9768,7 +9771,7 @@ mod tests {
         let detail = |mark: &str| {
             let mut detail =
                 crate::log::fixtures::activity_of(vec![crate::log::fixtures::said("one")]);
-            detail.mark = Some(punt_core::ports::ActivityMark::new(mark));
+            detail.mark = Some(agent_core::ports::ActivityMark::new(mark));
             detail
         };
         update(
@@ -9824,9 +9827,9 @@ mod tests {
         );
     }
 
-    fn story() -> Vec<punt_core::ports::LogEntry> {
+    fn story() -> Vec<agent_core::ports::LogEntry> {
         use crate::log::fixtures::{bash, said};
-        use punt_core::ports::{CallState, Summary};
+        use agent_core::ports::{CallState, Summary};
         let ok = || CallState::Done {
             summary: Summary::NoOutput,
             took: None,
@@ -9895,7 +9898,7 @@ mod tests {
     }
 
     /// [0] focused on `activity`, the working agent's current one.
-    fn reading(m: &mut Model, activity: punt_core::ports::ActivityDetail) -> SessionName {
+    fn reading(m: &mut Model, activity: agent_core::ports::ActivityDetail) -> SessionName {
         let who = name("payroll-fix-3");
         m.set_activity(&who, Ok(Some(activity)));
         update(m, key(KeyCode::Char('2')));
@@ -9967,7 +9970,7 @@ mod tests {
     #[test]
     fn jumping_to_a_phase_that_is_the_last_entry_of_a_running_log_scrolls_to_its_end() {
         use crate::log::fixtures::{activity_of, bash, said};
-        use punt_core::ports::{CallState, Summary};
+        use agent_core::ports::{CallState, Summary};
         let mut m = at_work();
         let who = name("payroll-fix-3");
         let ok = CallState::Done {
@@ -10376,13 +10379,13 @@ mod tests {
         use crate::model::{ActivitySpot, Opened};
         use crate::touched::Baseline;
         use crate::tree::ChangesScope;
-        use punt_core::ports::{CallState, LogEntry, Progress};
+        use agent_core::ports::{CallState, LogEntry, Progress};
 
         const WHO: &str = "obs-layout-4";
         const ROOT: &str = "/w/helpcentre0/obs-layout-4";
 
         fn ok() -> CallState {
-            done(punt_core::ports::Summary::NoOutput)
+            done(agent_core::ports::Summary::NoOutput)
         }
 
         fn who() -> SessionName {
@@ -10653,7 +10656,7 @@ mod tests {
             m: &mut Model,
             agent: &SessionName,
             events: u64,
-            pending: Vec<punt_core::ports::Change>,
+            pending: Vec<agent_core::ports::Change>,
         ) {
             let read = Inspected {
                 asked_events: Some(events),

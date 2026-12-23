@@ -18,7 +18,7 @@ fn configured(m: &mut Model, keys: &str) {
         label = "tests"
         run = ["bin/test", "{name}"]
     "#
-    .parse::<punt_core::config::Config>()
+    .parse::<agent_core::config::Config>()
     .expect("parses")
     .actions;
 }
@@ -138,7 +138,7 @@ fn it_does_nothing_while_an_overlay_or_the_peek_is_open() {
 #[test]
 fn it_says_why_when_there_is_nothing_to_open() {
     let mut m = on(AGENT);
-    m.actions = punt_core::actions::Actions::default();
+    m.actions = agent_core::actions::Actions::default();
     update(&mut m, chord());
     assert!(said(&m).is_some_and(|text| text.starts_with("no actions")));
 

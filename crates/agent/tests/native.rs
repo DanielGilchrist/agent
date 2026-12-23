@@ -1,24 +1,24 @@
-//! The `Native` adapter against real hosts started by the built `punt`.
+//! The `Native` adapter against real hosts started by the built `agent`.
 //! Every run has a scratch runtime and state directory under `/tmp`.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use nix::unistd::Uid;
-use punt_core::config::Osc52;
-use punt_core::model::Running;
-use punt_core::names::SessionName;
-use punt_core::ports::{
+use agent_core::config::Osc52;
+use agent_core::model::Running;
+use agent_core::names::SessionName;
+use agent_core::ports::{
     ClientControl, ClientId, Liveness, PaneCommand, Place, SessionHost, SessionStatus, Window,
     WindowHandle,
 };
-use punt_host::{HostFrame, Role, Take};
-use punt_native::Native;
-use punt_session::testing::{Conn, WAIT, eventually, size};
-use punt_session::{Creation, HostFiles, RuntimeDir};
+use agent_host::{HostFrame, Role, Take};
+use agent_native::Native;
+use agent_session::testing::{Conn, WAIT, eventually, size};
+use agent_session::{Creation, HostFiles, RuntimeDir};
+use nix::unistd::Uid;
 
-const PUNT: &str = env!("CARGO_BIN_EXE_punt");
+const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
 const ECHO: &str = "printf READY; while read line; do printf 'got:%s;' \"$line\"; done";
 
@@ -48,11 +48,11 @@ impl Fixture {
             .tempdir_in("/tmp")
             .expect("a temp dir");
         let native = Native::new(
-            dir.path().join("s/punt"),
+            dir.path().join("s/agent"),
             RuntimeDir::locate(Some(dir.path().join("r")), None, Uid::current()),
-            PathBuf::from(PUNT),
+            PathBuf::from(AGENT),
             Osc52::Off,
-            punt_core::config::Detach::default(),
+            agent_core::config::Detach::default(),
             |_| false,
         );
         Self {
@@ -63,10 +63,10 @@ impl Fixture {
     }
 
     fn files(&self) -> HostFiles {
-        HostFiles::under(&self.dir.path().join("s/punt"))
+        HostFiles::under(&self.dir.path().join("s/agent"))
     }
 
-    fn socket(&self, session: &SessionName) -> punt_session::SocketPath {
+    fn socket(&self, session: &SessionName) -> agent_session::SocketPath {
         RuntimeDir::locate(Some(self.dir.path().join("r")), None, Uid::current())
             .open(Creation::Existing)
             .expect("a runtime directory")
@@ -82,7 +82,7 @@ impl Fixture {
         }
     }
 
-    fn create(&self, session: &str, script: &str) -> punt_core::process::LaunchSpec {
+    fn create(&self, session: &str, script: &str) -> agent_core::process::LaunchSpec {
         let session = name(session);
         self.started.lock().expect("lock").push(session.clone());
         let admitted = self
@@ -94,7 +94,7 @@ impl Fixture {
             .create(
                 &admitted,
                 &self.pane(script),
-                punt_core::ports::Attachment::Window,
+                agent_core::ports::Attachment::Window,
             )
             .expect("creates")
     }
@@ -112,8 +112,8 @@ impl Fixture {
             self.native
                 .screen(
                     session,
-                    punt_core::ports::Extent::Visible,
-                    punt_core::ports::Rendering::Styled,
+                    agent_core::ports::Extent::Visible,
+                    agent_core::ports::Rendering::Styled,
                 )
                 .is_ok_and(|screen| screen.contains(text))
         })
@@ -195,7 +195,7 @@ fn only_windows_are_listed_and_closing_one_tells_it_and_leaves_a_preview_of_its_
     let _phone = Conn::open(
         &socket,
         Role::Watch {
-            purpose: punt_host::Purpose::Watch,
+            purpose: agent_host::Purpose::Watch,
         },
     )
     .expect("a watcher");
@@ -256,8 +256,8 @@ fn a_killed_session_lists_exited_and_resurrects_from_its_record() {
         f.native
             .screen(
                 &again,
-                punt_core::ports::Extent::Visible,
-                punt_core::ports::Rendering::Styled
+                agent_core::ports::Extent::Visible,
+                agent_core::ports::Rendering::Styled
             )
             .is_err()
     );
@@ -282,7 +282,7 @@ fn attaching_asks_for_the_session_to_be_started_if_it_is_not_running() {
     let f = Fixture::new();
     let spec = f
         .native
-        .attach(&name("any"), punt_core::ports::Attachment::Window);
+        .attach(&name("any"), agent_core::ports::Attachment::Window);
     let argv: Vec<String> = spec
         .argv()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -301,13 +301,13 @@ fn a_window_attaches_with_the_detach_key_and_a_preview_without_one() {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
     };
-    let window = argv(punt_core::ports::Attachment::Window);
+    let window = argv(agent_core::ports::Attachment::Window);
     assert!(
         window.join(" ").contains("--detach-key ctrl-\\"),
         "{window:?}"
     );
     assert!(!window.contains(&"--as".to_owned()), "{window:?}");
-    let preview = argv(punt_core::ports::Attachment::Preview);
+    let preview = argv(agent_core::ports::Attachment::Preview);
     assert!(
         preview.join(" ").contains("--as preview --detach-key none"),
         "{preview:?}"
@@ -377,7 +377,7 @@ fn creating_over_a_dead_session_replaces_its_command_and_over_a_live_one_fails()
             .create(
                 &admitted,
                 &f.pane(ECHO),
-                punt_core::ports::Attachment::Window
+                agent_core::ports::Attachment::Window
             )
             .is_err()
     );
@@ -386,7 +386,7 @@ fn creating_over_a_dead_session_replaces_its_command_and_over_a_live_one_fails()
         .create(
             &admitted,
             &f.pane("printf SECOND; sleep 30"),
-            punt_core::ports::Attachment::Window,
+            agent_core::ports::Attachment::Window,
         )
         .expect("replaces");
     assert!(f.screen_shows(&swap, "SECOND"));
@@ -421,17 +421,17 @@ fn watching_a_session_is_a_peek_at_the_size_it_has() {
 fn the_name_limit_is_forty_eight_or_what_the_runtime_directory_leaves() {
     let limit = |dir: &str| {
         Native::new(
-            "/state/punt".into(),
+            "/state/agent".into(),
             RuntimeDir::locate(Some(dir.into()), None, Uid::current()),
-            PathBuf::from(PUNT),
+            PathBuf::from(AGENT),
             Osc52::Off,
-            punt_core::config::Detach::default(),
+            agent_core::config::Detach::default(),
             |_| false,
         )
         .name_limit()
         .bytes()
     };
-    assert_eq!(limit("/tmp/punt-501"), 48);
+    assert_eq!(limit("/tmp/agent-501"), 48);
     let long = format!("/tmp/{}", "d".repeat(70));
     let budget = limit(&long);
     assert!(budget < 48, "{budget}");
@@ -447,13 +447,13 @@ fn the_attach_command_starts_an_exited_session_from_its_record() {
     assert_eq!(f.liveness(&revive), Some(Liveness::Exited));
     let spec = f
         .native
-        .attach(&revive, punt_core::ports::Attachment::Preview);
+        .attach(&revive, agent_core::ports::Attachment::Preview);
     let mut argv = spec.argv();
     let program = argv.next().expect("a program");
     let mut attach = std::process::Command::new(program);
     attach
         .args(argv)
-        .env("PUNT_RUNTIME_DIR", f.dir.path().join("r"))
+        .env("AGENT_RUNTIME_DIR", f.dir.path().join("r"))
         .env("XDG_STATE_HOME", f.dir.path().join("s"))
         .env("HOME", f.dir.path().join("h"))
         .env("XDG_CONFIG_HOME", f.dir.path().join("c"))
@@ -471,5 +471,5 @@ fn the_attach_command_starts_an_exited_session_from_its_record() {
 #[test]
 fn a_panes_environment_loses_the_session_name_a_native_host_sets() {
     let f = Fixture::new();
-    assert_eq!(f.native.nesting_env(), ["PUNT_SESSION"]);
+    assert_eq!(f.native.nesting_env(), ["AGENT_SESSION"]);
 }

@@ -4,17 +4,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use punt_core::activity::{
+use agent_core::activity::{
     About, AgentId, Background, CommandLine, CommandListing, Common, Input, ListedCommand,
     MainEvent, Reported, SubagentEvent, TaskId, ToolId, TranscriptRef,
 };
-use punt_core::config::HarnessTables;
-use punt_core::names::Prompt;
-use punt_core::ports::{
+use agent_core::config::HarnessTables;
+use agent_core::names::Prompt;
+use agent_core::ports::{
     ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, Harnesses, LaunchCtx, Log,
     Lookup, Outcome, PendingPrompt, Probe, Seen, TranscriptStamp, ends_with_report,
 };
-use punt_core::process::{LaunchSpec, quiet};
+use agent_core::process::{LaunchSpec, quiet};
 use serde::Deserialize;
 
 use crate::background::{Found, JobId, ProcStart, Survivor};
@@ -88,7 +88,7 @@ const TEMP_ROOT_ENV: &str = "CLAUDE_CODE_TMPDIR";
 
 pub struct Claude {
     id: HarnessId,
-    /// The `claude` executable: `$PUNT_CLAUDE`, or `claude` on the PATH.
+    /// The `claude` executable: `$AGENT_CLAUDE`, or `claude` on the PATH.
     program: Arc<OsString>,
     projects: PathBuf,
     /// Where Claude Code registers its live sessions, one JSON per process.
@@ -113,7 +113,7 @@ impl Claude {
             settings,
             ..Self::with_program(
                 home,
-                std::env::var_os("PUNT_CLAUDE").unwrap_or_else(|| "claude".into()),
+                std::env::var_os("AGENT_CLAUDE").unwrap_or_else(|| "claude".into()),
             )
         }
     }
@@ -381,7 +381,7 @@ fn stop_command(program: &std::ffi::OsStr, job: &JobId) -> std::process::Command
     cmd
 }
 
-fn term_command(pid: punt_core::activity::Pid) -> std::process::Command {
+fn term_command(pid: agent_core::activity::Pid) -> std::process::Command {
     let mut cmd = quiet("kill");
     cmd.args(["-TERM", &pid.get().to_string()]);
     cmd
@@ -391,7 +391,7 @@ fn term_command(pid: punt_core::activity::Pid) -> std::process::Command {
 enum Joinable {
     Attach(Survivor),
     Unaddressable {
-        pid: punt_core::activity::Pid,
+        pid: agent_core::activity::Pid,
         why: background::Unaddressed,
     },
 }
@@ -427,14 +427,14 @@ struct Machine {
 }
 
 impl Processes for Machine {
-    fn started(&self, pid: punt_core::activity::Pid) -> Option<ProcStart> {
+    fn started(&self, pid: agent_core::activity::Pid) -> Option<ProcStart> {
         ProcStart::of(pid)
     }
 
     fn stop_job(&self, job: &JobId) -> io::Result<()> {
         let mut cmd = stop_command(&self.program, job);
         let out =
-            punt_core::process::output_within(&mut cmd, STOP_TIMEOUT).map_err(io::Error::other)?;
+            agent_core::process::output_within(&mut cmd, STOP_TIMEOUT).map_err(io::Error::other)?;
         if out.status.success() {
             Ok(())
         } else {
@@ -446,10 +446,10 @@ impl Processes for Machine {
         }
     }
 
-    fn terminate(&self, pid: punt_core::activity::Pid) -> io::Result<()> {
+    fn terminate(&self, pid: agent_core::activity::Pid) -> io::Result<()> {
         let mut cmd = term_command(pid);
         let out =
-            punt_core::process::output_within(&mut cmd, PS_TIMEOUT).map_err(io::Error::other)?;
+            agent_core::process::output_within(&mut cmd, PS_TIMEOUT).map_err(io::Error::other)?;
         if out.status.success() {
             Ok(())
         } else {
@@ -467,7 +467,7 @@ struct ClaudeStop {
     survivor: Survivor,
 }
 
-impl punt_core::ports::Stop for ClaudeStop {
+impl agent_core::ports::Stop for ClaudeStop {
     fn stop(self: Box<Self>) -> Result<(), HarnessError> {
         stopping::stop(
             self.processes.as_ref(),
@@ -585,7 +585,7 @@ impl Harness for Claude {
         let search = background::find(&self.sessions, &conversations, &workdir)?;
         match search.found {
             Some(Found::Attachable(survivor)) => {
-                Ok(Lookup::Survivor(punt_core::ports::Survivor::new(
+                Ok(Lookup::Survivor(agent_core::ports::Survivor::new(
                     survivor.state,
                     Box::new(ClaudeStop {
                         processes: Arc::clone(&self.processes),
@@ -648,11 +648,12 @@ impl Harness for Claude {
         let mut cmd = self.command();
         cmd.args(["-p", "--model", self.settings.quick_model.as_str()])
             .arg(question.as_str());
-        let out =
-            punt_core::process::output_within(&mut cmd, ASK_TIMEOUT).map_err(|e| HarnessError {
+        let out = agent_core::process::output_within(&mut cmd, ASK_TIMEOUT).map_err(|e| {
+            HarnessError {
                 context: "asking claude".into(),
                 source: io::Error::other(e),
-            })?;
+            }
+        })?;
         Ok(out
             .status
             .success()
@@ -1183,7 +1184,7 @@ struct VisibleId(String);
 impl<'de> Deserialize<'de> for VisibleId {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        if !punt_core::visible::has_visible(&text) {
+        if !agent_core::visible::has_visible(&text) {
             return Err(serde::de::Error::custom("id with nothing visible"));
         }
         Ok(Self(text))
@@ -1592,7 +1593,7 @@ fn background_commands(tasks: &[Lenient<BackgroundTask>]) -> Vec<ListedCommand> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use punt_core::ports::{CallState, LogEntry};
+    use agent_core::ports::{CallState, LogEntry};
 
     #[test]
     fn claude_pastes_an_image_with_ctrl_v_alone() {
@@ -1616,7 +1617,7 @@ mod tests {
     #[test]
     fn a_harness_table_nothing_reads_is_an_error_that_names_it() {
         let tables = |text: &str| {
-            text.parse::<punt_core::config::Config>()
+            text.parse::<agent_core::config::Config>()
                 .expect("parses")
                 .harnesses
         };
@@ -1775,7 +1776,7 @@ mod tests {
         use crate::background::{Found, JobField, ProcStart, Unaddressed};
         use crate::conversation::SessionId;
         use crate::fixtures::{continued, user_line, write_at};
-        use punt_core::ports::SurvivorState;
+        use agent_core::ports::SurvivorState;
         use std::sync::{Arc, Mutex};
 
         /// Processes that exit when told to stop and are never signalled,
@@ -1786,7 +1787,7 @@ mod tests {
         }
 
         impl Processes for Cooperative {
-            fn started(&self, pid: punt_core::activity::Pid) -> Option<ProcStart> {
+            fn started(&self, pid: agent_core::activity::Pid) -> Option<ProcStart> {
                 let stopped = self.stopped.lock().expect("lock").is_empty();
                 stopped.then(|| ProcStart::of(pid)).flatten()
             }
@@ -1799,7 +1800,7 @@ mod tests {
                 Ok(())
             }
 
-            fn terminate(&self, _: punt_core::activity::Pid) -> io::Result<()> {
+            fn terminate(&self, _: agent_core::activity::Pid) -> io::Result<()> {
                 panic!("a test never signals a process")
             }
         }
@@ -1836,7 +1837,7 @@ mod tests {
             }
 
             fn register(&self, file: &str, entry: Entry) {
-                let pid = punt_core::activity::Pid::new(entry.pid).expect("a pid");
+                let pid = agent_core::activity::Pid::new(entry.pid).expect("a pid");
                 let started = entry.started.unwrap_or_else(|| {
                     ProcStart::of(pid)
                         .map(|s| s.to_string())
@@ -2024,7 +2025,7 @@ mod tests {
             let stop = stop_command(std::ffi::OsStr::new("claude"), &job);
             assert_eq!(stop.get_program(), "claude");
             assert_eq!(stop.get_args().collect::<Vec<_>>(), ["stop", "470bb73a"]);
-            let pid = punt_core::activity::Pid::new(4242).expect("a pid");
+            let pid = agent_core::activity::Pid::new(4242).expect("a pid");
             let term = term_command(pid);
             assert_eq!(term.get_program(), "kill");
             assert_eq!(term.get_args().collect::<Vec<_>>(), ["-TERM", "4242"]);
@@ -2726,7 +2727,7 @@ mod tests {
             .expect("an event");
         assert_eq!(
             reported.interrupts,
-            punt_core::activity::InterruptSignal::Transcript
+            agent_core::activity::InterruptSignal::Transcript
         );
     }
 
@@ -3112,7 +3113,7 @@ mod tests {
 
     mod command_output {
         use super::*;
-        use punt_core::ports::Cut;
+        use agent_core::ports::Cut;
 
         struct Setup {
             _home: tempfile::TempDir,
@@ -3214,7 +3215,7 @@ mod tests {
 
     mod command_output_layout {
         use super::*;
-        use punt_core::ports::Cut;
+        use agent_core::ports::Cut;
         use std::os::unix::fs::symlink;
 
         /// A conversation as Claude Code lays it out: the transcript the hooks

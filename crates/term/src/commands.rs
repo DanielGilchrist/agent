@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use punt_core::activity::{BackgroundCommands, CommandLine, Running, TaskId};
+use agent_core::activity::{BackgroundCommands, CommandLine, Running, TaskId};
 
 /// What a command is called in a row: text that is safe to draw and has
 /// something visible in it. It is only built from such text, so no row or
@@ -32,7 +32,7 @@ pub fn command_lines(command: &CommandLine) -> Vec<String> {
         .visible_lines()
         .map(|line| crate::printable(line, crate::Lines::Flatten))
         .map(|line| line.trim().to_string())
-        .filter(|line| punt_core::visible::has_visible(line))
+        .filter(|line| agent_core::visible::has_visible(line))
         .collect()
 }
 
@@ -40,7 +40,7 @@ pub fn command_lines(command: &CommandLine) -> Vec<String> {
 pub fn printable_id(id: &TaskId) -> Option<String> {
     let cleaned = crate::printable(id.as_str(), crate::Lines::Flatten);
     let cleaned = cleaned.trim();
-    punt_core::visible::has_visible(cleaned).then(|| cleaned.to_string())
+    agent_core::visible::has_visible(cleaned).then(|| cleaned.to_string())
 }
 
 /// `text` cut to `width` display columns, keeping its start and ending in
@@ -69,7 +69,7 @@ pub fn truncate_end(text: &str, width: usize) -> String {
 
 /// Why a restart that was agreed was skipped: what `unseen` would stop that
 /// wasn't shown, naming any new commands.
-pub fn skipped_because(unseen: &punt_core::ops::Stops) -> String {
+pub fn skipped_because(unseen: &agent_core::ops::Stops) -> String {
     let because = unseen.became();
     match unseen
         .commands()
@@ -165,8 +165,8 @@ impl CommandsShown {
 
 #[cfg(test)]
 mod tests {
-    use punt_core::activity::testing::with_commands;
-    use punt_core::activity::{Activity, BackgroundCommands, ListedCommand};
+    use agent_core::activity::testing::with_commands;
+    use agent_core::activity::{Activity, BackgroundCommands, ListedCommand};
     use std::time::{Duration, SystemTime};
 
     use super::*;
@@ -248,8 +248,8 @@ mod tests {
 
     #[test]
     fn a_skip_names_the_new_commands() {
-        use punt_core::activity::Busy;
-        use punt_core::ops::{Interrupts, Stops};
+        use agent_core::activity::Busy;
+        use agent_core::ops::{Interrupts, Stops};
         let new = commands_of(&[listed("b2", "npm run dev")]);
         assert_eq!(
             skipped_because(&Stops::Commands(new.clone())),

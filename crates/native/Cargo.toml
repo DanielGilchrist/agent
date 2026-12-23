@@ -1,16 +1,16 @@
 [package]
-name = "punt-native"
+name = "agent-native"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-punt-core.workspace = true
-punt-host.workspace = true
-punt-places.workspace = true
-punt-session.workspace = true
+agent-core.workspace = true
+agent-host.workspace = true
+agent-places.workspace = true
+agent-session.workspace = true
 
 [dev-dependencies]
-punt-core = { workspace = true, features = ["testing"] }
+agent-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 
 [lints]

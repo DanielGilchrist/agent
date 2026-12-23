@@ -539,7 +539,7 @@ mod tests {
         unread(&[b"\x1b[1;33A"]),
     ];
 
-    const CHILD_ENV: &str = "PUNT_DECODE_DIFFERENTIAL_CHILD";
+    const CHILD_ENV: &str = "AGENT_DECODE_DIFFERENTIAL_CHILD";
     const SENTINEL: u8 = 0x11;
     const SENTINEL_EVENT: &str = "EV Char('q') 2";
     const GAP: Duration = Duration::from_millis(30);

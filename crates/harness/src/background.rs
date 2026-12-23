@@ -5,9 +5,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use punt_core::activity::Pid;
-use punt_core::ports::{HarnessError, SurvivorState};
-use punt_core::process::quiet;
+use agent_core::activity::Pid;
+use agent_core::ports::{HarnessError, SurvivorState};
+use agent_core::process::quiet;
 use serde::{Deserialize, Deserializer};
 
 use crate::PS_TIMEOUT;
@@ -72,7 +72,7 @@ impl ProcStart {
     pub(crate) fn of(pid: Pid) -> Option<Self> {
         let mut cmd = quiet("ps");
         cmd.args(["-o", "lstart=", "-p", &pid.get().to_string()]);
-        let out = punt_core::process::output_within(&mut cmd, PS_TIMEOUT).ok()?;
+        let out = agent_core::process::output_within(&mut cmd, PS_TIMEOUT).ok()?;
         let started = Self::from(String::from_utf8_lossy(&out.stdout).into_owned());
         (out.status.success() && !started.0.is_empty()).then_some(started)
     }

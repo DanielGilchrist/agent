@@ -1,8 +1,8 @@
 use std::num::NonZeroU8;
 
-use punt_core::activity::Pid;
-use punt_core::size::TermSize;
-use punt_core::theme::Rgb;
+use agent_core::activity::Pid;
+use agent_core::size::TermSize;
+use agent_core::theme::Rgb;
 
 use crate::codec::MAX_FRAME;
 use crate::version::VersionRange;

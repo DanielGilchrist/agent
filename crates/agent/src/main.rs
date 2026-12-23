@@ -5,29 +5,29 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
-use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use punt_core::activity::{Reported, TranscriptRef};
-use punt_core::command;
-use punt_core::config::Config;
-use punt_core::editor::{Editor, EditorError, Target};
-use punt_core::model::Presence;
-use punt_core::names::{AgentName, BranchName, Checkout, Prompt, SessionName};
-use punt_core::ops::{
+use agent_core::activity::{Reported, TranscriptRef};
+use agent_core::command;
+use agent_core::config::Config;
+use agent_core::editor::{Editor, EditorError, Target};
+use agent_core::model::Presence;
+use agent_core::names::{AgentName, BranchName, Checkout, Prompt, SessionName};
+use agent_core::ops::{
     self, Backend, Consent, Deletes, Delivery, DoomedBranch, Launch, Planned, RemovalPlan, Removed,
     Services,
 };
-use punt_core::paths::{self, Layout, RepoRoot, WorktreeState};
-use punt_core::ports::{
+use agent_core::paths::{self, Layout, RepoRoot, WorktreeState};
+use agent_core::ports::{
     Attachment, Extent, Harness, HarnessId, Listing, Liveness, Rendering, SessionHost,
     SessionStatus, Unlisting,
 };
-use punt_core::several::Several;
-use punt_git::{Git, GitHub};
-use punt_harness::Registry;
-use punt_native::Native;
-use punt_session::RuntimeDir;
-use punt_store::FsStore;
+use agent_core::several::Several;
+use agent_git::{Git, GitHub};
+use agent_harness::Registry;
+use agent_native::Native;
+use agent_session::RuntimeDir;
+use agent_store::FsStore;
+use anyhow::{Context, Result, bail};
+use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 mod completion;
 mod lineage;
@@ -288,7 +288,7 @@ fn dump(svc: Services<'_>, name: &SessionName, reading: &Reading) -> Result<()> 
     Ok(())
 }
 
-/// Whether `punt <args>` opens the TUI, by the grammar above, so a new
+/// Whether `agent <args>` opens the TUI, by the grammar above, so a new
 /// global flag can't make the TUI look like a window.
 fn runs_tui(args: &[String]) -> bool {
     let argv = std::iter::once(command::APP).chain(args.iter().map(String::as_str));
@@ -354,7 +354,7 @@ fn backend(attachment: Attachment) -> Result<Backend> {
     })
 }
 
-/// `$XDG_CONFIG_HOME/punt/config.toml`, where `$XDG_CONFIG_HOME` defaults
+/// `$XDG_CONFIG_HOME/agent/config.toml`, where `$XDG_CONFIG_HOME` defaults
 /// to `~/.config`.
 fn config_path() -> Result<PathBuf> {
     let dir = match std::env::var_os("XDG_CONFIG_HOME")
@@ -478,7 +478,7 @@ fn edit_prompt(name: &AgentName, editor: &Editor) -> Result<Option<Prompt>> {
         .prefix(&format!("{}-{name}-", command::APP))
         .suffix(".md")
         .tempfile()?;
-    let ended = punt_term::hand_over(&mut editor.open(&cwd()?, &Target::File(file.path())))
+    let ended = agent_term::hand_over(&mut editor.open(&cwd()?, &Target::File(file.path())))
         .with_context(|| format!("running {}", editor.program()))?;
     if !ended.success() {
         return Ok(None);
@@ -523,7 +523,7 @@ fn finish(svc: Services<'_>, launch: &Launch, frontend: Frontend) -> Result<()> 
             Ok(())
         }
         Frontend::Foreground => {
-            let ended = punt_term::hand_over(&mut launch.spec.command())
+            let ended = agent_term::hand_over(&mut launch.spec.command())
                 .with_context(|| format!("running {}", launch.spec.program().display()))?;
             if !ended.success() {
                 bail!("{} exited with {ended}", launch.spec.program().display());
@@ -576,7 +576,7 @@ fn headless_lines<'a>(
     Ok(lines.concat())
 }
 
-/// What `punt attach` is given: an agent, or a session that isn't one (a
+/// What `agent attach` is given: an agent, or a session that isn't one (a
 /// repo's own, such as `.config`), which can only be reached, never created.
 #[derive(Debug, Clone)]
 enum Attachable {
@@ -585,7 +585,7 @@ enum Attachable {
 }
 
 impl std::str::FromStr for Attachable {
-    type Err = punt_core::names::NameError;
+    type Err = agent_core::names::NameError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.parse::<AgentName>() {
@@ -706,13 +706,13 @@ fn remove(svc: Services<'_>, name: &SessionName, consent: Consent) -> Result<Str
     })
 }
 
-/// Runs `punt <args>` in a process that outlives this one: outside the
+/// Runs `agent <args>` in a process that outlives this one: outside the
 /// session's process group and without its name, so what it does to the
 /// session doesn't end it. Its output is dropped.
 fn detached_self(args: &[&str]) -> Result<()> {
     Command::new(std::env::current_exe().context("finding this program")?)
         .args(args)
-        .env_remove(punt_session::SESSION_VAR)
+        .env_remove(agent_session::SESSION_VAR)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -723,7 +723,7 @@ fn detached_self(args: &[&str]) -> Result<()> {
 }
 
 /// Removing the session this runs in would kill the removal halfway, so
-/// hand it to a detached `punt rm`.
+/// hand it to a detached `agent rm`.
 fn remove_own(name: &SessionName, consent: Consent) -> Result<String> {
     let force = match consent {
         Consent::Clean => None,
@@ -737,7 +737,7 @@ fn remove_own(name: &SessionName, consent: Consent) -> Result<String> {
 }
 
 /// Restarting the session this runs in would end the restart halfway, so
-/// hand it to a detached `punt restart`, which reports a failure to the
+/// hand it to a detached `agent restart`, which reports a failure to the
 /// error log since nobody is reading its output.
 fn restart_own(name: &SessionName) -> Result<()> {
     detached_self(&["restart", name.as_str(), "--force"]).context("starting the restart")
@@ -881,7 +881,7 @@ fn exec(svc: Services<'_>, name: &SessionName) -> Result<()> {
     Err(error).with_context(|| format!("running {}", spec.program().display()))
 }
 
-/// `punt event <session>`, run by an agent's harness hooks with the hook's
+/// `agent event <session>`, run by an agent's harness hooks with the hook's
 /// JSON payload on stdin. Handled before argument parsing and always exits
 /// 0: a failure would surface as a hook error in the agent, and exit
 /// status 2 would block what it was about to do.
@@ -993,10 +993,10 @@ fn prompt(
 fn keys(explain: Option<&str>) -> Result<()> {
     match explain {
         Some(key) => {
-            println!("{}", punt_tui::probe::explain(key)?);
+            println!("{}", agent_tui::probe::explain(key)?);
             Ok(())
         }
-        None => punt_tui::probe::run(punt_tui::probe::Options {
+        None => agent_tui::probe::run(agent_tui::probe::Options {
             config_path: config_path()?,
         }),
     }
@@ -1009,13 +1009,13 @@ fn complete(
     repo: Option<&Path>,
 ) -> Result<()> {
     let notes = if notes {
-        punt_core::complete::Notes::Shown
+        agent_core::complete::Notes::Shown
     } else {
-        punt_core::complete::Notes::Hidden
+        agent_core::complete::Notes::Hidden
     };
     let sources = match kind {
         completion::CompleteKind::Repos => config()?.sources,
-        _ => punt_core::config::Sources::default(),
+        _ => agent_core::config::Sources::default(),
     };
     let cwd = cwd()?;
     let dir = match repo.and_then(Path::to_str) {
@@ -1100,12 +1100,12 @@ fn main() -> Result<()> {
     let svc = backend.services();
     let harness = chosen_harness(svc, cli.harness.as_ref())?;
     match cli.command.unwrap_or(Cmd::Tui) {
-        Cmd::Tui => punt_tui::run(punt_tui::Options {
+        Cmd::Tui => agent_tui::run(agent_tui::Options {
             config: config()?,
             home,
             start_dir: cwd()?,
             harness: harness.id().clone(),
-            emulator: punt_term::vt100,
+            emulator: agent_term::vt100,
             editor,
             backend: Arc::new(backend),
         }),
@@ -1201,7 +1201,7 @@ mod tests {
         let session: SessionName = "fix".parse().expect("a name");
         assert_eq!(
             detached_message(&session),
-            "punt: fix is running. Attach with `punt attach fix`"
+            "agent: fix is running. Attach with `agent attach fix`"
         );
     }
 
@@ -1266,7 +1266,8 @@ mod tests {
 
     #[test]
     fn attach_takes_one_kind_of_first_prompt() {
-        let parse = |args: &[&str]| Cli::try_parse_from(["punt", "attach", "x"].iter().chain(args));
+        let parse =
+            |args: &[&str]| Cli::try_parse_from(["agent", "attach", "x"].iter().chain(args));
         assert!(parse(&["--no-prompt"]).is_ok());
         assert!(parse(&["--seed", "f"]).is_ok());
         assert!(parse(&["--prompt", "hi"]).is_ok());
@@ -1275,7 +1276,7 @@ mod tests {
 
     #[test]
     fn checkout_takes_a_branch_or_a_pull_request_link() {
-        let target = |arg: &str| match Cli::try_parse_from(["punt", "co", arg]) {
+        let target = |arg: &str| match Cli::try_parse_from(["agent", "co", arg]) {
             Ok(Cli {
                 command: Some(Cmd::Checkout { branch, .. }),
                 ..

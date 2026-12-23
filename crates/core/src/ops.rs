@@ -419,7 +419,7 @@ impl AttachPlan {
 
 pub(crate) fn plan_attach(facts: &AttachFacts<'_>) -> Result<AttachPlan> {
     let plan = match (facts.existing, facts.session) {
-        // An exited agent starts again through `punt exec` rather than
+        // An exited agent starts again through `agent exec` rather than
         // whatever command the session host cached, so it gets today's launch.
         (
             Some(wt),
@@ -665,7 +665,7 @@ fn deliver(svc: Services<'_>, session: &SessionName, task: Option<&Prompt>) -> R
     }
 }
 
-/// A session `punt` has recorded as launching, until the launch is
+/// A session `agent` has recorded as launching, until the launch is
 /// settled. A launch that fails leaves nothing to report from the session,
 /// so [`settle`](Self::settle) ends the record on an error.
 #[must_use = "a launch mark must be settled with the launch's result"]
@@ -700,8 +700,8 @@ fn mark_launch<'a>(svc: Services<'a>, name: &SessionName) -> Result<LaunchMark<'
     })
 }
 
-/// Marks a resurrection when `punt` started the session. One it didn't
-/// start runs no `punt exec`, so nothing would ever refine or end the mark
+/// Marks a resurrection when `agent` started the session. One it didn't
+/// start runs no `agent exec`, so nothing would ever refine or end the mark
 /// and the session's missing record, which tells the TUI it can't know what
 /// is open in it, would be replaced by a false one. It is made last, once
 /// nothing else can fail, and it is `exec_spec` that ends the record if the
@@ -715,7 +715,7 @@ fn mark_resurrection(svc: Services<'_>, name: &SessionName) -> Result<()> {
 }
 
 /// Attaches to the exited session `session`, which resurrects and runs
-/// `punt exec` again.
+/// `agent exec` again.
 pub fn resurrect(svc: Services<'_>, session: &SessionName) -> Result<Launch> {
     let launch = join(svc, session, None)?;
     mark_resurrection(svc, session)?;
@@ -843,7 +843,7 @@ pub fn attach(
     execute(svc, plan(svc, name, repo)?, task, harness)
 }
 
-/// Start a session whose pane runs `punt exec`, which asks the agent's
+/// Start a session whose pane runs `agent exec`, which asks the agent's
 /// harness to resume or launch. An agent that already has a record keeps
 /// its harness. A `prompt` is passed at the next launch. Without one, an
 /// unacknowledged pending prompt carries over.
@@ -1207,7 +1207,7 @@ pub fn sweep(layout: &Layout, removed: &[AgentWorktree]) -> io::Result<()> {
     Ok(())
 }
 
-/// Run [`sweep`] in a detached `punt sweep` process, which outlives the
+/// Run [`sweep`] in a detached `agent sweep` process, which outlives the
 /// caller and waits out editor tooling first.
 pub fn spawn_sweep(svc: Services<'_>, removed: &[AgentWorktree]) -> Result<()> {
     Command::new(svc.exe)

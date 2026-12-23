@@ -2,7 +2,7 @@
 //! parser decides where a sequence ends, this decides which [`Class`] it is,
 //! and [`Class::verdict`] decides what happens to it.
 
-use punt_term::{CLIPBOARD_LIMIT, CLIPBOARD_SELECTIONS};
+use agent_term::{CLIPBOARD_LIMIT, CLIPBOARD_SELECTIONS};
 
 use super::table::{Class, Mode, ModeQuery, Palette, Query, Refusal, Terminator};
 

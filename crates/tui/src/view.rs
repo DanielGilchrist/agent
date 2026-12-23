@@ -4,13 +4,13 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use punt_core::actions::Kind;
-use punt_core::config::KeyField;
-use punt_core::model::{Entry, Head, Repo, Running};
-use punt_core::names::{Checkout, NameLimit, SessionName};
-use punt_core::ops::{Deletes, DoomedBranch};
-use punt_core::ports::{BranchPullRequest, PullRequestState};
-use punt_core::several::Several;
+use agent_core::actions::Kind;
+use agent_core::config::KeyField;
+use agent_core::model::{Entry, Head, Repo, Running};
+use agent_core::names::{Checkout, NameLimit, SessionName};
+use agent_core::ops::{Deletes, DoomedBranch};
+use agent_core::ports::{BranchPullRequest, PullRequestState};
+use agent_core::several::Several;
 use ratatui::backend::Backend;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -20,9 +20,9 @@ use ratatui::{Frame, Terminal};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use punt_core::activity::{BackgroundCommands, Busy, counted_commands};
-use punt_core::ops::{End, Fleet, Interrupts, Restart, Stops, WouldStop};
-use punt_term::{CommandsShown, Remainder, truncate_end};
+use agent_core::activity::{BackgroundCommands, Busy, counted_commands};
+use agent_core::ops::{End, Fleet, Interrupts, Restart, Stops, WouldStop};
+use agent_term::{CommandsShown, Remainder, truncate_end};
 
 use crate::cause::Cause;
 use crate::keymap::{self, Situation, Spelling};
@@ -602,7 +602,7 @@ fn pane_title(m: &Model, width: usize) -> (Vec<Span<'static>>, Vec<Span<'static>
     } else {
         let path = entry
             .and_then(Entry::path)
-            .or_else(|| repo.key().root().map(punt_core::paths::RepoRoot::path));
+            .or_else(|| repo.key().root().map(agent_core::paths::RepoRoot::path));
         path.map(|p| {
             vec![Span::styled(
                 truncate_start(&display_path(p, m.home.as_deref()), width.saturating_sub(7)),
@@ -2592,7 +2592,7 @@ fn draw_peek(frame: &mut Frame<'_>, m: &Model, terminal: Rect) {
 
 /// What the float has to show.
 enum Shown<'a> {
-    Live(&'a punt_term::Terminal<Box<dyn punt_term::Emulator>>),
+    Live(&'a agent_term::Terminal<Box<dyn agent_term::Emulator>>),
     Watching,
     Attaching,
 }
@@ -2647,7 +2647,7 @@ fn shown<'a>(m: &'a Model, peek: &'a Peek) -> Shown<'a> {
 /// Draws a terminal of `size` into `area`, dropping rows from the top and
 /// columns from the right so the bottom, where the prompt is, stays visible.
 fn render_bottom(
-    term: &punt_term::Terminal<Box<dyn punt_term::Emulator>>,
+    term: &agent_term::Terminal<Box<dyn agent_term::Emulator>>,
     (cols, rows): (u16, u16),
     area: Rect,
     buf: &mut ratatui::buffer::Buffer,
@@ -2879,11 +2879,11 @@ mod tests {
 
     use super::*;
 
-    fn removal_with_branches(world: &punt_core::testing::World, agent: &str) -> Proposal {
-        use punt_core::model::Head;
-        use punt_core::ports::BranchState;
+    fn removal_with_branches(world: &agent_core::testing::World, agent: &str) -> Proposal {
+        use agent_core::model::Head;
+        use agent_core::ports::BranchState;
 
-        let at = world.agent(agent, punt_core::testing::Doing::Idle);
+        let at = world.agent(agent, agent_core::testing::Doing::Idle);
         let path = at.cwd().to_path_buf();
         let branch = |name: &str| name.parse().expect("a branch name");
         world.vcs.set_head(&path, Head::Branch(branch("fix")));
@@ -2898,9 +2898,9 @@ mod tests {
         );
         world.vcs.dirty.lock().expect("lock").insert(path, 3);
         let name: SessionName = agent.parse().expect("a name");
-        let target = punt_core::ops::removable(world.svc(), &name).expect("removable");
+        let target = agent_core::ops::removable(world.svc(), &name).expect("removable");
         Proposal::from(
-            punt_core::ops::plan_removal(world.svc(), target)
+            agent_core::ops::plan_removal(world.svc(), target)
                 .expect("plans")
                 .elsewhere()
                 .expect("not own"),
@@ -2913,7 +2913,7 @@ mod tests {
 
     #[test]
     fn the_removal_confirmation_lists_every_branch_it_deletes_with_what_each_loses() {
-        let world = punt_core::testing::World::new();
+        let world = agent_core::testing::World::new();
         let card = confirm_card(
             &Confirm::Remove(removal_with_branches(&world, "payroll-fix")),
             SystemTime::UNIX_EPOCH,
@@ -2933,7 +2933,7 @@ mod tests {
 
     #[test]
     fn the_marked_removal_confirmation_lists_each_agents_branches_with_what_each_loses() {
-        let world = punt_core::testing::World::new();
+        let world = agent_core::testing::World::new();
         let bulk = crate::marks::Bulk {
             go: Several::of([
                 removal_with_branches(&world, "payroll-fix"),

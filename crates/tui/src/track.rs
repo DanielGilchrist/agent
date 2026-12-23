@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use punt_core::activity::{AgentId, Standing, Subagent, TaskId};
-use punt_core::ports::{ActivityDetail, Log, TranscriptStamp, WorktreeFacts};
+use agent_core::activity::{AgentId, Standing, Subagent, TaskId};
+use agent_core::ports::{ActivityDetail, Log, TranscriptStamp, WorktreeFacts};
 
 use crate::cause::Cause;
 use crate::log::Nav;

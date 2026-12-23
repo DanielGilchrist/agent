@@ -2,8 +2,8 @@ use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use punt_core::size::TermSize;
-use punt_host::{
+use agent_core::size::TermSize;
+use agent_host::{
     ClientList, ClientRef, Command, CommandKind, Decoder, Frame, Greeting, Hello, HelloRefusal,
     HostFrame, PROTOCOL_VERSION, Payload, Progress, Role, Scrollback, Style, read_frame,
     write_frame,

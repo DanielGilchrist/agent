@@ -187,7 +187,7 @@ pub enum EntryState {
 /// How an exited session comes back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Revival {
-    /// One of our checkouts: start it again through `punt exec`, which
+    /// One of our checkouts: start it again through `agent exec`, which
     /// resumes the conversation with today's launch (hooks included),
     /// whatever command the session host cached for it.
     Restart(Startable),

@@ -5,8 +5,8 @@ use crate::fixtures::{elsewhere_on, watch};
 use crate::model::{
     Checked, Landing, Need, Peek, Seat, WatchView, Windows, elsewhere_banner, elsewhere_note,
 };
-use punt_core::ports::Observation;
-use punt_core::ports::Place;
+use agent_core::ports::Observation;
+use agent_core::ports::Place;
 use std::num::NonZeroU16;
 
 const SHARED: &str = "obs-layout-4";
@@ -501,8 +501,8 @@ fn observes(effects: &[Effect]) -> Vec<String> {
         .collect()
 }
 
-fn size_of(cols: u16, rows: u16) -> punt_term::TermSize {
-    punt_term::TermSize {
+fn size_of(cols: u16, rows: u16) -> agent_term::TermSize {
+    agent_term::TermSize {
         cols: NonZeroU16::new(cols).expect("nonzero"),
         rows: NonZeroU16::new(rows).expect("nonzero"),
     }
@@ -510,7 +510,7 @@ fn size_of(cols: u16, rows: u16) -> punt_term::TermSize {
 
 fn session_of(cols: u16, rows: u16) -> Observation {
     Observation {
-        spec: punt_core::process::LaunchSpec::new("cat"),
+        spec: agent_core::process::LaunchSpec::new("cat"),
         size: size_of(cols, rows),
     }
 }
@@ -1042,7 +1042,7 @@ fn a_failed_look_leaves_the_cards_as_they_were() {
 #[test]
 fn the_banner_names_the_place_the_other_window_is_in() {
     let banner = |place: Place| elsewhere_banner(windows_of(&one(place)));
-    let terminal = |app: &str| Place::Terminal(punt_core::ports::TerminalApp::new(app));
+    let terminal = |app: &str| Place::Terminal(agent_core::ports::TerminalApp::new(app));
     assert_eq!(banner(Place::Nvim), "⇄ in nvim · ⏎ move here");
     assert_eq!(banner(Place::Ssh), "⇄ over SSH · ⏎ move here");
     assert_eq!(banner(Place::Tmux), "⇄ in tmux · ⏎ move here");

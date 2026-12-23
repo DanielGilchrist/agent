@@ -1,7 +1,7 @@
 use std::num::{NonZeroU16, NonZeroU64};
 
-use punt_core::size::TermSize;
-use punt_host::{Colours, Scrollback, Style};
+use agent_core::size::TermSize;
+use agent_host::{Colours, Scrollback, Style};
 
 use crate::answer::{Facts, ReportedCursor, reply};
 use crate::egress::{Asked, Mode};
@@ -645,8 +645,8 @@ mod tests {
         assert_eq!(kept, 4 + 1, "four rows of scrollback and the current row");
     }
 
-    use punt_core::config::Osc52;
-    use punt_core::theme::Rgb;
+    use agent_core::config::Osc52;
+    use agent_core::theme::Rgb;
 
     use crate::egress::{Egress, Policy, Recipient};
 
@@ -748,7 +748,7 @@ mod tests {
         assert_eq!(terminal.print(b"\x1b[5n"), "\x1b[0n");
         assert_eq!(
             terminal.print(b"\x1b[>0q"),
-            format!("\x1bP>|punt-host({})\x1b\\", env!("CARGO_PKG_VERSION"))
+            format!("\x1bP>|agent-host({})\x1b\\", env!("CARGO_PKG_VERSION"))
         );
         assert_eq!(terminal.print(b"\x1b[18t"), "\x1b[8;24;80t");
         assert_eq!(terminal.print(b"\x1b[14t"), "\x1b[4;384;640t");

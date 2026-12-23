@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
-use punt_core::ports::{Change, Log, LogEntry, WorktreeFacts};
+use agent_core::ports::{Change, Log, LogEntry, WorktreeFacts};
 
 /// Where an agent's checkout is, so a path a harness names (absolute, maybe
 /// through a symlink or with `..`) can be told from one git names (relative
@@ -229,13 +229,13 @@ mod tests {
     #[test]
     fn a_file_dirty_before_the_activity_counts_once_its_numbers_move() {
         let began = Baseline::of(Some(&facts(vec![modified("old.rs")], Vec::new())));
-        let more = punt_core::ports::Change::tracked(
+        let more = agent_core::ports::Change::tracked(
             "old.rs",
-            punt_core::ports::Lines::Counted {
+            agent_core::ports::Lines::Counted {
                 added: 9,
                 removed: 0,
             },
-            punt_core::ports::TrackedState::Committed,
+            agent_core::ports::TrackedState::Committed,
         );
         let now = facts(vec![more], Vec::new());
         let files = files(&detail(Vec::new()), &roots(), Some(&now), &began);

@@ -30,6 +30,16 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryR
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_core::config::{Config, Sources};
+use agent_core::editor::{Editor, EditorError, Target};
+use agent_core::names::{CarriageReturn, SessionName, clean};
+use agent_core::ops::Backend;
+use agent_core::ports::{ClientId, HarnessId, Observation};
+use agent_core::process::LaunchSpec;
+use agent_term::{
+    ClipboardWrite, Emulator, EmulatorFactory, Ended, Liveness, Selections, TermSize, Terminal,
+    area_size, hand_over,
+};
 use anyhow::{Context, Result};
 use cause::Cause;
 use crossterm::event::{
@@ -43,16 +53,6 @@ use crossterm::terminal::{
     supports_keyboard_enhancement,
 };
 use keyspec::{Keyboard, Sendable};
-use punt_core::config::{Config, Sources};
-use punt_core::editor::{Editor, EditorError, Target};
-use punt_core::names::{CarriageReturn, SessionName, clean};
-use punt_core::ops::Backend;
-use punt_core::ports::{ClientId, HarnessId, Observation};
-use punt_core::process::LaunchSpec;
-use punt_term::{
-    ClipboardWrite, Emulator, EmulatorFactory, Ended, Liveness, Selections, TermSize, Terminal,
-    area_size, hand_over,
-};
 use ratatui::DefaultTerminal;
 use ratatui::layout::Rect;
 
@@ -65,7 +65,7 @@ const FRAME: Duration = Duration::from_millis(16);
 const REFRESH_EVERY: Duration = Duration::from_secs(3);
 const INPUT_POLL: Duration = Duration::from_millis(50);
 /// Where actions are configured, for messages.
-pub const CONFIG_HINT: &str = "~/.config/punt/config.toml";
+pub const CONFIG_HINT: &str = "~/.config/agent/config.toml";
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub struct Options {
@@ -184,7 +184,7 @@ enum InputCtl {
     Resume,
 }
 
-/// What the TUI asks a kitty-protocol terminal to report, and `punt keys`
+/// What the TUI asks a kitty-protocol terminal to report, and `agent keys`
 /// asks for the same so it hears what the TUI would.
 pub(crate) const REPORTED_KEYS: KeyboardEnhancementFlags =
     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
@@ -417,7 +417,7 @@ impl Runtime {
         }
     }
 
-    fn restart(&self, restarts: Vec<punt_core::ops::Restart>) -> Result<()> {
+    fn restart(&self, restarts: Vec<agent_core::ops::Restart>) -> Result<()> {
         for go in restarts {
             self.workers
                 .restarts
@@ -650,7 +650,7 @@ impl Runtime {
         m: &mut Model,
         terminal: &mut DefaultTerminal,
         label: &str,
-        launch: &punt_core::actions::CommandLine,
+        launch: &agent_core::actions::CommandLine,
     ) {
         Self::fill_screen(m, terminal);
         let mut command = std::process::Command::new(&launch.program);
@@ -720,7 +720,7 @@ impl Runtime {
         task: &str,
     ) -> Result<Option<String>> {
         let file = tempfile::Builder::new()
-            .prefix("punt-task-")
+            .prefix("agent-task-")
             .suffix(".md")
             .tempfile()?;
         std::fs::write(file.path(), task)
@@ -763,7 +763,7 @@ pub fn run(options: Options) -> Result<()> {
     event_loop(&mut terminal, options, label, palette, guard.keys)
 }
 
-fn use_keys(m: &mut Model, keyboard: Keyboard, configured: punt_core::config::Keys) {
+fn use_keys(m: &mut Model, keyboard: Keyboard, configured: agent_core::config::Keys) {
     m.keys = Sendable::resolve(configured, keyboard);
     if let Some(warning) = m.keys.warning() {
         m.warn(warning);
@@ -896,7 +896,7 @@ fn refusal(effect: &Effect) -> Option<(StatusKind, String)> {
     }
 }
 
-const TRANSCRIPT_PREFIX: &str = "punt-transcript-";
+const TRANSCRIPT_PREFIX: &str = "agent-transcript-";
 
 /// How long a transcript file stays: the editor may outlive the call, so
 /// they are cleared at startup once they are older than this.
@@ -945,7 +945,7 @@ fn write_transcript(name: &str, text: &str, kind: Document) -> Result<std::path:
 
 #[cfg(test)]
 mod tests {
-    use punt_core::actions::CommandLine;
+    use agent_core::actions::CommandLine;
 
     use super::*;
 
@@ -981,8 +981,8 @@ mod tests {
     #[test]
     fn old_transcript_files_are_cleared_and_other_files_and_new_ones_stay() {
         let dir = tempfile::tempdir().expect("a dir");
-        let old = dir.path().join("punt-transcript-x-old.md");
-        let new = dir.path().join("punt-transcript-x-new.md");
+        let old = dir.path().join("agent-transcript-x-old.md");
+        let new = dir.path().join("agent-transcript-x-new.md");
         let other = dir.path().join("notes.md");
         for path in [&old, &new, &other] {
             std::fs::write(path, "x").expect("written");
@@ -1061,7 +1061,7 @@ mod tests {
             "L3cvYXBpL2ZpeCDinJM="
         );
     }
-    fn keys_config(nav: &str) -> punt_core::config::Keys {
+    fn keys_config(nav: &str) -> agent_core::config::Keys {
         let config: Config = format!("[keys]\nnav = '{nav}'").parse().expect("parses");
         config.keys
     }

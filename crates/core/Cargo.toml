@@ -1,5 +1,5 @@
 [package]
-name = "punt-core"
+name = "agent-core"
 version.workspace = true
 edition.workspace = true
 

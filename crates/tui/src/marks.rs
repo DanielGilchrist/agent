@@ -1,9 +1,9 @@
 //! Agents marked in [1], which `s`, `r`, `d` and `D` act on together while
 //! any are marked, and what those bulk actions hold while they run.
 
-use punt_core::names::SessionName;
-use punt_core::ops::{RemovalPlan, RestartApproval};
-pub use punt_core::several::Several;
+use agent_core::names::SessionName;
+use agent_core::ops::{RemovalPlan, RestartApproval};
+pub use agent_core::several::Several;
 
 use crate::model::{Proposal, StatusKind, Ticket};
 use crate::typed::Message;

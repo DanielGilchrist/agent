@@ -1,10 +1,10 @@
 [package]
-name = "punt-host"
+name = "agent-host"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-punt-core.workspace = true
+agent-core.workspace = true
 thiserror.workspace = true
 
 [lints]
