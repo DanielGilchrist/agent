@@ -397,7 +397,7 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
         Overlay::New(form) => draw_new(frame, m, form),
         Overlay::Switcher(switcher) => drawn.overlay_offset = draw_switcher(frame, m, switcher),
         Overlay::Picker(query) => drawn.overlay_offset = Some(draw_picker(frame, m, query)),
-        Overlay::Confirm(confirm) => draw_confirm(frame, confirm, m.clock.wall),
+        Overlay::Confirm(confirm) => draw_confirm(frame, confirm, m.clock.wall()),
         Overlay::Help(help) => drawn.overlay_offset = Some(draw_help(frame, m, help)),
         Overlay::Actions(target) => draw_actions(frame, m, target),
         Overlay::Talk(to) => draw_talk(frame, m, to),
@@ -411,12 +411,17 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
             );
         }
         Overlay::Planning { planning, .. } => {
-            draw_checking(frame, m.clock.wall, &planning.title(), planning.checking());
+            draw_checking(
+                frame,
+                m.clock.wall(),
+                &planning.title(),
+                planning.checking(),
+            );
         }
         Overlay::Gathering(gathering) => {
             draw_checking(
                 frame,
-                m.clock.wall,
+                m.clock.wall(),
                 &gathering.title(),
                 gathering.checking(),
             );
@@ -1099,7 +1104,7 @@ fn switcher_row<'a>(
     let found = Searchable::of(m, repo, entry);
     let status = m.status(entry);
     let name_style = name_style(&status, false);
-    let mut left = vec![glyph(&status, m.clock.wall), Span::raw(" ")];
+    let mut left = vec![glyph(&status, m.clock.wall()), Span::raw(" ")];
     left.extend(match field {
         SearchField::Name => highlighted(entry.name().as_str(), query, name_style),
         _ => vec![Span::styled(entry.name().as_str(), name_style)],
@@ -1276,7 +1281,7 @@ fn draw_new(frame: &mut Frame<'_>, m: &Model, form: &NewAgent) {
     lines.push(Line::raw(""));
 
     lines.push(repo_line(m, form, &derived, &fields, inner));
-    finish_form(frame, form, &derived, m.clock.wall, lines, width);
+    finish_form(frame, form, &derived, m.clock.wall(), lines, width);
 }
 
 fn form_indent() -> Span<'static> {
@@ -1316,7 +1321,7 @@ fn name_line(
                     NameSource::PullRequest(found) => {
                         let from = match found {
                             PrBranch::Asking => {
-                                format!("{} looking up the PR's branch", spinner(m.clock.wall))
+                                format!("{} looking up the PR's branch", spinner(m.clock.wall()))
                             }
                             PrBranch::Found => "from the PR's branch".to_string(),
                             PrBranch::Failed(why) => format!("no PR branch: {}", why.first_line()),
@@ -1346,7 +1351,7 @@ fn name_line(
         }
         if let NamingState::Asking = form.naming.state {
             source = vec![Span::styled(
-                format!("{} asking {}", spinner(m.clock.wall), m.harness_label),
+                format!("{} asking {}", spinner(m.clock.wall()), m.harness_label),
                 dim(),
             )];
         }

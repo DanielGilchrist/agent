@@ -1890,8 +1890,8 @@ pub struct Status {
 /// monotonic readings agree.
 #[derive(Debug, Clone, Copy)]
 pub struct Moment {
-    pub wall: SystemTime,
-    pub mono: Instant,
+    wall: SystemTime,
+    mono: Instant,
 }
 
 impl Moment {
@@ -1900,6 +1900,22 @@ impl Moment {
             wall: SystemTime::now(),
             mono: Instant::now(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn after(self, later: Duration) -> Self {
+        Self {
+            wall: self.wall + later,
+            mono: self.mono + later,
+        }
+    }
+
+    pub fn wall(self) -> SystemTime {
+        self.wall
+    }
+
+    pub fn mono(self) -> Instant {
+        self.mono
     }
 }
 
@@ -2273,6 +2289,7 @@ impl Model {
         harness_label: String,
         name_limit: NameLimit,
         home: Option<PathBuf>,
+        clock: Moment,
     ) -> Self {
         Self {
             name_limit,
@@ -2308,7 +2325,7 @@ impl Model {
             catalogue_warnings: Vec::new(),
             snapshots: 0,
             activities: None,
-            clock: Moment::now(),
+            clock,
             size: Rect::default(),
             agents: HashMap::new(),
             changes_view: ChangesView::default(),
@@ -3506,7 +3523,7 @@ impl Model {
         {
             self.panel.forget_back();
         }
-        self.docs.settle(hover.as_ref(), self.clock.mono);
+        self.docs.settle(hover.as_ref(), self.clock.mono());
         self.refresh_tree();
         self.activity_files = match &hover {
             Some(Hover::Activity(name)) => self.read_activity_files(name),
@@ -3593,7 +3610,7 @@ impl Model {
                 since: ask.since,
             };
         }
-        if let Some(boot) = activity.boot(self.clock.wall) {
+        if let Some(boot) = activity.boot(self.clock.wall()) {
             return AgentStatus::Starting {
                 since: boot.since(),
             };
@@ -3601,7 +3618,7 @@ impl Model {
         match &activity.state {
             State::Idle | State::Exited => AgentStatus::Idle,
             State::Working { .. } | State::Delegating => {
-                let pulse = if activity.stale(self.clock.wall) {
+                let pulse = if activity.stale(self.clock.wall()) {
                     Pulse::Stale
                 } else {
                     Pulse::Steady
@@ -3609,8 +3626,8 @@ impl Model {
                 let doing = match (&activity.state, activity.current_tool()) {
                     (State::Delegating, _) => {
                         match (
-                            NonZeroUsize::new(activity.running(self.clock.wall)),
-                            NonZeroUsize::new(activity.lost(self.clock.wall)),
+                            NonZeroUsize::new(activity.running(self.clock.wall())),
+                            NonZeroUsize::new(activity.lost(self.clock.wall())),
                         ) {
                             (Some(running), _) => Doing::Delegating(running),
                             (None, Some(lost)) => Doing::Lost(lost),
@@ -3660,7 +3677,7 @@ impl Model {
     /// Why text typed now into `name` could land somewhere other than its
     /// prompt, if it could.
     pub fn hold(&self, name: &SessionName) -> Option<Hold> {
-        self.activity(name)?.hold(self.clock.wall)
+        self.activity(name)?.hold(self.clock.wall())
     }
 
     /// How subagent `id` of `by` stands now. One its activity no longer lists
@@ -3671,7 +3688,7 @@ impl Model {
         id: &AgentId,
         subagent: &'a Subagent,
     ) -> agent_core::activity::Liveness<'a> {
-        let now = self.clock.wall;
+        let now = self.clock.wall();
         self.activity(by)
             .and_then(|activity| activity.liveness(id, now))
             .unwrap_or_else(|| subagent.liveness(now, agent_core::activity::Waiting::Off))
@@ -3743,7 +3760,7 @@ impl Model {
             ),
             _ => None,
         };
-        let now = self.clock.wall;
+        let now = self.clock.wall();
         let command_named = match (&on, &held_command) {
             (Some(ActivityRow::Command { by, id }), Some(listed)) => {
                 listed.is_some()
@@ -3920,7 +3937,7 @@ impl Model {
         let EntryState::Live = entry.state() else {
             return None;
         };
-        NonZeroUsize::new(self.activity(entry.name())?.running(self.clock.wall))
+        NonZeroUsize::new(self.activity(entry.name())?.running(self.clock.wall()))
     }
 
     /// Agents that need the user, in the order `a` visits them: blocked ones
@@ -4418,7 +4435,7 @@ impl Model {
     }
 
     pub fn schedule_preview(&mut self) {
-        self.preview_at = Some(self.clock.mono + PREVIEW_DEBOUNCE);
+        self.preview_at = Some(self.clock.mono() + PREVIEW_DEBOUNCE);
     }
 
     /// Moves the selection `delta` rows, past the ends as `wrap` says.
@@ -4578,7 +4595,7 @@ impl Model {
         self.status = Some(Status {
             text: text.into(),
             kind: StatusKind::Info,
-            at: self.clock.mono,
+            at: self.clock.mono(),
         });
     }
 
@@ -4586,7 +4603,7 @@ impl Model {
         self.status = Some(Status {
             text: text.into(),
             kind: StatusKind::Warning,
-            at: self.clock.mono,
+            at: self.clock.mono(),
         });
     }
 
@@ -4594,7 +4611,7 @@ impl Model {
         self.status = Some(Status {
             text: text.to_string(),
             kind: StatusKind::Error,
-            at: self.clock.mono,
+            at: self.clock.mono(),
         });
     }
 

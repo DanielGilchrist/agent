@@ -94,7 +94,9 @@ fn the_output_is_not_asked_for_while_another_row_is_shown() {
 fn a_request_still_with_the_worker_is_not_repeated_before_it_has_stalled() {
     let mut m = on_command(&["c1"]);
     assert_eq!(reads(tick(&mut m)).len(), 1);
-    let before = later(&m, OUTPUT_STALLED.saturating_sub(Duration::from_millis(1)));
+    let before = m
+        .clock
+        .after(OUTPUT_STALLED.saturating_sub(Duration::from_millis(1)));
     assert_eq!(reads(tick_at(&mut m, before)), Vec::new());
 }
 
@@ -102,7 +104,7 @@ fn a_request_still_with_the_worker_is_not_repeated_before_it_has_stalled() {
 fn a_stalled_request_is_made_again_and_the_newest_answer_to_either_wins() {
     let mut m = on_command(&["c1"]);
     let first = reads(tick(&mut m))[0].1;
-    let stalled = later(&m, OUTPUT_STALLED);
+    let stalled = m.clock.after(OUTPUT_STALLED);
     let second = reads(tick_at(&mut m, stalled));
     assert_eq!(second.len(), 1);
     answer(&mut m, AGENT, "c1", first, Ok(tail("slow\n")));
@@ -119,10 +121,10 @@ fn a_stalled_request_is_made_again_and_the_newest_answer_to_either_wins() {
 fn reads_that_always_take_longer_than_the_stall_still_end_in_an_answer() {
     let mut m = on_command(&["c1"]);
     let t1 = reads(tick(&mut m))[0].1;
-    m.clock = later(&m, OUTPUT_STALLED);
+    m.clock = m.clock.after(OUTPUT_STALLED);
     let moment = m.clock;
     let t2 = reads(tick_at(&mut m, moment))[0].1;
-    m.clock = later(&m, Duration::from_secs(5));
+    m.clock = m.clock.after(Duration::from_secs(5));
     answer(&mut m, AGENT, "c1", t1, Ok(tail("first\n")));
     assert_eq!(heard(&m, "c1").as_deref(), Some("first\n"));
     assert_ne!(t1, t2);
@@ -135,13 +137,13 @@ fn the_first_answer_is_said_to_be_taking_long_only_once_the_wait_has_lasted() {
     let stalled_at = |m: &Model, at: Moment| {
         m.command_output(&name(AGENT), &id("c1"))
             .expect("asked")
-            .stalled(at.mono)
+            .stalled(at.mono())
     };
     assert!(!stalled_at(&m, m.clock));
-    let stalled = later(&m, OUTPUT_STALLED);
+    let stalled = m.clock.after(OUTPUT_STALLED);
     assert!(stalled_at(&m, stalled));
     reads(tick_at(&mut m, stalled));
-    let after = later(&m, OUTPUT_STALLED);
+    let after = m.clock.after(OUTPUT_STALLED);
     assert!(
         stalled_at(&m, after),
         "asking again doesn't restart the wait"
@@ -152,11 +154,13 @@ fn the_first_answer_is_said_to_be_taking_long_only_once_the_wait_has_lasted() {
 fn the_refresh_is_measured_from_the_answer_and_not_from_the_ask() {
     let mut m = on_command(&["c1"]);
     let ticket = reads(tick(&mut m))[0].1;
-    m.clock = later(&m, Duration::from_secs(10));
+    m.clock = m.clock.after(Duration::from_secs(10));
     answer(&mut m, AGENT, "c1", ticket, Ok(tail("slow\n")));
-    let soon = later(&m, OUTPUT_REFRESH.saturating_sub(Duration::from_millis(1)));
+    let soon = m
+        .clock
+        .after(OUTPUT_REFRESH.saturating_sub(Duration::from_millis(1)));
     assert_eq!(reads(tick_at(&mut m, soon)), Vec::new());
-    let due = later(&m, OUTPUT_REFRESH);
+    let due = m.clock.after(OUTPUT_REFRESH);
     assert_eq!(reads(tick_at(&mut m, due)).len(), 1);
 }
 
@@ -165,7 +169,7 @@ fn an_answered_request_is_repeated_with_a_new_ticket() {
     let mut m = on_command(&["c1"]);
     let ticket = reads(tick(&mut m))[0].1;
     answer(&mut m, AGENT, "c1", ticket, Ok(tail("one\n")));
-    let due = later(&m, OUTPUT_REFRESH);
+    let due = m.clock.after(OUTPUT_REFRESH);
     let again = reads(tick_at(&mut m, due));
     assert_eq!(again.len(), 1);
     assert_ne!(again[0].1, ticket);
@@ -228,7 +232,7 @@ fn a_request_from_before_the_command_was_dropped_and_listed_again_is_not_answere
 fn a_failed_read_is_told_once_until_a_read_succeeds() {
     let mut m = on_command(&["c1"]);
     let ask = |m: &mut Model, secs: u64| {
-        let at = later(m, Duration::from_secs(secs));
+        let at = m.clock.after(Duration::from_secs(secs));
         reads(tick_at(m, at))[0].1
     };
     let ticket = ask(&mut m, 0);
@@ -251,7 +255,7 @@ fn a_failed_read_keeps_the_last_output_it_found_beside_the_failure() {
     let mut m = on_command(&["c1"]);
     let ticket = reads(tick(&mut m))[0].1;
     answer(&mut m, AGENT, "c1", ticket, Ok(tail("good\n")));
-    let due = later(&m, OUTPUT_REFRESH);
+    let due = m.clock.after(OUTPUT_REFRESH);
     let ticket = reads(tick_at(&mut m, due))[0].1;
     answer(&mut m, AGENT, "c1", ticket, failure());
     let watch = m.command_output(&name(AGENT), &id("c1")).expect("kept");
@@ -266,7 +270,7 @@ fn ended_with_a_last_read(listed_when_read: bool) -> Model {
     if !listed_when_read {
         run_commands(&mut m, AGENT, &[], FOUR_MINUTES);
         m.hold_activity_row();
-        let again = later(&m, OUTPUT_REFRESH);
+        let again = m.clock.after(OUTPUT_REFRESH);
         let ticket = reads(tick_at(&mut m, again))[0].1;
         answer(&mut m, AGENT, "c1", ticket, Ok(tail("last words\n")));
     }
@@ -282,11 +286,11 @@ fn a_command_that_ended_after_its_last_read_is_read_once_more_and_then_never() {
         m.hover(),
         Some(crate::document::Hover::Command(..))
     ));
-    let soon = later(&m, Duration::from_millis(10));
+    let soon = m.clock.after(Duration::from_millis(10));
     let once = reads(tick_at(&mut m, soon));
     assert_eq!(once.len(), 1, "what it printed since the last read");
     answer(&mut m, AGENT, "c1", once[0].1, Ok(tail("final\n")));
-    let much_later = later(&m, OUTPUT_REFRESH * 10);
+    let much_later = m.clock.after(OUTPUT_REFRESH * 10);
     assert_eq!(reads(tick_at(&mut m, much_later)), Vec::new());
     assert_eq!(heard(&m, "c1").as_deref(), Some("final\n"));
 }
@@ -298,7 +302,7 @@ fn a_command_whose_last_read_was_after_it_ended_is_not_read_again() {
         m.hover(),
         Some(crate::document::Hover::Command(..))
     ));
-    let much_later = later(&m, OUTPUT_REFRESH * 10);
+    let much_later = m.clock.after(OUTPUT_REFRESH * 10);
     assert_eq!(reads(tick_at(&mut m, much_later)), Vec::new());
     assert_eq!(heard(&m, "c1").as_deref(), Some("last words\n"));
 }
@@ -321,14 +325,14 @@ fn switching_to_another_row_and_back_keeps_the_answer_and_does_not_ask_again_bef
     let (shown, ticket, _) = reads(tick(&mut m)).remove(0);
     answer(&mut m, AGENT, &shown, ticket, Ok(tail("kept\n")));
     m.point_at_row(|_, _| 0);
-    let soon = later(&m, Duration::from_secs(1));
+    let soon = m.clock.after(Duration::from_secs(1));
     assert_eq!(
         reads(tick_at(&mut m, soon)),
         Vec::new(),
         "on the activity row"
     );
     m.point_at_row(|_, last| last);
-    let back = later(&m, Duration::from_secs(1));
+    let back = m.clock.after(Duration::from_secs(1));
     assert_eq!(
         reads(tick_at(&mut m, back)),
         Vec::new(),
@@ -344,7 +348,7 @@ fn a_row_shown_again_after_the_refresh_asks_again_and_keeps_the_answer_meanwhile
     answer(&mut m, AGENT, "c1", ticket, Ok(tail("kept\n")));
     m.point_at_row(|_, _| 0);
     m.point_at_row(|_, last| last);
-    let due = later(&m, OUTPUT_REFRESH);
+    let due = m.clock.after(OUTPUT_REFRESH);
     assert_eq!(reads(tick_at(&mut m, due)).len(), 1);
     assert_eq!(
         heard(&m, "c1").as_deref(),

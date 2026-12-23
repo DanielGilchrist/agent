@@ -155,10 +155,10 @@ fn the_fallback_warning_set_at_startup_survives_keys_and_the_nav_key_until_its_t
     assert!(!in_agent(&m), "the default nav key leaves");
     update(&mut m, key(KeyCode::Char('j')));
     assert_eq!(status(&m), warned, "keys don't clear it");
-    let almost = later(&m, crate::model::WARNING_TTL);
+    let almost = m.clock.after(crate::model::WARNING_TTL);
     tick_at(&mut m, almost);
     assert_eq!(status(&m), warned, "kept for exactly its time to live");
-    let over = later(&m, Duration::from_millis(1));
+    let over = m.clock.after(Duration::from_millis(1));
     tick_at(&mut m, over);
     assert_eq!(status(&m), None);
 }

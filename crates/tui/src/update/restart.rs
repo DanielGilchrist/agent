@@ -167,7 +167,7 @@ pub(super) fn on_restarted(m: &mut Model, name: &SessionName, finish: Finish) ->
     };
     batch.answer(name, finish);
     if batch.is_done() {
-        m.status = Some(batch.summary(m.clock.mono));
+        m.status = Some(batch.summary(m.clock.mono()));
         m.restarts = None;
     }
     if m.selected_entry().is_some_and(|e| e.name() == name) {

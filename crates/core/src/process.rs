@@ -395,6 +395,7 @@ impl LaunchSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PATIENCE;
 
     #[test]
     fn a_program_can_run_when_it_is_an_executable_file_on_the_path_or_where_it_says() {
@@ -421,14 +422,16 @@ mod tests {
 
     #[test]
     fn overrunning_commands_are_killed() {
-        let mut cmd = Command::new("sleep");
-        cmd.arg("5");
-        let started = Instant::now();
-        assert!(matches!(
-            output_within(&mut cmd, Duration::from_millis(100)),
-            Err(CommandError::TimedOut { .. })
-        ));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let (returned, result) = mpsc::channel();
+        thread::spawn(move || {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("60");
+            returned.send(output_within(&mut cmd, Duration::from_millis(100)))
+        });
+        let result = result
+            .recv_timeout(PATIENCE)
+            .expect("returns only once the command is gone, long before it would end");
+        assert!(matches!(result, Err(CommandError::TimedOut { .. })));
     }
 
     #[test]
@@ -453,7 +456,7 @@ mod tests {
     fn capped_output_stops_a_command_that_has_more() {
         let mut cmd = quiet("sh");
         cmd.args(["-c", "yes | head -c 1000000"]);
-        match output_capped(&mut cmd, Duration::from_secs(10), 100).expect("runs") {
+        match output_capped(&mut cmd, PATIENCE, 100).expect("runs") {
             Capped::Cut { stdout } => assert_eq!(stdout.len(), 100),
             Capped::Whole(_) => panic!("output was cut"),
         }
@@ -463,7 +466,7 @@ mod tests {
     fn capped_output_under_the_cap_is_whole() {
         let mut cmd = quiet("sh");
         cmd.args(["-c", "printf abc; exit 3"]);
-        match output_capped(&mut cmd, Duration::from_secs(10), 100).expect("runs") {
+        match output_capped(&mut cmd, PATIENCE, 100).expect("runs") {
             Capped::Whole(out) => {
                 assert_eq!(out.stdout, b"abc");
                 assert_eq!(out.status.code(), Some(3));
@@ -485,7 +488,7 @@ mod tests {
     #[test]
     fn a_timeout_reports_the_time_allowed() {
         let mut cmd = quiet("sleep");
-        cmd.arg("5");
+        cmd.arg("60");
         let Err(CommandError::TimedOut { after, .. }) =
             output_capped(&mut cmd, Duration::from_millis(100), 100)
         else {

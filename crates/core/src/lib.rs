@@ -20,3 +20,6 @@ pub mod size;
 pub mod testing;
 pub mod theme;
 pub mod visible;
+
+#[cfg(test)]
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);

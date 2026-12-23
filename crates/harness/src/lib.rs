@@ -3584,8 +3584,12 @@ mod tests {
             let l = layout();
             std::fs::write(l.output_in("session-old"), "old\n").expect("writes");
             assert_eq!(text_of(&l.read()), "old\n");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            std::fs::write(l.output_in("session-new"), "new\n").expect("writes");
+            let new = l.output_in("session-new");
+            std::fs::write(&new, "new\n").expect("writes");
+            std::fs::File::open(&new)
+                .expect("opens")
+                .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+                .expect("sets mtime");
             let seen: Vec<String> = (0..12).map(|_| text_of(&l.read()).to_string()).collect();
             assert_eq!(
                 seen.first().map(String::as_str),

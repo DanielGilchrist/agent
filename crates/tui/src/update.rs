@@ -315,7 +315,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         }
         Msg::Inspected { name, read } => on_inspected(m, &name, read),
         Msg::Document { key, result } => {
-            m.docs.loaded(&key, result, m.clock.mono);
+            m.docs.loaded(&key, result, m.clock.mono());
             Vec::new()
         }
         Msg::Activity { name, detail } => {
@@ -443,7 +443,7 @@ fn probe_interrupts(m: &mut Model) -> Vec<Effect> {
     let Some(snapshot) = m.snapshot() else {
         return Vec::new();
     };
-    let now = m.clock.mono;
+    let now = m.clock.mono();
     let due: Vec<(SessionName, TranscriptRef, Standing)> = snapshot
         .entries()
         .filter(|(_, e)| matches!(e.state(), EntryState::Live))
@@ -684,7 +684,7 @@ fn ask_for_name(m: &mut Model) -> Option<Effect> {
     let NamingState::Due(at) = form.naming.state else {
         return None;
     };
-    if m.clock.mono < at {
+    if m.clock.mono() < at {
         return None;
     }
     form.naming.state = NamingState::Idle;
@@ -740,11 +740,6 @@ fn check_dir(m: &mut Model) -> Option<Effect> {
     };
     form.dir = DirCheck::Asked(path.clone());
     Some(Effect::Job(Job::CheckDir(path)))
-}
-
-/// [`tick_at`] at the real time.
-pub fn tick(m: &mut Model) -> Vec<Effect> {
-    tick_at(m, Moment::now())
 }
 
 /// Brings everything a draw would otherwise have to decide up to date: the
@@ -860,7 +855,7 @@ fn tick_effects(m: &mut Model) -> Vec<Effect> {
             StatusKind::Warning => WARNING_TTL,
             StatusKind::Error => return false,
         };
-        m.clock.mono.saturating_duration_since(s.at) > lives
+        m.clock.mono().saturating_duration_since(s.at) > lives
     }) {
         m.status = None;
     }
@@ -895,7 +890,7 @@ fn check_first(m: &mut Model, name: &SessionName, then: Checked) -> Effect {
     m.set_pane(Pane::Checking {
         name: name.clone(),
         then,
-        until: m.clock.mono + CHECK_TIMEOUT,
+        until: m.clock.mono() + CHECK_TIMEOUT,
     });
     Effect::CheckElsewhere(looking(m, Need::Decision))
 }
@@ -924,7 +919,7 @@ fn starting(m: &mut Model, name: &SessionName) -> Ticket {
             from: m.panel.seat(),
         },
     );
-    let now = m.clock.wall;
+    let now = m.clock.wall();
     m.track(name).launched(now);
     ticket
 }
@@ -1179,7 +1174,7 @@ fn check_timed_out(m: &mut Model) -> Vec<Effect> {
     let late = match &m.pane {
         Pane::Checking {
             name, then, until, ..
-        } if m.clock.mono >= *until => Some((name.clone(), then.clone())),
+        } if m.clock.mono() >= *until => Some((name.clone(), then.clone())),
         _ => None,
     };
     late.map_or_else(Vec::new, |(name, then)| checked(m, name, then))
@@ -1240,7 +1235,7 @@ pub fn recheck_elsewhere(m: &mut Model) -> Option<Look> {
 /// Looks for other windows once an action has had time to open one. A pane
 /// waiting on its own look or client keeps the ask for the tick after.
 fn recheck_elsewhere_when_due(m: &mut Model) -> Option<Effect> {
-    m.elsewhere_due.filter(|due| m.clock.mono >= *due)?;
+    m.elsewhere_due.filter(|due| m.clock.mono() >= *due)?;
     let look = recheck_elsewhere(m)?;
     m.elsewhere_due = None;
     Some(Effect::CheckElsewhere(look))
@@ -1267,7 +1262,7 @@ fn enter_intent(m: &Model, name: &SessionName) -> Entering {
 
 /// Attaches the selected live agent once the cursor has rested on it.
 fn preview(m: &mut Model) -> Option<Effect> {
-    let due = m.preview_at.is_some_and(|t| m.clock.mono >= t);
+    let due = m.preview_at.is_some_and(|t| m.clock.mono() >= t);
     if !due || matches!(m.focus(), Focus::Agent(_)) {
         return None;
     }
@@ -1298,7 +1293,7 @@ fn on_launched(m: &mut Model, ticket: Ticket, result: Result<Launch, Cause>) -> 
     m.launching.retain(|(t, _)| *t != ticket);
     match result {
         Ok(launch) => {
-            let now = m.clock.wall;
+            let now = m.clock.wall();
             m.track(&launch.session).launched(now);
             if matches!(&m.overlay, Overlay::New(form) if matches!(form.phase, Phase::Submitting { ticket: t, .. } if t == ticket))
             {
@@ -1377,7 +1372,7 @@ fn report(m: &mut Model, outcome: Outcome) {
 /// and move the cursor off an agent that's gone.
 fn on_activities(m: &mut Model, activities: HashMap<SessionName, Activity>) -> Vec<Effect> {
     if newly_waiting(m, &activities) {
-        let allowed = m.last_bell.map_or(m.clock.mono, |at| at + BELL_EVERY);
+        let allowed = m.last_bell.map_or(m.clock.mono(), |at| at + BELL_EVERY);
         m.bell_due = Some(m.bell_due.map_or(allowed, |due| due.min(allowed)));
     }
     note_baselines(m, &activities);
@@ -1463,7 +1458,7 @@ fn forget_unlisted(m: &mut Model) {
 /// Asks for what [3]'s cursor is on once it has rested there.
 fn read_document(m: &mut Model) -> Option<Effect> {
     let (key, worktree) = m.hovered_document()?;
-    let due = m.docs.due(m.clock.mono)?;
+    let due = m.docs.due(m.clock.mono())?;
     debug_assert_eq!(due, key);
     let reuse = match &due {
         Key::Folder(folder) => {
@@ -1486,7 +1481,7 @@ fn read_subagent(m: &mut Model) -> Option<Effect> {
     let (name, id) = m.subagent_selected()?;
     let workdir = selected_root(m)?;
     let events = m.activity(&name)?.events;
-    let now = m.clock.mono;
+    let now = m.clock.mono();
     let watched = m.watched(&(name.clone(), id.clone()));
     if matches!(watched.and_then(|w| w.watch.log.as_ref()), Some(Ok(Some(detail))) if matches!(detail.outcome, agent_core::ports::Outcome::Finished { .. }))
     {
@@ -1513,7 +1508,7 @@ fn read_command_output(m: &mut Model) -> Option<Effect> {
     let workdir = selected_root(m)?;
     let at = m.activity(&name)?.transcript.clone();
     let presence = m.activity_list().command(&id)?.presence;
-    let now = m.clock.mono;
+    let now = m.clock.mono();
     if !m
         .tracked(&name)
         .and_then(|t| t.command_outputs.get(&id))
@@ -1546,7 +1541,7 @@ fn read_activity(m: &mut Model) -> Option<Effect> {
     let workdir = selected_root(m)?;
     let activity = m.activity(&name)?;
     let (events, at) = (activity.events, activity.transcript.clone());
-    let now = m.clock.mono;
+    let now = m.clock.mono();
     let growing = m.activity_running(&name);
     if !m
         .tracked(&name)
@@ -1565,7 +1560,7 @@ fn read_activity(m: &mut Model) -> Option<Effect> {
 /// is new to them, and a finished activity they haven't looked at is
 /// acknowledged, so the `✓` and the `since you looked` marker clear together.
 fn look(m: &mut Model, after: Duration) -> Option<Job> {
-    let now = m.clock.mono;
+    let now = m.clock.mono();
     let focused = m.terminal != TerminalFocus::Unfocused;
     let viewing = match m.hover() {
         Some(crate::document::Hover::Activity(name)) if focused => Some(name),
@@ -1604,7 +1599,7 @@ fn look(m: &mut Model, after: Duration) -> Option<Job> {
         .map(|(name, _)| name.clone());
     let front = watching.or(steady).filter(|_| focused);
     if let Some(name) = &front {
-        let wall = m.clock.wall;
+        let wall = m.clock.wall();
         m.track(name).activity_view.looked.seen = Some(wall);
     }
     let name = front?;
@@ -1626,7 +1621,7 @@ fn forget_gone(m: &mut Model) {
         return;
     };
     let known: HashSet<SessionName> = snapshot.entries().map(|(_, e)| e.name().clone()).collect();
-    let now = m.clock.wall;
+    let now = m.clock.wall();
     for (name, tracked) in &mut m.agents {
         if known.contains(name) {
             tracked.listed();
@@ -1687,7 +1682,7 @@ fn inspect(m: &mut Model) -> Vec<Effect> {
     let Some(snapshot) = m.snapshot() else {
         return Vec::new();
     };
-    let now = m.clock.mono;
+    let now = m.clock.mono();
     let due: Vec<_> = snapshot
         .entries()
         .filter(|(_, e)| e.head().is_some())
@@ -1737,9 +1732,9 @@ pub fn terminal_returned(m: &mut Model) {
 
 /// Rings the queued bell once the rate limit allows.
 fn bell(m: &mut Model) -> Option<Effect> {
-    m.bell_due.filter(|due| m.clock.mono >= *due)?;
+    m.bell_due.filter(|due| m.clock.mono() >= *due)?;
     m.bell_due = None;
-    m.last_bell = Some(m.clock.mono);
+    m.last_bell = Some(m.clock.mono());
     Some(Effect::Bell)
 }
 
@@ -3162,7 +3157,7 @@ fn run_action(m: &mut Model, target: &SessionName, action: &Action) -> Vec<Effec
     };
     match action.invoke(ctx) {
         Ok(Invocation::Run(launch)) => {
-            m.elsewhere_due = Some(m.clock.mono + ELSEWHERE_RECHECK_AFTER);
+            m.elsewhere_due = Some(m.clock.mono() + ELSEWHERE_RECHECK_AFTER);
             vec![Effect::Job(Job::Run {
                 label: format!("{} on {target}", action.label),
                 launch,
@@ -3174,7 +3169,7 @@ fn run_action(m: &mut Model, target: &SessionName, action: &Action) -> Vec<Effec
         }],
         Ok(Invocation::TerminalEvent { name, value }) => {
             m.info(format!("sent {} for {target}", action.label));
-            m.elsewhere_due = Some(m.clock.mono + ELSEWHERE_RECHECK_AFTER);
+            m.elsewhere_due = Some(m.clock.mono() + ELSEWHERE_RECHECK_AFTER);
             vec![Effect::TerminalEvent { name, value }]
         }
         Err(missing) => {
@@ -3847,7 +3842,7 @@ fn list_pull_requests(m: &mut Model, max_age: Duration) -> Vec<Effect> {
         })
         .collect();
     m.pulls
-        .due(wanted, m.clock.mono, max_age)
+        .due(wanted, m.clock.mono(), max_age)
         .into_iter()
         .map(Effect::ListPullRequests)
         .collect()
@@ -3859,7 +3854,7 @@ fn on_pull_requests(
     result: Result<Vec<agent_core::ports::BranchPullRequest>, Unavailable>,
 ) {
     let name = repo.name().into_owned();
-    if let Some(failed) = m.pulls.answered(repo, m.clock.mono, result)
+    if let Some(failed) = m.pulls.answered(repo, m.clock.mono(), result)
         && failed.kind != Unlisted::NotHosted
     {
         m.info(format!(
@@ -3971,7 +3966,7 @@ fn delete_word(text: &mut String) {
 /// Applies `edit` to the open form (unless it's creating), then refreshes
 /// its checks.
 fn edit_form(m: &mut Model, edit: impl FnOnce(&mut NewAgent)) {
-    let now = m.clock.mono;
+    let now = m.clock.mono();
     let limit = m.name_limit;
     if let Overlay::New(form) = &mut m.overlay {
         if let Phase::Submitting { .. } = form.phase {
@@ -4286,7 +4281,6 @@ fn on_mouse(m: &mut Model, mouse: MouseEvent) -> Vec<Effect> {
 #[cfg(test)]
 mod tests {
     use crate::track::{LOG_REFRESH, LOG_SLOW_REFRESH, PROBE_EVERY};
-    use std::time::{Instant, SystemTime};
 
     use crate::model::{Found, Unsent};
 
@@ -4297,6 +4291,7 @@ mod tests {
     use crossterm::event::KeyEvent;
 
     use super::*;
+    use crate::fixtures::tick;
     use crate::fixtures::{asking, name, reported, wt};
     use crate::model::{Blocked, CheckoutNaming, Launchable, NameCheck, PrBranch, Row, Visibility};
 
@@ -5148,7 +5143,7 @@ mod tests {
         m.track(&name("fix")).inspection = Some(Inspection {
             events: None,
             unreported: crate::model::Unreported::default(),
-            at: Instant::now(),
+            at: m.clock.mono(),
         });
         refreshed(&mut m, &["a.rs", "aa/z.rs", "b.rs", "c.rs"]);
         assert_eq!(on(&m), Some("c.rs".into()), "rows above came and went");
@@ -6167,14 +6162,6 @@ mod tests {
         );
     }
 
-    /// The moment `after` past the model's clock.
-    fn later(m: &Model, after: Duration) -> Moment {
-        Moment {
-            wall: m.clock.wall + after,
-            mono: m.clock.mono + after,
-        }
-    }
-
     mod interrupts {
         use super::*;
         use agent_core::ports::{Probe, TranscriptStamp};
@@ -6280,9 +6267,9 @@ mod tests {
         fn an_agent_is_read_again_only_once_the_interval_has_passed() {
             let mut m = watching(&[(WORKER, working())]);
             assert_eq!(probes(&tick(&mut m)).len(), 1);
-            let soon = later(&m, PROBE_EVERY / 2);
+            let soon = m.clock.after(PROBE_EVERY / 2);
             assert_eq!(probes(&tick_at(&mut m, soon)), [], "too soon");
-            let due = later(&m, PROBE_EVERY);
+            let due = m.clock.after(PROBE_EVERY);
             assert_eq!(probes(&tick_at(&mut m, due)).len(), 1);
         }
 
@@ -6292,7 +6279,7 @@ mod tests {
             let proof = standing(&m);
             assert_eq!(probes(&tick(&mut m)), [(WORKER.to_string(), None)]);
             answer(&mut m, proof, Ok(Probe::Going(stamp(10))));
-            let due = later(&m, PROBE_EVERY);
+            let due = m.clock.after(PROBE_EVERY);
             assert_eq!(
                 probes(&tick_at(&mut m, due)),
                 [(WORKER.to_string(), Some(stamp(10)))]
@@ -6306,7 +6293,7 @@ mod tests {
             tick(&mut m);
             answer(&mut m, proof, Ok(Probe::Going(stamp(10))));
             newer(&mut m);
-            let due = later(&m, PROBE_EVERY);
+            let due = m.clock.after(PROBE_EVERY);
             assert_eq!(probes(&tick_at(&mut m, due)), [(WORKER.to_string(), None)]);
         }
 
@@ -6316,10 +6303,10 @@ mod tests {
             let old = standing(&m);
             tick(&mut m);
             newer(&mut m);
-            let due = later(&m, PROBE_EVERY);
+            let due = m.clock.after(PROBE_EVERY);
             tick_at(&mut m, due);
             answer(&mut m, old, Ok(Probe::Going(stamp(10))));
-            let due = later(&m, PROBE_EVERY * 2);
+            let due = m.clock.after(PROBE_EVERY * 2);
             assert_eq!(probes(&tick_at(&mut m, due)), [(WORKER.to_string(), None)]);
         }
 
@@ -6329,12 +6316,12 @@ mod tests {
             let proof = standing(&m);
             tick(&mut m);
             answer(&mut m, proof, Ok(Probe::Going(stamp(10))));
-            let due = later(&m, PROBE_EVERY);
+            let due = m.clock.after(PROBE_EVERY);
             tick_at(&mut m, due);
             answer(&mut m, proof, Err(Cause::message("io".into())));
             assert!(status(&m).contains("couldn't read auth-refresh-2's transcript"));
             m.status = None;
-            let due = later(&m, PROBE_EVERY * 2);
+            let due = m.clock.after(PROBE_EVERY * 2);
             assert_eq!(probes(&tick_at(&mut m, due)), [(WORKER.to_string(), None)]);
             answer(&mut m, proof, Err(Cause::message("io".into())));
             assert_eq!(status(&m), "", "once is enough");
@@ -6346,10 +6333,10 @@ mod tests {
             let proof = standing(&m);
             tick(&mut m);
             answer(&mut m, proof, Ok(Probe::NoTranscript));
-            let due = later(&m, PROBE_EVERY * 5);
+            let due = m.clock.after(PROBE_EVERY * 5);
             assert_eq!(probes(&tick_at(&mut m, due)), []);
             newer(&mut m);
-            let due = later(&m, PROBE_EVERY * 6);
+            let due = m.clock.after(PROBE_EVERY * 6);
             assert_eq!(
                 probes(&tick_at(&mut m, due)).len(),
                 1,
@@ -6383,14 +6370,13 @@ mod tests {
                 .filter(|e| matches!(e, Effect::SuggestName { .. }))
                 .count()
         };
-        let almost = later(
-            &m,
-            crate::model::NAMING_DEBOUNCE.saturating_sub(Duration::from_millis(1)),
-        );
+        let almost = m
+            .clock
+            .after(crate::model::NAMING_DEBOUNCE.saturating_sub(Duration::from_millis(1)));
         assert_eq!(asks(tick_at(&mut m, almost)), 0, "typing hasn't paused");
-        let paused = later(&m, Duration::from_millis(1));
+        let paused = m.clock.after(Duration::from_millis(1));
         assert_eq!(asks(tick_at(&mut m, paused)), 1);
-        let after = later(&m, crate::model::NAMING_DEBOUNCE);
+        let after = m.clock.after(crate::model::NAMING_DEBOUNCE);
         assert_eq!(asks(tick_at(&mut m, after)), 0, "asked once");
     }
 
@@ -6399,10 +6385,10 @@ mod tests {
         let mut m = model(&[]);
         open_form(&mut m);
         type_text(&mut m, "why is the export slow");
-        let half = later(&m, crate::model::NAMING_DEBOUNCE / 2);
+        let half = m.clock.after(crate::model::NAMING_DEBOUNCE / 2);
         m.clock = half;
         type_text(&mut m, "?");
-        let first_due = later(&m, crate::model::NAMING_DEBOUNCE / 2);
+        let first_due = m.clock.after(crate::model::NAMING_DEBOUNCE / 2);
         let effects = tick_at(&mut m, first_due);
         assert!(
             !effects
@@ -6410,7 +6396,7 @@ mod tests {
                 .any(|e| matches!(e, Effect::SuggestName { .. })),
             "the earlier pause was pushed back"
         );
-        let due = later(&m, crate::model::NAMING_DEBOUNCE);
+        let due = m.clock.after(crate::model::NAMING_DEBOUNCE);
         let asked: Vec<_> = tick_at(&mut m, due)
             .into_iter()
             .filter_map(|e| match e {
@@ -6425,14 +6411,14 @@ mod tests {
     fn an_info_message_expires_on_the_clock_the_tick_is_given() {
         let mut m = model(&[]);
         m.info("took a moment");
-        let almost = later(&m, INFO_TTL);
+        let almost = m.clock.after(INFO_TTL);
         tick_at(&mut m, almost);
         assert!(m.status.is_some(), "kept for exactly its time to live");
-        let over = later(&m, Duration::from_millis(1));
+        let over = m.clock.after(Duration::from_millis(1));
         tick_at(&mut m, over);
         assert!(m.status.is_none());
         m.error("kept");
-        let long = later(&m, INFO_TTL * 10);
+        let long = m.clock.after(INFO_TTL * 10);
         tick_at(&mut m, long);
         assert!(m.status.is_some(), "errors stay until a key");
     }
@@ -6441,13 +6427,12 @@ mod tests {
     fn the_preview_waits_out_its_debounce_on_the_models_clock() {
         let mut m = model(&[]);
         m.schedule_preview();
-        let almost = later(
-            &m,
-            crate::model::PREVIEW_DEBOUNCE.saturating_sub(Duration::from_millis(1)),
-        );
+        let almost = m
+            .clock
+            .after(crate::model::PREVIEW_DEBOUNCE.saturating_sub(Duration::from_millis(1)));
         tick_at(&mut m, almost);
         assert!(m.preview_at.is_some(), "still waiting");
-        let due = later(&m, Duration::from_millis(1));
+        let due = m.clock.after(Duration::from_millis(1));
         tick_at(&mut m, due);
         assert!(m.preview_at.is_none(), "taken once it is due");
     }
@@ -6539,7 +6524,7 @@ mod tests {
         let Overlay::New(f) = &mut m.overlay else {
             panic!()
         };
-        f.naming.state = NamingState::Due(Instant::now());
+        f.naming.state = NamingState::Due(m.clock.mono());
         let effects = tick(&mut m);
         let Some(edit) = effects.iter().find_map(|e| match e {
             Effect::SuggestName { edit, .. } => Some(*edit),
@@ -6796,14 +6781,13 @@ mod tests {
     fn an_action_that_leaves_the_tui_running_is_followed_shortly_by_one_look_for_other_windows() {
         for action in ['s', 't'] {
             let mut m = after_action(action);
-            let early = later(
-                &m,
-                ELSEWHERE_RECHECK_AFTER.saturating_sub(Duration::from_millis(1)),
-            );
+            let early = m
+                .clock
+                .after(ELSEWHERE_RECHECK_AFTER.saturating_sub(Duration::from_millis(1)));
             assert!(asked_needs(&tick_at(&mut m, early)).is_empty(), "not yet");
-            let due = later(&m, ELSEWHERE_RECHECK_AFTER);
+            let due = m.clock.after(ELSEWHERE_RECHECK_AFTER);
             assert_eq!(asked_needs(&tick_at(&mut m, due)), [Need::Refresh]);
-            let after = later(&m, ELSEWHERE_RECHECK_AFTER * 2);
+            let after = m.clock.after(ELSEWHERE_RECHECK_AFTER * 2);
             assert!(
                 asked_needs(&tick_at(&mut m, after)).is_empty(),
                 "asked once"
@@ -6814,15 +6798,15 @@ mod tests {
     #[test]
     fn the_look_after_an_action_waits_for_a_pane_that_is_checking_and_asks_once_it_settles() {
         let mut m = after_action('s');
-        let due = later(&m, ELSEWHERE_RECHECK_AFTER);
+        let due = m.clock.after(ELSEWHERE_RECHECK_AFTER);
         m.pane = Pane::Checking {
             name: name("fix"),
             then: Checked::Preview,
-            until: due.mono + Duration::from_secs(60),
+            until: due.mono() + Duration::from_secs(60),
         };
         assert!(asked_needs(&tick_at(&mut m, due)).is_empty(), "deferred");
         m.pane = Pane::Empty;
-        let next = later(&m, Duration::from_millis(100));
+        let next = m.clock.after(Duration::from_millis(100));
         assert_eq!(asked_needs(&tick_at(&mut m, next)), [Need::Refresh]);
     }
 
@@ -6833,7 +6817,7 @@ mod tests {
         m.track(&name("fix")).inspection = Some(Inspection {
             events: None,
             unreported: crate::model::Unreported::default(),
-            at: m.clock.mono,
+            at: m.clock.mono(),
         });
         update(
             &mut m,
@@ -6908,7 +6892,7 @@ mod tests {
             Msg::Snapshot(Ok((snapshot(sessions, &[]), Vec::new()))),
         );
         assert_eq!(selected(&m).as_deref(), Some("web"));
-        m.preview_at = m.preview_at.map(|_| Instant::now());
+        m.preview_at = m.preview_at.map(|_| m.clock.mono());
         let effects = tick(&mut m);
         assert_eq!(checked_sessions(&m, &effects), ["web"]);
         let effects = crate::fixtures::sighted(&mut m, &[]);
@@ -7234,7 +7218,7 @@ mod tests {
     }
 
     fn after_the_preview(m: &mut Model) {
-        let due = later(m, crate::model::PREVIEW_DEBOUNCE);
+        let due = m.clock.after(crate::model::PREVIEW_DEBOUNCE);
         tick_at(m, due);
     }
 
@@ -8215,9 +8199,13 @@ mod tests {
             [""; 0],
             "the cursor hasn't rested"
         );
-        std::thread::sleep(crate::document::REST + Duration::from_millis(20));
+        let almost = m
+            .clock
+            .after(crate::document::REST.saturating_sub(Duration::from_millis(1)));
+        assert_eq!(diff_reads(tick_at(&mut m, almost)), [""; 0], "not quite");
+        let rested = m.clock.after(Duration::from_millis(1));
         assert_eq!(
-            diff_reads(tick(&mut m)),
+            diff_reads(tick_at(&mut m, rested)),
             ["src/triage/flow.ts /w/helpcentre0/obs-layout-4"]
         );
         assert_eq!(diff_reads(tick(&mut m)), [""; 0], "asked once");
@@ -8386,8 +8374,8 @@ mod tests {
                 .count(),
             0
         );
-        std::thread::sleep(crate::document::REST + Duration::from_millis(20));
-        let asked: Vec<_> = tick(&mut m)
+        let rested = m.clock.after(crate::document::REST);
+        let asked: Vec<_> = tick_at(&mut m, rested)
             .into_iter()
             .filter(|e| {
                 matches!(
@@ -8620,7 +8608,7 @@ mod tests {
                 id: agent_core::activity::ToolId::new("t1"),
                 name: "Bash".into(),
                 target: None,
-                since: m.clock.wall,
+                since: m.clock.wall(),
             }],
         };
         m.activities
@@ -8711,7 +8699,7 @@ mod tests {
         let mut launched = Activity::next(
             None,
             Reported::main(MainEvent::Launched(Join::Untraced)),
-            m.clock.wall - Duration::from_secs(1),
+            m.clock.wall() - Duration::from_secs(1),
         );
         launched.events = 1;
         report(&mut m, launched);
@@ -8721,7 +8709,7 @@ mod tests {
             status_of(&m)
         );
 
-        let expired = later(&m, agent_core::activity::LAUNCH_GRACE);
+        let expired = m.clock.after(agent_core::activity::LAUNCH_GRACE);
         tick_at(&mut m, expired);
         assert_eq!(
             status_of(&m),
@@ -8736,7 +8724,7 @@ mod tests {
         let mut m = crate::fixtures::fleet(10);
         let mut booted = reported(State::Idle, 1);
         booted.session = crate::fixtures::booting();
-        booted.heard = m.clock.wall;
+        booted.heard = m.clock.wall();
         report(&mut m, booted);
         let (_, entry) = m
             .snapshot()
@@ -8748,7 +8736,7 @@ mod tests {
             Some(agent_core::activity::Hold::Booting)
         );
 
-        let quiet = later(&m, agent_core::activity::BOOT_QUIET);
+        let quiet = m.clock.after(agent_core::activity::BOOT_QUIET);
         tick_at(&mut m, quiet);
         let (_, entry) = m
             .snapshot()
@@ -8770,7 +8758,7 @@ mod tests {
                 "general-purpose",
                 None,
                 Launch::Background,
-                m.clock.wall - Duration::from_secs(600),
+                m.clock.wall() - Duration::from_secs(600),
             ),
         );
         report(&mut m, a);
@@ -9242,16 +9230,17 @@ mod tests {
         };
         for who in [&kept, &gone] {
             m.set_test_facts(who, Ok(facts.clone()));
+            let now = m.clock;
             let tracked = m.track(who);
             tracked.collapsed.insert("src".into());
             tracked.draft = vec![drafted("a.rs", "+x")];
             tracked.inspection = Some(Inspection {
                 events: None,
                 unreported: crate::model::Unreported::default(),
-                at: Instant::now(),
+                at: now.mono(),
             });
             tracked.company = crate::fixtures::in_nvim();
-            tracked.launched(SystemTime::now());
+            tracked.launched(now.wall());
             tracked.listed();
             m.set_log(
                 (who.clone(), AgentId::new("s1")),
@@ -9271,7 +9260,7 @@ mod tests {
     fn a_launch_is_kept_until_its_session_has_been_listed_once() {
         let mut m = crate::fixtures::fleet(10);
         let slow = name("slow-checkout");
-        let launched = SystemTime::now();
+        let launched = m.clock.wall();
         m.track(&slow).launched(launched);
         forget_gone(&mut m);
         assert_eq!(
@@ -9292,7 +9281,7 @@ mod tests {
         let mut m = crate::fixtures::fleet(10);
         let late = name("never-starts");
         let quiet = name("quiet-never-starts");
-        let long_ago = SystemTime::now() - crate::track::PENDING_LAUNCH_FOR * 2;
+        let long_ago = m.clock.wall() - crate::track::PENDING_LAUNCH_FOR * 2;
         for who in [&late, &quiet] {
             m.track(who).launched(long_ago);
         }
@@ -10227,10 +10216,7 @@ mod tests {
         let mut m = at_work();
         let who = name("payroll-fix-3");
         let base = m.clock;
-        let moved = |secs| Moment {
-            wall: base.wall + Duration::from_secs(secs),
-            mono: base.mono + Duration::from_secs(secs),
-        };
+        let moved = |secs| base.after(Duration::from_secs(secs));
         let now = moved(0);
         tick_at(&mut m, now);
         assert_eq!(
@@ -10247,14 +10233,14 @@ mod tests {
         assert_eq!(m.track(&who).activity_view.looked.seen, None, "only 2s");
         let steady = moved(5);
         tick_at(&mut m, steady);
-        assert_eq!(m.track(&who).activity_view.looked.seen, Some(steady.wall));
+        assert_eq!(m.track(&who).activity_view.looked.seen, Some(steady.wall()));
 
         update(&mut m, key(KeyCode::Esc));
         let later = moved(60);
         tick_at(&mut m, later);
         assert_eq!(
             m.track(&who).activity_view.looked.seen,
-            Some(steady.wall),
+            Some(steady.wall()),
             "frozen when it left the screen"
         );
         assert_eq!(m.track(&who).activity_view.looked.since, None);
@@ -10272,15 +10258,12 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::Job(Job::Acknowledge(n)) if *n == who))
         };
-        let at = |secs| Moment {
-            wall: base.wall + Duration::from_secs(secs),
-            mono: base.mono + Duration::from_secs(secs),
-        };
+        let at = |secs| base.after(Duration::from_secs(secs));
         assert!(!acknowledged(tick_at(&mut m, at(0))));
         assert!(!acknowledged(tick_at(&mut m, at(2))), "not yet 3s");
         let effects = tick_at(&mut m, at(4));
         assert!(acknowledged(effects), "the same dwell time as the marker");
-        assert_eq!(m.track(&who).activity_view.looked.seen, Some(at(4).wall));
+        assert_eq!(m.track(&who).activity_view.looked.seen, Some(at(4).wall()));
         assert!(!acknowledged(tick_at(&mut m, at(6))), "once per report");
     }
 
@@ -10304,14 +10287,11 @@ mod tests {
             crate::fixtures::connect(&mut m, "obs-layout-4", Mode::Nav);
             m.peek = Some(Peek::Pane);
             let base = m.clock;
-            let at = |secs| Moment {
-                wall: base.wall + Duration::from_secs(secs),
-                mono: base.mono + Duration::from_secs(secs),
-            };
+            let at = |secs| base.after(Duration::from_secs(secs));
             tick_at(&mut m, at(0));
             tick_at(&mut m, at(5));
             let seen = |m: &mut Model, who: &str| m.track(&name(who)).activity_view.looked.seen;
-            assert_eq!(seen(&mut m, "obs-layout-4"), Some(at(5).wall), "the pane");
+            assert_eq!(seen(&mut m, "obs-layout-4"), Some(at(5).wall()), "the pane");
             assert_eq!(seen(&mut m, "auth-refresh-2"), None, "covered by the peek");
         }
     }
@@ -10325,16 +10305,13 @@ mod tests {
         crate::fixtures::watch(&mut m, "auth-refresh-2");
         set_state(&mut m, "auth-refresh-2", done(), 1);
         let base = m.clock;
-        let at = |secs| Moment {
-            wall: base.wall + Duration::from_secs(secs),
-            mono: base.mono + Duration::from_secs(secs),
-        };
+        let at = |secs| base.after(Duration::from_secs(secs));
         tick_at(&mut m, at(0));
         let effects = tick_at(&mut m, at(5));
         let seen = |m: &mut Model, who: &str| m.track(&name(who)).activity_view.looked.seen;
         assert_eq!(
             seen(&mut m, "auth-refresh-2"),
-            Some(at(5).wall),
+            Some(at(5).wall()),
             "the float"
         );
         assert_eq!(seen(&mut m, "obs-layout-4"), None, "the pane behind it");
@@ -10356,10 +10333,7 @@ mod tests {
         update(&mut m, key(KeyCode::Char('2')));
         m.terminal = TerminalFocus::Unfocused;
         let base = m.clock;
-        let at = |secs| Moment {
-            wall: base.wall + Duration::from_secs(secs),
-            mono: base.mono + Duration::from_secs(secs),
-        };
+        let at = |secs| base.after(Duration::from_secs(secs));
         tick_at(&mut m, at(0));
         let effects = tick_at(&mut m, at(10));
         assert!(

@@ -1,7 +1,7 @@
 //! Models for tests, built the way discovery builds them.
 
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use agent_core::activity::{
     Activity, AgentId, Answer, Ask, Join, Launch, ListedCommand, Origin, Session, State, Subagent,
@@ -16,7 +16,7 @@ use agent_core::ports::{
     TrackedState, WorktreeFacts,
 };
 
-use crate::model::{Company, Connection, Cursor, Mode, Model, Pane};
+use crate::model::{Company, Connection, Cursor, Mode, Model, Moment, Pane};
 use crate::update::{Effect, update};
 use crate::worker::Msg;
 
@@ -90,6 +90,8 @@ pub fn sighted(m: &mut Model, windows: &[(&str, Company)]) -> Vec<Effect> {
     )
 }
 
+pub const PATIENCE: Duration = Duration::from_secs(30);
+
 /// A pty running `cat` as the pane's client for `agent`.
 pub fn connect(m: &mut Model, agent: &str, mode: Mode) {
     connect_with(m, agent, mode, cat());
@@ -105,7 +107,7 @@ fn connect_with(
         name: name(agent),
         term,
         mode,
-        opened: std::time::Instant::now(),
+        opened: m.clock.mono(),
         id: agent_core::ports::ClientId::new(1),
     });
 }
@@ -117,13 +119,16 @@ pub fn mouse_cat() -> agent_term::Terminal<Box<dyn agent_term::Emulator>> {
             .arg("-c")
             .arg("printf '\\033[?1000h\\033[?1006h'; exec sleep 30"),
     );
-    for _ in 0..200 {
-        let _ = term.pump();
-        if term.modes().mouse == agent_term::MouseReporting::Sgr {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    agent_term::wait_until(
+        &mut term,
+        "the program asks for mouse reports",
+        PATIENCE,
+        |term| term,
+        |term| {
+            let _ = term.pump();
+            term.modes().mouse == agent_term::MouseReporting::Sgr
+        },
+    );
     term
 }
 
@@ -169,7 +174,7 @@ pub fn watch(m: &mut Model, agent: &str) {
         name: name(agent),
         view: crate::model::WatchView::Watched(Box::new(crate::model::Watcher {
             term: cat(),
-            opened: std::time::Instant::now(),
+            opened: m.clock.mono(),
             seen,
             measure: crate::model::Measure::Idle,
         })),
@@ -215,7 +220,7 @@ pub fn wt(path: &str) -> Worktree {
 }
 
 pub fn reported(state: State, secs_ago: u64) -> Activity {
-    let since = SystemTime::now() - Duration::from_secs(secs_ago);
+    let since = moment().wall() - Duration::from_secs(secs_ago);
     let mut activity = Activity::fresh(since);
     activity.state = state;
     activity.prompt = Some("go".into());
@@ -257,8 +262,12 @@ pub fn run_commands(
     let before = activities
         .remove(&name(agent))
         .unwrap_or_else(|| reported(State::Idle, 1));
-    let after =
-        agent_core::activity::testing::with_commands(before, commands, for_how_long, m.clock.wall);
+    let after = agent_core::activity::testing::with_commands(
+        before,
+        commands,
+        for_how_long,
+        m.clock.wall(),
+    );
     activities.insert(name(agent), after);
 }
 
@@ -277,7 +286,7 @@ pub fn heard_output(
         .command_outputs
         .entry(task.parse().expect("shows"))
         .or_default();
-    watch.ask(ticket, crate::model::Presence::Listed, moment.mono);
+    watch.ask(ticket, crate::model::Presence::Listed, moment.mono());
     watch.hear(ticket, result, moment);
 }
 
@@ -330,7 +339,7 @@ fn doing(k: usize) -> Option<Activity> {
                     id: ToolId::new("t1"),
                     name: "Edit".into(),
                     target: path("src/payroll/rules/overtime/calc.ts"),
-                    since: SystemTime::now() - Duration::from_secs(38),
+                    since: moment().wall() - Duration::from_secs(38),
                 }],
             },
             38,
@@ -347,7 +356,7 @@ fn doing(k: usize) -> Option<Activity> {
                         "general-purpose",
                         Some(description.into()),
                         Launch::Background,
-                        SystemTime::now() - Duration::from_secs(30 + 10 * i as u64),
+                        moment().wall() - Duration::from_secs(30 + 10 * i as u64),
                     ),
                 );
             }
@@ -428,7 +437,6 @@ fn fleet_facts(k: usize) -> WorktreeFacts {
     }
 }
 
-/// A worktree with nothing changed, on a detached checkout with no base.
 pub fn model(start_dir: &str) -> Model {
     Model::new(
         start_dir.into(),
@@ -437,9 +445,24 @@ pub fn model(start_dir: &str) -> Model {
         "claude".into(),
         agent_core::testing::NAME_LIMIT,
         None,
+        moment(),
     )
 }
 
+/// A tick with no time passed since the model's clock.
+pub fn tick(m: &mut Model) -> Vec<crate::update::Effect> {
+    let now = m.clock;
+    crate::update::tick_at(m, now)
+}
+
+/// The time every fixture's model is at, so an age reads the same however
+/// long the test takes to build it.
+pub fn moment() -> Moment {
+    static NOW: std::sync::LazyLock<Moment> = std::sync::LazyLock::new(Moment::now);
+    *NOW
+}
+
+/// A worktree with nothing changed, on a detached checkout with no base.
 pub fn unchanged() -> WorktreeFacts {
     WorktreeFacts::unchanged(Compared::NoBase {
         checkout: Checkout::Detached("abc1234".into()),
@@ -545,7 +568,7 @@ pub fn fleet(n: usize) -> Model {
 pub fn launched(ago: Duration) -> Session {
     Session::Launched {
         join: Join::Untraced,
-        at: SystemTime::now() - ago,
+        at: moment().wall() - ago,
     }
 }
 

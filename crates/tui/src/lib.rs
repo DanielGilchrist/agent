@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use agent_core::config::{Config, Sources};
 use agent_core::editor::{Editor, EditorError, Target};
@@ -373,7 +373,7 @@ impl Runtime {
             id: ClientId::new(term.pid()),
             term,
             mode: Mode::Nav,
-            opened: m.clock.mono,
+            opened: m.clock.mono(),
         }));
         m.touch_mru(name);
         for work in update::connected(m, arrival) {
@@ -385,7 +385,7 @@ impl Runtime {
     /// Starts, or restarts, the float's read-only view at the size the
     /// session host reports for it.
     fn observe(&self, m: &mut Model, observation: Observation, ticket: Ticket) -> Result<()> {
-        let now = m.clock.mono;
+        let now = m.clock.mono();
         let Some(watch) = m.watch_mut().filter(|w| w.awaiting(ticket).is_some()) else {
             return Ok(());
         };
@@ -676,7 +676,7 @@ impl Runtime {
         m.clock = Moment::now();
         match edited {
             Ok(Some(task)) => {
-                let now = m.clock.mono;
+                let now = m.clock.mono();
                 let limit = m.name_limit;
                 if let model::Overlay::New(form) = &mut m.overlay {
                     form.task = task;
@@ -748,7 +748,7 @@ impl Runtime {
 }
 
 pub fn run(options: Options) -> Result<()> {
-    clear_stale_transcripts(&std::env::temp_dir(), TRANSCRIPT_KEPT);
+    clear_stale_transcripts(&std::env::temp_dir(), TRANSCRIPT_KEPT, Moment::now().wall());
     let label = options
         .backend
         .harnesses
@@ -794,6 +794,7 @@ fn event_loop(
         label,
         rt.backend.host.name_limit(),
         options.home,
+        Moment::now(),
     );
     m.follow = rt
         .backend
@@ -805,7 +806,7 @@ fn event_loop(
     rt.start_keys(&mut m, keys, &options.config)?;
     m.actions = options.config.actions;
     m.palette = palette;
-    let mut last_refresh = Instant::now();
+    let mut last_refresh = m.clock.mono();
     let mut last_selection = None;
     let mut last_title = String::new();
 
@@ -836,7 +837,7 @@ fn event_loop(
             last_title = title;
         }
 
-        let mut effects = update::tick(&mut m);
+        let mut effects = update::tick_at(&mut m, Moment::now());
         match inbox.recv_timeout(FRAME) {
             Ok(msg) => {
                 m.clock = Moment::now();
@@ -862,8 +863,8 @@ fn event_loop(
             rt.send(Job::Select(selection))?;
         }
 
-        if last_refresh.elapsed() >= REFRESH_EVERY {
-            last_refresh = Instant::now();
+        if m.clock.mono().saturating_duration_since(last_refresh) >= REFRESH_EVERY {
+            last_refresh = m.clock.mono();
             rt.workers
                 .refresh
                 .send(())
@@ -905,7 +906,7 @@ const TRANSCRIPT_PREFIX: &str = "agent-transcript-";
 const TRANSCRIPT_KEPT: Duration = Duration::from_hours(24);
 
 /// Removes transcript files in `dir` older than `kept`.
-fn clear_stale_transcripts(dir: &Path, kept: Duration) {
+fn clear_stale_transcripts(dir: &Path, kept: Duration, now: SystemTime) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -917,7 +918,7 @@ fn clear_stale_transcripts(dir: &Path, kept: Duration) {
             && entry
                 .metadata()
                 .and_then(|m| m.modified())
-                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > kept));
+                .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > kept));
         if stale {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -989,13 +990,16 @@ mod tests {
         for path in [&old, &new, &other] {
             std::fs::write(path, "x").expect("written");
         }
-        let day_ago = std::time::SystemTime::now() - std::time::Duration::from_hours(48);
-        std::fs::File::options()
-            .write(true)
-            .open(&old)
-            .and_then(|f| f.set_modified(day_ago))
-            .expect("aged");
-        super::clear_stale_transcripts(dir.path(), std::time::Duration::from_hours(24));
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_hours(500_000);
+        let hours_ago = |hours| now - std::time::Duration::from_hours(hours);
+        for (path, hours) in [(&old, 48), (&new, 1), (&other, 48)] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|f| f.set_modified(hours_ago(hours)))
+                .expect("aged");
+        }
+        super::clear_stale_transcripts(dir.path(), std::time::Duration::from_hours(24), now);
         assert!(!old.exists() && new.exists() && other.exists());
     }
 
@@ -1016,23 +1020,44 @@ mod tests {
         let _ = std::fs::remove_file(b);
     }
 
+    fn pane_terminal(m: &mut Model) -> &mut agent_term::Terminal<Box<dyn agent_term::Emulator>> {
+        let Pane::Connected(c) = &mut m.pane else {
+            panic!("still connected")
+        };
+        &mut c.term
+    }
+
     #[test]
     fn the_panes_program_setting_the_clipboard_is_forwarded_and_a_read_is_not() {
         let mut m = fixtures::model("/r");
         fixtures::connect_sh(
             &mut m,
             "a",
-            "printf '\\033]52;c;aGk=\\007\\033]52;c;?\\007\\033]52;p;aGVs'; \
-             sleep 0.2; printf 'bG8=\\033\\\\'; exec sleep 30",
+            "stty -echo; printf '\\033]52;c;aGk=\\007\\033]52;c;?\\007\\033]52;p;aGVs'; \
+             read line; printf 'bG8=\\033\\\\'; exec sleep 30",
         );
         let mut writes = Vec::new();
-        for _ in 0..300 {
-            writes.extend(pump_pane(&mut m));
-            if writes.len() >= 2 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        agent_term::wait_until(
+            &mut m,
+            "the first write",
+            fixtures::PATIENCE,
+            pane_terminal,
+            |m| {
+                writes.extend(pump_pane(m));
+                !writes.is_empty()
+            },
+        );
+        pane_terminal(&mut m).send(b"\r".to_vec()).expect("sent");
+        agent_term::wait_until(
+            &mut m,
+            "the write sent in two parts",
+            fixtures::PATIENCE,
+            pane_terminal,
+            |m| {
+                writes.extend(pump_pane(m));
+                writes.len() >= 2
+            },
+        );
         let texts: Vec<_> = writes
             .iter()
             .map(|w| (w.selections().as_str(), w.text()))

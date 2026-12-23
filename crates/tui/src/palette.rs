@@ -2,7 +2,9 @@
 
 use std::io::{IsTerminal, Write};
 use std::os::fd::AsFd;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::model::Moment;
 
 use agent_core::theme::{Ansi, Colour, Dim, Rgb, Share, Theme};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -191,11 +193,11 @@ fn probe() -> Backdrop {
     {
         return Backdrop::Unknown;
     }
-    let deadline = Instant::now() + PROBE_WAIT;
+    let deadline = Moment::now().mono() + PROBE_WAIT;
     let mut reply = Vec::new();
     let mut byte = [0u8; 1];
     while reply.len() < REPLY_MAX && !ends_with_attributes(&reply) {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.saturating_duration_since(Moment::now().mono());
         let Ok(wait) = PollTimeout::try_from(left) else {
             break;
         };

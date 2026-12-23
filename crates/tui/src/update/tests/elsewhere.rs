@@ -23,7 +23,7 @@ fn nav() -> Msg {
 
 fn previewed(m: &mut Model) -> Vec<Effect> {
     m.schedule_preview();
-    let due = later(m, crate::model::PREVIEW_DEBOUNCE);
+    let due = m.clock.after(crate::model::PREVIEW_DEBOUNCE);
     tick_at(m, due)
 }
 
@@ -698,11 +698,11 @@ fn a_restarted_watcher_keeps_the_time_the_watch_first_opened() {
             WatchView::Watching(_) => None,
         })
         .expect("watched");
-    let later = later(&m, Duration::from_secs(60));
+    let later = m.clock.after(Duration::from_secs(60));
     m.clock = later;
     let term = crate::fixtures::cat();
     if let Some(watch) = m.watch_mut() {
-        watch.install(term, size_of(120, 40), later.mono);
+        watch.install(term, size_of(120, 40), later.mono());
     }
     let after = view(&m).and_then(|v| match v {
         WatchView::Watched(w) => Some((w.opened, w.seen)),
@@ -995,10 +995,12 @@ fn a_look_that_takes_too_long_attaches_without_it_and_says_nothing() {
     let mut m = crate::fixtures::fleet(10);
     m.set_cursor(Cursor::Entry(name(SHARED)));
     previewed(&mut m);
-    let early = later(&m, CHECK_TIMEOUT.saturating_sub(Duration::from_millis(1)));
+    let early = m
+        .clock
+        .after(CHECK_TIMEOUT.saturating_sub(Duration::from_millis(1)));
     let early_effects = tick_at(&mut m, early);
     assert_eq!(attaches(&m, &early_effects), []);
-    let due = later(&m, Duration::from_millis(2));
+    let due = m.clock.after(Duration::from_millis(2));
     let effects = tick_at(&mut m, due);
     assert_eq!(attaches(&m, &effects), [Landing::Preview]);
     assert!(m.status.is_none());

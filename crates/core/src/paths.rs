@@ -386,6 +386,7 @@ impl TrashSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PATIENCE;
 
     fn layout() -> Layout {
         Layout::new("/w".into()).expect("absolute")
@@ -417,11 +418,12 @@ mod tests {
         std::fs::create_dir(&real).expect("creates");
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&real, &link).expect("links");
-        let root = || Layout::linked(link.join("w")).expect("absolute").root;
+        let followed = |root| Layout::followed(root, PATIENCE, resolved);
+        let root = || followed(link.join("w")).expect("absolute").root;
         assert_eq!(root(), real.join("w"));
         std::fs::create_dir(real.join("w")).expect("creates");
         assert_eq!(root(), real.join("w"));
-        assert!(Layout::linked("w".into()).is_err());
+        assert!(followed("w".into()).is_err());
     }
 
     #[test]

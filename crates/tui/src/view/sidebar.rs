@@ -431,9 +431,9 @@ impl<'m> Deck<'m> {
     fn card(&self, entry: &Entry, title: Title, selected: bool) -> (Vec<Line<'static>>, Shown) {
         let m = self.m;
         let status = m.status(entry);
-        let heard = m.activity(entry.name()).map_or(m.clock.wall, |a| a.heard);
+        let heard = m.activity(entry.name()).map_or(m.clock.wall(), |a| a.heard);
         let commands = m.commands(entry);
-        let gist = Gist::of(&status, heard, m.clock.wall, commands.clone())
+        let gist = Gist::of(&status, heard, m.clock.wall(), commands.clone())
             .filter(|_| self.has_line2(entry.name()));
         let subagents = match gist {
             Some(Gist::Delegating { .. }) => None,
@@ -477,7 +477,7 @@ impl<'m> Deck<'m> {
         let style = name_style(status, selected);
         let mut left = vec![
             Span::raw(title.indent()),
-            glyph(status, m.clock.wall),
+            glyph(status, m.clock.wall()),
             Span::raw(" "),
         ];
         let fixed = line_width(&left);
@@ -503,7 +503,7 @@ impl<'m> Deck<'m> {
         }
         left.extend(subagents.map(|n| Span::styled(format!(" ↳{n}"), dim())));
         left.extend(commands.map(|n| Span::styled(format!(" {COMMAND_GLYPH}{n}"), dim())));
-        let mut time = time_in_state(status, m.clock.wall);
+        let mut time = time_in_state(status, m.clock.wall());
         let mut markers = Vec::new();
         if shows_pin {
             markers.push(Span::styled(PINNED, dim()));
@@ -629,7 +629,7 @@ impl<'m> Deck<'m> {
                 .collect::<Vec<_>>(),
             self.form,
             self.content,
-            m.clock.wall,
+            m.clock.wall(),
             list.subagents
                 .iter()
                 .position(|(id, _)| on == Some(Spot::Subagent(id))),
@@ -1850,18 +1850,18 @@ pub(super) fn others_on(m: &Model, name: &SessionName, path: &Path) -> Vec<Strin
 /// What the selected agent says about what it's doing, in full.
 pub(crate) fn activity_message(m: &Model, entry: &Entry) -> Option<String> {
     let status = m.status(entry);
-    let heard = m.activity(entry.name()).map_or(m.clock.wall, |a| a.heard);
-    Gist::of(&status, heard, m.clock.wall, m.commands(entry))?.message()
+    let heard = m.activity(entry.name()).map_or(m.clock.wall(), |a| a.heard);
+    Gist::of(&status, heard, m.clock.wall(), m.commands(entry))?.message()
 }
 
 /// The agent's subagents as tree rows, for [0]'s activity document.
 pub(super) fn subagent_rows(m: &Model, entry: &Entry, width: usize) -> Vec<Line<'static>> {
     m.activity(entry.name()).map_or_else(Vec::new, |a| {
         tree(
-            &listed(a, m.clock.wall),
+            &listed(a, m.clock.wall()),
             Form::Long,
             width,
-            m.clock.wall,
+            m.clock.wall(),
             None,
         )
     })
@@ -1881,15 +1881,15 @@ pub(super) fn command_rows(m: &Model, entry: &Entry, width: usize) -> Vec<Line<'
 /// and for how long, cut to `width` by dropping what it's doing first.
 pub(super) fn status_line(m: &Model, entry: &Entry, width: usize) -> Vec<Span<'static>> {
     let status = m.status(entry);
-    let heard = m.activity(entry.name()).map_or(m.clock.wall, |a| a.heard);
-    let gist = Gist::of(&status, heard, m.clock.wall, m.commands(entry));
+    let heard = m.activity(entry.name()).map_or(m.clock.wall(), |a| a.heard);
+    let gist = Gist::of(&status, heard, m.clock.wall(), m.commands(entry));
     // A delegating gist already ends in how long it's been quiet.
     let time = match gist {
         Some(Gist::Delegating { .. }) => Vec::new(),
-        _ => time_in_state(&status, m.clock.wall),
+        _ => time_in_state(&status, m.clock.wall()),
     };
     let mut spans = vec![
-        glyph(&status, m.clock.wall),
+        glyph(&status, m.clock.wall()),
         Span::raw(" "),
         Span::styled(entry.label().to_string(), bold()),
     ];
@@ -2103,7 +2103,7 @@ mod tests {
     fn due_after_rest(m: &mut Model) -> crate::document::Key {
         m.settle();
         m.docs
-            .due(m.clock.mono + crate::document::REST)
+            .due(m.clock.mono() + crate::document::REST)
             .expect("due")
     }
 
@@ -4024,7 +4024,7 @@ mod tests {
         m.track(&who).inspection = Some(crate::model::Inspection {
             events: None,
             unreported: crate::model::Unreported::default(),
-            at: std::time::Instant::now(),
+            at: m.clock.mono(),
         });
         assert_eq!(changes_rows(&mut m), [" reading git…"]);
     }
@@ -4475,7 +4475,7 @@ mod tests {
                     more: 4000,
                 },
             )),
-            std::time::Instant::now(),
+            m.clock.mono(),
         );
         let terminal = render(&mut m, (100, 30));
         assert_eq!(
@@ -4530,7 +4530,7 @@ mod tests {
                     more: 0,
                 },
             )),
-            std::time::Instant::now(),
+            m.clock.mono(),
         );
         let terminal = render(&mut m, (100, 30));
         let rows = screen(&terminal);
@@ -4733,7 +4733,7 @@ mod tests {
                     state: FileState::Unstaged(Edit::Modified),
                 }],
             })),
-            std::time::Instant::now(),
+            m.clock.mono(),
         );
         let text = screen(&render(&mut m, (100, 30))).join("\n");
         assert!(
@@ -4941,7 +4941,7 @@ mod tests {
                 target: Some("cargo test".into()),
             },
         );
-        let at = SystemTime::now() - std::time::Duration::from_secs(12);
+        let at = m.clock.wall() - std::time::Duration::from_secs(12);
         let activity = Activity::next(all.remove(&agent), started, at);
         all.insert(agent, activity);
         m.activities = Some(all);
@@ -5525,8 +5525,10 @@ mod tests {
         );
         assert!(!before.contains("@@"), "{before}");
 
-        std::thread::sleep(crate::document::REST + std::time::Duration::from_millis(20));
-        let key = m.docs.due(std::time::Instant::now()).expect("due");
+        let key = m
+            .docs
+            .due(m.clock.mono() + crate::document::REST)
+            .expect("due");
         let crate::document::Key::Folder(folder) = &key else {
             panic!("a folder is read as a folder");
         };
@@ -5552,7 +5554,7 @@ mod tests {
                 files,
                 more_files: 4,
             })),
-            std::time::Instant::now(),
+            m.clock.mono(),
         );
         m.settle();
         let text = screen(&render(&mut m, (140, 80))).join("\n");
@@ -5728,7 +5730,7 @@ mod tests {
                 lines: lines.to_vec(),
                 more: 0,
             })),
-            std::time::Instant::now(),
+            m.clock.mono(),
         );
         m.settle();
         render(&mut m, (140, 40));
@@ -5893,7 +5895,7 @@ mod tests {
                     state: FileState::Unstaged(Edit::Modified),
                 }],
             })),
-            std::time::Instant::now(),
+            m.clock.mono(),
         );
         render(&mut m, (140, 40));
         m.focus_document();
@@ -5911,10 +5913,9 @@ mod tests {
         };
         assert_eq!(commit.sha, "abc1234");
         m.settle();
-        std::thread::sleep(crate::document::REST + std::time::Duration::from_millis(20));
         let key = m
             .docs
-            .due(std::time::Instant::now())
+            .due(m.clock.mono() + crate::document::REST)
             .expect("the commit is read");
         assert!(matches!(key, Key::Commit(_)));
         let change = Change::tracked(
@@ -5937,7 +5938,7 @@ mod tests {
                 }],
                 more_files: 0,
             })),
-            std::time::Instant::now(),
+            m.clock.mono(),
         );
         m.settle();
         let text = screen(&render(&mut m, (140, 40))).join("\n");
@@ -6809,7 +6810,7 @@ mod tests {
                 .as_mut()
                 .expect("reports")
                 .remove(&name("obs-layout-4"));
-            crate::update::tick(&mut m);
+            crate::fixtures::tick(&mut m);
             render(&mut m, WIDE);
             assert_eq!(
                 m.panel,
@@ -6863,7 +6864,7 @@ mod tests {
             assert_eq!(list.count(), 1 + 3 + 1);
             m.point_at_row(|_, last| last);
             assert_eq!(m.position(), Some((5, 5)));
-            let now = m.clock.wall;
+            let now = m.clock.wall();
             m.set_activity(
                 &name("obs-layout-4"),
                 Ok(Some(crate::log::fixtures::activity_at(
@@ -6956,7 +6957,7 @@ mod tests {
                 &[listed("c1", "cargo test")],
                 FOUR_MINUTES,
             );
-            m.clock.wall += Duration::from_secs(90);
+            m.clock = m.clock.after(Duration::from_secs(90));
             m.set_cursor(Cursor::Entry(name("obs-layout-4")));
             m.panel = Focused::activity();
             m.point_at_row(|_, last| last);
@@ -7059,7 +7060,7 @@ mod tests {
 
             fn changed_minutes_ago(text: &str, minutes: u64, m: &Model) -> CommandOutput {
                 CommandOutput::of(text.into(), Cut::Whole)
-                    .changed_at(m.clock.wall - Duration::from_mins(minutes))
+                    .changed_at(m.clock.wall() - Duration::from_mins(minutes))
             }
 
             #[test]
@@ -7087,7 +7088,7 @@ mod tests {
                 let mut m = showing();
                 let output = changed_minutes_ago("compiling\n", 4, &m);
                 hear(&mut m, Ok(output.clone()));
-                m.clock.wall += Duration::from_secs(90);
+                m.clock = m.clock.after(Duration::from_secs(90));
                 hear(&mut m, Ok(output));
                 let text = text(&mut m);
                 assert!(text.contains("last output 5m ago"), "{text}");
@@ -7133,10 +7134,7 @@ mod tests {
                 );
                 m.point_at_row(|_, _| 0);
                 m.point_at_row(|_, last| last);
-                let later = crate::model::Moment {
-                    wall: m.clock.wall + Duration::from_secs(4),
-                    mono: m.clock.mono + Duration::from_secs(4),
-                };
+                let later = m.clock.after(Duration::from_secs(4));
                 let asked = crate::update::tick_at(&mut m, later);
                 assert!(
                     asked
@@ -7291,7 +7289,7 @@ mod tests {
                     .command_outputs
                     .entry("c1".parse().expect("shows"))
                     .or_default()
-                    .ask(ticket, crate::model::Presence::Listed, moment.mono);
+                    .ask(ticket, crate::model::Presence::Listed, moment.mono());
                 crate::update::update(
                     m,
                     crate::worker::Msg::CommandOutput(crate::worker::OutputRead {
@@ -7462,7 +7460,7 @@ mod tests {
                     .command_outputs
                     .entry("c1".parse().expect("shows"))
                     .or_default()
-                    .ask(ticket, crate::model::Presence::Listed, moment.mono);
+                    .ask(ticket, crate::model::Presence::Listed, moment.mono());
                 crate::update::update(
                     &mut m,
                     crate::worker::Msg::CommandOutput(crate::worker::OutputRead {
@@ -7501,10 +7499,10 @@ mod tests {
                     .command_outputs
                     .entry("c1".parse().expect("shows"))
                     .or_default()
-                    .ask(ticket, crate::model::Presence::Listed, moment.mono);
+                    .ask(ticket, crate::model::Presence::Listed, moment.mono());
                 let text = text(&mut m);
                 assert!(text.contains("reading…"), "{text}");
-                m.clock.mono += crate::output::OUTPUT_STALLED;
+                m.clock = m.clock.after(crate::output::OUTPUT_STALLED);
                 let text = text_after(&mut m);
                 assert!(text.contains("reading is taking long"), "{text}");
             }
@@ -7551,7 +7549,7 @@ mod tests {
                 &[listed("c1", "cargo test")],
                 FOUR_MINUTES,
             );
-            let now = m.clock.wall;
+            let now = m.clock.wall();
             m.set_activity(
                 &who,
                 Ok(Some(crate::log::fixtures::activity_at(
@@ -7640,15 +7638,15 @@ mod tests {
                     id: ToolId::new("b2"),
                     name: "Bash".into(),
                     target: Some("nvim --headless".into()),
-                    since: m.clock.wall - Duration::from_secs(12),
+                    since: m.clock.wall() - Duration::from_secs(12),
                 }],
             };
-            activity.since = m.clock.wall - Duration::from_secs(372);
+            activity.since = m.clock.wall() - Duration::from_secs(372);
             let detail = activity_at(
-                m.clock.wall,
-                story(m.clock.wall),
+                m.clock.wall(),
+                story(m.clock.wall()),
                 Some(call_at(
-                    m.clock.wall,
+                    m.clock.wall(),
                     "b2",
                     "Bash",
                     Target::Command(
@@ -7666,7 +7664,7 @@ mod tests {
         fn a_path_under_home_reads_from_the_models_home_not_the_environment() {
             let mut m = fleet(10);
             let who = working(&mut m, "payroll-fix-3");
-            let now = m.clock.wall;
+            let now = m.clock.wall();
             let read = call_at(
                 now,
                 "r9",
@@ -7769,16 +7767,16 @@ mod tests {
                 asker: Origin::Main,
                 question: "Meta-session: drop the grid?".into(),
                 answered_by: Answer::ToolEnding(call.clone()),
-                since: m.clock.wall - Duration::from_secs(120),
+                since: m.clock.wall() - Duration::from_secs(120),
             });
             let log = vec![
                 said_at(
-                    m.clock.wall,
+                    m.clock.wall(),
                     "Listing what still references the meta-session.",
                     100,
                 ),
                 call_at(
-                    m.clock.wall,
+                    m.clock.wall(),
                     "g",
                     "Grep",
                     Target::Search {
@@ -7789,12 +7787,12 @@ mod tests {
                     95,
                 ),
                 said_at(
-                    m.clock.wall,
+                    m.clock.wall(),
                     "Three callers still use it. Before deleting them I want to confirm you don't still use the grid anywhere.",
                     90,
                 ),
             ];
-            let mut detail = activity_at(m.clock.wall, log, Some(running));
+            let mut detail = activity_at(m.clock.wall(), log, Some(running));
             if !questions.is_empty() {
                 detail.progress = Progress::Running {
                     asked: Some(Asked { call, questions }),
@@ -7826,7 +7824,7 @@ mod tests {
         fn an_asking_activity_pins_the_whole_question_with_its_options_and_replaces_the_banner() {
             let mut m = fleet(10);
             let ask = call_at(
-                m.clock.wall,
+                m.clock.wall(),
                 "q",
                 "AskUserQuestion",
                 Target::None,
@@ -7864,7 +7862,7 @@ mod tests {
             working(&mut working_agent, "payroll-fix-3");
             let mut asking_agent = fleet(10);
             let ask = call_at(
-                asking_agent.clock.wall,
+                asking_agent.clock.wall(),
                 "q",
                 "AskUserQuestion",
                 Target::None,
@@ -7902,7 +7900,7 @@ mod tests {
             let mut m = fleet(10);
             let command = "cargo build --release --workspace --all-features && cp target/release/agent ~/.local/bin/agent && echo installed";
             let run = call_at(
-                m.clock.wall,
+                m.clock.wall(),
                 "p",
                 "Bash",
                 Target::Command(command.into()),
@@ -7927,7 +7925,7 @@ mod tests {
         /// A running Bash call and the main agent's permission ask for it,
         /// beside another call that runs without asking.
         fn parallel(m: &mut Model) -> SessionName {
-            let wall = m.clock.wall;
+            let wall = m.clock.wall();
             let run = |id: &str, command: &str| {
                 call_at(
                     wall,
@@ -7969,7 +7967,7 @@ mod tests {
         fn a_subagents_question_is_drawn_as_theirs_and_leaves_the_agents_calls_alone() {
             let mut m = fleet(10);
             let who = parallel(&mut m);
-            let wall = m.clock.wall;
+            let wall = m.clock.wall();
             let activity = m
                 .activities
                 .as_mut()
@@ -8010,7 +8008,7 @@ mod tests {
         fn a_question_call_the_transcript_hasnt_parsed_yet_shows_the_asked_text_not_its_input() {
             let mut m = fleet(10);
             let ask = call_at(
-                m.clock.wall,
+                m.clock.wall(),
                 "q",
                 "AskUserQuestion",
                 Target::None,
@@ -8039,7 +8037,7 @@ mod tests {
                 .as_mut()
                 .and_then(|a| a.get_mut(&who))
                 .expect("reports");
-            activity.since = m.clock.wall - Duration::from_secs(25);
+            activity.since = m.clock.wall() - Duration::from_secs(25);
             let rows = page(&mut m, (140, 40));
             assert!(
                 rows[0].contains("working 25s"),
@@ -8052,7 +8050,7 @@ mod tests {
         fn transcript_text_is_cleaned_and_markdown_emphasis_dropped_from_the_closing_message() {
             let mut m = fleet(10);
             let who = at(&mut m, "auth-refresh-2", (140, 40));
-            let wall = m.clock.wall;
+            let wall = m.clock.wall();
             let mut detail = activity_at(
                 wall,
                 vec![said_at(wall, "reading \u{1b}[31mred\u{1b}[0m text", 30)],
@@ -8080,7 +8078,7 @@ mod tests {
                 progress: Progress::Finished {
                     took: Some(Duration::from_secs(520)),
                 },
-                ..activity_at(m.clock.wall, story(m.clock.wall), None)
+                ..activity_at(m.clock.wall(), story(m.clock.wall()), None)
             };
             m.set_activity(&who, Ok(Some(detail)));
             for size in [(140, 40), (70, 26)] {
@@ -8115,7 +8113,7 @@ mod tests {
             let who = at(m, agent, (140, 40));
             let detail = ActivityDetail {
                 progress: state,
-                ..activity_at(m.clock.wall, story(m.clock.wall), None)
+                ..activity_at(m.clock.wall(), story(m.clock.wall()), None)
             };
             m.set_activity(&who, Ok(Some(detail)));
             let pending = vec![
@@ -8228,7 +8226,7 @@ mod tests {
                 &who,
                 Ok(Some(ActivityDetail {
                     progress: Progress::Finished { took: None },
-                    ..activity_at(m.clock.wall, story(m.clock.wall), None)
+                    ..activity_at(m.clock.wall(), story(m.clock.wall()), None)
                 })),
             );
             let rows = page(&mut m, (180, 40));
@@ -8269,9 +8267,9 @@ mod tests {
                 .expect("reports");
             activity.state = State::Idle;
             let mut detail = activity_at(
-                m.clock.wall,
-                story(m.clock.wall),
-                Some(said_at(m.clock.wall, "All fixed.", 10)),
+                m.clock.wall(),
+                story(m.clock.wall()),
+                Some(said_at(m.clock.wall(), "All fixed.", 10)),
             );
             detail.log.outcome = Outcome::Finished {
                 report: Some("All fixed.".into()),
@@ -8292,7 +8290,11 @@ mod tests {
             let who = at(&mut m, "rate-limit-1", (140, 40));
             m.set_activity(
                 &who,
-                Ok(Some(activity_at(m.clock.wall, story(m.clock.wall), None))),
+                Ok(Some(activity_at(
+                    m.clock.wall(),
+                    story(m.clock.wall()),
+                    None,
+                ))),
             );
             let rows = page(&mut m, (140, 40));
             assert!(
@@ -8341,7 +8343,7 @@ mod tests {
         fn what_happened_since_the_user_looked_is_marked_once() {
             let mut m = fleet(10);
             let who = working(&mut m, "payroll-fix-3");
-            m.track(&who).activity_view.looked.seen = Some(before(m.clock.wall, 200));
+            m.track(&who).activity_view.looked.seen = Some(before(m.clock.wall(), 200));
             let rows = page(&mut m, (140, 40));
             let text = rows.join("\n");
             let marker = rows
@@ -8363,7 +8365,7 @@ mod tests {
             );
             assert_eq!(text.matches("since you looked").count(), 1);
 
-            m.track(&who).activity_view.looked.seen = Some(before(m.clock.wall, 1));
+            m.track(&who).activity_view.looked.seen = Some(before(m.clock.wall(), 1));
             let text = page(&mut m, (140, 40)).join("\n");
             assert!(!text.contains("since you looked"), "nothing is new\n{text}");
             m.track(&who).activity_view.looked.seen = None;
@@ -8384,7 +8386,7 @@ mod tests {
                 .and_then(|a| a.get_mut(&who))
                 .expect("reports");
             activity.state = State::Interrupted;
-            activity.since = m.clock.wall - Duration::from_secs(95);
+            activity.since = m.clock.wall() - Duration::from_secs(95);
             for size in [(140, 40), (70, 26)] {
                 let text = page(&mut m, size).join("\n");
                 assert!(text.contains("■ interrupted"), "{size:?}\n{text}");

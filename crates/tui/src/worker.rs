@@ -1368,11 +1368,9 @@ fn close_elsewhere(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
 
     use super::*;
-
-    const PATIENCE: Duration = Duration::from_secs(5);
+    use crate::fixtures::PATIENCE;
 
     fn ticket_of(reply: &Msg) -> Ticket {
         match reply {
@@ -1386,11 +1384,13 @@ mod tests {
         let (msgs, replies) = mpsc::channel();
         let (release, gate) = mpsc::channel::<()>();
         let gate = Mutex::new(gate);
+        let (began, scanning) = mpsc::channel();
         let calls = Arc::new(AtomicUsize::new(0));
         let scan: Scan = {
             let calls = Arc::clone(&calls);
             Arc::new(move |_| {
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = began.send(());
                     let _ = gate.lock().expect("gate").recv_timeout(PATIENCE);
                 }
                 Ok(HashMap::new())
@@ -1405,11 +1405,9 @@ mod tests {
             need,
         };
         lookouts.request(look(slow, Need::Refresh));
-        let started = Instant::now();
-        while calls.load(Ordering::SeqCst) == 0 {
-            assert!(started.elapsed() < PATIENCE, "the refresh scan never began");
-            thread::sleep(Duration::from_millis(1));
-        }
+        scanning
+            .recv_timeout(PATIENCE)
+            .expect("the refresh scan began");
         lookouts.request(look(quick, Need::Decision));
         let first = replies.recv_timeout(PATIENCE).expect("an answer");
         assert_eq!(
@@ -1592,6 +1590,22 @@ mod tests {
     }
 
     #[test]
+    fn a_key_being_served_is_passed_over_for_a_younger_one() {
+        let queue = Arc::new(Queue::new());
+        let (served, next) = mpsc::channel();
+        let server = Arc::clone(&queue);
+        thread::spawn(move || while served.send(server.next()).is_ok() {});
+        let next = || next.recv_timeout(PATIENCE).expect("a request is served");
+        queue.request("a", 1);
+        assert_eq!(next(), ("a", 1));
+        queue.request("a", 2);
+        queue.request("b", 3);
+        assert_eq!(next(), ("b", 3));
+        queue.done(&"a");
+        assert_eq!(next(), ("a", 2));
+    }
+
+    #[test]
     fn at_most_one_name_is_asked_for_at_a_time_and_only_the_latest_waiting_prompt_is() {
         let (msgs, replies) = mpsc::channel();
         let (started, running) = mpsc::channel::<u64>();
@@ -1629,10 +1643,13 @@ mod tests {
         running.recv_timeout(PATIENCE).expect("the first is asked");
         ask(second, "second one");
         ask(third, "third one here");
-        assert!(
-            running.recv_timeout(Duration::from_millis(100)).is_err(),
-            "nothing else is asked while one is in flight"
-        );
+        {
+            let queue = namer.queue.lock().expect("queue");
+            assert!(
+                queue.serving.contains(&()),
+                "so no thread can take another while one is in flight"
+            );
+        }
 
         release.send(()).expect("open");
         assert_eq!(

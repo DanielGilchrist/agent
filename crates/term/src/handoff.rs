@@ -188,12 +188,11 @@ fn set_foreground(group: Pid) -> nix::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use crate::PATIENCE;
 
     use nix::sys::signal::kill;
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
-    const PATIENCE: Duration = Duration::from_secs(10);
     const PROBE: &str = "AGENT_HANDOFF_PROBE";
     const SIGNALLED: i32 = 100;
     const FOREGROUND_LOST: i32 = 99;
@@ -231,18 +230,18 @@ mod tests {
         drop(pty.slave);
         let mut output = pty.master.try_clone_reader().expect("the pty's reader");
         std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
-        let until = Instant::now() + PATIENCE;
-        while Instant::now() < until {
-            if let Some(status) = probe.try_wait().expect("waiting on the probe") {
-                return Some(status.exit_code());
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
         let leader = Pid::from_raw(i32::try_from(probe.process_id().unwrap()).unwrap());
-        let _ = killpg(leader, Signal::SIGKILL);
-        let _ = kill(leader, Signal::SIGKILL);
-        let _ = probe.wait();
-        None
+        let (exited, status) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || drop(exited.send(probe.wait())));
+        let status = status.recv_timeout(PATIENCE);
+        if status.is_err() {
+            let _ = killpg(leader, Signal::SIGKILL);
+            let _ = kill(leader, Signal::SIGKILL);
+        }
+        waiter.join().expect("the waiter");
+        status
+            .ok()
+            .map(|status| status.expect("waiting on the probe").exit_code())
     }
 
     #[test]
@@ -254,9 +253,9 @@ mod tests {
     fn a_program_holds_the_terminal_while_it_runs() {
         assert_eq!(
             probe_exit(
-                "for _ in 1 2 3 4 5; do \
+                "i=0; while [ $i -lt 100 ]; do \
                  [ $(ps -o tpgid= -p $$) -eq $(ps -o pgid= -p $$) ] && exit 3; sleep 0.1; \
-                 done; exit 6"
+                 i=$((i+1)); done; exit 6"
             ),
             Some(3)
         );

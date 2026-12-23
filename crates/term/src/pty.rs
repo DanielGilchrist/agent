@@ -3,6 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
+#[cfg(any(test, feature = "testing"))]
+use std::{
+    sync::mpsc::RecvTimeoutError,
+    time::{Duration, Instant},
+};
 
 use agent_core::process::LaunchSpec;
 use portable_pty::{Child, CommandBuilder, MasterPty, native_pty_system};
@@ -45,6 +50,65 @@ impl std::fmt::Display for Closed {
     }
 }
 
+/// The chunks the reader thread has read and nothing has fed yet.
+struct Output {
+    chunks: Receiver<Vec<u8>>,
+    #[cfg(any(test, feature = "testing"))]
+    awaited: Option<Vec<u8>>,
+}
+
+impl Output {
+    fn new(chunks: Receiver<Vec<u8>>) -> Self {
+        Self {
+            chunks,
+            #[cfg(any(test, feature = "testing"))]
+            awaited: None,
+        }
+    }
+
+    fn try_recv(&mut self) -> Result<Vec<u8>, TryRecvError> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(chunk) = self.awaited.take() {
+            return Ok(chunk);
+        }
+        self.chunks.try_recv()
+    }
+}
+
+/// Blocks on the output of the terminal in `state` until `done` holds,
+/// asking it again each time more arrives. `done` does the pumping.
+///
+/// # Panics
+///
+/// When `done` doesn't hold within `within`, or can't any more because the
+/// output has ended.
+#[cfg(any(test, feature = "testing"))]
+pub fn wait_until<S, E>(
+    state: &mut S,
+    what: &str,
+    within: Duration,
+    terminal: fn(&mut S) -> &mut Terminal<E>,
+    mut done: impl FnMut(&mut S) -> bool,
+) {
+    let deadline = Instant::now() + within;
+    while !done(state) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "never saw: {what}");
+        let output = &mut terminal(state).output;
+        if output.awaited.is_some() {
+            continue;
+        }
+        match output.chunks.recv_timeout(left) {
+            Ok(chunk) => output.awaited = Some(chunk),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                assert!(done(state), "the output ended before: {what}");
+                return;
+            }
+        }
+    }
+}
+
 /// A program running in a pty, rendered through an [`Emulator`]. Reading and
 /// writing happen on background threads so the owner never blocks on the
 /// program. Output is fed to the emulator by [`Terminal::pump`].
@@ -56,7 +120,7 @@ pub struct Terminal<E> {
     tail: Vec<u8>,
     input: Sender<Vec<u8>>,
     write_failed: Arc<AtomicBool>,
-    output: Receiver<Vec<u8>>,
+    output: Output,
     clipboard: ClipboardScanner,
     size: TermSize,
     liveness: Liveness,
@@ -114,7 +178,7 @@ impl<E: Emulator> Terminal<E> {
             child: Some(child),
             input,
             write_failed,
-            output,
+            output: Output::new(output),
             clipboard: ClipboardScanner::default(),
             size,
             liveness: Liveness::Running,
@@ -287,12 +351,10 @@ impl<E> Drop for Terminal<E> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use agent_core::process::LaunchSpec;
 
-    use super::{TAIL_KEPT, Terminal, keep_tail, last_line};
-    use crate::{TermSize, Vt100, area_size};
+    use super::{TAIL_KEPT, Terminal, keep_tail, last_line, wait_until};
+    use crate::{PATIENCE, TermSize, Vt100, area_size};
 
     fn printing(script: &str) -> Terminal<Vt100> {
         let size: TermSize = area_size(ratatui::layout::Rect::new(0, 0, 80, 24)).expect("a size");
@@ -310,30 +372,34 @@ mod tests {
             "printf '\\033]52;c;bGVudA==\\007lent'; read line; printf '\\033]52;c;YmFjaw==\\007'; exec sleep 30",
         );
         let area = ratatui::layout::Rect::new(0, 0, 80, 24);
-        for _ in 0..300 {
-            term.catch_up();
-            let mut buf = ratatui::buffer::Buffer::empty(area);
-            term.render(area, &mut buf, false);
-            if buf
-                .content()
-                .iter()
-                .map(ratatui::buffer::Cell::symbol)
-                .collect::<String>()
-                .contains("lent")
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(
+            &mut term,
+            "the first write's text",
+            PATIENCE,
+            |term| term,
+            |term| {
+                term.catch_up();
+                let mut buf = ratatui::buffer::Buffer::empty(area);
+                term.render(area, &mut buf, false);
+                buf.content()
+                    .iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect::<String>()
+                    .contains("lent")
+            },
+        );
         term.send(b"\r".to_vec()).expect("sent");
         let mut texts = Vec::new();
-        for _ in 0..300 {
-            texts.extend(term.pump().clipboard.iter().map(|w| w.text().to_owned()));
-            if !texts.is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(
+            &mut term,
+            "a write after the lending",
+            PATIENCE,
+            |term| term,
+            |term| {
+                texts.extend(term.pump().clipboard.iter().map(|w| w.text().to_owned()));
+                !texts.is_empty()
+            },
+        );
         assert_eq!(texts, ["back"]);
     }
 

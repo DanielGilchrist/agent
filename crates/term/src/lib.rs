@@ -18,6 +18,8 @@ pub use handoff::{Ended, hand_over};
 pub use hosted::{Hosted, HostedChild, HostedCommand, HostedExit, HostedPty, spawn_hosted};
 pub use input::{CellPos, encode_key, encode_mouse};
 pub use kitty::KittyFlags;
+#[cfg(any(test, feature = "testing"))]
+pub use pty::wait_until;
 pub use pty::{Closed, Liveness, Pumped, Terminal};
 pub use vt::Vt100;
 
@@ -27,6 +29,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 pub use agent_core::size::TermSize;
+
+#[cfg(test)]
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn area_size(area: Rect) -> Option<TermSize> {
     Some(TermSize {

@@ -338,22 +338,22 @@ pub fn connection(&self) -> Option<&Connection> {
 // Good
 &log::Context {
     columns,
-    now: m.clock.wall,
-    spinner: spinner(m.clock.wall),
+    now: m.clock.wall(),
+    spinner: spinner(m.clock.wall()),
     // ...
 }
 ```
 
 ### One clock
 
-`Model.clock` is a `Moment { wall, mono }` read once per message or tick, so everything one message decides agrees on the time. Tests drive time with `update::tick_at(m, moment)`.
+`Model.clock` is a `Moment`, a wall and a monotonic reading taken together once per message or tick, so everything one message decides agrees on the time. `Moment::now` reads it, and tests drive it with `update::tick_at(m, m.clock.after(d))`.
 
 ```rust
 // Bad: two reads disagree within one message, and tests can't control it
 if Instant::now().saturating_duration_since(s.at) > INFO_TTL {
 
 // Good
-if m.clock.mono.saturating_duration_since(s.at) > INFO_TTL {
+if m.clock.mono().saturating_duration_since(s.at) > INFO_TTL {
 ```
 
 ### Colour comes from the theme

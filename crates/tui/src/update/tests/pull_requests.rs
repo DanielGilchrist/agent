@@ -25,7 +25,7 @@ fn listed(m: &mut Model, repo: &str, result: Result<Vec<BranchPullRequest>, Unav
 /// `web` with none.
 fn indexed() -> Model {
     let mut m = fleet();
-    assert_eq!(asked(&tick_now(&mut m)).len(), 2);
+    assert_eq!(asked(&tick(&mut m)).len(), 2);
     listed(
         &mut m,
         "/src/api",
@@ -80,16 +80,8 @@ fn lookups(effects: &[Effect]) -> Vec<(u64, Ticket)> {
         .collect()
 }
 
-fn tick_now(m: &mut Model) -> Vec<Effect> {
-    let now = m.clock;
-    tick_at(m, now)
-}
-
 fn tick_after(m: &mut Model, after: Duration) -> Vec<Effect> {
-    let at = Moment {
-        wall: m.clock.wall + after,
-        mono: m.clock.mono + after,
-    };
+    let at = m.clock.after(after);
     tick_at(m, at)
 }
 
@@ -158,7 +150,7 @@ fn a_pasted_pull_request_link_selects_the_agent_on_its_branch_from_the_index() {
     update(&mut m, key(KeyCode::Char(' ')));
     update(&mut m, Msg::Paste(AUTH_PR.into()));
     assert_eq!(
-        lookups(&tick_now(&mut m)),
+        lookups(&tick(&mut m)),
         [],
         "the index knows it, so nothing is looked up"
     );
@@ -180,7 +172,7 @@ fn a_pull_request_the_index_lacks_is_looked_up_and_its_agent_selected() {
     let mut m = indexed();
     update(&mut m, key(KeyCode::Char(' ')));
     type_text(&mut m, "https://github.com/ACME/api/pull/900");
-    let looked = lookups(&tick_now(&mut m));
+    let looked = lookups(&tick(&mut m));
     let [(900, ticket)] = looked.as_slice() else {
         panic!("one lookup of #900: {looked:?}");
     };
@@ -188,7 +180,7 @@ fn a_pull_request_the_index_lacks_is_looked_up_and_its_agent_selected() {
         switcher_rows(&m).as_slice(),
         [SwitchRow::Finding(pr)] if pr.number == 900
     ));
-    assert_eq!(lookups(&tick_now(&mut m)), [], "asked once while it waits");
+    assert_eq!(lookups(&tick(&mut m)), [], "asked once while it waits");
     update(
         &mut m,
         Msg::PullRequestBranch {
@@ -205,7 +197,7 @@ fn a_looked_up_branch_prefers_the_agent_in_the_repo_the_index_says_hosts_it() {
     let mut m = indexed();
     update(&mut m, key(KeyCode::Char(' ')));
     type_text(&mut m, "https://github.com/acme/api/pull/901");
-    let [(_, ticket)] = lookups(&tick_now(&mut m))[..] else {
+    let [(_, ticket)] = lookups(&tick(&mut m))[..] else {
         panic!("one lookup");
     };
     update(
@@ -229,7 +221,7 @@ fn a_pull_request_no_agent_is_on_offers_to_check_it_out_in_the_form() {
     let mut m = indexed();
     update(&mut m, key(KeyCode::Char(' ')));
     type_text(&mut m, "https://github.com/acme/api/pull/902");
-    let [(_, ticket)] = lookups(&tick_now(&mut m))[..] else {
+    let [(_, ticket)] = lookups(&tick(&mut m))[..] else {
         panic!("one lookup");
     };
     update(
@@ -256,7 +248,7 @@ fn a_failed_lookup_still_offers_the_checkout() {
     let mut m = fleet();
     update(&mut m, key(KeyCode::Char(' ')));
     type_text(&mut m, "https://github.com/acme/api/pull/903");
-    let [(_, ticket)] = lookups(&tick_now(&mut m))[..] else {
+    let [(_, ticket)] = lookups(&tick(&mut m))[..] else {
         panic!("one lookup");
     };
     update(
@@ -275,7 +267,7 @@ fn a_failed_lookup_still_offers_the_checkout() {
 #[test]
 fn a_failed_listing_leaves_search_on_local_fields_and_says_so_once_per_kind() {
     let mut m = fleet();
-    assert_eq!(asked(&tick_now(&mut m)).len(), 2);
+    assert_eq!(asked(&tick(&mut m)).len(), 2);
     listed(&mut m, "/src/api", Err(unreachable("error connecting")));
     assert!(
         status(&m).is_some_and(|s| s.contains("error connecting")),
@@ -292,7 +284,7 @@ fn a_failed_listing_leaves_search_on_local_fields_and_says_so_once_per_kind() {
 #[test]
 fn a_repo_not_on_the_forge_says_nothing() {
     let mut m = fleet();
-    tick_now(&mut m);
+    tick(&mut m);
     listed(
         &mut m,
         "/src/api",
@@ -358,7 +350,7 @@ fn a_late_answer_for_a_repo_not_being_asked_about_is_dropped() {
 fn each_repo_is_asked_about_the_branches_its_agents_are_on_and_no_detached_head() {
     let mut m = fleet();
     assert_eq!(
-        asked_branches(&tick_now(&mut m)),
+        asked_branches(&tick(&mut m)),
         [
             (
                 "/src/api".to_string(),
@@ -376,7 +368,7 @@ fn each_repo_is_asked_about_the_branches_its_agents_are_on_and_no_detached_head(
 #[test]
 fn a_merged_pull_request_is_found_and_its_link_selects_the_agent() {
     let mut m = fleet();
-    tick_now(&mut m);
+    tick(&mut m);
     listed(
         &mut m,
         "/src/api",
@@ -391,7 +383,7 @@ fn a_merged_pull_request_is_found_and_its_link_selects_the_agent() {
     assert_eq!(names(&m, "#69181"), ["auth"]);
     update(&mut m, key(KeyCode::Char(' ')));
     update(&mut m, Msg::Paste(AUTH_PR.into()));
-    assert_eq!(lookups(&tick_now(&mut m)), [], "the index knows it");
+    assert_eq!(lookups(&tick(&mut m)), [], "the index knows it");
     update(&mut m, key(KeyCode::Enter));
     assert_eq!(selected(&m).as_deref(), Some("auth"));
 }
@@ -399,17 +391,17 @@ fn a_merged_pull_request_is_found_and_its_link_selects_the_agent() {
 #[test]
 fn a_repo_is_asked_again_when_its_agents_branches_change_but_not_while_asking() {
     let mut m = fleet();
-    tick_now(&mut m);
+    tick(&mut m);
     auth_switched_to(&mut m, "fix-logout");
     assert_eq!(
-        asked(&tick_now(&mut m)),
+        asked(&tick(&mut m)),
         Vec::<String>::new(),
         "not asked again while asking"
     );
     listed(&mut m, "/src/api", Ok(Vec::new()));
     listed(&mut m, "/src/web", Ok(Vec::new()));
     assert_eq!(
-        asked_branches(&tick_now(&mut m)),
+        asked_branches(&tick(&mut m)),
         [(
             "/src/api".to_string(),
             vec![
@@ -426,5 +418,5 @@ fn a_repo_is_asked_again_when_its_agents_branches_change_but_not_while_asking() 
         Ok(vec![open(69200, "fix-logout", false, "Log out")]),
     );
     assert_eq!(names(&m, "#69200"), ["auth"]);
-    assert_eq!(asked(&tick_now(&mut m)), Vec::<String>::new());
+    assert_eq!(asked(&tick(&mut m)), Vec::<String>::new());
 }

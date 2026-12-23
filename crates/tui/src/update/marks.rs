@@ -219,7 +219,7 @@ fn finish_if_done(m: &mut Model) {
     m.status = Some(Status {
         text,
         kind,
-        at: m.clock.mono,
+        at: m.clock.mono(),
     });
     if !sending.refused.is_empty() || !sending.failed.is_empty() {
         m.broadcast = Broadcast::Editing(sending.text);

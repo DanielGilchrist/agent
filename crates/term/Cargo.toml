@@ -14,6 +14,9 @@ tui-term.workspace = true
 unicode-width.workspace = true
 vt100.workspace = true
 
+[features]
+testing = []
+
 [dev-dependencies]
 agent-core = { workspace = true, features = ["testing"] }
 

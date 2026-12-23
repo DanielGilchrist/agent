@@ -245,10 +245,14 @@ pub fn branches(svc: Services<'_>, dir: &Path) -> Completion {
 
 /// The listed repos, then the ones `sources` finds that aren't listed yet.
 pub fn repos(svc: Services<'_>, sources: &Sources) -> Completion {
+    repos_within(svc, sources, SOURCE_BUDGET)
+}
+
+fn repos_within(svc: Services<'_>, sources: &Sources, budget: Duration) -> Completion {
     let mut done = Completion::default();
     let listed = done.settle(svc.store.repos());
     let dirs = sources.dirs().to_vec();
-    let found = bounded("reading the repo directories", SOURCE_BUDGET, move || {
+    let found = bounded("reading the repo directories", budget, move || {
         discover::catalogue(&dirs)
     });
     let found = done.settle(found.map(Some)).unwrap_or_default();
@@ -288,6 +292,7 @@ pub fn harnesses(svc: Services<'_>) -> Completion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PATIENCE;
     use crate::model::Head;
     use crate::names::AgentName;
     use crate::ports::{AgentRecord, Branches, SessionInfo, SessionStatus, Store};
@@ -341,7 +346,7 @@ mod tests {
         }
         host_session(&w, "delta", SessionStatus::Live { cwd: None });
         host_session(&w, "bravo", SessionStatus::Exited { cwd: None });
-        let done = agents(w.svc());
+        let done = agents_within(w.svc(), PATIENCE);
         let root = w.vcs.root.name().into_owned();
         assert_eq!(
             lines(&done, Notes::Shown),
@@ -361,7 +366,7 @@ mod tests {
         add_worktree(&w, "alpha");
         host_session(&w, "alpha", SessionStatus::Live { cwd: None });
         *w.host.liveness_fails.lock().expect("lock") = true;
-        let done = agents(w.svc());
+        let done = agents_within(w.svc(), PATIENCE);
         assert_eq!(done.candidates.len(), 1);
         assert!(
             done.candidates[0]
@@ -386,7 +391,7 @@ mod tests {
         w.store.list_repo(&w.vcs.root).expect("lists");
         host_session(&w, "stray", SessionStatus::Exited { cwd: None });
         host_session(&w, "recorded", SessionStatus::Live { cwd: None });
-        let done = agents(w.svc());
+        let done = agents_within(w.svc(), PATIENCE);
         let repo = w.vcs.root.name().into_owned();
         assert_eq!(
             lines(&done, Notes::Shown),
@@ -400,17 +405,21 @@ mod tests {
 
     #[test]
     fn a_source_that_overruns_its_budget_is_left_out_with_a_problem() {
-        let slow = bounded("reading things", Duration::from_millis(20), || {
-            thread::sleep(Duration::from_secs(5));
-        });
-        assert!(slow.is_err());
-        let fast = bounded("reading things", Duration::from_secs(5), || 7);
+        let hung = || {
+            let (release, held) = mpsc::channel::<()>();
+            let work = move || {
+                let _ = held.recv_timeout(PATIENCE);
+            };
+            (release, work)
+        };
+        let (_release, work) = hung();
+        assert!(bounded("reading things", Duration::from_millis(20), work).is_err());
+        let fast = bounded("reading things", PATIENCE, || 7);
         assert_eq!(fast.expect("answers"), 7);
-        let message = bounded("reading things", Duration::from_millis(20), || {
-            thread::sleep(Duration::from_secs(5));
-        })
-        .expect_err("slow")
-        .to_string();
+        let (_release, work) = hung();
+        let message = bounded("reading things", Duration::from_millis(20), work)
+            .expect_err("slow")
+            .to_string();
         assert_eq!(
             message,
             "reading things took longer than 20ms, so it was left out"
@@ -446,7 +455,7 @@ mod tests {
         let sources = Sources::new(vec![tmp.path().to_path_buf()]);
         w.store.list_repo(&w.vcs.root).expect("lists");
         let real = clone.canonicalize().expect("exists");
-        let done = repos(w.svc(), &sources);
+        let done = repos_within(w.svc(), &sources, PATIENCE);
         assert_eq!(
             lines(&done, Notes::Shown),
             [

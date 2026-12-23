@@ -332,7 +332,12 @@ fn special(buffer: &[u8]) -> Option<KeyEvent> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
     use super::*;
+    use crate::fixtures::PATIENCE;
 
     /// Every key in `chunks`, each read arriving as its own chunk and
     /// nothing more coming after the last.
@@ -542,7 +547,6 @@ mod tests {
     const CHILD_ENV: &str = "AGENT_DECODE_DIFFERENTIAL_CHILD";
     const SENTINEL: u8 = 0x11;
     const SENTINEL_EVENT: &str = "EV Char('q') 2";
-    const GAP: Duration = Duration::from_millis(30);
 
     /// The other half of `crossterm_and_the_decoder_agree`: run in a pty of
     /// its own, it prints each key event crossterm reads.
@@ -568,7 +572,10 @@ mod tests {
 
     struct Crossterm {
         writer: Box<dyn std::io::Write + Send>,
-        heard: std::sync::Arc<std::sync::Mutex<String>>,
+        output: std::sync::mpsc::Receiver<String>,
+        heard: String,
+        /// The child's end of the pty, to see when it has read its input.
+        input: std::fs::File,
         child: Box<dyn portable_pty::Child + Send + Sync>,
         _master: Box<dyn portable_pty::MasterPty + Send>,
     }
@@ -596,59 +603,79 @@ mod tests {
             command.env(CHILD_ENV, "1");
             let child = pair.slave.spawn_command(command).expect("spawns");
             drop(pair.slave);
-            let heard = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let input = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NOCTTY)
+                .open(pair.master.tty_name().expect("the pty's name"))
+                .expect("the child's end of the pty");
+            let (sent, output) = std::sync::mpsc::channel();
             let mut reader = pair.master.try_clone_reader().expect("a reader");
-            let sink = std::sync::Arc::clone(&heard);
             std::thread::spawn(move || {
                 let mut buffer = [0u8; 4096];
                 while let Ok(read @ 1..) = reader.read(&mut buffer) {
-                    sink.lock()
-                        .expect("lock")
-                        .push_str(&String::from_utf8_lossy(&buffer[..read]));
+                    let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                    if sent.send(text).is_err() {
+                        return;
+                    }
                 }
             });
-            let this = Self {
+            let mut this = Self {
                 writer: pair.master.take_writer().expect("a writer"),
                 _master: pair.master,
-                heard,
+                output,
+                heard: String::new(),
+                input,
                 child,
             };
             this.wait_for_line("READY");
             this
         }
 
-        fn wait_for_line(&self, line: &str) {
-            let started = std::time::Instant::now();
-            while started.elapsed() < Duration::from_secs(10) {
-                if self.heard.lock().expect("lock").contains(line) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
+        fn wait_for_line(&mut self, line: &str) {
+            while !self.heard.contains(line) {
+                let more = self
+                    .output
+                    .recv_timeout(PATIENCE)
+                    .unwrap_or_else(|e| panic!("never heard {line:?}: {e}"));
+                self.heard.push_str(&more);
             }
-            panic!("never heard {line:?}");
         }
 
-        /// The key events crossterm read for `reads`, each sent a moment
-        /// apart so none is joined to the next.
-        fn events(&mut self, reads: &[&[u8]]) -> Vec<String> {
+        /// Writes `chunk` and returns once the child has read all of it, so
+        /// nothing written later can be joined to it.
+        fn deliver(&mut self, chunk: &[u8]) {
             use std::io::Write;
-            self.heard.lock().expect("lock").clear();
-            for chunk in reads {
-                self.writer.write_all(chunk).expect("writes");
-                self.writer.flush().expect("flushes");
-                std::thread::sleep(GAP);
-            }
-            self.writer.write_all(&[SENTINEL]).expect("writes");
+            self.writer.write_all(chunk).expect("writes");
             self.writer.flush().expect("flushes");
+            // Polls, as another process drains the tty and nothing tells us.
+            let deadline = std::time::Instant::now() + PATIENCE;
+            while unread_input(&self.input) {
+                assert!(std::time::Instant::now() < deadline, "never read {chunk:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// The key events crossterm read for `reads`.
+        fn events(&mut self, reads: &[&[u8]]) -> Vec<String> {
+            self.heard.clear();
+            for chunk in reads {
+                self.deliver(chunk);
+            }
+            self.deliver(&[SENTINEL]);
             self.wait_for_line(SENTINEL_EVENT);
-            let heard = self.heard.lock().expect("lock").clone();
-            heard
+            self.heard
                 .lines()
                 .map(str::trim)
                 .filter(|line| line.starts_with("EV ") && *line != SENTINEL_EVENT)
                 .map(str::to_string)
                 .collect()
         }
+    }
+
+    fn unread_input(input: &std::fs::File) -> bool {
+        use std::os::fd::AsFd;
+        let mut fds = [PollFd::new(input.as_fd(), PollFlags::POLLIN)];
+        poll(&mut fds, PollTimeout::ZERO).expect("polls the pty") > 0
     }
 
     impl Drop for Crossterm {

@@ -284,7 +284,7 @@ fn corner(
         top, height, total, ..
     } = window;
     let shown = format!("{}-{} of {total}", top + 1, (top + height).min(total));
-    if loading || m.docs.loading(m.clock.mono) {
+    if loading || m.docs.loading(m.clock.mono()) {
         vec![Span::styled("loading", dim())]
     } else if placed.following() {
         vec![Span::styled("following", border)]
@@ -810,8 +810,8 @@ fn activity_body(m: &Model, name: &SessionName, columns: usize, height: usize) -
         &nav,
         &log::Context {
             columns,
-            now: m.clock.wall,
-            spinner: spinner(m.clock.wall),
+            now: m.clock.wall(),
+            spinner: spinner(m.clock.wall()),
             roots: roots.as_ref(),
             home: m.home.as_deref(),
         },
@@ -832,7 +832,7 @@ fn activity_state<'a>(
     asking: Option<&'a Asking>,
 ) -> log::ActivityStage<'a> {
     use agent_core::activity::State;
-    let stale = activity.stale(m.clock.wall);
+    let stale = activity.stale(m.clock.wall());
     if let Some(ask) = activity.waiting() {
         let by = match asking {
             Some(Asking::Subagent(id)) => activity.subagents.get(id).map(|s| s.title().to_string()),
@@ -849,14 +849,14 @@ fn activity_state<'a>(
         State::Working { .. } => log::ActivityStage::Working {
             since: activity.since,
             stale,
-            running: activity.running(m.clock.wall),
+            running: activity.running(m.clock.wall()),
         },
         State::Delegating => log::ActivityStage::Delegating {
-            running: activity.running(m.clock.wall),
-            lost: activity.lost(m.clock.wall),
+            running: activity.running(m.clock.wall()),
+            lost: activity.lost(m.clock.wall()),
             quiet: m
                 .clock
-                .wall
+                .wall()
                 .duration_since(activity.heard)
                 .unwrap_or_default(),
             stale,
@@ -998,7 +998,7 @@ fn command_head(
     rows.push(Line::raw(""));
     let mut facts = vec![
         format!("running at least {}", age(item.running_at_least)),
-        format!("as of {} ago", ago(item.listed, m.clock.wall)),
+        format!("as of {} ago", ago(item.listed, m.clock.wall())),
     ];
     facts.extend(agent_term::printable_id(item.id).map(|id| format!("id {id}")));
     if item.presence == Presence::Ended {
@@ -1034,7 +1034,7 @@ fn output_rows(m: &Model, name: &SessionName, id: &TaskId, columns: usize) -> Ou
         rows.push(Line::styled(truncate_end(&told, columns), error()));
     }
     let Some((watch, last)) = watch.and_then(|watch| Some((watch, watch.last()?))) else {
-        let waiting = if watch.is_some_and(|w| w.stalled(m.clock.mono)) {
+        let waiting = if watch.is_some_and(|w| w.stalled(m.clock.mono())) {
             "reading is taking long"
         } else {
             "reading…"
@@ -1075,7 +1075,7 @@ fn output_rows(m: &Model, name: &SessionName, id: &TaskId, columns: usize) -> Ou
     {
         rows.push(note(&format!(
             "last output {} ago",
-            ago(changed, m.clock.wall)
+            ago(changed, m.clock.wall())
         )));
     }
     OutputRows { rows, follows }
@@ -1146,8 +1146,8 @@ fn log_body(m: &Model, name: &SessionName, id: &AgentId, columns: usize, budget:
         &nav,
         &log::Context {
             columns,
-            now: m.clock.wall,
-            spinner: spinner(m.clock.wall),
+            now: m.clock.wall(),
+            spinner: spinner(m.clock.wall()),
             roots: roots.as_ref(),
             home: m.home.as_deref(),
         },

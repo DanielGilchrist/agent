@@ -429,7 +429,7 @@ fn a_restarting_agent_is_not_attached_to_and_a_second_restart_is_refused() {
             .contains("already restarting")
     );
     m.schedule_preview();
-    let due = later(&m, crate::model::PREVIEW_DEBOUNCE);
+    let due = m.clock.after(crate::model::PREVIEW_DEBOUNCE);
     let effects = tick_at(&mut m, due);
     assert!(
         !effects
@@ -620,7 +620,7 @@ fn a_restart_skipped_for_a_new_command_says_which_one() {
     batch.answer(&name("two"), Finish::Skipped(stops));
     let m = selected();
     assert_eq!(
-        batch.summary(m.clock.mono).text,
+        batch.summary(m.clock.mono()).text,
         "skipped two: started running 1 background command: npm run dev"
     );
 }

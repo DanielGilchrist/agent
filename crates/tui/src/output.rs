@@ -380,7 +380,7 @@ impl OutputWatch {
             Looking::Done
         };
         self.request = Request::Answered {
-            at: moment.mono,
+            at: moment.mono(),
             presence,
             looking,
         };
@@ -485,8 +485,8 @@ impl OutputWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::moment;
     use crate::model::Model;
-    use std::time::SystemTime;
 
     fn shown(text: &str) -> Shown {
         Shown::of(text)
@@ -602,16 +602,9 @@ mod tests {
         CommandOutput::of(text, Cut::Last { bytes: 65536, from })
     }
 
-    fn moment() -> Moment {
-        Moment {
-            wall: SystemTime::now(),
-            mono: Instant::now(),
-        }
-    }
-
     fn answered(watch: &mut OutputWatch, ticket: Ticket, output: CommandOutput) -> Heard {
         let moment = moment();
-        watch.ask(ticket, Presence::Listed, moment.mono);
+        watch.ask(ticket, Presence::Listed, moment.mono());
         watch.hear(ticket, Ok(output), moment).expect("counted")
     }
 
@@ -734,49 +727,46 @@ mod tests {
     #[test]
     fn a_read_asked_while_listed_and_answered_after_the_end_is_followed_by_one_more() {
         let mut model = crate::fixtures::fleet(10);
-        let start = Instant::now();
-        let (mut watch, t1) = watch_asked_while(Presence::Listed, &mut model, start);
-        let stalled = start + OUTPUT_STALLED;
-        assert!(watch.due(Presence::Ended, stalled));
+        let start = moment();
+        let (mut watch, t1) = watch_asked_while(Presence::Listed, &mut model, start.mono());
+        let stalled = start.after(OUTPUT_STALLED);
+        assert!(watch.due(Presence::Ended, stalled.mono()));
         let t2 = model.ticket();
-        watch.ask(t2, Presence::Ended, stalled);
-        let late = Moment {
-            wall: SystemTime::now(),
-            mono: stalled + Duration::from_secs(5),
-        };
+        watch.ask(t2, Presence::Ended, stalled.mono());
+        let late = stalled.after(Duration::from_secs(5));
         let output = CommandOutput::of("early\n".into(), Cut::Whole);
         assert!(watch.hear(t1, Ok(output), late).is_some());
         assert!(
-            watch.due(Presence::Ended, late.mono),
+            watch.due(Presence::Ended, late.mono()),
             "t1 was asked while the command was listed, so what came after is still to fetch"
         );
         let t3 = model.ticket();
-        watch.ask(t3, Presence::Ended, late.mono);
+        watch.ask(t3, Presence::Ended, late.mono());
         let output = CommandOutput::of("final\n".into(), Cut::Whole);
         assert!(watch.hear(t3, Ok(output), late).is_some());
-        assert!(!watch.due(Presence::Ended, late.mono + OUTPUT_REFRESH * 10));
+        assert!(!watch.due(Presence::Ended, late.mono() + OUTPUT_REFRESH * 10));
     }
 
     #[test]
     fn a_read_for_an_ended_command_that_found_the_search_unfinished_is_asked_again_later() {
         let mut model = crate::fixtures::fleet(10);
         let start = moment();
-        let (mut watch, t1) = watch_asked_while(Presence::Ended, &mut model, start.mono);
+        let (mut watch, t1) = watch_asked_while(Presence::Ended, &mut model, start.mono());
         assert!(
             watch
                 .hear(t1, Ok(CommandOutput::Searching), start)
                 .is_some()
         );
-        assert!(!watch.due(Presence::Ended, start.mono));
-        assert!(watch.due(Presence::Ended, start.mono + OUTPUT_REFRESH));
+        assert!(!watch.due(Presence::Ended, start.mono()));
+        assert!(watch.due(Presence::Ended, start.mono() + OUTPUT_REFRESH));
         let t2 = model.ticket();
-        watch.ask(t2, Presence::Ended, start.mono);
+        watch.ask(t2, Presence::Ended, start.mono());
         assert!(
             watch
                 .hear(t2, Ok(CommandOutput::Unlocated), start)
                 .is_some()
         );
-        assert!(!watch.due(Presence::Ended, start.mono + OUTPUT_REFRESH * 10));
+        assert!(!watch.due(Presence::Ended, start.mono() + OUTPUT_REFRESH * 10));
     }
 
     #[test]
@@ -801,18 +791,17 @@ mod tests {
     #[test]
     fn the_presence_of_a_wait_is_listed_when_any_request_of_it_was_asked_listed() {
         let mut model = crate::fixtures::fleet(10);
-        let start = Instant::now();
+        let start = moment();
         let mut watch = OutputWatch::default();
-        watch.ask(model.ticket(), Presence::Ended, start);
+        watch.ask(model.ticket(), Presence::Ended, start.mono());
         let t2 = model.ticket();
-        watch.ask(t2, Presence::Listed, start);
-        watch.ask(model.ticket(), Presence::Ended, start);
-        let moment = Moment {
-            wall: SystemTime::now(),
-            mono: start,
-        };
+        watch.ask(t2, Presence::Listed, start.mono());
+        watch.ask(model.ticket(), Presence::Ended, start.mono());
         let output = CommandOutput::of("x\n".into(), Cut::Whole);
-        assert!(watch.hear(t2, Ok(output), moment).is_some());
-        assert!(watch.due(Presence::Ended, start), "t2 may predate the end");
+        assert!(watch.hear(t2, Ok(output), start).is_some());
+        assert!(
+            watch.due(Presence::Ended, start.mono()),
+            "t2 may predate the end"
+        );
     }
 }
