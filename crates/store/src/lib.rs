@@ -442,6 +442,10 @@ impl Store for FsStore {
         self.rewrite(name, |activity| activity.resumed(proof, SystemTime::now()))
     }
 
+    fn activity(&self, name: &SessionName) -> Result<Option<Activity>, StoreError> {
+        Self::read_activity(&self.activity_path(name))
+    }
+
     /// Unreadable files (corrupt, or from an older format) are left out
     /// rather than hiding everyone else's activity.
     fn activities(&self) -> Result<HashMap<SessionName, Activity>, StoreError> {

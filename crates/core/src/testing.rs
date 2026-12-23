@@ -796,6 +796,10 @@ impl Store for MemStore {
         Ok(())
     }
 
+    fn activity(&self, name: &SessionName) -> Result<Option<Activity>, StoreError> {
+        Ok(self.activities.lock().expect("lock").get(name).cloned())
+    }
+
     fn activities(&self) -> Result<HashMap<SessionName, Activity>, StoreError> {
         Ok(self.activities.lock().expect("lock").clone())
     }

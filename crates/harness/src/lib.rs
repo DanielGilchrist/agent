@@ -1488,15 +1488,16 @@ fn claude_event(payload: &str) -> Option<Reported> {
         )),
         Hook::SessionEnd {} => Routed::Main(MainEvent::Ended),
     };
-    match (routed, agent) {
+    let reported = match (routed, agent) {
         (Routed::Launched(id, event), _) | (Routed::Subagent(event), Some(id)) => {
-            Some(Reported::subagent(id, event))
+            Reported::subagent(id, event)
         }
-        (Routed::Common(event), Some(id)) => Some(Reported::subagent(id, event)),
-        (Routed::Main(event), None) => Some(Reported::main(event).at_transcript(transcript)),
-        (Routed::Common(event), None) => Some(Reported::main(event).at_transcript(transcript)),
-        (Routed::Main(_), Some(_)) | (Routed::Subagent(_), None) => None,
-    }
+        (Routed::Common(event), Some(id)) => Reported::subagent(id, event),
+        (Routed::Main(event), None) => Reported::main(event),
+        (Routed::Common(event), None) => Reported::main(event),
+        (Routed::Main(_), Some(_)) | (Routed::Subagent(_), None) => return None,
+    };
+    Some(reported.at_transcript(transcript))
 }
 
 fn pre_tool_use(id: ToolId, tool: String, input: &Lenient<ToolInput>) -> Routed {
@@ -3036,18 +3037,22 @@ mod tests {
     }
 
     #[test]
-    fn the_transcript_path_of_the_agent_is_kept_and_a_subagents_is_not() {
+    fn every_event_says_which_transcript_its_session_writes() {
         let payload = |extra: &str| {
             format!(
                 r#"{{"hook_event_name":"UserPromptSubmit","prompt":"hi","transcript_path":"/p/s.jsonl"{extra}}}"#
             )
         };
-        let main = claude_event(&payload("")).expect("an event");
-        assert_eq!(main.transcript, Some(TranscriptRef::new("/p/s.jsonl")));
-        assert_eq!(
-            claude_event(r#"{"hook_event_name":"SessionEnd","transcript_path":""}"#)
+        let transcript = |payload: &str| {
+            claude_event(payload)
                 .expect("an event")
-                .transcript,
+                .conversation
+                .map(|conversation| conversation.at)
+        };
+        let named = Some(TranscriptRef::new("/p/s.jsonl"));
+        assert_eq!(transcript(&payload("")), named);
+        assert_eq!(
+            transcript(r#"{"hook_event_name":"SessionEnd","transcript_path":""}"#),
             None,
             "an empty path names nothing"
         );
@@ -3056,17 +3061,8 @@ mod tests {
                 r#"{{"hook_event_name":"PreToolUse","tool_use_id":"t","tool_name":"Bash","transcript_path":"/p/s.jsonl"{extra}}}"#
             )
         };
-        assert_eq!(
-            claude_event(&tool(r#","agent_id":"a1""#))
-                .expect("an event")
-                .transcript,
-            None,
-            "whichever file a subagent's hooks name, it isn't the agent's activity"
-        );
-        assert_eq!(
-            claude_event(&tool("")).expect("an event").transcript,
-            Some(TranscriptRef::new("/p/s.jsonl"))
-        );
+        assert_eq!(transcript(&tool(r#","agent_id":"a1""#)), named);
+        assert_eq!(transcript(&tool("")), named);
     }
 
     #[test]

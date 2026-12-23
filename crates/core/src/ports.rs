@@ -1714,6 +1714,8 @@ pub trait Store: Send + Sync {
     fn resume(&self, name: &SessionName, proof: Stopped) -> Result<(), StoreError>;
     /// The sessions that have a record, without reading the records.
     fn recorded(&self) -> Result<Vec<SessionName>, StoreError>;
+    /// `name`'s latest activity, if it has any.
+    fn activity(&self, name: &SessionName) -> Result<Option<Activity>, StoreError>;
     /// Every agent's latest activity.
     fn activities(&self) -> Result<HashMap<SessionName, Activity>, StoreError>;
     /// The agent last selected in the TUI, to start on next time.

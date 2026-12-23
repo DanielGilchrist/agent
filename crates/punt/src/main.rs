@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use punt_core::activity::TranscriptRef;
+use punt_core::activity::{Reported, TranscriptRef};
 use punt_core::command;
 use punt_core::config::Config;
 use punt_core::editor::{Editor, EditorError, Target};
@@ -919,23 +919,24 @@ fn event(svc: Services<'_>, name: &SessionName) {
     .unwrap_or_else(|| svc.harnesses.default_harness());
     if let Some(event) = harness.event(&payload) {
         let lineage = lineage::of(std::process::id(), lineage::process_table());
-        let continues = continued_from(svc, name, harness, event.transcript.as_ref());
-        let _ = svc
-            .store
-            .report(name, event.from_lineage(lineage).continuing(continues));
+        let event = match continued_from(svc, name, harness, &event) {
+            Some(from) => event.continuing(from),
+            None => event,
+        };
+        let _ = svc.store.report(name, event.from_lineage(lineage));
     }
 }
 
 /// The transcript on record for `name`, when the conversation in it went on
-/// at `to`.
+/// in the one `reported` came from.
 fn continued_from(
     svc: Services<'_>,
     name: &SessionName,
     harness: &dyn Harness,
-    to: Option<&TranscriptRef>,
+    reported: &Reported,
 ) -> Option<TranscriptRef> {
-    let to = to?;
-    let from = svc.store.activities().ok()?.remove(name)?.transcript?;
+    let to = &reported.conversation.as_ref()?.at;
+    let from = svc.store.activity(name).ok()??.transcript?;
     (from != *to && harness.continued(&from, to)).then_some(from)
 }
 
