@@ -301,9 +301,9 @@ It needs Python, Chrome and the JetBrains Mono font. It runs in a temporary fold
 
 ### Releasing
 1. Change `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and commit both to `main`
-2. Tag that commit `v<version>` and push the tag
+2. Run `./release.sh`, which needs `gh` and `jq`
 
-Once CI has passed, it's built for macOS and Linux and published. `main` is also published as a nightly each day it has changed.
+Once CI has passed, it builds your machine's binary and pushes the tag `v<version>`. GitHub builds the other platforms and publishes. Pushing the tag yourself builds them all on GitHub. `main` is also published as a nightly each day it has changed.
 
 ## Contributing
 

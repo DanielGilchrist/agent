@@ -26,6 +26,7 @@ A change to what the user sees updates, in the same change, the command's `--hel
 ./install.sh                                                  # build this checkout into ~/.local/bin/agent (--as <name> for another name)
 cargo run -p agent --example harness -- <bin> [steps...]      # run a binary in a pty, steps: wait:<ms> keys:<text> dump:<label> styled:<file> raw:<file>
 agent dump <name>                                             # print an agent's screen with ANSI styling
+./release.sh                                                  # release the version in Cargo.toml: builds this platform here, GitHub builds the rest and publishes
 ```
 
 Session records hold the path of the `agent` that made them (`agent exec`), so install with `install.sh` and never point a session at a `target/` build.

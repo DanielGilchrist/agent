@@ -24,6 +24,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
     outputs:
       since: ${{ steps.compare.outputs.since }}
+      platforms: ${{ steps.compare.outputs.platforms }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,6 +32,7 @@ jobs:
       - id: compare
         name: Compare main with the last nightly
         run: |
+          echo "platforms=$(jq -c . .github/platforms.json)" >> "$GITHUB_OUTPUT"
           last="$(git ls-remote origin refs/tags/nightly | cut -f1)"
           if [ "$last" != "$GITHUB_SHA" ]; then
             echo "since=true" >> "$GITHUB_OUTPUT"
@@ -43,6 +45,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       channel: nightly
+      platforms: ${{ needs.changed.outputs.platforms }}
   publish:
     needs: build
     runs-on: ubuntu-latest
