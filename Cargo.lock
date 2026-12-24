@@ -90,6 +90,7 @@ version = "0.1.2"
 dependencies = [
  "agent-core",
  "agent-places",
+ "nix 0.31.3",
  "sysinfo",
 ]
 
@@ -99,6 +100,7 @@ version = "0.1.2"
 dependencies = [
  "agent-core",
  "agent-host",
+ "agent-places",
  "agent-session",
  "agent-term",
  "crossterm",

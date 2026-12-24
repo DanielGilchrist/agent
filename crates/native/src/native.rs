@@ -24,7 +24,7 @@ use agent_core::tenancy::Deletable;
 use agent_host::{ClientInfo, ClientRef, Purpose, Scrollback, Style};
 use agent_places::Processes;
 use agent_session::{
-    Control, ControlError, Creation, HostFiles, HostRecord, RuntimeDir, Starter, forget,
+    Control, ControlError, Creation, HostFiles, HostRecord, RuntimeDir, Starter, Timing, forget,
     handover_variable, probe,
 };
 
@@ -32,9 +32,9 @@ use agent_session::{
 /// budget of the runtime directory is looked at.
 const NAME_CAP: NonZeroUsize = NonZeroUsize::new(48).expect("nonzero");
 
-/// How long `kill` waits for the host to let go of its lock. The host
-/// signals the program's group, and gives it 2 s before `SIGKILL`.
-const KILL_WITHIN: Duration = Duration::from_secs(6);
+/// How much longer than the host's own limits `kill` waits for it to let go
+/// of its lock.
+const KILL_SLACK: Duration = Duration::from_secs(2);
 
 const KILL_POLL: Duration = Duration::from_millis(25);
 
@@ -119,7 +119,8 @@ impl Native {
 
     fn wait_until_dead(&self, name: &SessionName) -> Result<(), HostError> {
         let record = self.files.record(name);
-        let deadline = Instant::now() + KILL_WITHIN;
+        let within = Timing::default().longest_kill() + KILL_SLACK;
+        let deadline = Instant::now() + within;
         loop {
             match probe(&record).map_err(failed(format!("probing {name}")))? {
                 agent_session::Liveness::Live => {}
@@ -130,7 +131,7 @@ impl Native {
             if Instant::now() >= deadline {
                 return Err(HostError::Io {
                     context: format!("stopping {name}"),
-                    source: io::Error::other(format!("still running after {KILL_WITHIN:?}")),
+                    source: io::Error::other(format!("still running after {within:?}")),
                 });
             }
             std::thread::sleep(KILL_POLL);

@@ -7,6 +7,7 @@ edition.workspace = true
 [dependencies]
 agent-core.workspace = true
 agent-host.workspace = true
+agent-places.workspace = true
 agent-term.workspace = true
 crossterm.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "process", "resource", "signal", "socket", "user"] }

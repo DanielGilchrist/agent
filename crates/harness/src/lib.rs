@@ -35,6 +35,8 @@ mod settings;
 mod stopping;
 mod transcript;
 
+pub use background::is_background;
+
 const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const PS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1998,12 +2000,47 @@ mod tests {
     }
 
     mod background_sessions {
+        use agent_core::process::Argv;
+
         use super::*;
         use crate::background::{Found, JobField, ProcStart, Unaddressed};
         use crate::conversation::SessionId;
         use crate::fixtures::{continued, user_line, write_at};
         use agent_core::ports::SurvivorState;
         use std::sync::{Arc, Mutex};
+
+        fn is_background(argv: &[&str]) -> bool {
+            let argv = Argv::new(argv.iter().map(|&arg| arg.to_owned()));
+            crate::is_background(&argv.expect("a program"))
+        }
+
+        #[test]
+        fn claude_runs_its_background_sessions_in_a_daemon_a_pty_host_and_a_worker() {
+            for argv in [
+                &["/home/me/.local/bin/claude", "daemon", "run", "--origin"][..],
+                &["/Users/My Name/bin/claude", "daemon", "run"],
+                &["claude bg-pty-host", "--bg-pty-host", "/tmp/x", "200"],
+                &["claude bg-spare", "--bg-spare", "/tmp/x"],
+                &["claude bg-spare --bg-spare /tmp/x"],
+            ] {
+                assert!(is_background(argv), "{argv:?}");
+            }
+        }
+
+        #[test]
+        fn a_program_that_only_looks_like_a_background_session_is_none() {
+            for argv in [
+                &["claude"][..],
+                &["claude", "--permission-mode", "auto"],
+                &["claude", "bg-other"],
+                &["/bin/zsh", "-c", "claude daemon run"],
+                &["node", "bg-sync.js"],
+                &["foo", "daemon", "run"],
+                &["bash", "daemon run.sh"],
+            ] {
+                assert!(!is_background(argv), "{argv:?}");
+            }
+        }
 
         /// Processes that exit when told to stop and are never signalled,
         /// since a registered pid in these tests is the test's own.

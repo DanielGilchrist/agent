@@ -369,17 +369,23 @@ fn dump(svc: Services<'_>, name: &SessionName, reading: &Reading) -> Result<()> 
     Ok(())
 }
 
-/// Whether `agent <args>` opens the TUI, by the grammar above, so a new
-/// global flag can't make the TUI look like a window.
-fn runs_tui(args: &[String]) -> bool {
+/// `agent <args>` read by the grammar above, so a new global flag can't make
+/// one command look like another.
+fn read_as_cli(args: &[String]) -> Option<Cli> {
     let argv = std::iter::once(command::APP).chain(args.iter().map(String::as_str));
-    matches!(
-        Cli::try_parse_from(argv),
-        Ok(Cli {
-            command: None | Some(Cmd::Tui),
-            ..
-        })
-    )
+    Cli::try_parse_from(argv).ok()
+}
+
+/// Whether `agent <args>` opens the TUI.
+fn runs_tui(args: &[String]) -> bool {
+    read_as_cli(args).is_some_and(|cli| matches!(cli.command, None | Some(Cmd::Tui)))
+}
+
+/// Whether `agent <args>` removes or restarts agents, which may be others
+/// than the one it is run in.
+fn settles_agents(args: &[String]) -> bool {
+    read_as_cli(args)
+        .is_some_and(|cli| matches!(cli.command, Some(Cmd::Rm { .. } | Cmd::Restart { .. })))
 }
 
 /// Where a new agent's first prompt comes from.

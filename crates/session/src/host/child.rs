@@ -42,9 +42,15 @@ impl Program {
         }
     }
 
-    /// Signals the program's process group: the program is a session leader,
-    /// so what it started is in the group. Only called while the program
-    /// hasn't been reported exited, since its group id may be reused after.
+    pub(super) fn pid(&self) -> Pid {
+        self.pid
+    }
+
+    /// Signals the program's process group, which doesn't hold what it
+    /// started in a group or session of its own: a
+    /// [`Sweeper`](super::leftovers::Sweeper) stops that. Only called while
+    /// the program hasn't been reported exited, since its group id may be
+    /// reused after.
     pub(super) fn signal(&self, signal: Signal) -> nix::Result<()> {
         let group = i32::try_from(self.pid.get()).map_err(|_| Errno::EINVAL)?;
         match killpg(UnixPid::from_raw(group), signal) {

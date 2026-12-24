@@ -19,13 +19,14 @@ use agent_host::{
     Progress, ReadError, Role, Welcome,
 };
 use nix::errno::Errno;
+use nix::sys::signal::kill;
 use nix::sys::stat::Mode;
-use nix::unistd::{Uid, mkfifo};
+use nix::unistd::{Pid, Uid, mkfifo};
 
 use crate::paths::{Creation, HostFiles, Runtime, RuntimeDir, SocketPath};
 use crate::record::HostRecord;
 use crate::screen::ScrollbackCap;
-use crate::{HostConfig, HostError, Launch, Timing, serve};
+use crate::{Fate, HostConfig, HostError, Launch, Timing, serve};
 
 pub const WAIT: Duration = Duration::from_secs(60);
 
@@ -47,6 +48,11 @@ pub fn session(name: &str) -> SessionName {
 /// Calls `ready` until it holds or `within` passes.
 pub fn eventually(within: Duration, mut ready: impl FnMut() -> bool) -> bool {
     obtained(within, || ready().then_some(())).is_some()
+}
+
+/// Whether a process has this pid, one that ended and wasn't reaped included.
+pub fn alive(pid: Pid) -> bool {
+    kill(pid, None) != Err(Errno::ESRCH)
 }
 
 /// Calls `attempt` until it gives something or `within` passes.
@@ -138,10 +144,13 @@ impl Sandbox {
                 OsString::from("PATH"),
                 std::env::var_os("PATH").unwrap_or_default(),
             )],
+            judge: |_| Fate::Stop,
             timing: Timing {
                 hello: WAIT,
                 drain: Duration::from_millis(600),
                 kill_grace: Duration::from_millis(400),
+                look: WAIT,
+                settle: WAIT,
                 output_after_exit: WAIT,
                 socket_check: Duration::from_millis(40),
                 input_wait: WAIT,

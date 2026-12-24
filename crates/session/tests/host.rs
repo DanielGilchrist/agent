@@ -1,4 +1,5 @@
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use agent_host::{
@@ -6,10 +7,12 @@ use agent_host::{
     Scrollback, Standing, Style, Take, Version,
 };
 use agent_session::testing::{
-    Conn, Dialled, Heard, NEVER, OpenError, RunningHost, Sandbox, WAIT, eventually, obtained,
-    screen_differences, session, size,
+    Conn, Dialled, Heard, NEVER, OpenError, RunningHost, Sandbox, WAIT, alive, eventually,
+    obtained, screen_differences, session, size,
 };
-use agent_session::{HostError, Launch, Liveness, LockError, probe};
+use agent_session::{HostError, Launch, Liveness, LockError, Timing, probe};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 
 const IDLES: &str = "read x";
 
@@ -506,6 +509,257 @@ fn kill_ends_a_harness_that_obeys_hangup_at_once() {
         matches!(status, ExitStatus::Signal(signal) if signal.get() == 1),
         "{status:?}"
     );
+}
+
+/// A process a host's program starts in a session of its own, as a
+/// harness's shells are. It is killed when this drops.
+struct Stray {
+    file: PathBuf,
+}
+
+impl Stray {
+    fn new(sandbox: &Sandbox, name: &str) -> Self {
+        std::fs::create_dir_all(&sandbox.state).expect("a state dir");
+        Self {
+            file: sandbox.state.join(name).with_extension("pid"),
+        }
+    }
+
+    /// Starts it in the background, ignoring `signals`, and returns once it
+    /// is ready.
+    fn start(&self, signals: &str) -> String {
+        self.start_then(signals, "")
+    }
+
+    /// Goes on with the Perl statements `then` once it is ready.
+    fn start_then(&self, signals: &str, then: &str) -> String {
+        let file = self.file.display();
+        format!(
+            "perl -MPOSIX -MIO::Socket::UNIX -e '$SIG{{$_}} = \"IGNORE\" for qw({signals}); \
+             POSIX::setsid() > 0 or die; \
+             open F, \">\", \"{file}\"; print F \"$$\\n\"; close F; {then} sleep 600' \
+             < /dev/null > /dev/null 2>&1 & \
+             until [ -s {file} ]; do sleep 0.01; done"
+        )
+    }
+
+    fn pid(&self) -> Option<Pid> {
+        let text = std::fs::read_to_string(&self.file).ok()?;
+        text.strip_suffix('\n')?.parse().ok().map(Pid::from_raw)
+    }
+
+    fn is_alive(&self) -> bool {
+        alive(self.pid().expect("it started"))
+    }
+
+    fn kill(&self) {
+        if let Some(pid) = self.pid()
+            && alive(pid)
+        {
+            let _ = kill(pid, Signal::SIGKILL);
+        }
+    }
+}
+
+impl Drop for Stray {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// A host whose program left `strays` and only waits, and its log.
+fn straying(
+    sandbox: &Sandbox,
+    name: &str,
+    strays: &str,
+    timing: impl FnOnce(&mut Timing),
+) -> (RunningHost, Conn, PathBuf) {
+    let name = session(name);
+    let mut config = sandbox.config(&name, &format!("{strays}; echo PROGRAM $$; read x"));
+    timing(&mut config.timing);
+    let host = sandbox.start(config);
+    let mut client = open(&host, watch());
+    assert!(client.wait_screen(WAIT, |text| text.contains("PROGRAM")));
+    (host, client, sandbox.files.log(&name))
+}
+
+const TOOK_TOO_LONG: &str = "took too long to stop";
+
+#[test]
+fn killing_a_program_stops_what_it_started_in_a_session_of_its_own() {
+    let sandbox = Sandbox::new();
+    let stray = Stray::new(&sandbox, "stray");
+    let (host, mut client, _) = straying(&sandbox, "strays", &stray.start("HUP"), |timing| {
+        timing.kill_grace = NEVER;
+    });
+    assert!(stray.is_alive());
+    client.send(&Command::Kill);
+    assert!(host.finish().is_ok());
+    assert!(!stray.is_alive(), "it outlived the program that started it");
+}
+
+#[test]
+fn what_a_killed_program_left_is_killed_after_the_grace() {
+    let sandbox = Sandbox::new();
+    let stray = Stray::new(&sandbox, "stray");
+    let (host, mut client, log) =
+        straying(&sandbox, "deafstrays", &stray.start("HUP TERM"), |_| {});
+    client.send(&Command::Kill);
+    assert!(host.finish().is_ok());
+    assert!(!stray.is_alive());
+    let log = std::fs::read_to_string(log).expect("a log");
+    assert!(!log.contains(TOOK_TOO_LONG), "{log}");
+}
+
+#[test]
+fn clients_are_served_while_what_a_killed_program_left_is_stopped() {
+    let sandbox = Sandbox::new();
+    let stray = Stray::new(&sandbox, "stray");
+    let (host, mut client, _) = straying(&sandbox, "served", &stray.start("HUP TERM"), |timing| {
+        timing.kill_grace = NEVER;
+    });
+    let screen = client.snapshot_text(Scrollback::Screen);
+    let program = screen
+        .split_whitespace()
+        .skip_while(|word| *word != "PROGRAM")
+        .nth(1)
+        .and_then(|pid| pid.parse().ok())
+        .map(Pid::from_raw)
+        .expect("the program's pid");
+    client.send(&Command::Kill);
+    assert!(eventually(WAIT, || !alive(program)));
+    assert!(client.snapshot_text(Scrollback::Screen).contains("PROGRAM"));
+    assert!(stray.is_alive());
+    stray.kill();
+    assert!(host.finish().is_ok());
+}
+
+#[test]
+fn leftovers_that_run_out_of_time_are_logged_and_not_taken_for_gone() {
+    let sandbox = Sandbox::new();
+    let stray = Stray::new(&sandbox, "stray");
+    let (host, mut client, log) =
+        straying(&sandbox, "outoftime", &stray.start("HUP TERM"), |timing| {
+            timing.settle = Duration::ZERO;
+        });
+    client.send(&Command::Kill);
+    assert!(host.finish().is_ok());
+    let log = std::fs::read_to_string(log).expect("a log");
+    assert!(log.contains(TOOK_TOO_LONG), "{log}");
+}
+
+#[test]
+fn what_a_leftover_starts_after_it_was_asked_to_end_is_stopped_too() {
+    let sandbox = Sandbox::new();
+    let late = Stray::new(&sandbox, "late");
+    let first = Stray::new(&sandbox, "first");
+    let starts_late = format!(
+        "$SIG{{TERM}} = sub {{ return if fork; POSIX::setsid(); \
+         $SIG{{TERM}} = \"IGNORE\"; \
+         open F, \">\", \"{}\"; print F \"$$\\n\"; close F; sleep 600; exit }}; \
+         sleep 600 while 1;",
+        late.file.display()
+    );
+    let (host, mut client, _) = straying(
+        &sandbox,
+        "latestrays",
+        &first.start_then("HUP", &starts_late),
+        |timing| timing.kill_grace = Duration::from_secs(2),
+    );
+    client.send(&Command::Kill);
+    assert!(host.finish().is_ok());
+    assert!(!first.is_alive());
+    assert!(!late.is_alive());
+}
+
+#[test]
+fn a_process_that_has_the_program_it_runs_under_killed_survives_it() {
+    let sandbox = Sandbox::new();
+    let stray = Stray::new(&sandbox, "stray");
+    let name = session("asks");
+    let asks = [
+        agent_host::Frame::encode(&agent_host::Hello {
+            version: agent_host::PROTOCOL_VERSION,
+            role: Role::Control,
+        }),
+        agent_host::Frame::encode(&Command::Kill),
+    ]
+    .concat()
+    .iter()
+    .fold(String::new(), |hex, byte| format!("{hex}{byte:02x}"));
+    let then = format!(
+        "$s = IO::Socket::UNIX->new(\"{}\") or die; \
+         syswrite($s, pack(\"H*\", \"{asks}\"));",
+        sandbox.socket(&name).as_path().display()
+    );
+    let host = sandbox.host(
+        "asks",
+        &format!("{}; read x", stray.start_then("HUP", &then)),
+    );
+    let status = host.finish().expect("ends");
+    assert!(matches!(status, ExitStatus::Signal(_)), "{status:?}");
+    assert!(stray.is_alive());
+}
+
+#[test]
+fn a_program_that_exits_by_itself_leaves_what_it_started_alone() {
+    let sandbox = Sandbox::new();
+    let stray = Stray::new(&sandbox, "stray");
+    let gate = sandbox.gate("exit");
+    let host = sandbox.host(
+        "leaves",
+        &format!("{}; {}; exit 0", stray.start("HUP"), gate.wait()),
+    );
+    gate.open();
+    assert_eq!(host.finish().expect("ends"), ExitStatus::Code(0));
+    assert!(stray.is_alive());
+}
+
+#[test]
+fn a_kill_that_leaves_nothing_running_waits_for_no_limit() {
+    let sandbox = Sandbox::new();
+    let mut config = sandbox.config(
+        &session("tidy"),
+        "sleep 600 & echo STARTED; sleep 600; exit 0",
+    );
+    config.timing.kill_grace = NEVER;
+    config.timing.look = NEVER;
+    config.timing.output_after_exit = NEVER;
+    let host = sandbox.start(config);
+    let mut control = open(&host, watch());
+    assert!(control.wait_screen(WAIT, |text| text.contains("STARTED")));
+    control.send(&Command::Kill);
+    assert!(host.finish().is_ok());
+}
+
+#[test]
+fn a_host_with_no_clients_ends_without_its_drain_once_its_program_exits() {
+    let sandbox = Sandbox::new();
+    let gate = sandbox.gate("exit");
+    let script = format!("{}; exit 0", gate.wait());
+    let mut config = sandbox.config(&session("alone"), &script);
+    config.timing.drain = NEVER;
+    let host = sandbox.start(config);
+    gate.open();
+    assert_eq!(host.finish().expect("ends"), ExitStatus::Code(0));
+}
+
+#[test]
+fn a_host_that_stopped_leftovers_ends_without_its_drain_once_its_clients_leave() {
+    let sandbox = Sandbox::new();
+    let stray = Stray::new(&sandbox, "stray");
+    let (host, mut client, _) = straying(&sandbox, "swept", &stray.start("HUP"), |timing| {
+        timing.drain = NEVER;
+    });
+    client.send(&Command::Kill);
+    assert!(
+        client
+            .wait_event(WAIT, |frame| matches!(frame, HostFrame::Exited(_)))
+            .is_some()
+    );
+    drop(client);
+    assert!(host.finish().is_ok());
+    assert!(!stray.is_alive());
 }
 
 #[test]

@@ -1,43 +1,38 @@
-//! The process table and where a client's window lives, from its ancestry.
-//! Shared by every session host that has clients to name.
+//! The process table: where a client's window lives, from its ancestry, and
+//! what a program started and left running, from its descendants.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use agent_core::activity::Pid;
 use agent_core::command;
 use agent_core::ports::{Place, TerminalApp};
+use agent_core::process::Argv;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-pub fn program_is(argv: &[String], program: &str) -> bool {
-    argv.first()
-        .and_then(|exe| Path::new(exe).file_name())
-        .is_some_and(|n| n == program)
-}
+mod descendants;
+
+use descendants::Started;
+pub use descendants::{Descendants, Fate, Judge, Spared, Unsignalled};
 
 /// Whether an argv runs this program, by its own name or the one this
 /// process was run as.
-fn is_ours(argv: &[String]) -> bool {
+fn is_ours(argv: &Argv) -> bool {
     [command::APP, command::name()]
         .iter()
-        .any(|name| program_is(argv, name))
+        .any(|name| argv.runs(name))
 }
 
 /// What the scan keeps of a process: its parent, the program it was started
-/// as, the kernel's name for it (cut short on Linux), and the argv of the
-/// programs that matter to it.
+/// as, the kernel's name for it (cut short on Linux), its argv and when it
+/// started.
 pub struct Process {
     parent: Option<u32>,
     program: String,
     comm: String,
-    argv: Vec<String>,
-}
-
-impl Process {
-    pub fn argv(&self) -> &[String] {
-        &self.argv
-    }
+    argv: Option<Argv>,
+    started: Option<Started>,
 }
 
 /// The program an argv[0] names: its basename, cut at the `:` some daemons
@@ -48,6 +43,29 @@ pub fn program_name(argv0: &str) -> &str {
         .next()
         .unwrap_or(head)
         .trim_start_matches('-')
+}
+
+fn argv_of(process: &sysinfo::Process) -> Option<Argv> {
+    Argv::new(
+        process
+            .cmd()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned()),
+    )
+}
+
+/// The processes asked for, with their argv. Linux would list each thread as
+/// a process of its own.
+fn refreshed(wanted: ProcessesToUpdate<'_>) -> System {
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        wanted,
+        true,
+        ProcessRefreshKind::nothing()
+            .without_tasks()
+            .with_cmd(UpdateKind::Always),
+    );
+    system
 }
 
 /// How long [`Processes::scan_shared`] hands out the scan it took, so the
@@ -82,30 +100,20 @@ impl Processes {
     }
 
     pub fn scan() -> Self {
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
-        );
-        let all = system
+        let all = refreshed(ProcessesToUpdate::All)
             .processes()
             .iter()
             .map(|(pid, p)| {
-                let argv: Vec<String> = p
-                    .cmd()
-                    .iter()
-                    .map(|a| a.to_string_lossy().into_owned())
-                    .collect();
-                let keeps = is_ours(&argv);
+                let argv = argv_of(p);
                 let comm = program_name(&p.name().to_string_lossy()).to_string();
                 let process = Process {
                     parent: p.parent().map(sysinfo::Pid::as_u32),
                     program: argv
-                        .first()
-                        .map_or_else(|| comm.clone(), |a| program_name(a).to_string()),
+                        .as_ref()
+                        .map_or_else(|| comm.clone(), |a| program_name(a.program()).to_string()),
                     comm,
-                    argv: if keeps { argv } else { Vec::new() },
+                    argv,
+                    started: Started::of(p),
                 };
                 (pid.as_u32(), process)
             })
@@ -128,15 +136,13 @@ impl Processes {
         lineage
     }
 
-    pub fn argv(&self, pid: u32) -> &[String] {
-        self.all.get(&pid).map_or(&[], |p| &p.argv)
-    }
-
     /// Whether any of `lineage` is this program and `is_tui` says runs a TUI.
     pub fn under_tui(&self, lineage: &[u32], is_tui: fn(&[String]) -> bool) -> bool {
         lineage.iter().any(|pid| {
-            let argv = self.argv(*pid);
-            is_ours(argv) && is_tui(&argv[1..])
+            self.all
+                .get(pid)
+                .and_then(|p| p.argv.as_ref())
+                .is_some_and(|argv| is_ours(argv) && is_tui(argv.args()))
         })
     }
 
@@ -210,7 +216,9 @@ pub fn place_named(program: &str) -> Option<Place> {
 
 #[cfg(feature = "testing")]
 pub mod testing {
-    use super::{Process, Processes, program_name};
+    use agent_core::process::Argv;
+
+    use super::{Process, Processes, Started, program_name};
 
     impl Processes {
         /// A table from `(pid, parent, command line)` rows.
@@ -218,13 +226,17 @@ pub mod testing {
             let all = rows
                 .iter()
                 .map(|(pid, parent, line)| {
-                    let argv: Vec<String> = shell_words(line);
-                    let program = argv.first().map_or("", |a| program_name(a)).to_string();
+                    let argv = Argv::new(line.split_whitespace().map(str::to_owned));
+                    let program = argv
+                        .as_ref()
+                        .map_or("", |a| program_name(a.program()))
+                        .to_string();
                     let process = Process {
                         parent: Some(*parent),
                         comm: program.clone(),
                         program,
                         argv,
+                        started: Started::at(1),
                     };
                     (*pid, process)
                 })
@@ -242,10 +254,6 @@ pub mod testing {
                 }
             }
         }
-    }
-
-    fn shell_words(line: &str) -> Vec<String> {
-        line.split_whitespace().map(str::to_owned).collect()
     }
 }
 

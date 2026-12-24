@@ -3,7 +3,8 @@
 //!
 //! Threads: a pty reader and a waiter for the program, an accept thread that
 //! also keeps the socket in place, a reader and a writer for each client,
-//! and the core. The core owns the screen and every client's queue, so
+//! the core, and one that finds and stops what a killed program leaves
+//! running. The core owns the screen and every client's queue, so
 //! everything that touches them is ordered by the one channel into it: a
 //! replay built for a new client and the live output that follows can't
 //! cross.
@@ -12,6 +13,7 @@ mod child;
 mod connection;
 mod core;
 mod door;
+mod leftovers;
 mod listener;
 mod log;
 mod message;
@@ -28,6 +30,7 @@ use agent_core::config::Osc52;
 use agent_core::names::SessionName;
 use agent_core::size::TermSize;
 use agent_host::{ClientRef, ExitStatus};
+use agent_places::Judge;
 use nix::sys::resource::{Resource, getrlimit};
 
 use crate::egress::Policy;
@@ -38,6 +41,7 @@ use crate::record::{HostLock, HostRecord, LockError, Presence, RecordError};
 use crate::screen::{ScrollbackCap, Vt100Screen};
 
 use self::core::Core;
+use self::leftovers::Sweeper;
 use self::listener::{BindError, Listener};
 use self::log::Log;
 use self::message::{Budget, Snapshots};
@@ -79,8 +83,15 @@ pub struct Timing {
     /// How long the host stays up after the program exits, for the clients it
     /// had to take a snapshot.
     pub drain: Duration,
-    /// How long a killed program has to end before it is killed harder.
+    /// How long a killed program has to end before it is killed harder, and
+    /// then what it left running.
     pub kill_grace: Duration,
+    /// How long the read of the process table before a kill may take. The
+    /// program is signalled after that without knowing what runs under it.
+    pub look: Duration,
+    /// How long what a killed program left has to be gone once it is killed
+    /// harder too. The host ends after that whether it is or not.
+    pub settle: Duration,
     /// How long output may still arrive after the program exited.
     pub output_after_exit: Duration,
     /// The longest a new client waits for a synchronized update to end.
@@ -95,12 +106,22 @@ pub struct Timing {
     pub write_stall: Duration,
 }
 
+impl Timing {
+    /// The longest a host takes from being told to kill its program to
+    /// giving up its lock.
+    pub fn longest_kill(&self) -> Duration {
+        self.look + self.kill_grace + self.output_after_exit.max(self.kill_grace + self.settle)
+    }
+}
+
 impl Default for Timing {
     fn default() -> Self {
         Self {
             hello: Duration::from_secs(2),
             drain: Duration::from_secs(2),
             kill_grace: Duration::from_secs(2),
+            look: Duration::from_secs(1),
+            settle: Duration::from_secs(2),
             output_after_exit: Duration::from_millis(500),
             update_hold: Duration::from_millis(100),
             socket_check: Duration::from_millis(250),
@@ -131,6 +152,10 @@ pub struct HostConfig {
     /// The environment the host was started with, which becomes the
     /// program's after [`ChildEnvironment`] has been applied.
     pub inherited: Vec<(OsString, OsString)>,
+    /// Which of the processes still running under a killed program are stopped
+    /// too. The host knows neither its harness nor how another host is
+    /// started, so whoever starts it says.
+    pub judge: Judge,
     pub timing: Timing,
     /// The most clients served at once. `None` is what the file descriptor
     /// limit allows.
@@ -161,6 +186,8 @@ pub enum HostError {
     Bind(io::Error),
     #[error("starting {program}: {source}")]
     Spawn { program: String, source: io::Error },
+    #[error("starting a thread: {0}")]
+    Thread(io::Error),
 }
 
 impl HostError {
@@ -249,6 +276,7 @@ struct Running {
     messages: mpsc::Receiver<message::Message>,
     inbox: mpsc::SyncSender<message::Message>,
     program: child::Program,
+    sweeper: Sweeper,
 }
 
 fn run(config: HostConfig, ready: &mut Option<File>) -> Result<ExitStatus, HostError> {
@@ -261,6 +289,7 @@ fn run(config: HostConfig, ready: &mut Option<File>) -> Result<ExitStatus, HostE
         scrollback,
         osc52,
         inherited,
+        judge,
         timing,
         max_connections,
         ready: _,
@@ -286,6 +315,7 @@ fn run(config: HostConfig, ready: &mut Option<File>) -> Result<ExitStatus, HostE
             launch,
             size,
             inherited,
+            judge,
             timing,
             max_connections,
         },
@@ -297,6 +327,7 @@ fn run(config: HostConfig, ready: &mut Option<File>) -> Result<ExitStatus, HostE
         messages,
         inbox,
         program,
+        sweeper,
     } = match started {
         Ok(running) => running,
         Err(error) => {
@@ -309,10 +340,8 @@ fn run(config: HostConfig, ready: &mut Option<File>) -> Result<ExitStatus, HostE
 
     let accepting = {
         let shared = Arc::clone(&shared);
-        let inbox = inbox.clone();
         thread::spawn(move || listener::accept_loop(listener, &shared, &inbox))
     };
-    drop(inbox);
     if let Some(mut pipe) = ready.take() {
         let _ = pipe.write_all(b"R");
     }
@@ -322,6 +351,7 @@ fn run(config: HostConfig, ready: &mut Option<File>) -> Result<ExitStatus, HostE
         Box::new(Vt100Screen::new(size, scrollback)),
         Policy { clipboard: osc52 },
         program,
+        sweeper,
         size,
         Arc::clone(&shared),
     )
@@ -342,6 +372,7 @@ struct Start {
     launch: Launch,
     size: TermSize,
     inherited: Vec<(OsString, OsString)>,
+    judge: Judge,
     timing: Timing,
     max_connections: Option<usize>,
 }
@@ -357,6 +388,7 @@ fn launch_host(start: Start, mut lock: HostLock) -> Result<Running, HostError> {
         launch,
         size,
         inherited,
+        judge,
         timing,
         max_connections,
     } = start;
@@ -388,6 +420,13 @@ fn launch_host(start: Start, mut lock: HostLock) -> Result<Running, HostError> {
         BindError::Io(e) => HostError::Bind(e),
     })?;
     let (inbox, messages) = mpsc::sync_channel(INBOX_DEPTH);
+    let sweeper = match Sweeper::start(inbox.clone(), judge, Arc::clone(&shared.log)) {
+        Ok(sweeper) => sweeper,
+        Err(source) => {
+            listener.remove();
+            return Err(HostError::Thread(source));
+        }
+    };
     let command = agent_term::HostedCommand {
         program: OsString::from(&record.program),
         args: record.args.iter().map(OsString::from).collect(),
@@ -410,6 +449,7 @@ fn launch_host(start: Start, mut lock: HostLock) -> Result<Running, HostError> {
         messages,
         inbox,
         program,
+        sweeper,
     })
 }
 

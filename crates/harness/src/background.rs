@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use agent_core::activity::Pid;
 use agent_core::ports::{HarnessError, SurvivorState};
-use agent_core::process::quiet;
+use agent_core::process::{Argv, quiet};
 use serde::{Deserialize, Deserializer};
 
 use crate::PS_TIMEOUT;
@@ -46,6 +46,29 @@ impl<'de> Deserialize<'de> for JobField {
             other => Self::Malformed(other.to_string()),
         })
     }
+}
+
+/// What Claude Code's file is called, and what its processes title themselves.
+const PROGRAM: &str = "claude";
+
+/// Whether an argv is one of the processes Claude Code runs its background
+/// sessions in: the daemon every session shares, and the pty host and worker
+/// of each. Those two put their mode in `argv[0]`, as in
+/// `["claude bg-spare", "--bg-spare", ..]`.
+pub fn is_background(argv: &Argv) -> bool {
+    let words: Vec<&str> = if argv.runs(PROGRAM) {
+        argv.args().iter().map(String::as_str).collect()
+    } else {
+        let mut title = argv.program().split_whitespace();
+        if title.next() != Some(PROGRAM) {
+            return false;
+        }
+        title.collect()
+    };
+    matches!(
+        words.as_slice(),
+        ["daemon", "run", ..] | ["bg-pty-host" | "bg-spare", ..]
+    )
 }
 
 /// When a process started, as `ps` prints it and Claude Code's registry

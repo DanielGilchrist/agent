@@ -5,6 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use agent_host::{ClientRef, Command, ExitStatus, Frame, HostFrame, Payload, Role};
+use agent_places::Descendants;
 
 use crate::peer::Peer;
 
@@ -13,6 +14,10 @@ pub(super) enum Message {
     Output(Vec<u8>),
     OutputClosed,
     Exited(ExitStatus),
+    /// What ran under the program just before it is signalled.
+    Looked(Option<Descendants>),
+    /// What the program left that was still running at the last round.
+    Swept(Option<Descendants>),
     Join(Joining),
     Command {
         client: ClientRef,

@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use agent_host::{Command as HostCommand, Role};
-use agent_session::testing::{Conn, Gate, NEVER, Sandbox, WAIT, eventually};
+use agent_session::testing::{Conn, Gate, NEVER, Sandbox, WAIT, alive, eventually};
 use agent_session::{Creation, HostFiles, Liveness, RuntimeDir, probe};
-use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, Uid};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -91,10 +90,6 @@ impl Drop for Cleanup {
             let _ = kill(*pid, Signal::SIGKILL);
         }
     }
-}
-
-fn alive(pid: Pid) -> bool {
-    kill(pid, None) != Err(Errno::ESRCH)
 }
 
 fn attach_piped(scratch: &Scratch, session: &str, flags: &[&str]) -> Child {
@@ -222,6 +217,55 @@ fn a_host_killed_with_sigkill_leaves_a_lock_that_reads_dead_and_a_new_host_start
     let mut client = attach_piped(&scratch, "crash", &["--watch"]);
     read_until(&mut client, "up");
     let _ = client.kill();
+}
+
+#[test]
+fn a_session_host_started_from_inside_a_killed_agent_survives_with_its_program() {
+    let scratch = Scratch::new();
+    let script = format!(
+        "{AGENT} session host inner -- sh -c 'echo $PPID > {host}; echo $$ > {program}; read x' & \
+         echo $$ > {outer}; read x",
+        host = scratch.path("inner-host.pid").display(),
+        program = scratch.path("inner.pid").display(),
+        outer = scratch.path("outer.pid").display(),
+    );
+    let started = scratch.host("outer", &script);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let outer = scratch.pid_in("outer.pid");
+    let inner_host = scratch.pid_in("inner-host.pid");
+    let inner = scratch.pid_in("inner.pid");
+    let _cleanup = Cleanup(vec![inner_host, inner]);
+    let parent = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &inner_host.to_string()])
+        .output()
+        .expect("ps");
+    assert_eq!(
+        String::from_utf8_lossy(&parent.stdout).trim(),
+        outer.to_string(),
+        "the inner host has to be under the agent that is killed"
+    );
+
+    let runtime = RuntimeDir::locate(Some(scratch.dir.runtime()), None, Uid::current())
+        .open(Creation::Existing)
+        .expect("opens");
+    let socket = runtime
+        .socket(&"outer".parse().expect("a name"))
+        .expect("a socket path");
+    let mut control = Conn::open(&socket, Role::Control).expect("connects");
+    control.send(&HostCommand::Kill);
+    assert!(eventually(WAIT, || probe(&scratch.record("outer"))
+        .is_ok_and(|l| l == Liveness::Dead)));
+    assert!(!alive(outer));
+    assert!(alive(inner_host));
+    assert!(alive(inner));
+    assert_eq!(
+        probe(&scratch.record("inner")).expect("probes"),
+        Liveness::Live
+    );
 }
 
 #[test]

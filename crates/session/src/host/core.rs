@@ -4,17 +4,20 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use agent_core::activity::Pid;
 use agent_core::size::TermSize;
 use agent_host::{
     Admitted, ClientList, ClientRef, Colours, Command, ControlCall, ExitStatus, Forbidden, Frame,
     Greeting, HostFrame, MAX_CLIENTS, OwnerCall, PROTOCOL_VERSION, Role, Scrollback,
     Shared as SharedCall, Style, WatcherCall, Welcome,
 };
+use agent_places::Descendants;
 use nix::sys::signal::Signal;
 
 use super::Shared;
 use super::child::{Program, Typed};
 use super::door::{Door, Update, Waiting};
+use super::leftovers::Sweeper;
 use super::message::{Delivery, Held, Joining, Message, Outbox, Outgoing, Pending, output_frames};
 use crate::egress::{Egress, Filtered, Policy, Recipient, Tally};
 use crate::screen::Screen;
@@ -23,6 +26,9 @@ use crate::seating::{Change, Demotion, Seating};
 /// The longest a refusal tally waits before it is logged, so a program that
 /// prints what is dropped in a loop costs the log a line a second.
 const REFUSALS_LOGGED_EVERY: Duration = Duration::from_secs(1);
+
+/// How long after one look at what the program left the next one is.
+const LEFTOVERS_POLL: Duration = Duration::from_millis(25);
 
 struct Attached {
     outbox: Outbox,
@@ -39,27 +45,69 @@ enum Output {
     Closed,
 }
 
+/// When a signalled program is sent `SIGKILL`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Termination {
-    NotAsked,
-    Hangup { at: Instant },
-    Killed,
+enum Force {
+    At(Instant),
+    Sent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
+enum Termination {
+    NotAsked,
+    /// Asked for, and the process table is being read first.
+    Looking {
+        until: Instant,
+    },
+    /// `under` is what ran under the program just before.
+    Signalled {
+        under: Option<Descendants>,
+        force: Force,
+    },
+}
+
+#[derive(Debug)]
+enum Leftovers {
+    Gone,
+    /// They were asked to end, are killed from `kill_at`, and are waited for
+    /// until `until`.
+    Stopping {
+        sweeper: Sweeper,
+        kill_at: Instant,
+        until: Instant,
+    },
+}
+
+/// When an exited program's session ends at the latest. `None` is now:
+/// nothing more is coming and nothing is left running.
+fn settles(output: Output, output_until: Instant, leftovers: &Leftovers) -> Option<Instant> {
+    let output = match output {
+        Output::Open => Some(output_until),
+        Output::Closed => None,
+    };
+    let leftovers = match leftovers {
+        Leftovers::Gone => None,
+        Leftovers::Stopping { until, .. } => Some(*until),
+    };
+    output.max(leftovers)
+}
+
+#[derive(Debug)]
 enum Life {
-    Running(Termination),
-    /// The program exited. What it printed last may still be on its way.
+    Running {
+        sweeper: Sweeper,
+        termination: Termination,
+    },
+    /// The program exited. What it printed last may still be on its way, and
+    /// what it left running be stopping.
     Reaped {
         status: ExitStatus,
         output_until: Instant,
+        leftovers: Leftovers,
     },
     /// Every client was told, the socket is gone and the lock is given up.
     /// The host stays until `until` for the clients still connected.
-    Ended {
-        status: ExitStatus,
-        until: Instant,
-    },
+    Ended { status: ExitStatus, until: Instant },
 }
 
 /// Owns the screen, the seating and every client's queue. Each message is
@@ -87,6 +135,7 @@ impl Core {
         screen: Box<dyn Screen>,
         policy: Policy,
         program: Program,
+        sweeper: Sweeper,
         size: TermSize,
         shared: Arc<Shared>,
     ) -> Self {
@@ -100,7 +149,10 @@ impl Core {
             program,
             size,
             door: Door::Open,
-            life: Life::Running(Termination::NotAsked),
+            life: Life::Running {
+                sweeper,
+                termination: Termination::NotAsked,
+            },
             output: Output::Open,
             shared,
         }
@@ -134,18 +186,36 @@ impl Core {
     fn last_status(&self) -> ExitStatus {
         match self.life {
             Life::Reaped { status, .. } | Life::Ended { status, .. } => status,
-            Life::Running(_) => ExitStatus::Unknown,
+            Life::Running { .. } => ExitStatus::Unknown,
         }
     }
 
     fn deadline(&self) -> Option<Instant> {
-        let timing = self.shared.timing;
         let hold = self.door.deadline();
-        let life = match self.life {
-            Life::Running(Termination::Hangup { at }) => Some(at + timing.kill_grace),
-            Life::Running(_) => None,
-            Life::Reaped { output_until, .. } => Some(output_until),
-            Life::Ended { until, .. } => Some(until),
+        let life = match &self.life {
+            Life::Running {
+                termination:
+                    Termination::NotAsked
+                    | Termination::Signalled {
+                        force: Force::Sent, ..
+                    },
+                ..
+            } => None,
+            Life::Reaped {
+                output_until,
+                leftovers,
+                ..
+            } => settles(self.output, *output_until, leftovers),
+            Life::Running {
+                termination:
+                    Termination::Looking { until }
+                    | Termination::Signalled {
+                        force: Force::At(until),
+                        ..
+                    },
+                ..
+            }
+            | Life::Ended { until, .. } => Some(*until),
         };
         [hold, life].into_iter().flatten().min()
     }
@@ -159,47 +229,61 @@ impl Core {
 
     /// Acts on whatever deadline has passed. `Some` ends the host.
     fn tick(&mut self, now: Instant) -> Option<ExitStatus> {
-        let timing = self.shared.timing;
         let due = self.door.settle(self.update(), now);
         self.admit_all(due, now);
-        match self.life {
-            Life::Running(Termination::Hangup { at }) if now >= at + timing.kill_grace => {
+        match &mut self.life {
+            Life::Running {
+                termination: Termination::Looking { until },
+                ..
+            } if now >= *until => {
+                self.shared.log.warn(
+                    "the process table took too long to read, what the program leaves running stays",
+                );
+                self.hang_up(None, now);
+                None
+            }
+            Life::Running {
+                termination: Termination::Signalled { force, .. },
+                ..
+            } if matches!(*force, Force::At(at) if now >= at) => {
+                *force = Force::Sent;
                 self.signal(Signal::SIGKILL);
-                self.life = Life::Running(Termination::Killed);
                 None
             }
             Life::Reaped {
                 status,
                 output_until,
-            } if now >= output_until => {
+                leftovers,
+            } if settles(self.output, *output_until, leftovers).is_none_or(|at| now >= at) => {
+                let status = *status;
+                if matches!(leftovers, Leftovers::Stopping { .. }) {
+                    self.shared.log.warn(
+                        "what the program left running took too long to stop, some of it may stay",
+                    );
+                }
                 self.finish(status, now);
                 None
             }
-            Life::Ended { status, until } if now >= until => Some(status),
-            Life::Running(_) | Life::Reaped { .. } | Life::Ended { .. } => None,
+            Life::Ended { status, until } if now >= *until => Some(*status),
+            Life::Running { .. } | Life::Reaped { .. } | Life::Ended { .. } => None,
         }
     }
 
     fn handle(&mut self, message: Message, now: Instant) {
         match message {
             Message::Output(bytes) => self.output(&bytes, now),
-            Message::OutputClosed => {
-                self.output = Output::Closed;
-                if let Life::Reaped { status, .. } = self.life {
-                    self.finish(status, now);
+            Message::OutputClosed => self.output = Output::Closed,
+            Message::Exited(status) => self.reap(status, now),
+            Message::Looked(under) => {
+                if let Life::Running {
+                    termination: Termination::Looking { .. },
+                    ..
+                } = self.life
+                {
+                    self.hang_up(under, now);
                 }
             }
-            Message::Exited(status) => {
-                if matches!(self.life, Life::Running(_)) {
-                    self.life = Life::Reaped {
-                        status,
-                        output_until: now + self.shared.timing.output_after_exit,
-                    };
-                    if self.output == Output::Closed {
-                        self.finish(status, now);
-                    }
-                }
-            }
+            Message::Swept(left) => self.swept(left, now),
             Message::Join(joining) => self.arrive(joining, now),
             Message::Command {
                 client,
@@ -364,7 +448,7 @@ impl Core {
         });
         let ended = match self.life {
             Life::Ended { status, .. } => Some(status),
-            Life::Running(_) | Life::Reaped { .. } => None,
+            Life::Running { .. } | Life::Reaped { .. } => None,
         };
         let Some(attached) = self.seating.attached(client) else {
             return;
@@ -427,7 +511,11 @@ impl Core {
                     },
                 ),
             },
-            SharedCall::Kill => self.terminate(now),
+            SharedCall::Kill => {
+                if let Some(asker) = self.seating.info(client) {
+                    self.terminate(asker.pid, now);
+                }
+            }
             SharedCall::Bye => self.remove(client),
         }
     }
@@ -524,12 +612,86 @@ impl Core {
         self.remove(target);
     }
 
-    fn terminate(&mut self, now: Instant) {
-        if self.life != Life::Running(Termination::NotAsked) {
-            return;
+    fn terminate(&mut self, asker: Pid, now: Instant) {
+        if let Life::Running {
+            sweeper,
+            termination,
+        } = &mut self.life
+            && matches!(termination, Termination::NotAsked)
+        {
+            sweeper.look(self.program.pid(), asker);
+            *termination = Termination::Looking {
+                until: now + self.shared.timing.look,
+            };
         }
+    }
+
+    fn hang_up(&mut self, under: Option<Descendants>, now: Instant) {
         self.signal(Signal::SIGHUP);
-        self.life = Life::Running(Termination::Hangup { at: now });
+        if let Life::Running { termination, .. } = &mut self.life {
+            *termination = Termination::Signalled {
+                under,
+                force: Force::At(now + self.shared.timing.kill_grace),
+            };
+        }
+    }
+
+    /// The program exited. The session goes on until what a killed one left
+    /// is stopped, so whoever waits for it to end can remove its directory.
+    /// One that wasn't signalled exited by itself, and what it left stays.
+    fn reap(&mut self, status: ExitStatus, now: Instant) {
+        let left = match &self.life {
+            Life::Running {
+                sweeper,
+                termination: Termination::Signalled { under, .. },
+            } => under.clone().map(|left| (sweeper.clone(), left)),
+            Life::Running {
+                termination: Termination::NotAsked | Termination::Looking { .. },
+                ..
+            } => None,
+            Life::Reaped { .. } | Life::Ended { .. } => return,
+        };
+        let timing = self.shared.timing;
+        let leftovers = match left {
+            None => Leftovers::Gone,
+            Some((sweeper, left)) => {
+                sweeper.round(left, Signal::SIGTERM, Duration::ZERO);
+                let kill_at = now + timing.kill_grace;
+                Leftovers::Stopping {
+                    sweeper,
+                    kill_at,
+                    until: kill_at + timing.settle,
+                }
+            }
+        };
+        self.life = Life::Reaped {
+            status,
+            output_until: now + timing.output_after_exit,
+            leftovers,
+        };
+    }
+
+    fn swept(&mut self, left: Option<Descendants>, now: Instant) {
+        let Life::Reaped { leftovers, .. } = &mut self.life else {
+            return;
+        };
+        match (left, &*leftovers) {
+            (_, Leftovers::Gone) => {}
+            (None, Leftovers::Stopping { .. }) => *leftovers = Leftovers::Gone,
+            (
+                Some(left),
+                Leftovers::Stopping {
+                    sweeper, kill_at, ..
+                },
+            ) => {
+                let signal = if now >= *kill_at {
+                    Signal::SIGKILL
+                } else {
+                    Signal::SIGTERM
+                };
+                sweeper.round(left, signal, LEFTOVERS_POLL);
+            }
+        }
     }
 
     fn signal(&self, signal: Signal) {

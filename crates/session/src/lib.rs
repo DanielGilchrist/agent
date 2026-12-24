@@ -16,6 +16,7 @@ mod screen;
 mod seating;
 mod spawn;
 
+pub use agent_places::{Fate, Judge};
 pub use client::{
     ClientError, Console, DetachKey, Ended, External, Options, Outer, Seat, Wiring, attach, run,
 };

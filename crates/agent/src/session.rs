@@ -13,15 +13,18 @@ use std::time::Duration;
 use agent_core::command;
 use agent_core::config::{Detach, Osc52};
 use agent_core::names::SessionName;
+use agent_core::process::Argv;
 use agent_core::size::TermSize;
 use agent_host::{ExitStatus, Purpose, Take};
 use agent_session::{
-    Console, Creation, DetachKey, Ended, HostConfig, HostFiles, HostRecord, Launch, RuntimeDir,
-    ScrollbackCap, Seat, Timing, detach_from_terminal, serve, spawn_host,
+    Console, Creation, DetachKey, Ended, Fate, HostConfig, HostFiles, HostRecord, Launch,
+    RuntimeDir, ScrollbackCap, Seat, Timing, detach_from_terminal, serve, spawn_host,
 };
 use agent_store::FsStore;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
+
+use crate::settles_agents;
 
 /// How long `--spawn` waits for the host's socket.
 const READY_WITHIN: Duration = Duration::from_secs(10);
@@ -214,6 +217,7 @@ fn host(args: HostArgs) -> Result<()> {
         scrollback: ScrollbackCap::DEFAULT,
         osc52: args.osc52,
         inherited: std::env::vars_os().collect(),
+        judge: fate,
         timing: Timing::default(),
         max_connections: None,
         ready: Some(std::fs::File::from(ready)),
@@ -234,6 +238,20 @@ fn host(args: HostArgs) -> Result<()> {
             }
             std::process::exit(1)
         }
+    }
+}
+
+/// What becomes of a process that still runs under a killed agent. A host is
+/// told by the command that starts one, under whatever name this is installed.
+/// A removal or restart run from the agent may be of another one, which
+/// stopping it would leave half done.
+fn fate(argv: &Argv) -> Fate {
+    let host = matches!(argv.args(), [session, host, ..] if session == "session" && host == "host");
+    let ours = argv.runs(command::installed()) || argv.runs(command::name());
+    if host || (ours && settles_agents(argv.args())) || agent_harness::is_background(argv) {
+        Fate::Keep
+    } else {
+        Fate::Stop
     }
 }
 
@@ -315,6 +333,46 @@ mod tests {
         assert_eq!((size.cols.get(), size.rows.get()), (120, 40));
         for bad in ["80", "0x24", "80x0", "axb", "80x24x1", "70000x24"] {
             assert!(bad.parse::<SizeArg>().is_err(), "{bad}");
+        }
+    }
+
+    fn judged(line: &str) -> Fate {
+        fate(&Argv::new(line.split(' ').map(str::to_owned)).expect("a program"))
+    }
+
+    #[test]
+    fn another_session_host_and_the_harness_background_sessions_outlive_a_killed_agent() {
+        for kept in [
+            "/home/me/.local/bin/agent session host fix --cwd /tmp",
+            "agent-next session host fix --spawn",
+            "claude daemon run",
+        ] {
+            assert_eq!(judged(kept), Fate::Keep, "{kept}");
+        }
+        for stopped in [
+            "/bin/zsh -c agent session host",
+            "agent session attach fix",
+            "agent",
+        ] {
+            assert_eq!(judged(stopped), Fate::Stop, "{stopped}");
+        }
+    }
+
+    #[test]
+    fn a_removal_or_restart_run_from_a_killed_agent_gets_to_finish() {
+        for kept in [
+            "/home/me/.local/bin/agent rm other --force",
+            "agent --harness claude rm other",
+            "agent restart --all --idle",
+        ] {
+            assert_eq!(judged(kept), Fate::Keep, "{kept}");
+        }
+        for stopped in [
+            "git rm other",
+            "agent prompt other restart",
+            "agent dump rm",
+        ] {
+            assert_eq!(judged(stopped), Fate::Stop, "{stopped}");
         }
     }
 

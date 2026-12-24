@@ -10,6 +10,39 @@ use std::time::{Duration, Instant};
 
 use crate::activity::{Join, Pid};
 
+/// What a running process was started as, as the process table has it. One
+/// that can't be read has none, so there is always a program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Argv {
+    program: String,
+    args: Vec<String>,
+}
+
+impl Argv {
+    pub fn new(words: impl IntoIterator<Item = String>) -> Option<Self> {
+        let mut words = words.into_iter();
+        Some(Self {
+            program: words.next()?,
+            args: words.collect(),
+        })
+    }
+
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+
+    /// Whether the program's file is called `name`.
+    pub fn runs(&self, name: &str) -> bool {
+        Path::new(&self.program)
+            .file_name()
+            .is_some_and(|file| file == name)
+    }
+}
+
 /// Long enough for a slow `git fetch`-free query or `ls-remote` over ssh.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_THREADS: usize = 8;

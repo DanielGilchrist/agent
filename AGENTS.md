@@ -59,7 +59,7 @@ Repos, worktrees and sessions are discovered into a `Snapshot`. Each agent's `Ac
 | `host` | The session host's wire protocol, with no sockets or processes |
 | `session` | The session host process and its raw client |
 | `native` | `Native`, the `SessionHost` and `ClientControl` over `session` |
-| `places` | Which application a client runs in, from the process table |
+| `places` | The process table: which application a client runs in, and finding and stopping what still runs under a program |
 | `store` | `FsStore`, the `Store` over the state directory |
 | `term` | The pty and terminal emulator, key encoding, handing the terminal to another program, and cleaning text before it is shown |
 | `tui` | The TUI. Depends on `core` and `term` only |
@@ -124,6 +124,10 @@ The session host:
 - At most one client owns a session, and only the owner types and sizes it. `Seating` is the only thing that changes who does.
 - Nothing in the program's output controls the host. Clients are shown only what `egress` forwarded.
 - A look for windows answers per session (`Sighting`), so one that can't be asked never reads as having none.
+- Killing the program also stops what still runs under it. The host reads the process table just before it signals the program, while `Descendants` are still its children. Once the program has exited it looks again before each round of signals, down from those that still match and never from the dead program, so what they started since is found too. Each is asked to end once and killed after the grace. One is signalled only through a `Confirmed`, made by reading its start time again and used up by the signal. A program that exits by itself leaves what it started alone.
+- The core decides which signal a round sends and when to give up. The `Sweeper` does one round and answers with what still runs, a process it couldn't signal included. Running out of time is logged.
+- The `Judge` a host is started with keeps other session hosts, the harness's background sessions, and a removal or restart run by this program. The client that asked for the kill is kept too, since it is under the program when an agent removes or restarts itself. A process that is kept, or whose argv can't be read, keeps everything under it. One whose start time can't be read is skipped, and what is under it is still stopped. Only the binary builds a `Judge`, since the host knows no harness.
+- The lock is held until what was left has gone, or until `kill_grace` and `settle` have passed since the program exited, so a worktree is removed after that.
 
 Update this section when a crate's job or an invariant changes, not for new types.
 
@@ -405,7 +409,7 @@ Clippy pedantic passes with no `#[allow]` and no `#[expect]`, ever, reason or no
 - Reads that can be slow run on pools behind `Queue<K, V>`: git facts, documents, subagent logs, activities, transcript probes, name suggestions, pull request branches, each repo's agent branches' pull requests (keyed by repo). A key is served by one thread at a time, and a waiting request for the same key is replaced by the newer one, so the answer reflects the latest ask. Looks for other windows run on two `Lookouts`, so a decision is never queued behind a refresh.
 - A slow repo holds up only its own agents. Never add a pool that serialises unrelated keys.
 - Every worker answer is a `Msg` carrying its correlation key. Workers never touch the `Model`.
-- A session host has a pty reader, a waiter for the program, a writer for the program's input, an accept thread that also re-creates its socket if the inode goes, a reader and a writer for each client, and the core. Everything reaches the core as a `Message` on one bounded channel, and the core owns the screen, the seating and every client's queue. A replay is built and the client registered in one step of the core, so the live output after it continues where the replay ends. The core never waits on a client: a queue is bounded and a full one closes that client. The host reads the clock once per message it handles, and once more to size the wait for the next, which decides nothing.
+- A session host has a pty reader, a waiter for the program, a writer for the program's input, an accept thread that also re-creates its socket if the inode goes, a reader and a writer for each client, a sweeper that reads the process table and stops what a killed program left, and the core. The sweeper is started before the program, so a kill never needs a new thread. Everything reaches the core as a `Message` on one bounded channel, and the core owns the screen, the seating and every client's queue. A replay is built and the client registered in one step of the core, so the live output after it continues where the replay ends. The core never waits on a client: a queue is bounded and a full one closes that client. The host reads the clock once per message it handles, and once more to size the wait for the next, which decides nothing.
 
 ## Testing
 
