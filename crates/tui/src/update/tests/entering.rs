@@ -198,6 +198,136 @@ fn a_switcher_pick_selects_and_previews_without_entering() {
     previews_once_checked(&mut m, &asked, OTHER);
 }
 
+fn pick(m: &mut Model, agent: &str) -> Vec<Effect> {
+    update(m, key(KeyCode::Char(' ')));
+    type_text(m, agent);
+    update(m, key(KeyCode::Enter))
+}
+
+/// The ticket of the start a switcher pick of `agent`, which isn't running,
+/// asked for.
+fn picked(m: &mut Model, agent: &str) -> Ticket {
+    let effects = pick(m, agent);
+    let [Effect::Job(Job::Start { at, ticket, .. })] = effects.as_slice() else {
+        panic!("expected one start job");
+    };
+    assert_eq!(at.name(), name(agent));
+    *ticket
+}
+
+#[test]
+fn a_switcher_pick_that_isnt_running_is_started_and_shown_without_entering() {
+    for agent in ["idle", "api"] {
+        let mut m = model(&[]);
+        let ticket = picked(&mut m, agent);
+        assert!(matches!(m.overlay, Overlay::None));
+        assert_eq!(m.cursor().and_then(Cursor::entry_name), Some(&name(agent)));
+        land(&mut m, agent, ticket);
+        assert_eq!(arrives(&m, ticket), Landing::Preview, "{agent}");
+    }
+}
+
+#[test]
+fn enter_from_another_panel_on_a_session_still_starting_enters_from_there() {
+    let mut m = model(&[]);
+    m.set_cursor(Cursor::Entry(name("idle")));
+    let effects = update(&mut m, key(KeyCode::Enter));
+    let [Effect::Job(Job::Start { ticket, .. })] = effects.as_slice() else {
+        panic!("expected one start job");
+    };
+    update(&mut m, key(KeyCode::Char('3')));
+    assert_eq!(m.panel.seat(), Seat::Changes);
+    assert!(update(&mut m, key(KeyCode::Char('i'))).is_empty());
+    let from = Seat::Changes;
+    assert_eq!(arrives(&m, *ticket), Landing::Enter { from });
+}
+
+#[test]
+fn a_pick_after_moving_away_waits_for_the_start_already_asked_for() {
+    let mut m = model(&[]);
+    let ticket = picked(&mut m, "idle");
+    m.set_cursor(Cursor::Entry(name("fix")));
+    m.set_pane(Pane::Empty);
+    pick(&mut m, "idle");
+    assert_eq!(waiting_ticket(&m), ticket);
+    land(&mut m, "idle", ticket);
+    m.set_pane(Pane::Empty);
+    let created = pick(&mut m, "idle");
+    previews_once_checked(&mut m, &created, "idle");
+}
+
+#[test]
+fn moving_off_a_session_still_starting_and_back_shows_it_when_it_lands() {
+    let mut m = model(&[]);
+    m.set_cursor(Cursor::Entry(name("idle")));
+    let effects = update(&mut m, key(KeyCode::Enter));
+    let [Effect::Job(Job::Start { ticket, .. })] = effects.as_slice() else {
+        panic!("expected one start job");
+    };
+    for agent in ["fix", "idle"] {
+        m.set_cursor(Cursor::Entry(name(agent)));
+        let rested = m.clock.after(crate::model::PREVIEW_DEBOUNCE);
+        tick_at(&mut m, rested);
+    }
+    assert_eq!(waiting_ticket(&m), *ticket);
+    assert_eq!(arrives(&m, *ticket), Landing::Preview);
+}
+
+#[test]
+fn a_session_that_started_is_not_started_again_before_a_snapshot_lists_it() {
+    let mut m = model(&[]);
+    let ticket = picked(&mut m, "idle");
+    land(&mut m, "idle", ticket);
+    m.set_pane(Pane::Empty);
+    starts(&mut m, "idle", ticket, Ok(Reached::Running));
+    let created = pick(&mut m, "idle");
+    previews_once_checked(&mut m, &created, "idle");
+    m.set_pane(Pane::Empty);
+    forget_gone(&mut m);
+    picked(&mut m, "idle");
+}
+
+#[test]
+fn a_start_that_fails_can_be_asked_for_again() {
+    let mut m = model(&[]);
+    let ticket = picked(&mut m, "idle");
+    let result = Err(Cause::message("boom".into()));
+    update(&mut m, Msg::Launched { ticket, result });
+    let again = picked(&mut m, "idle");
+    land(&mut m, "idle", again);
+    starts(&mut m, "idle", again, Err(no_program()));
+    picked(&mut m, "idle");
+}
+
+#[test]
+fn the_switcher_says_whether_a_pick_is_switched_to_or_started() {
+    let m = model(&[]);
+    for (query, verb) in [("fix", "switch"), ("idle", "start"), ("api", "resurrect")] {
+        let mut switcher = Switcher::default();
+        switcher.query.set_text(query.into());
+        let rows = switcher::rows(&m, &switcher);
+        assert_eq!(rows[0].verb(&m), Some(verb), "{query}");
+    }
+}
+
+#[test]
+fn enter_on_a_session_still_starting_enters_it_when_it_lands_and_starts_nothing() {
+    let mut m = model(&[]);
+    let ticket = picked(&mut m, "idle");
+    assert!(update(&mut m, key(KeyCode::Enter)).is_empty());
+    land(&mut m, "idle", ticket);
+    assert_eq!(arrives(&m, ticket), ENTER_FROM_LIST);
+}
+
+#[test]
+fn a_switcher_pick_of_a_session_still_starting_shows_it_and_starts_nothing() {
+    let mut m = model(&[]);
+    let ticket = picked(&mut m, "idle");
+    update(&mut m, key(KeyCode::Enter));
+    assert!(pick(&mut m, "idle").is_empty());
+    assert_eq!(arrives(&m, ticket), Landing::Preview);
+}
+
 #[test]
 fn the_attention_key_selects_and_previews_the_agent_that_needs_you() {
     let mut m = fleet(10);

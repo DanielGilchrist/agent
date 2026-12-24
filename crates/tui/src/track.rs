@@ -111,8 +111,8 @@ pub struct Tracked {
     /// Whether a snapshot has listed it, and when this TUI last started or
     /// resurrected its session.
     pub seen: Seen,
-    /// The start of its session that hasn't said how it got on.
-    pub starting: Option<Ticket>,
+    /// The start of its session that no snapshot can speak for yet.
+    pub starting: Option<Starting>,
     /// The subagents being watched, dropped with the agent.
     pub subagents: HashMap<AgentId, Watched>,
     /// The command [2]'s cursor is on, as last listed.
@@ -155,6 +155,17 @@ impl Inspected {
             asked_events: None,
         }
     }
+}
+
+/// How far a start of an agent's session has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Starting {
+    /// Its session isn't known to exist.
+    Asked(Ticket),
+    /// Its session exists, and hasn't said how it got on.
+    Created(Ticket),
+    /// It got on, and no snapshot has arrived since.
+    Ran,
 }
 
 impl Tracked {

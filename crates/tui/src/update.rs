@@ -33,11 +33,13 @@ use crate::model::{
     Submission, TerminalFocus, Ticket, Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom,
     elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
 };
+pub(crate) use marks::{Untypeable, untypeable};
+
 use crate::switcher::{
     self, PULLS_REFRESH, PULLS_STALE_ON_OPEN, PullAsk, SwitchRow, Switcher, Unavailable,
 };
 use crate::touched::Baseline;
-use crate::track::{Compose, Found, ImagePaste, Probed, Seen};
+use crate::track::{Compose, Found, ImagePaste, Probed, Seen, Starting};
 use crate::tree::ChangesView;
 use crate::typed::{Columns, Message};
 use crate::worker::{
@@ -890,9 +892,14 @@ fn check_first(m: &mut Model, name: &SessionName, then: Checked) -> Effect {
     Effect::CheckElsewhere(looking(m, Need::Decision))
 }
 
-/// The one place the pane starts waiting on a client.
 fn connecting(m: &mut Model, name: &SessionName, landing: Landing) -> Ticket {
     let ticket = m.ticket();
+    await_client(m, name, ticket, landing);
+    ticket
+}
+
+/// The one place the pane starts waiting on a client.
+fn await_client(m: &mut Model, name: &SessionName, ticket: Ticket, landing: Landing) {
     if matches!(&m.peek, Some(Peek::Watch(w)) if &w.name == name) {
         m.peek = Some(Peek::Pane);
     }
@@ -901,21 +908,15 @@ fn connecting(m: &mut Model, name: &SessionName, landing: Landing) -> Ticket {
         ticket,
         landing,
     });
-    ticket
 }
 
-/// Like [`connecting`], for a session `⏎` is starting: it enters on landing
-/// if the user is still on its row.
-fn starting(m: &mut Model, name: &SessionName) -> Ticket {
-    let ticket = connecting(
-        m,
-        name,
-        Landing::Enter {
-            from: m.panel.seat(),
-        },
-    );
+/// Like [`connecting`], for a session being started.
+fn starting(m: &mut Model, name: &SessionName, landing: Landing) -> Ticket {
+    let ticket = connecting(m, name, landing);
     let now = m.clock.wall();
-    m.track(name).launched(now);
+    let tracked = m.track(name);
+    tracked.launched(now);
+    tracked.starting = Some(Starting::Asked(ticket));
     ticket
 }
 
@@ -1267,14 +1268,18 @@ fn preview(m: &mut Model) -> Option<Effect> {
 /// Shows the selected agent in the pane, or empties it when there is no live
 /// session to show. Keys stay in NAV.
 fn show_selected(m: &mut Model) -> Option<Effect> {
-    let target = m
+    let selected = m
         .selected_entry()
-        .filter(|e| m.reach(e).is_attach())
-        .map(|e| e.name().clone());
-    match target {
-        Some(name) if m.pane.session() == Some(&name) => None,
-        Some(name) => Some(check_first(m, &name, Checked::Preview)),
-        None => {
+        .and_then(|e| Some((e.name().clone(), m.reach(e).enter()?.clone())));
+    match selected {
+        Some((name, Enter::Attach | Enter::Await(_))) if m.pane.session() == Some(&name) => None,
+        Some((name, Enter::Attach)) => Some(check_first(m, &name, Checked::Preview)),
+        Some((name, Enter::Await(ticket))) => {
+            await_client(m, &name, ticket, Landing::Preview);
+            None
+        }
+        Some((_, Enter::Restart(_) | Enter::Resurrect | Enter::Start(_) | Enter::Refused(_)))
+        | None => {
             m.set_pane(Pane::Empty);
             None
         }
@@ -1290,7 +1295,7 @@ fn on_launched(m: &mut Model, ticket: Ticket, result: Result<Arrived, Cause>) ->
             let now = m.clock.wall();
             let tracked = m.track(&shown.session);
             tracked.launched(now);
-            tracked.starting = Some(ticket);
+            tracked.starting = Some(Starting::Created(ticket));
             if matches!(&m.overlay, Overlay::New(form) if matches!(form.phase, Phase::Submitting { ticket: t, .. } if t == ticket))
             {
                 m.overlay = Overlay::None;
@@ -1310,6 +1315,11 @@ fn on_launched(m: &mut Model, ticket: Ticket, result: Result<Arrived, Cause>) ->
         }
         Err(e) => {
             m.abandon(ticket);
+            for tracked in m.agents.values_mut() {
+                tracked
+                    .starting
+                    .take_if(|asked| *asked == Starting::Asked(ticket));
+            }
             m.follow = m.follow.take().filter(|f| {
                 !matches!(f, Follow::Submitted { ticket: t, .. } | Follow::Backgrounded { ticket: t, .. } if *t == ticket)
             });
@@ -1334,12 +1344,13 @@ fn on_started(
     ticket: Ticket,
     how: Result<Reached, StartFailed>,
 ) -> Vec<Effect> {
-    let awaited = m
+    let Some(tracked) = m
         .tracked_mut(name)
-        .and_then(|tracked| tracked.starting.take_if(|started| *started == ticket));
-    if awaited.is_none() {
+        .filter(|tracked| tracked.starting == Some(Starting::Created(ticket)))
+    else {
         return Vec::new();
-    }
+    };
+    tracked.starting = how.is_ok().then_some(Starting::Ran);
     let previewed = match &m.pane {
         Pane::Connected(c) => &c.name == name && c.mode == Mode::Nav,
         Pane::Connecting {
@@ -1655,6 +1666,9 @@ fn forget_gone(m: &mut Model) {
     let known: HashSet<SessionName> = snapshot.entries().map(|(_, e)| e.name().clone()).collect();
     let now = m.clock.wall();
     for (name, tracked) in &mut m.agents {
+        tracked
+            .starting
+            .take_if(|starting| *starting == Starting::Ran);
         if known.contains(name) {
             tracked.listed();
         } else {
@@ -1930,19 +1944,40 @@ fn focus_on(m: &mut Model, name: &SessionName) {
 
 /// Selects `name` and shows it in the pane. Keys stay in NAV.
 fn select(m: &mut Model, name: &SessionName) -> Vec<Effect> {
-    let enter = match target(m, name) {
-        Ok(enter) => enter,
+    match target(m, name) {
+        Ok(_) => show(m, name),
         Err(refusal) => {
             refusal.say(m, name);
-            return Vec::new();
+            Vec::new()
         }
-    };
+    }
+}
+
+/// What `select` does, starting `name` first when it isn't running.
+fn switch_to(m: &mut Model, name: &SessionName) -> Vec<Effect> {
+    match target(m, name) {
+        Ok(Enter::Attach) => show(m, name),
+        Ok(
+            enter @ (Enter::Await(_)
+            | Enter::Restart(_)
+            | Enter::Resurrect
+            | Enter::Start(_)
+            | Enter::Refused(_)),
+        ) => open(m, name, enter, Checked::Preview),
+        Err(refusal) => {
+            refusal.say(m, name);
+            Vec::new()
+        }
+    }
+}
+
+fn show(m: &mut Model, name: &SessionName) -> Vec<Effect> {
     let connecting = matches!(&m.pane, Pane::Connecting { name: waiting, .. } if waiting == name);
     m.downgrade_pending(name);
     if connecting {
         return Vec::new();
     }
-    if matches!(enter, Enter::Attach) && m.elsewhere(name) {
+    if m.attachable(name) && m.elsewhere(name) {
         return stay_elsewhere(m, name);
     }
     show_selected(m).into_iter().collect()
@@ -1972,22 +2007,27 @@ fn activate(m: &mut Model, name: &SessionName, entering: Entering) -> Vec<Effect
     if m.pane.connection().is_some_and(|c| &c.name == name) {
         return enter_agent(m);
     }
+    let from = m.panel.seat();
+    open(m, name, enter, Checked::Enter { from })
+}
+
+/// Attaches to `name`, starting it first when it isn't running.
+fn open(m: &mut Model, name: &SessionName, enter: Enter, then: Checked) -> Vec<Effect> {
     match enter {
-        Enter::Attach => {
-            let then = Checked::Enter {
-                from: m.panel.seat(),
-            };
-            vec![check_first(m, name, then)]
+        Enter::Attach => vec![check_first(m, name, then)],
+        Enter::Await(ticket) => {
+            await_client(m, name, ticket, then.into());
+            Vec::new()
         }
         Enter::Resurrect => {
-            let ticket = starting(m, name);
+            let ticket = starting(m, name, then.into());
             vec![Effect::Job(Job::Resurrect {
                 name: name.clone(),
                 ticket,
             })]
         }
         Enter::Start(at) => {
-            let ticket = starting(m, name);
+            let ticket = starting(m, name, then.into());
             m.info(format!("starting {name}…"));
             vec![Effect::Job(Job::Start {
                 at,
@@ -1996,11 +2036,12 @@ fn activate(m: &mut Model, name: &SessionName, entering: Entering) -> Vec<Effect
             })]
         }
         Enter::Refused(why) => {
+            m.set_pane(Pane::Empty);
             m.error(why);
             Vec::new()
         }
         Enter::Restart(at) => {
-            let ticket = starting(m, name);
+            let ticket = starting(m, name, then.into());
             m.info(format!("resurrecting {name}…"));
             vec![Effect::Job(Job::Start {
                 at,
@@ -3323,6 +3364,13 @@ fn open_peek(m: &mut Model) -> Vec<Effect> {
             m.info(format!("{name} is restarting"));
             Vec::new()
         }
+        Reach::Other {
+            enter: Enter::Await(_),
+            ..
+        } => {
+            m.info(format!("{name} is still starting"));
+            Vec::new()
+        }
         Reach::Other { .. } => {
             m.info(format!("{name} isn't running · ⏎ starts it"));
             Vec::new()
@@ -3399,7 +3447,7 @@ fn unreachable_says(name: &SessionName, why: Unreachable) -> String {
     }
 }
 
-fn unreachable_state(name: &SessionName, why: Unreachable) -> String {
+fn unreachable_state(name: &impl std::fmt::Display, why: Unreachable) -> String {
     match why {
         Unreachable::NotRunning => format!("{name} isn't running"),
         Unreachable::Own => format!("{name} is where this TUI runs"),
@@ -3830,7 +3878,7 @@ fn on_switcher_key(m: &mut Model, mut switcher: Switcher, key: &KeyEvent) -> Vec
     match key.code {
         KeyCode::Esc | KeyCode::Tab => return Vec::new(),
         KeyCode::Enter => match switcher.query.pick(&rows) {
-            Some(SwitchRow::Agent { name, .. }) => return select(m, &name.clone()),
+            Some(SwitchRow::Agent { name, .. }) => return switch_to(m, &name.clone()),
             Some(SwitchRow::Checkout(pr)) => {
                 let link = pr.link();
                 open_form(m, FormKind::Checkout);
@@ -4705,6 +4753,15 @@ mod tests {
             "{}",
             status.text
         );
+
+        crate::fixtures::connect(&mut m, "api", Mode::Nav);
+        update(&mut m, key(KeyCode::Char(' ')));
+        for c in long.chars() {
+            update(&mut m, key(KeyCode::Char(c)));
+        }
+        assert!(update(&mut m, key(KeyCode::Enter)).is_empty());
+        assert_eq!(selected(&m).as_deref(), Some(long));
+        assert!(matches!(m.pane, Pane::Empty), "no other agent is shown");
 
         let hints = crate::keymap::footer(
             &crate::keymap::Situation::of(&m),

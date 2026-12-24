@@ -12,7 +12,7 @@ use agent_core::paths::RepoRoot;
 use agent_core::ports::{BranchPullRequest, Unlisted};
 
 use crate::cause::Cause;
-use crate::model::{HeadLookup, Model, Query, fuzzy_match};
+use crate::model::{Enter, HeadLookup, Model, Query, fuzzy_match};
 
 /// How old a repo's pull requests may be before opening the switcher asks
 /// for them again.
@@ -159,9 +159,19 @@ pub enum SwitchRow {
 
 impl SwitchRow {
     /// What ⏎ does with it, for the hint.
-    pub fn verb(&self) -> Option<&'static str> {
+    pub fn verb(&self, m: &Model) -> Option<&'static str> {
         match self {
-            Self::Agent { .. } => Some("switch"),
+            Self::Agent { name, .. } => {
+                let (_, entry) = m.snapshot()?.entry(name)?;
+                match m.reach(entry).enter() {
+                    Some(enter @ (Enter::Restart(_) | Enter::Resurrect | Enter::Start(_))) => {
+                        enter.verb()
+                    }
+                    Some(Enter::Attach | Enter::Await(_) | Enter::Refused(_)) | None => {
+                        Some("switch")
+                    }
+                }
+            }
             Self::Checkout(_) => Some("check out"),
             Self::Finding(_) => None,
         }

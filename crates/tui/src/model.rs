@@ -35,7 +35,7 @@ use crate::marks::{Broadcast, Bulk, Gathering, Mark, Marks};
 use crate::output::OutputWatch;
 use crate::palette::Palette;
 use crate::touched::{self, Roots, TouchedFile};
-use crate::track::{CachedTree, FactsEpoch, FactsRead};
+use crate::track::{CachedTree, FactsEpoch, FactsRead, Starting};
 pub use crate::track::{Inspected, Tracked, Watched};
 use crate::tree::{self, ChangesScope, ChangesView, Node, TreeRow};
 
@@ -1426,6 +1426,14 @@ pub enum Unrestartable {
 }
 
 impl Reach {
+    /// What ⏎ does, if it can act on the entry at all.
+    pub fn enter(&self) -> Option<&Enter> {
+        match self {
+            Self::Other { enter, .. } => Some(enter),
+            Self::Own | Self::Restarting => None,
+        }
+    }
+
     /// Whether `⏎` would attach to a live session.
     pub fn is_attach(&self) -> bool {
         matches!(
@@ -1442,6 +1450,8 @@ impl Reach {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Enter {
     Attach,
+    /// Wait for the start already asked for.
+    Await(Ticket),
     /// Start an exited agent again through `agent`, resuming its
     /// conversation.
     Restart(Startable),
@@ -1456,7 +1466,7 @@ impl Enter {
     /// What `⏎` says, or nothing when it can't do anything.
     pub fn verb(&self) -> Option<&'static str> {
         match self {
-            Self::Attach => Some("enter"),
+            Self::Attach | Self::Await(_) => Some("enter"),
             Self::Restart(_) | Self::Resurrect => Some("resurrect"),
             Self::Start(_) => Some("start"),
             Self::Refused(_) => None,
@@ -4006,12 +4016,21 @@ impl Model {
         if self.restarting(entry.name()) {
             return Reach::Restarting;
         }
-        let enter = match entry.state() {
-            EntryState::Live => Enter::Attach,
-            EntryState::Exited(Revival::Restart(at)) => Enter::Restart(at),
-            EntryState::Exited(Revival::Resurrect) => Enter::Resurrect,
-            EntryState::Idle(at) => Enter::Start(at),
-            EntryState::Unhostable(why) => Enter::Refused(why),
+        let starting = self.tracked(entry.name()).and_then(|t| t.starting);
+        let connected = self
+            .pane
+            .connection()
+            .is_some_and(|c| &c.name == entry.name());
+        let enter = match (entry.state(), starting) {
+            (EntryState::Live, _) | (_, Some(Starting::Created(_) | Starting::Ran)) => {
+                Enter::Attach
+            }
+            _ if connected => Enter::Attach,
+            (_, Some(Starting::Asked(ticket))) => Enter::Await(ticket),
+            (EntryState::Exited(Revival::Restart(at)), None) => Enter::Restart(at),
+            (EntryState::Exited(Revival::Resurrect), None) => Enter::Resurrect,
+            (EntryState::Idle(at), None) => Enter::Start(at),
+            (EntryState::Unhostable(why), None) => Enter::Refused(why),
         };
         Reach::Other {
             enter,

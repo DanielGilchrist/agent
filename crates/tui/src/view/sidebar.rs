@@ -3220,6 +3220,47 @@ mod tests {
     }
 
     #[test]
+    fn the_send_box_names_the_marked_agents_it_would_skip() {
+        let sending = |marked: &[&str], size| {
+            let mut m = fleet(10);
+            for agent in marked {
+                m.track(&name(agent)).mark = crate::marks::Mark::Marked;
+            }
+            m.overlay = Overlay::Broadcast(m.marks().expect("marked"));
+            screen(&render(&mut m, size)).join("\n")
+        };
+        for size in SIZES {
+            let one = sending(&["rate-limit-1", "helpcentre0"], size);
+            assert!(
+                one.contains("helpcentre0 is asking · skipped"),
+                "{size:?}\n{one}"
+            );
+            assert_eq!(one.matches("skipped").count(), 1, "{size:?}\n{one}");
+            assert!(one.contains("│ › "), "{size:?}\n{one}");
+        }
+        let many = [
+            "auth-refresh-2",
+            "docs-sweep-6",
+            "helpcentre0",
+            "leave-request-7",
+            "obs-layout-4",
+            "payroll-fix-3",
+            "rate-limit-1",
+        ];
+        let mut m = fleet(10);
+        for agent in many {
+            crate::fixtures::ask(&mut m, agent);
+            m.track(&name(agent)).mark = crate::marks::Mark::Marked;
+        }
+        m.overlay = Overlay::Broadcast(m.marks().expect("marked"));
+        let all = screen(&render(&mut m, (80, 24))).join("\n");
+        assert_eq!(all.matches("· skipped").count(), 3, "{all}");
+        assert!(all.contains("+4 more skipped"), "{all}");
+        let none = sending(&["rate-limit-1", "auth-refresh-2"], (120, 40));
+        assert!(!none.contains("skipped"), "{none}");
+    }
+
+    #[test]
     fn the_needs_you_tab_names_each_repo_and_keeps_the_pin_and_the_mark() {
         let mut m = fleet(8);
         m.show_view(Tab::NeedsYou);

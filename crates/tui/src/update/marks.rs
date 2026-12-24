@@ -1,3 +1,4 @@
+use agent_core::activity::Hold;
 use agent_core::brand::says;
 use agent_core::model::Entry;
 use agent_core::names::{InvalidPrompt, Prompt, SessionName};
@@ -8,7 +9,8 @@ use super::{Effect, Job, ctrl, edit, let_go_of, restart, unreachable_state};
 use crate::cause::Cause;
 use crate::marks::{Broadcast, Bulk, Gather, Gathering, Marks, Sending, Several, Skipped};
 use crate::model::{
-    Confirm, Cursor, Model, Overlay, Proposal, Reach, RestartAsk, Status, Ticket, Unrestartable,
+    Confirm, Cursor, Model, Overlay, Proposal, Reach, RestartAsk, Status, Ticket, Unreachable,
+    Unrestartable,
 };
 use crate::worker::SendError;
 use agent_core::model::Unstartable;
@@ -154,7 +156,7 @@ fn send(m: &mut Model, to: Marks) -> Vec<Effect> {
     let mut effects = Vec::new();
     for name in to.iter() {
         if let Some(why) = untypeable(m, name) {
-            refused.push(skipped(name, why));
+            refused.push(skipped(name, why.says(name)));
             continue;
         }
         let ticket = m.ticket();
@@ -181,15 +183,33 @@ fn send(m: &mut Model, to: Marks) -> Vec<Effect> {
     effects
 }
 
-/// What stops text being typed into `name` now, without what to do about
-/// it, or `None` when nothing does.
-fn untypeable(m: &Model, name: &SessionName) -> Option<String> {
+/// What stops text being typed into an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Untypeable {
+    Gone,
+    Unreachable(Unreachable),
+    Held(Hold),
+}
+
+impl Untypeable {
+    /// As a sentence, without what to do about it.
+    pub fn says(self, agent: &impl std::fmt::Display) -> String {
+        match self {
+            Self::Gone => format!("{agent} is gone"),
+            Self::Unreachable(why) => unreachable_state(agent, why),
+            Self::Held(hold) => hold.says(agent),
+        }
+    }
+}
+
+/// What stops text being typed into `name` now, if anything does.
+pub(crate) fn untypeable(m: &Model, name: &SessionName) -> Option<Untypeable> {
     let Some(entry) = m.snapshot().and_then(|s| s.entry(name)).map(|(_, e)| e) else {
-        return Some(format!("{name} is gone"));
+        return Some(Untypeable::Gone);
     };
     match m.reachable(entry) {
-        Err(why) => Some(unreachable_state(name, why)),
-        Ok(to) => m.hold(to.name()).map(|hold| hold.says(name)),
+        Err(why) => Some(Untypeable::Unreachable(why)),
+        Ok(to) => m.hold(to.name()).map(Untypeable::Held),
     }
 }
 

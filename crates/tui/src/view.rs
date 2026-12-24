@@ -1,3 +1,4 @@
+use agent_core::activity::Hold;
 use agent_core::brand::{Symbol, says, symbol};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -40,7 +41,7 @@ use crate::palette::Palette;
 use crate::switcher::{self, SearchField, Searchable, SwitchRow, Switcher};
 use crate::track::Compose;
 use crate::typed::{Columns, Message, Room, Wrapped, scrolled};
-use crate::update::{Pick, Picks, Unusable, picker_matches};
+use crate::update::{Pick, Picks, Untypeable, Unusable, picker_matches, untypeable};
 
 mod log;
 mod page;
@@ -734,6 +735,10 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
                 ..
             } => Line::styled(format!("attaching to {}…", entry.name()), dim()),
             Reach::Other {
+                enter: Enter::Await(_),
+                ..
+            } => Line::styled(format!("starting {}…", entry.name()), dim()),
+            Reach::Other {
                 enter: Enter::Resurrect | Enter::Restart(_),
                 ..
             } => action("⏎", format!("resurrect {}", entry.name())),
@@ -1089,7 +1094,7 @@ fn draw_switcher(frame: &mut Frame<'_>, m: &Model, switcher: &Switcher) -> Optio
     let query = &switcher.query;
     let width = usize::from(centred(frame, 60, 5).width).saturating_sub(QUERY_ROW_INSET);
     let rows = switcher::rows(m, switcher);
-    let verb = query.pick(&rows).and_then(SwitchRow::verb);
+    let verb = query.pick(&rows).and_then(|row| row.verb(m));
     let items: Vec<Item<'_>> = rows
         .iter()
         .filter_map(|row| match row {
@@ -2375,7 +2380,9 @@ fn draw_broadcast(frame: &mut Frame<'_>, m: &Model, to: &Marks) {
     let input_rows = room
         .zip(wrapped.as_ref())
         .map_or(1, |(r, w)| w.rows().len().clamp(1, r.rows.get()));
-    let height = u16::try_from(2 + input_rows).unwrap_or(u16::MAX);
+    let columns = usize::from(box_width(frame.area().width, TALK_WIDTH).saturating_sub(2));
+    let skips = skips(m, to, columns);
+    let height = u16::try_from(2 + input_rows + skips.len()).unwrap_or(u16::MAX);
     let area = centred(frame, TALK_WIDTH, height);
     clear_around(frame, area);
     let title = broadcast_title(to, usize::from(area.width).saturating_sub(6));
@@ -2383,12 +2390,43 @@ fn draw_broadcast(frame: &mut Frame<'_>, m: &Model, to: &Marks) {
     let block = overlay_block(&title, keys, dim());
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let input_height = u16::try_from(input_rows).unwrap_or(u16::MAX);
+    let [above, input] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(input_height)]).areas(inner);
+    frame.render_widget(Paragraph::new(skips), above);
     let rows = wrapped.map_or_else(
         || vec![Line::from(Span::styled(" › ", accent()))],
-        |w| input_rows_of(text, &w, usize::from(inner.height), false),
+        |w| input_rows_of(text, &w, usize::from(input.height), false),
     );
-    frame.render_widget(Paragraph::new(rows), inner);
+    frame.render_widget(Paragraph::new(rows), input);
 }
+
+/// The marked agents a message sent now would skip, in `room` columns. A
+/// name gives way before why.
+fn skips(m: &Model, to: &Marks, room: usize) -> Vec<Line<'static>> {
+    let why: Vec<_> = to
+        .iter()
+        .filter_map(|name| Some((name, untypeable(m, name)?)))
+        .collect();
+    let more = why.len().saturating_sub(SKIPS_SHOWN);
+    let row = |agent: &str, why: Untypeable| format!(" {} · skipped", why.says(&agent));
+    why.into_iter()
+        .take(SKIPS_SHOWN)
+        .map(|(name, why)| {
+            let left = room.saturating_sub(row("", why).width());
+            let style = match why {
+                Untypeable::Held(Hold::Asking) => warning(),
+                Untypeable::Held(Hold::Booting | Hold::Ended)
+                | Untypeable::Gone
+                | Untypeable::Unreachable(_) => dim(),
+            };
+            Line::styled(row(&truncate_end(name.as_str(), left), why), style)
+        })
+        .chain((more > 0).then(|| Line::styled(format!(" +{more} more skipped"), dim())))
+        .collect()
+}
+
+const SKIPS_SHOWN: usize = 3;
 
 /// The rows of the message from the viewport's top, which `height` rows
 /// are shown of. The first carries the prompt.

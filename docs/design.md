@@ -6,7 +6,7 @@ The rules a change to the TUI has to follow. What each key does is in `crates/tu
 
 1. **Agents never move because of their state.** An agent stays in its repo, and its card shows that it needs you. Only the inbox lists agents by who needs you, and its rows hold still while you are in it.
 2. **Only the user's keys move the cursor, change the tab or change what has the keys.** Nothing an agent does takes a diff away from someone reading it.
-3. **Typing into an agent is always deliberate.** `⏎`, `i`, the nav key and `focus_right` enter an agent. Everything else that goes to one (`0`, `a`, the switcher, a click, a finished launch) only shows it. If you move away while a session is starting, it is shown and not entered.
+3. **Typing into an agent is always deliberate.** `⏎`, `i`, the nav key and `focus_right` enter an agent. Everything else that goes to one (`0`, `a`, the switcher, a click, a finished launch) only shows it. The switcher starts one that isn't running and then shows it. If you move away while a session is starting, it is shown and not entered.
 4. **Leaving is free.** The key that leaves an agent enters it again.
 5. **The mode is written out.** The badge says `NAV`, `AGENT` or `PEEK`, so it never depends on colour.
 6. **Confirmation matches what is lost.** See Confirming.
