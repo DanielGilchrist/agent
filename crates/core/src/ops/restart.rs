@@ -28,7 +28,7 @@ impl Patience {
 
     /// Polls `done` until it says yes, which is whether it did within the
     /// time.
-    fn wait(self, mut done: impl FnMut() -> Result<bool>) -> Result<bool> {
+    pub(super) fn wait(self, mut done: impl FnMut() -> Result<bool>) -> Result<bool> {
         for poll in 0..=self.polls {
             if done()? {
                 return Ok(true);
@@ -418,23 +418,28 @@ fn plan_for(
     let harness = svc.harness(record.harness())?;
     let own = OwnConversation::of(svc.store, &name)?;
     let activity = svc.store.activities()?.remove(&name);
-    let lookup = harness.survivor(at.cwd(), &own)?;
+    let lookup = harness.survivor(Some(at.cwd()), &own)?;
     if matches!(lookup, Lookup::Elsewhere) {
         return Err(Error::OpenElsewhere {
             name,
             label: harness.label(),
         });
     }
-    let to_stop = find_session(svc, &name)?
-        .map(|session| ToStop::of(&name, session.status.presence(), svc.own));
-    let was = match to_stop {
-        Some(ToStop::Kill(running)) => Was::Live { running },
-        Some(ToStop::Caller) => {
+    let session = find_session(svc, &name)?.map(|session| {
+        let presence = session.status.presence();
+        (presence, ToStop::of((&session).into(), presence, svc.own))
+    });
+    // The caller can't be in an exited session that left nothing running.
+    let was = match session {
+        Some((_, ToStop::Kill(running))) => Was::Live { running },
+        Some((presence, ToStop::Caller))
+            if presence == Presence::Live || lookup.state().is_some() =>
+        {
             Installed::find(harness)?;
             let stops = would_stop(activity.as_ref(), Seen::live(&lookup));
             return Ok(Planned::Own(Own::new(name, OwnRestart { stops })));
         }
-        Some(ToStop::Nothing) | None => Was::Down {
+        Some((_, ToStop::Caller | ToStop::Nothing)) | None => Was::Down {
             survivor: lookup.state(),
             then,
         },
@@ -494,7 +499,7 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
     };
     let own = OwnConversation::of(svc.store, &name)?;
     let activity = svc.store.activities()?.remove(&name);
-    let looked = || match harness.survivor(plan.at.cwd(), &own)? {
+    let looked = || match harness.survivor(Some(plan.at.cwd()), &own)? {
         Lookup::Elsewhere => Err(Error::OpenElsewhere {
             name: name.clone(),
             label: plan.label,
@@ -518,21 +523,7 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
             return Err(Error::Lingers(name));
         }
     }
-    match clear(looked, patience)? {
-        None => {}
-        Some(Left::Stopped) => {
-            return Err(Error::Survives {
-                name,
-                label: plan.label,
-            });
-        }
-        Some(Left::NeverStoppable) => {
-            return Err(Error::StillInTerminal {
-                name,
-                label: plan.label,
-            });
-        }
-    }
+    clear(&name, plan.label, looked, patience)?;
     if let Some(installed) = installed {
         match start_found(svc, &plan.at, installed, None)?.wait()? {
             Reached::Running => {}
@@ -556,23 +547,36 @@ enum Left {
     NeverStoppable,
 }
 
-/// Stops what `lookup` finds, once, and waits for it to be gone. A process
-/// that isn't stoppable yet is waited for. It is looked for again after the
-/// stop because the harness's stop can report success and leave a process,
-/// and a second worker of the same conversation can be behind the first.
-/// What is left, if anything, is the answer.
-fn clear(mut lookup: impl FnMut() -> Result<Lookup>, patience: Patience) -> Result<Option<Left>> {
+/// Stops what `lookup` finds of the agent `name`, once, and waits for it to
+/// be gone. A process that isn't stoppable yet is waited for. It is looked
+/// for again after the stop because the harness's stop can report success and
+/// leave a process, and a second worker of the same conversation can be
+/// behind the first. A conversation open elsewhere ends the wait, so a caller
+/// that can't leave it there makes that an error of `lookup`.
+pub(super) fn clear(
+    name: &SessionName,
+    label: &'static str,
+    mut lookup: impl FnMut() -> Result<Lookup>,
+    patience: Patience,
+) -> Result<()> {
     let mut left = Left::NeverStoppable;
-    let gone = patience.wait(|| match lookup()? {
-        Lookup::Gone => Ok(true),
-        Lookup::Survivor(survivor) if matches!(left, Left::NeverStoppable) => {
-            left = Left::Stopped;
-            survivor.stop()?;
-            Ok(false)
+    let gone = patience.wait(|| {
+        match (lookup()?, &left) {
+            (Lookup::Gone | Lookup::Elsewhere, _) => return Ok(true),
+            (Lookup::Survivor(survivor), Left::NeverStoppable) => {
+                left = Left::Stopped;
+                survivor.stop()?;
+            }
+            (Lookup::Survivor(_), Left::Stopped) | (Lookup::NotYet(_), _) => {}
         }
-        Lookup::Survivor(_) | Lookup::NotYet(_) | Lookup::Elsewhere => Ok(false),
+        Ok(false)
     })?;
-    Ok((!gone).then_some(left))
+    let name = name.clone();
+    match (gone, left) {
+        (true, _) => Ok(()),
+        (false, Left::Stopped) => Err(Error::Survives { name, label }),
+        (false, Left::NeverStoppable) => Err(Error::StillInTerminal { name, label }),
+    }
 }
 
 /// Whether a fleet restart may stop what the agents it found would stop.

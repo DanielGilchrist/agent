@@ -11,10 +11,10 @@ use agent_core::actions::Kind;
 use agent_core::config::KeyField;
 use agent_core::model::{Entry, Head, Repo, Running};
 use agent_core::names::{Checkout, NameLimit, SessionName};
-use agent_core::ops::{Deletes, DoomedBranch};
-use agent_core::ports::{BranchPullRequest, PullRequestState};
+use agent_core::ops::{BackgroundFate, Deletes, DoomedBranch};
+use agent_core::ports::{BranchPullRequest, PullRequestState, SurvivorState};
 use agent_core::several::Several;
-use agent_core::tenancy::SessionFate;
+use agent_core::tenancy::{SCRATCH_MAY_BE_IN_USE, ScratchFate, SessionFate};
 use ratatui::backend::Backend;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -1786,7 +1786,8 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
         Confirm::Kill(running) => (
             format!("Kill {}", running.name()),
             vec![
-                Line::raw("Stops the session. The checkout and branch stay."),
+                Line::raw("Stops the session and any background session known to be its own."),
+                Line::raw("The checkout and branch stay."),
                 Line::styled("Resurrect it from the sidebar.", dim()),
             ],
             [destructive("y/⏎", "kill"), hints(&[("n/Esc", "cancel")])].concat(),
@@ -1818,10 +1819,9 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
                     session,
                     branches,
                 } => agent_removal_lines(session, branches),
-                Deletes::Session => vec![Line::raw(
-                    "Deletes the session. No files or branches are touched.",
-                )],
+                Deletes::Session { scratch } => session_removal_lines(scratch),
             };
+            body.extend(background_line(plan.background()).map(Line::raw));
             body.extend(
                 plan.worktree_hazards()
                     .iter()
@@ -2073,6 +2073,36 @@ fn branch_rows(branches: &Several<DoomedBranch>, danger: Style) -> Vec<Line<'sta
         .collect()
 }
 
+fn background_line(background: &BackgroundFate) -> Option<String> {
+    match background {
+        BackgroundFate::Stops(SurvivorState::Busy) => {
+            Some("Stops its background session, which is working.".to_string())
+        }
+        BackgroundFate::Stops(SurvivorState::Idle) => {
+            Some("Stops its background session.".to_string())
+        }
+        BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => {
+            background.staying().map(|why| format!("Any {why}."))
+        }
+    }
+}
+
+fn session_removal_lines(scratch: &ScratchFate) -> Vec<Line<'static>> {
+    let alone = "Deletes the session. No files or branches are touched.";
+    match scratch {
+        ScratchFate::Missing => vec![Line::raw(alone)],
+        ScratchFate::Goes => vec![
+            Line::raw("Deletes the session and its scratch directory."),
+            Line::raw("No other files or branches are touched."),
+        ],
+        ScratchFate::MayBeInUse => vec![
+            Line::raw(alone),
+            Line::raw(format!("{SCRATCH_MAY_BE_IN_USE}.")),
+        ],
+        ScratchFate::Stays(keeper) => vec![Line::raw(alone), Line::raw(format!("{keeper}."))],
+    }
+}
+
 fn agent_removal_lines(
     session: &SessionFate,
     branches: Option<&Several<DoomedBranch>>,
@@ -2083,10 +2113,15 @@ fn agent_removal_lines(
             "the session and the worktree",
             None,
         ),
-        SessionFate::GoesAlone(namesake) => (
+        SessionFate::GoesButScratch => (
+            "the session, the worktree",
+            "the session and the worktree",
+            Some(Line::raw(format!("{SCRATCH_MAY_BE_IN_USE}."))),
+        ),
+        SessionFate::GoesAlone(keeper) => (
             "any session it has, the worktree",
             "the worktree and any session it has",
-            Some(Line::raw(format!("{namesake}."))),
+            Some(Line::raw(format!("{keeper}."))),
         ),
         SessionFate::Stays(bystander) => (
             "the worktree",
@@ -2134,9 +2169,10 @@ fn marked_kills_card(bulk: &Bulk<Running>) -> Card {
         vec![Line::raw(running.name().to_string())]
     });
     body.push(Line::styled(
-        "Stops the sessions. Checkouts and branches stay.",
+        "Stops the sessions and any background sessions known to be their own.",
         dim(),
     ));
+    body.push(Line::styled("Checkouts and branches stay.", dim()));
     let keys = [
         go_ahead("y/⏎", &format!("kill {n}")),
         hints(&[("n/Esc", "cancel")]),
@@ -2151,14 +2187,24 @@ fn marked_removals_summary(bulk: &Bulk<Proposal>) -> &'static str {
         .iter()
         .filter_map(|proposal| match proposal.plan().deletes() {
             Deletes::Agent { session, .. } => Some(session),
-            Deletes::Session => None,
+            Deletes::Session { .. } => None,
         })
         .collect();
     let staying = worktrees
         .iter()
         .filter(|fate| matches!(fate, SessionFate::Stays(_)))
         .count();
-    if worktrees.is_empty() {
+    let scratch_goes = bulk.go.iter().any(|proposal| {
+        matches!(
+            proposal.plan().deletes(),
+            Deletes::Session {
+                scratch: ScratchFate::Goes
+            }
+        )
+    });
+    if worktrees.is_empty() && scratch_goes {
+        "Deletes the sessions and the scratch directories listed. No branches are touched."
+    } else if worktrees.is_empty() {
         "Deletes the sessions. No files or branches are touched."
     } else if staying == 0 {
         "Deletes each session, worktree and the branches listed."
@@ -2186,6 +2232,9 @@ fn marked_removals_card(bulk: &Bulk<Proposal>) -> Card {
                 };
                 let deletes = match session {
                     SessionFate::Goes => worktree,
+                    SessionFate::GoesButScratch => {
+                        format!("{worktree} · scratch directory stays")
+                    }
                     SessionFate::GoesAlone(_) => {
                         format!("{worktree} · any scratch directory stays")
                     }
@@ -2194,11 +2243,35 @@ fn marked_removals_card(bulk: &Bulk<Proposal>) -> Card {
                 let rows = branches.map(|branches| branch_rows(branches, danger));
                 (deletes, rows.unwrap_or_default())
             }
-            Deletes::Session => ("session only".to_string(), Vec::new()),
+            Deletes::Session { scratch } => {
+                let deletes = match scratch {
+                    ScratchFate::Missing => "session only",
+                    ScratchFate::Goes => "session and scratch directory",
+                    ScratchFate::MayBeInUse | ScratchFate::Stays(_) => {
+                        "session only · scratch directory stays"
+                    }
+                };
+                (deletes.to_string(), Vec::new())
+            }
+        };
+        let background = match plan.background() {
+            BackgroundFate::Stops(SurvivorState::Busy) => {
+                " · stops its working background session".to_string()
+            }
+            BackgroundFate::Stops(SurvivorState::Idle) => {
+                " · stops its background session".to_string()
+            }
+            BackgroundFate::Stays(other) => {
+                format!(" · any background session stays for {other}")
+            }
+            BackgroundFate::Unknown => {
+                " · any background session stays, since its conversation isn't known".to_string()
+            }
+            BackgroundFate::NoneFound => String::new(),
         };
         let mut rows = vec![Line::from(vec![
             Span::raw(plan.name().to_string()),
-            Span::styled(format!("  {deletes}"), dim()),
+            Span::styled(format!("  {deletes}{background}"), dim()),
         ])];
         rows.extend(branches);
         rows.extend(
@@ -3144,7 +3217,7 @@ mod tests {
         let proposal = removal_with_branches(&world, "payroll-fix");
         let worktree = match proposal.plan().deletes() {
             Deletes::Agent { worktree, .. } => worktree.clone(),
-            Deletes::Session => panic!("a worktree"),
+            Deletes::Session { .. } => panic!("a worktree"),
         };
         let other = world.layout.root().join("zoo/payroll-fix");
         std::fs::create_dir_all(other.join(".git")).expect("creates");
@@ -3200,6 +3273,107 @@ mod tests {
         for line in [long.as_str(), "3uncommittedfiles", "discard"] {
             assert!(shown.contains(line), "{line}: {shown}");
         }
+    }
+
+    /// `api`, whose session was launched in the repo's checkout, with a
+    /// scratch directory and a background session in `state`.
+    fn removal_with_a_background_session(
+        world: &agent_core::testing::World,
+        state: SurvivorState,
+    ) -> Proposal {
+        use agent_core::ports::{SessionStatus, Store};
+
+        let root = world.vcs.root.path();
+        let cwd = Some(root.to_path_buf());
+        world.add_session("api", SessionStatus::Exited { cwd });
+        world.converses("api");
+        let name = "api".parse().expect("parses");
+        world.store.scratch(&name).expect("makes one");
+        let lurking = agent_core::testing::Lurking::Survivor(state);
+        world.harnesses.0.lurk(root, lurking);
+        Proposal::from(crate::fixtures::planned_removal(world, "api"))
+    }
+
+    #[test]
+    fn removing_a_session_says_its_scratch_directory_goes_and_its_background_session_stops() {
+        for (state, stops, row) in [
+            (
+                SurvivorState::Idle,
+                "Stops its background session.",
+                "api  session and scratch directory · stops its background session",
+            ),
+            (
+                SurvivorState::Busy,
+                "Stops its background session, which is working.",
+                "api  session and scratch directory · stops its working background session",
+            ),
+        ] {
+            let world = agent_core::testing::World::new();
+            let one = Confirm::Remove(removal_with_a_background_session(&world, state));
+            assert_eq!(
+                texts(&confirm_card(&one, SystemTime::UNIX_EPOCH).body),
+                [
+                    "Deletes the session and its scratch directory.",
+                    "No other files or branches are touched.",
+                    stops,
+                ]
+            );
+            let proposal = Proposal::from(crate::fixtures::planned_removal(&world, "api"));
+            let marked = Confirm::MarkedRemovals(Box::new(crate::marks::Bulk {
+                go: Several::of([proposal]).expect("one"),
+                skipped: Vec::new(),
+            }));
+            assert_eq!(
+                texts(&confirm_card(&marked, SystemTime::UNIX_EPOCH).body),
+                [
+                    row,
+                    "Deletes the sessions and the scratch directories listed. No branches are touched.",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn removing_a_session_says_what_stays_for_one_in_its_conversation_or_of_unknown_conversation() {
+        let world = agent_core::testing::World::new();
+        removal_with_a_background_session(&world, SurvivorState::Idle);
+        let records = || world.store.records.lock().expect("lock");
+        let shared = records()[&"api".parse().expect("parses")].clone();
+        records().insert("web-2".parse().expect("parses"), shared);
+        let cards = || {
+            let planned = || Proposal::from(crate::fixtures::planned_removal(&world, "api"));
+            let marked = Confirm::MarkedRemovals(Box::new(crate::marks::Bulk {
+                go: Several::of([planned()]).expect("one"),
+                skipped: Vec::new(),
+            }));
+            let body = |confirm| texts(&confirm_card(&confirm, SystemTime::UNIX_EPOCH).body);
+            (
+                body(Confirm::Remove(planned()))[2].clone(),
+                body(marked)[0].clone(),
+            )
+        };
+        let (one, marked) = cards();
+        assert_eq!(
+            one,
+            "Any background session stays for web-2, which is in the same conversation."
+        );
+        assert_eq!(
+            marked,
+            "api  session and scratch directory · any background session stays for web-2"
+        );
+
+        let harness = world.harness().id().clone();
+        let older = agent_core::ports::AgentRecord::new(harness, None).launched_unrecorded();
+        records().insert("api".parse().expect("parses"), older);
+        let body = Proposal::from(crate::fixtures::planned_removal(&world, "api"));
+        assert_eq!(
+            texts(&confirm_card(&Confirm::Remove(body), SystemTime::UNIX_EPOCH).body),
+            [
+                "Deletes the session. No files or branches are touched.",
+                "Its scratch directory stays, since a background session may still be using it.",
+                "Any background session stays, since its conversation isn't known.",
+            ]
+        );
     }
 
     fn removal_of_a_lone_session(world: &agent_core::testing::World, name: &str) -> Proposal {

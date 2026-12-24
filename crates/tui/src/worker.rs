@@ -11,11 +11,11 @@ use agent_core::actions::CommandLine;
 use agent_core::activity::{Activity, AgentId, Hold, Standing, TaskId, TranscriptRef};
 use agent_core::config::Sources;
 use agent_core::discover;
-use agent_core::model::{Removable, Running, Snapshot, Startable};
+use agent_core::model::{Removable, Snapshot, Startable};
 use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
 use agent_core::ops::{
-    self, Approved, Backend, Fleet, Launch, Reached, RemovalPlan, Removed, Restart,
-    RestartApproval, StartFailed,
+    self, Approved, Backend, BackgroundFate, Fleet, Kill, Launch, Reached, RemovalPlan, Removed,
+    Restart, RestartApproval, StartFailed,
 };
 use agent_core::paths::RepoRoot;
 use agent_core::ports::{
@@ -200,9 +200,13 @@ pub struct OutputRead {
 }
 
 pub enum Outcome {
-    Killed(SessionName),
+    Killed {
+        name: SessionName,
+        background: BackgroundFate,
+    },
     Removed {
         name: SessionName,
+        background: BackgroundFate,
         warnings: Vec<String>,
     },
     Pinned(SessionName),
@@ -283,7 +287,7 @@ pub enum Job {
         root: PathBuf,
         ticket: Ticket,
     },
-    Kill(Running),
+    Kill(Kill),
     PlanRemoval {
         target: Removable,
         ticket: Ticket,
@@ -1239,11 +1243,7 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
             result: svc.host.observe(&name).map_err(|e| Cause::of(&e)),
         },
         Job::ReadScrollback { name, root, ticket } => read_scrollback(svc, name, root, ticket),
-        Job::Kill(running) => Msg::Done(
-            ops::kill(svc, &running)
-                .map(|()| Outcome::Killed(running.name().clone()))
-                .map_err(err),
-        ),
+        Job::Kill(kill) => Msg::Done(stop(svc, &kill).map_err(err)),
         Job::PlanRemoval { target, ticket } => Msg::RemovalPlanned {
             ticket,
             result: ops::plan_removal(svc, target)
@@ -1359,14 +1359,24 @@ fn launch_session(
     }
 }
 
+fn stop(svc: ops::Services<'_>, kill: &Kill) -> ops::Result<Outcome> {
+    let background = ops::kill(svc, kill)?;
+    let name = kill.name().clone();
+    Ok(Outcome::Killed { name, background })
+}
+
 fn remove(svc: ops::Services<'_>, approved: Approved) -> Result<Outcome, Cause> {
     match ops::remove(svc, approved).map_err(|e| Cause::of(&e))? {
-        Removed::Session(name) => Ok(Outcome::Removed {
+        Removed::Session {
+            name, background, ..
+        } => Ok(Outcome::Removed {
             name,
+            background,
             warnings: Vec::new(),
         }),
         Removed::Agent {
             worktree,
+            background,
             mut warnings,
             ..
         } => {
@@ -1374,7 +1384,11 @@ fn remove(svc: ops::Services<'_>, approved: Approved) -> Result<Outcome, Cause> 
             if let Err(e) = ops::spawn_sweep(svc, &[worktree]) {
                 warnings.push(Cause::of(&e).to_string());
             }
-            Ok(Outcome::Removed { name, warnings })
+            Ok(Outcome::Removed {
+                name,
+                background,
+                warnings,
+            })
         }
     }
 }
@@ -1499,7 +1513,10 @@ mod tests {
         ) -> Result<agent_core::ports::Word, agent_core::ports::HostError> {
             self.0.start_detached(name)
         }
-        fn kill(&self, session: &Running) -> Result<(), agent_core::ports::HostError> {
+        fn kill(
+            &self,
+            session: &agent_core::model::Running,
+        ) -> Result<(), agent_core::ports::HostError> {
             self.0.kill(session)
         }
         fn delete(

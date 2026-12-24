@@ -1,15 +1,9 @@
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use super::*;
 use crate::activity::Busy;
 use crate::ports::SurvivorState;
 use crate::testing::{Doing, Lurking, Step, Stopping};
-
-const NOW: Patience = Patience {
-    polls: 3,
-    every: Duration::ZERO,
-};
 
 fn plan(w: &World, at: &Startable) -> RestartApproval {
     plan_restart(w.svc(), at.clone())
@@ -506,6 +500,23 @@ fn an_exited_agents_process_that_may_hold_commands_needs_forcing() {
         interrupting.stops().commands().map(|c| c.count().get()),
         Some(1)
     );
+}
+
+#[test]
+fn the_callers_own_exited_session_is_only_handed_over_when_something_of_it_still_runs() {
+    let mut w = World::new();
+    w.own = Some(session("fix"));
+    let at = w.agent("fix", Doing::Idle);
+    w.exited("fix");
+    assert!(matches!(plan(&w, &at), RestartApproval::Free(_)));
+    for lurking in [
+        Lurking::Survivor(SurvivorState::Idle),
+        Lurking::Interactive(SurvivorState::Idle),
+    ] {
+        lurk(&w, &at, lurking);
+        let planned = plan_restart(w.svc(), at.clone()).expect("plans");
+        assert!(matches!(planned, Planned::Own(_)), "{planned:?}");
+    }
 }
 
 #[test]

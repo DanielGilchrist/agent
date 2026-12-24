@@ -153,7 +153,7 @@ impl Claude {
         workdir: &Path,
         notes: &mut Vec<String>,
     ) -> Result<Option<Joinable>, HarnessError> {
-        let search = background::find(&self.sessions, conversation, workdir)?;
+        let search = background::find(&self.sessions, conversation, Some(workdir))?;
         if !search.unreadable.is_empty() {
             notes.push(unreadable_registry(&search.unreadable));
         }
@@ -310,18 +310,22 @@ impl Claude {
 
     /// The transcript of the agent's own conversation, if it has been written.
     fn activity_file(&self, workdir: &Path, own: &OwnConversation) -> io::Result<Option<PathBuf>> {
-        let kept = self.own(workdir, own)?;
+        let kept = self.own(Some(workdir), own)?;
         Ok(kept.and_then(|kept| self.transcript_file(&kept.transcript())))
     }
 
-    /// The agent's own conversation.
-    fn own(&self, workdir: &Path, own: &OwnConversation) -> io::Result<Option<Kept>> {
+    /// The agent's own conversation. One that isn't known can only be guessed
+    /// from what is in `workdir`.
+    fn own(&self, workdir: Option<&Path>, own: &OwnConversation) -> io::Result<Option<Kept>> {
         match own {
             OwnConversation::NotYet { .. } => Ok(None),
             OwnConversation::Last {
                 current, earlier, ..
             } => self.last(&current.at, earlier),
-            OwnConversation::Unrecorded { others, .. } => self.newest_unclaimed(workdir, others),
+            OwnConversation::Unrecorded { others, .. } => match workdir {
+                Some(workdir) => self.newest_unclaimed(workdir, others),
+                None => Ok(None),
+            },
         }
     }
 
@@ -654,7 +658,9 @@ impl Harness for Claude {
             context: "looking for a conversation to resume".into(),
             source,
         };
-        let own = self.own(&workdir, ctx.conversation).map_err(looking)?;
+        let own = self
+            .own(Some(&workdir), ctx.conversation)
+            .map_err(looking)?;
 
         let mut notes = Vec::new();
         if let Some(own) = &own
@@ -745,20 +751,24 @@ impl Harness for Claude {
         Ok(Launching::new(spec, opens.current().map_err(looking)?))
     }
 
-    fn survivor(&self, workdir: &Path, own: &OwnConversation) -> Result<Lookup, HarnessError> {
+    fn survivor(
+        &self,
+        workdir: Option<&Path>,
+        own: &OwnConversation,
+    ) -> Result<Lookup, HarnessError> {
         let read = |source| HarnessError {
             context: "looking for the conversation's background session".into(),
             source,
         };
-        let workdir = match workdir.canonicalize() {
-            Ok(workdir) => workdir,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Lookup::Gone),
-            Err(e) => return Err(read(e)),
+        let workdir = match workdir.map(Path::canonicalize) {
+            Some(Ok(workdir)) => Some(workdir),
+            Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(read(e)),
+            Some(Err(_)) | None => None,
         };
-        let Some(own) = self.own(&workdir, own).map_err(read)? else {
+        let Some(own) = self.own(workdir.as_deref(), own).map_err(read)? else {
             return Ok(Lookup::Gone);
         };
-        let search = background::find(&self.sessions, &own.conversation, &workdir)?;
+        let search = background::find(&self.sessions, &own.conversation, workdir.as_deref())?;
         match search.found {
             Some(Found::Attachable(survivor)) => {
                 Ok(Lookup::Survivor(agent_core::ports::Survivor::new(
@@ -2121,7 +2131,7 @@ mod tests {
                 crate::background::find(
                     &self.claude.sessions,
                     &conversation,
-                    &self.work.path().canonicalize().expect("exists"),
+                    Some(&self.work.path().canonicalize().expect("exists")),
                 )
                 .expect("reads")
             }
@@ -2230,7 +2240,7 @@ mod tests {
         fn survivor_state(project: &Project, own: &OwnConversation) -> Option<SurvivorState> {
             match project
                 .claude
-                .survivor(project.work.path(), own)
+                .survivor(Some(project.work.path()), own)
                 .expect("looks")
             {
                 Lookup::Survivor(survivor) => Some(survivor.state()),
@@ -2241,7 +2251,7 @@ mod tests {
         fn lookup(project: &Project) -> Lookup {
             project
                 .claude
-                .survivor(project.work.path(), &unrecorded([]))
+                .survivor(Some(project.work.path()), &unrecorded([]))
                 .expect("looks")
         }
 
@@ -2355,6 +2365,20 @@ mod tests {
         }
 
         #[test]
+        fn a_conversations_process_is_found_when_the_agents_directory_is_gone_or_unknown() {
+            let project = Project::new();
+            project.transcript("mine", &[user_line()], 1);
+            project.register("alive.json", Entry::bg("mine", "470bb73a"));
+            let mine = TranscriptRef::new(project.dir.join("mine.jsonl").to_string_lossy());
+            let gone = project.work.path().join("gone");
+            for workdir in [Some(gone.as_path()), None] {
+                let look = |own: &_| project.claude.survivor(workdir, own).expect("looks");
+                assert!(matches!(look(&last(&mine, [])), Lookup::Survivor(_)));
+                assert!(matches!(look(&unrecorded([])), Lookup::Gone));
+            }
+        }
+
+        #[test]
         fn a_process_running_a_session_cleared_without_a_message_is_found_through_the_hooks_transcript()
          {
             let project = Project::new();
@@ -2395,7 +2419,7 @@ mod tests {
             assert!(
                 project
                     .claude
-                    .survivor(project.work.path(), &unrecorded([]))
+                    .survivor(Some(project.work.path()), &unrecorded([]))
                     .is_err()
             );
         }

@@ -64,6 +64,9 @@ pub struct FakeVcs {
     pub heads: Mutex<HashMap<PathBuf, Head>>,
     pub states: Mutex<HashMap<BranchName, BranchState>>,
     pub dirty: Mutex<HashMap<PathBuf, usize>>,
+    /// A worktree this has a harness process stopped in has a file that
+    /// process left uncommitted.
+    pub dirtied_by_stop: Mutex<Option<Journal>>,
     pub detached_commits: Mutex<HashMap<PathBuf, usize>>,
     pub deleted: Mutex<Vec<BranchName>>,
     /// The branches each worktree created, as its reflogs would show.
@@ -95,6 +98,7 @@ impl FakeVcs {
             heads: Mutex::default(),
             states: Mutex::default(),
             dirty: Mutex::default(),
+            dirtied_by_stop: Mutex::default(),
             detached_commits: Mutex::default(),
             deleted: Mutex::default(),
             created: Mutex::default(),
@@ -283,6 +287,20 @@ impl Vcs for FakeVcs {
     }
 
     fn dirty_files(&self, worktree: &Path) -> Result<usize, CommandError> {
+        let left = |journal: &Journal| {
+            journal
+                .steps()
+                .contains(&Step::Stop(worktree.to_path_buf()))
+        };
+        if self
+            .dirtied_by_stop
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .is_some_and(left)
+        {
+            return Ok(1);
+        }
         Ok(self
             .dirty
             .lock()
@@ -740,6 +758,8 @@ pub struct MemStore {
     pub notes: Mutex<Vec<String>>,
     /// The sessions with a scratch directory.
     pub scratches: Mutex<Vec<SessionName>>,
+    /// Deleting a scratch directory fails.
+    pub scratch_fails: AtomicBool,
     pub journal: Journal,
 }
 
@@ -844,10 +864,16 @@ impl Store for MemStore {
     }
 
     fn remove_scratch(&self, own: &OwnName) -> Result<(), StoreError> {
+        if self.scratch_fails.load(Ordering::SeqCst) {
+            return Err(StoreError::Io {
+                path: Self::scratch_path(own.name()),
+                source: std::io::Error::other("read-only"),
+            });
+        }
         self.scratches
             .lock()
             .expect("lock")
-            .retain(|s| s.as_str() != own.agent().as_str());
+            .retain(|s| s != own.name());
         Ok(())
     }
 
@@ -936,6 +962,8 @@ pub enum Stopping {
     Fails,
     /// It reports success and the process keeps running.
     Ignored,
+    /// It works, and the conversation is open in another directory's terminal.
+    LeavesElsewhere,
 }
 
 /// A process a fake harness left running.
@@ -999,6 +1027,8 @@ pub struct FakeHarness {
     /// What each launch was told is the agent's conversation. One it isn't
     /// told of starts at `/t/<session>-<how many launches so far>`.
     pub launched_in: Mutex<Vec<OwnConversation>>,
+    /// The conversation each look for a survivor was for.
+    pub looked_for: Mutex<Vec<OwnConversation>>,
     pub journal: Journal,
 }
 
@@ -1022,6 +1052,7 @@ impl FakeHarness {
             missing: AtomicBool::new(false),
             outputs_read_in: Mutex::new(Vec::new()),
             launched_in: Mutex::new(Vec::new()),
+            looked_for: Mutex::new(Vec::new()),
             journal,
         }
     }
@@ -1055,6 +1086,11 @@ impl Stop for FakeProcess {
                 source: std::io::Error::other("still running"),
             }),
             Stopping::Ignored => Ok(()),
+            Stopping::LeavesElsewhere => {
+                let mut survivors = self.survivors.lock().expect("lock");
+                survivors.insert(self.workdir.clone(), Lurking::Elsewhere);
+                Ok(())
+            }
         }
     }
 }
@@ -1124,7 +1160,12 @@ impl Harness for FakeHarness {
         Ok(CommandOutput::Unlocated)
     }
 
-    fn survivor(&self, workdir: &Path, _: &OwnConversation) -> Result<Lookup, HarnessError> {
+    fn survivor(
+        &self,
+        workdir: Option<&Path>,
+        own: &OwnConversation,
+    ) -> Result<Lookup, HarnessError> {
+        self.looked_for.lock().expect("lock").push(own.clone());
         if self.lookup_fails.load(Ordering::SeqCst) {
             return Err(HarnessError {
                 context: "reading the registry".into(),
@@ -1132,15 +1173,23 @@ impl Harness for FakeHarness {
             });
         }
         let mut lurkers = self.survivors.lock().expect("lock");
+        let workdir = match (workdir, own) {
+            (Some(workdir), _) => Some(workdir.to_path_buf()),
+            (None, OwnConversation::Last { .. }) => lurkers.keys().next().cloned(),
+            (None, OwnConversation::NotYet | OwnConversation::Unrecorded { .. }) => None,
+        };
+        let Some(workdir) = workdir else {
+            return Ok(Lookup::Gone);
+        };
         let process = || {
             Box::new(FakeProcess {
-                workdir: workdir.to_path_buf(),
+                workdir: workdir.clone(),
                 survivors: Arc::clone(&self.survivors),
                 stop: Arc::clone(&self.stop),
                 journal: self.journal.clone(),
             })
         };
-        Ok(match lurkers.get_mut(workdir) {
+        Ok(match lurkers.get_mut(&workdir) {
             None => Lookup::Gone,
             Some(Lurking::Survivor(state)) => Lookup::Survivor(Survivor::new(*state, process())),
             Some(Lurking::Appears { after, state }) if *after == 0 => {
@@ -1332,6 +1381,15 @@ impl World {
                 std::time::Duration::from_secs(240),
                 SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
             ),
+        );
+    }
+
+    /// `name` was last launched into a conversation of its own.
+    pub fn converses(&self, name: &str) {
+        let at = TranscriptRef::new(format!("/t/{name}"));
+        self.store.records.lock().expect("lock").insert(
+            name.parse().expect("parses"),
+            AgentRecord::new(self.harness().id().clone(), None).launched_into(at),
         );
     }
 

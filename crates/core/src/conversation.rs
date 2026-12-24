@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
-use crate::activity::{Current, Talk, TranscriptRef};
+use crate::activity::{Activity, Current, Talk, TranscriptRef};
 use crate::names::SessionName;
 use crate::ports::{Launches, Store, StoreError};
 
@@ -30,18 +30,17 @@ impl OwnConversation {
     /// The activity follows the agent from one conversation to the next, and
     /// the record has the one it was launched into should the activity be lost.
     pub(crate) fn of(store: &dyn Store, name: &SessionName) -> Result<Self, StoreError> {
-        let launched_into = match store.record(name)?.map(|record| record.launches().clone()) {
-            None | Some(Launches::Never) => return Ok(Self::NotYet),
-            Some(Launches::Unrecorded) => None,
-            Some(Launches::Into(at)) => Some(at),
+        let launches = match store.record(name)? {
+            None => return Ok(Self::NotYet),
+            Some(record) => record.launches().clone(),
         };
+        if let Launches::Never = launches {
+            return Ok(Self::NotYet);
+        }
         let mut activities = store.activities()?;
-        let (current, earlier) = activities
-            .remove(name)
-            .map(|own| (own.current.clone(), own.earlier().clone()))
-            .unwrap_or_default();
-        let talk = Talk::Unspoken;
-        if let Some(current) = current.or(launched_into.map(|at| Current { at, talk })) {
+        let own = activities.remove(name);
+        if let Some(current) = current(&launches, own.as_ref()) {
+            let earlier = own.map(|own| own.earlier().clone()).unwrap_or_default();
             return Ok(Self::Last { current, earlier });
         }
         let mut others: BTreeSet<_> = activities
@@ -58,4 +57,37 @@ impl OwnConversation {
         }
         Ok(Self::Unrecorded { others })
     }
+}
+
+/// The conversation an agent whose record says `launches` was last in, if
+/// either says.
+fn current(launches: &Launches, activity: Option<&Activity>) -> Option<Current> {
+    let launched_into = match launches {
+        Launches::Never => return None,
+        Launches::Unrecorded => None,
+        Launches::Into(at) => Some(at.clone()),
+    };
+    let talk = Talk::Unspoken;
+    activity
+        .and_then(|activity| activity.current.clone())
+        .or(launched_into.map(|at| Current { at, talk }))
+}
+
+/// An agent other than `name` that was last in the conversation at `at` too.
+/// One whose record can't be read is taken at its activity's word.
+pub(crate) fn also_in(
+    store: &dyn Store,
+    name: &SessionName,
+    at: &TranscriptRef,
+) -> Result<Option<SessionName>, StoreError> {
+    let activities = store.activities()?;
+    Ok(store.recorded()?.into_iter().find(|other| {
+        let launches = match store.record(other) {
+            Ok(None) => Launches::Never,
+            Ok(Some(record)) => record.launches().clone(),
+            Err(_) => Launches::Unrecorded,
+        };
+        other != name
+            && current(&launches, activities.get(other)).is_some_and(|theirs| theirs.at == *at)
+    }))
 }

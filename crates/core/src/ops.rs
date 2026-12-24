@@ -12,7 +12,7 @@ use crate::activity::{
 };
 use crate::conversation::OwnConversation;
 use crate::discover::{self, Warning};
-use crate::model::{HostedRepo, HostedWorktree, Presence, Running, Snapshot, Startable};
+use crate::model::{HostedRepo, HostedWorktree, Presence, Snapshot, Startable};
 use crate::names::{
     AgentName, BranchName, Checkout, InvalidPrompt, NameError, NameLimit, Prompt, SessionName,
 };
@@ -79,7 +79,7 @@ pub enum Error {
     ChangedWhileStarting(SessionName),
     #[error("{0} is the session this runs in. Remove it from somewhere else")]
     OwnSession(SessionName),
-    #[error("{0} changed since the removal was confirmed. Check it again")]
+    #[error("{0} changed since it was confirmed. Check it again")]
     Changed(SessionName),
     #[error("the session {0} that was listed is gone. Check it again")]
     SessionGone(SessionName),
@@ -1269,12 +1269,6 @@ impl<P> Own<P> {
     }
 }
 
-/// Stop a session. It can be resurrected later.
-pub fn kill(svc: Services<'_>, session: &Running) -> Result<()> {
-    svc.host.kill(session)?;
-    Ok(())
-}
-
 /// Delete everything in the trash, and any `removed` worktree directories
 /// that came back without a `.git` (editor tooling rooted in a removed
 /// worktree recreates cache dirs for a few seconds).
@@ -1311,6 +1305,8 @@ pub fn spawn_sweep(svc: Services<'_>, removed: &[AgentWorktree]) -> Result<()> {
     Ok(())
 }
 
+mod background;
+pub use background::{BackgroundFate, Kill, kill};
 mod launch;
 pub use launch::{Delivery, Launch, Reached, StartFailed};
 mod recorded;

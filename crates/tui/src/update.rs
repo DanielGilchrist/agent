@@ -10,7 +10,7 @@ use agent_core::activity::{Activity, AgentId, Hold, Standing, State, TranscriptR
 use agent_core::config::KeyField;
 use agent_core::model::{Entry, EntryState, RepoKey, Snapshot};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
-use agent_core::ops::{Approved, Deletes, Reached, RemovalPlan, StartFailed};
+use agent_core::ops::{Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed};
 use agent_core::paths::{RepoRoot, Typed, typed_path};
 use agent_core::ports::{
     ActivityDetail, ClientId, Listing, Observation, Probe, TranscriptStamp, Unlisted,
@@ -1376,15 +1376,38 @@ fn on_started(
     Vec::new()
 }
 
+/// ` · any background session stays for …`, when one may.
+fn and_staying(background: &BackgroundFate) -> String {
+    background
+        .staying()
+        .map(|why| format!(" · any {why}"))
+        .unwrap_or_default()
+}
+
 /// Says how a finished job went.
 fn report(m: &mut Model, outcome: Outcome) {
     match outcome {
-        Outcome::Killed(name) => m.info(format!("killed {name} · ⏎ resurrects")),
-        Outcome::Removed { name, warnings } if warnings.is_empty() => {
-            m.info(format!("removed {name}"));
+        Outcome::Killed { name, background } => m.info(format!(
+            "killed {name}{} · ⏎ resurrects",
+            and_staying(&background)
+        )),
+        Outcome::Removed {
+            name,
+            background,
+            warnings,
+        } if warnings.is_empty() => {
+            m.info(format!("removed {name}{}", and_staying(&background)));
         }
-        Outcome::Removed { name, warnings } => {
-            m.error(format!("removed {name}, but {}", warnings.join(", ")));
+        Outcome::Removed {
+            name,
+            background,
+            warnings,
+        } => {
+            let staying = and_staying(&background);
+            m.error(format!(
+                "removed {name}{staying}, but {}",
+                warnings.join(", ")
+            ));
         }
         Outcome::Pinned(name) => m.info(format!("pinned {name}")),
         Outcome::Listed(listed) => {
@@ -4194,9 +4217,9 @@ fn let_go_of(m: &mut Model, name: &SessionName) {
 
 fn remove(m: &mut Model, approved: Approved) -> Vec<Effect> {
     match approved.plan().deletes() {
-        Deletes::Session
+        Deletes::Session { .. }
         | Deletes::Agent {
-            session: SessionFate::Goes | SessionFate::GoesAlone(_),
+            session: SessionFate::Goes | SessionFate::GoesButScratch | SessionFate::GoesAlone(_),
             ..
         } => let_go_of(m, &approved.name()),
         Deletes::Agent {
@@ -4211,7 +4234,7 @@ fn on_confirm_key(m: &mut Model, confirm: Confirm, key: &KeyEvent) -> Vec<Effect
     match (confirm, key.code) {
         (Confirm::Kill(running), KeyCode::Char('y') | KeyCode::Enter) => {
             let_go_of(m, running.name());
-            vec![Effect::Job(Job::Kill(running))]
+            vec![Effect::Job(Job::Kill(running.into()))]
         }
         (Confirm::Quit(_), KeyCode::Char('y') | KeyCode::Enter) => vec![Effect::Quit],
         (_, KeyCode::Esc | KeyCode::Char('n' | 'q')) => Vec::new(),
@@ -4226,9 +4249,9 @@ fn on_confirm_key(m: &mut Model, confirm: Confirm, key: &KeyEvent) -> Vec<Effect
         ) => marks::on_confirm_key(m, confirm, code),
         (Confirm::Remove(proposal), KeyCode::Char(key)) => match proposal.answer(key) {
             Ok(Answer::Remove(approved)) => remove(m, approved),
-            Ok(Answer::KillOnly(running)) => {
-                let_go_of(m, running.name());
-                vec![Effect::Job(Job::Kill(running))]
+            Ok(Answer::KillOnly(kill)) => {
+                let_go_of(m, kill.name());
+                vec![Effect::Job(Job::Kill(kill))]
             }
             Err(proposal) => {
                 m.overlay = Overlay::Confirm(Confirm::Remove(proposal));

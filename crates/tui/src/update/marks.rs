@@ -431,7 +431,7 @@ pub(super) fn on_confirm_key(m: &mut Model, confirm: Confirm, code: KeyCode) -> 
                 .into_iter()
                 .map(|running| {
                     let_go_of(m, running.name());
-                    Effect::Job(Job::Kill(running))
+                    Effect::Job(Job::Kill(running.into()))
                 })
                 .collect()
         }

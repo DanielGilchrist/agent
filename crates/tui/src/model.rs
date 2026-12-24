@@ -17,7 +17,8 @@ use agent_core::names::{
     AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName,
 };
 use agent_core::ops::{
-    Approved, End, Fleet, Hazardous, RemovalPlan, Restart, RestartApproval, RestartPlan, Stops,
+    Approved, End, Fleet, Hazardous, Kill, RemovalPlan, Restart, RestartApproval, RestartPlan,
+    Stops,
 };
 use agent_core::paths::{RepoRoot, Typed, typed_path};
 use agent_core::ports::{
@@ -1693,7 +1694,7 @@ pub enum Proposal {
 pub enum Answer {
     Remove(Approved),
     /// Stop the session and keep everything else.
-    KillOnly(Running),
+    KillOnly(Kill),
 }
 
 /// A key a [`Proposal`] offers.
@@ -1755,7 +1756,7 @@ impl Proposal {
             label,
             effect: OfferEffect::Destroys,
         };
-        let kill = self.plan().running().map(|_| Offer {
+        let kill = self.plan().kill_only().map(|_| Offer {
             key: KILL_ONLY,
             label: "kill only",
             effect: OfferEffect::Keeps,
@@ -1768,8 +1769,8 @@ impl Proposal {
         if key == self.primary().0 {
             return Ok(Answer::Remove(self.go()));
         }
-        match (key, self.plan().running().cloned()) {
-            (KILL_ONLY, Some(running)) => Ok(Answer::KillOnly(running)),
+        match (key, self.plan().kill_only()) {
+            (KILL_ONLY, Some(kill)) => Ok(Answer::KillOnly(kill)),
             _ => Err(self),
         }
     }

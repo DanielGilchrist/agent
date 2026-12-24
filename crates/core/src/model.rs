@@ -58,11 +58,11 @@ impl Checkout {
     }
 }
 
-/// A main checkout's session.
+/// The session of a main checkout or an agent worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MainSession {
+pub struct CheckoutSession {
     pub presence: Presence,
-    /// Where it was launched, if the host knows. The repo may have moved
+    /// Where it was launched, if the host knows. The checkout may have moved
     /// since.
     pub cwd: Option<PathBuf>,
 }
@@ -74,13 +74,13 @@ pub enum EntryKind {
     Main {
         repo: HostedRepo,
         head: Head,
-        session: Option<MainSession>,
+        session: Option<CheckoutSession>,
     },
     /// An agent worktree, named after its directory.
     Agent {
         worktree: Hosting,
         head: Head,
-        session: Option<Presence>,
+        session: Option<CheckoutSession>,
     },
     /// A session with its own name whose terminal is inside a known checkout.
     Adopted {
@@ -299,10 +299,14 @@ pub struct Entry {
 /// A session seen running that isn't the caller's own: the only thing a
 /// kill accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Running(SessionName);
+pub struct Running(Box<ListedSession>);
 
 impl Running {
     pub fn name(&self) -> &SessionName {
+        &self.0.name
+    }
+
+    pub(crate) fn listed(&self) -> &ListedSession {
         &self.0
     }
 
@@ -310,15 +314,15 @@ impl Running {
     /// the way discovery does.
     #[cfg(any(test, feature = "testing"))]
     pub fn for_testing(name: SessionName) -> Self {
-        Self(name)
+        Self(Box::new(ListedSession { name, cwd: None }))
     }
 }
 
 /// What it takes to have a session seen on the host stopped.
 #[derive(Debug)]
 pub(crate) enum ToStop {
-    /// Running, and the caller runs in it, so stopping it would end the
-    /// caller.
+    /// The caller runs in it, or in what its harness left running once it
+    /// exited, so stopping either would end the caller.
     Caller,
     Kill(Running),
     /// It isn't running, or isn't to be stopped.
@@ -326,10 +330,10 @@ pub(crate) enum ToStop {
 }
 
 impl ToStop {
-    pub(crate) fn of(name: &SessionName, seen: Presence, own: Option<&SessionName>) -> Self {
+    pub(crate) fn of(session: ListedSession, seen: Presence, own: Option<&SessionName>) -> Self {
         match seen {
-            Presence::Live if own == Some(name) => Self::Caller,
-            Presence::Live => Self::Kill(Running(name.clone())),
+            _ if own == Some(&session.name) => Self::Caller,
+            Presence::Live => Self::Kill(Running(Box::new(session))),
             Presence::Exited => Self::Nothing,
         }
     }
@@ -338,7 +342,7 @@ impl ToStop {
 impl Entry {
     /// Its session, if it's running and isn't `own`.
     pub fn running(&self, own: Option<&SessionName>) -> Option<Running> {
-        match ToStop::of(&self.name, self.presence()?, own) {
+        match ToStop::of(self.session()?, self.presence()?, own) {
             ToStop::Kill(running) => Some(running),
             ToStop::Caller | ToStop::Nothing => None,
         }
@@ -370,8 +374,9 @@ impl Entry {
 
     pub fn presence(&self) -> Option<Presence> {
         match &self.kind {
-            EntryKind::Main { session, .. } => session.as_ref().map(|s| s.presence),
-            EntryKind::Agent { session, .. } => *session,
+            EntryKind::Main { session, .. } | EntryKind::Agent { session, .. } => {
+                session.as_ref().map(|s| s.presence)
+            }
             EntryKind::Adopted { presence, .. } | EntryKind::Orphan { presence, .. } => {
                 Some(*presence)
             }
@@ -426,17 +431,23 @@ impl Entry {
     }
 
     pub fn removable(&self) -> Option<Removable> {
+        match self.worktree() {
+            Some(worktree) => Some(Removable::Worktree(worktree.clone())),
+            None => self.session().map(Removable::Session),
+        }
+    }
+
+    fn session(&self) -> Option<ListedSession> {
         let cwd = match &self.kind {
-            EntryKind::Agent { worktree, .. } => {
-                return Some(Removable::Worktree(worktree.at().clone()));
+            EntryKind::Main { session, .. } | EntryKind::Agent { session, .. } => {
+                &session.as_ref()?.cwd
             }
-            EntryKind::Main { session, .. } => &session.as_ref()?.cwd,
             EntryKind::Adopted { cwd, .. } | EntryKind::Orphan { cwd, .. } => cwd,
         };
-        Some(Removable::Session(ListedSession {
+        Some(ListedSession {
             name: self.name.clone(),
             cwd: cwd.clone(),
-        }))
+        })
     }
 
     /// Its session, or where one can start when there's none.
@@ -448,14 +459,18 @@ impl Entry {
         match &self.kind {
             EntryKind::Main {
                 session:
-                    Some(MainSession {
+                    Some(CheckoutSession {
                         presence: Presence::Live,
                         ..
                     }),
                 ..
             }
             | EntryKind::Agent {
-                session: Some(Presence::Live),
+                session:
+                    Some(CheckoutSession {
+                        presence: Presence::Live,
+                        ..
+                    }),
                 ..
             }
             | EntryKind::Adopted {
@@ -469,7 +484,7 @@ impl Entry {
             EntryKind::Main {
                 repo,
                 session:
-                    Some(MainSession {
+                    Some(CheckoutSession {
                         presence: Presence::Exited,
                         ..
                     }),
@@ -477,7 +492,11 @@ impl Entry {
             } => EntryState::Exited(Revival::Restart(Startable::main(repo.clone()))),
             EntryKind::Agent {
                 worktree,
-                session: Some(Presence::Exited),
+                session:
+                    Some(CheckoutSession {
+                        presence: Presence::Exited,
+                        ..
+                    }),
                 ..
             } => match agent(worktree) {
                 Ok(at) => EntryState::Exited(Revival::Restart(at)),

@@ -229,8 +229,12 @@ impl Registered {
         matches!(self.spare, Role::Worker) && conversation.holds(&self.session)
     }
 
-    fn place(&self, workdir: &Path) -> Place {
-        if self.cwd.canonicalize().is_ok_and(|cwd| cwd == workdir) {
+    fn place(&self, workdir: Option<&Path>) -> Place {
+        if self
+            .cwd
+            .canonicalize()
+            .is_ok_and(|cwd| Some(cwd.as_path()) == workdir)
+        {
             Place::Here
         } else {
             Place::Elsewhere
@@ -247,13 +251,14 @@ pub(crate) struct Search {
 }
 
 /// The background session running `conversation`, preferring one with a job
-/// id and then one in `workdir`. An entry whose process is gone, a spare, or
-/// another conversation's doesn't count. A file that vanishes or isn't text
-/// between listing and reading is skipped like any other junk.
+/// id and then one in `workdir`, which none is in when it isn't known. An
+/// entry whose process is gone, a spare, or another conversation's doesn't
+/// count. A file that vanishes or isn't text between listing and reading is
+/// skipped like any other junk.
 pub(crate) fn find(
     sessions: &Path,
     conversation: &Conversation,
-    workdir: &Path,
+    workdir: Option<&Path>,
 ) -> Result<Search, HarnessError> {
     let read = |source| HarnessError {
         context: "reading Claude's session registry".into(),

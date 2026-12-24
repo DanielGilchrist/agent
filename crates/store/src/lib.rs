@@ -415,7 +415,7 @@ impl Store for FsStore {
     }
 
     fn remove_scratch(&self, own: &OwnName) -> Result<(), StoreError> {
-        let path = self.scratch_path(own.agent().as_str())?;
+        let path = self.scratch_path(own.name().as_str())?;
         match std::fs::remove_dir_all(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_err(&path)(e)),
             _ => Ok(()),
@@ -679,7 +679,7 @@ mod tests {
             .forget(&Deletable::for_testing(name("a")))
             .expect("succeeds");
         assert!(scratch.join("notes.txt").exists());
-        let own = OwnName::for_testing("a".parse().expect("parses"));
+        let own = OwnName::for_testing(name("a"));
         store.remove_scratch(&own).expect("succeeds");
         assert!(!scratch.exists());
         assert!(other.is_dir());

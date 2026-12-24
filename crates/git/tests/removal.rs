@@ -139,7 +139,7 @@ fn doomed(plan: &RemovalPlan) -> Vec<String> {
             .flat_map(Several::iter)
             .map(|b| b.name().to_string())
             .collect(),
-        Deletes::Session => Vec::new(),
+        Deletes::Session { .. } => Vec::new(),
     }
 }
 
@@ -150,7 +150,7 @@ fn dooms(plan: &RemovalPlan) -> Vec<(String, Doom)> {
             .flat_map(Several::iter)
             .map(|b| (b.name().to_string(), b.doom()))
             .collect(),
-        Deletes::Session => Vec::new(),
+        Deletes::Session { .. } => Vec::new(),
     }
 }
 

@@ -14,8 +14,8 @@ use agent_core::editor::{Editor, EditorError, Target};
 use agent_core::model::{Entry, ListedSession, Presence, Removable};
 use agent_core::names::{AgentName, BranchName, Checkout, Prompt, SessionName};
 use agent_core::ops::{
-    self, Backend, Consent, Deletes, Delivery, DoomedBranch, Hazard, Launch, Planned, Reached,
-    Removed, Services,
+    self, Backend, BackgroundFate, Consent, Deletes, Delivery, DoomedBranch, Hazard, Launch,
+    Planned, Reached, Removed, Services,
 };
 use agent_core::paths::{self, Layout, RepoRoot, WorktreeState};
 use agent_core::ports::{
@@ -24,7 +24,7 @@ use agent_core::ports::{
 };
 use agent_core::process::LaunchSpec;
 use agent_core::several::Several;
-use agent_core::tenancy::SessionFate;
+use agent_core::tenancy::{SCRATCH_MAY_BE_IN_USE, ScratchFate, SessionFate};
 use agent_git::{Git, GitHub};
 use agent_harness::Registry;
 use agent_native::Native;
@@ -138,7 +138,9 @@ enum Cmd {
         headless: bool,
     },
     /// Remove an agent's worktree and the branches it created, with its session and scratch
-    /// directory unless they may belong to another agent (inferred from the cwd)
+    /// directory unless they may belong to another agent (inferred from the cwd).
+    ///
+    /// A background session known to be its own is stopped too, and nothing is removed if that fails
     Rm {
         name: Option<SessionName>,
         /// Discard unmerged commits
@@ -752,8 +754,31 @@ fn and_branches<'a>(branches: impl IntoIterator<Item = &'a BranchName>) -> Strin
 fn staying(name: &AgentName, session: &SessionFate) -> String {
     match session {
         SessionFate::Goes => String::new(),
-        SessionFate::GoesAlone(namesake) => format!(". {namesake}"),
+        SessionFate::GoesButScratch => format!(". {SCRATCH_MAY_BE_IN_USE}"),
+        SessionFate::GoesAlone(keeper) => format!(". {keeper}"),
         SessionFate::Stays(bystander) => format!(". The session {name} stays. {bystander}"),
+    }
+}
+
+/// ` and stopped its background session`, or why one may be left.
+fn and_background(background: &BackgroundFate) -> String {
+    match background {
+        BackgroundFate::Stops(_) => " and stopped its background session".to_string(),
+        BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => {
+            background
+                .staying()
+                .map(|why| format!(". Any {why}"))
+                .unwrap_or_default()
+        }
+    }
+}
+
+fn scratch_too(scratch: &ScratchFate) -> String {
+    match scratch {
+        ScratchFate::Missing => String::new(),
+        ScratchFate::Goes => ". Its scratch directory is deleted".to_string(),
+        ScratchFate::MayBeInUse => format!(". {SCRATCH_MAY_BE_IN_USE}"),
+        ScratchFate::Stays(keeper) => format!(". {keeper}"),
     }
 }
 
@@ -765,7 +790,7 @@ fn planned_branches(deletes: Deletes<'_>) -> String {
                 .flat_map(Several::iter)
                 .map(DoomedBranch::name),
         ),
-        Deletes::Session => String::new(),
+        Deletes::Session { .. } => String::new(),
     }
 }
 
@@ -809,11 +834,28 @@ fn remove(svc: Services<'_>, target: &Removable, consent: Consent) -> Result<Str
         }
     };
     Ok(match ops::remove(svc, approved)? {
-        Removed::Session(name) => format!("killed {name}. It has no worktree to remove"),
+        Removed::Session {
+            name,
+            background,
+            scratch,
+        } => {
+            let stopped_or_staying = and_background(&background);
+            let (stopped, staying) = match background {
+                BackgroundFate::Stops(_) => (stopped_or_staying.as_str(), ""),
+                BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => {
+                    ("", stopped_or_staying.as_str())
+                }
+            };
+            format!(
+                "killed {name}{stopped}. It has no worktree to remove{}{staying}",
+                scratch_too(&scratch)
+            )
+        }
         Removed::Agent {
             worktree,
             branches,
             session,
+            background,
             warnings,
             ..
         } => {
@@ -822,9 +864,10 @@ fn remove(svc: Services<'_>, target: &Removable, consent: Consent) -> Result<Str
                 eprintln!("{me} rm: warning: {warning}", me = command::name());
             }
             format!(
-                "removed {}{}{}",
+                "removed {}{}{}{}",
                 worktree.name(),
                 and_branches(&branches),
+                and_background(&background),
                 staying(worktree.name(), &session)
             )
         }
@@ -958,7 +1001,12 @@ fn rm_one(
     consent: Consent,
 ) -> Result<()> {
     let target = match (name, handed_over.target(svc)?) {
-        (_, Some(target)) => target,
+        (_, Some(target)) => {
+            return remove(svc, &target, consent).map(drop).inspect_err(|e| {
+                svc.store
+                    .note(&format!("{me} rm: {e:#}", me = command::name()));
+            });
+        }
         (Some(name), None) => ops::removable(svc, &name)?,
         (None, None) => infer_removable(svc)?,
     };

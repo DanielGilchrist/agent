@@ -6,13 +6,16 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::conversation::OwnConversation;
+use crate::discover;
 use crate::model::{
-    Checkout, EntryKind, Head, HostedRepo, ListedSession, MainSession, Presence, ToStop,
+    Checkout, CheckoutSession, EntryKind, Head, HostedRepo, ListedSession, Presence, Running,
+    ToStop,
 };
-use crate::names::{AgentName, SessionName};
+use crate::names::SessionName;
 use crate::ops;
-use crate::paths::{AgentWorktree, Layout, WorktreeState, resolved};
-use crate::ports::{HostError, SessionHost, SessionInfo};
+use crate::paths::{AgentWorktree, Layout, RepoRoot, WorktreeState, resolved};
+use crate::ports::{HostError, SessionHost, SessionInfo, SessionStatus};
 use crate::process::parallel_map;
 
 /// What is at the directory a session was launched in.
@@ -288,8 +291,8 @@ impl Occupant {
         self.0.as_ref().map(|session| session.presence)
     }
 
-    pub(crate) fn main_session(&self) -> Option<MainSession> {
-        self.0.as_ref().map(|session| MainSession {
+    pub(crate) fn session(&self) -> Option<CheckoutSession> {
+        self.0.as_ref().map(|session| CheckoutSession {
             presence: session.presence,
             cwd: session.dir.launched().map(Path::to_path_buf),
         })
@@ -341,7 +344,7 @@ pub(crate) struct Picked(SessionInfo);
 /// What a second look at a [`Picked`] session found.
 #[derive(Debug)]
 pub(crate) enum Relook {
-    Same(Deletable),
+    Same(Picked),
     /// It is gone, was launched somewhere else, or had exited and is running.
     Changed,
     /// The caller runs in it.
@@ -365,12 +368,86 @@ impl Picked {
         &self.0.name
     }
 
+    pub(crate) fn presence(&self) -> Presence {
+        self.0.status.presence()
+    }
+
     pub(crate) fn to_stop(&self, own: Option<&SessionName>) -> ToStop {
-        ToStop::of(&self.0.name, self.0.status.presence(), own)
+        ToStop::of(ListedSession::from(&self.0), self.presence(), own)
+    }
+
+    /// The same session once it was killed, so that finding it running again
+    /// is a change.
+    pub(crate) fn killed(self) -> Self {
+        let cwd = self.0.cwd().map(Path::to_path_buf);
+        Self(SessionInfo {
+            name: self.0.name,
+            status: SessionStatus::Exited { cwd },
+        })
+    }
+
+    /// What goes with it, `None` while it is running or when its scratch
+    /// directory isn't as the user was `shown`.
+    pub(crate) fn stopped(
+        self,
+        svc: ops::Services<'_>,
+        shown: &ScratchFate,
+    ) -> Result<Option<Stopped>, ops::Error> {
+        let (kept, scratch) = self.kept(svc)?;
+        Ok(match self.presence() {
+            Presence::Exited if scratch == *shown => {
+                let name = self.0.name;
+                Some(Stopped {
+                    record: match kept {
+                        Kept::Own => Some(Deletable(name.clone())),
+                        Kept::Shared(_) => None,
+                    },
+                    scratch: match scratch {
+                        ScratchFate::Goes => Some(OwnName(name.clone())),
+                        ScratchFate::Missing | ScratchFate::MayBeInUse | ScratchFate::Stays(_) => {
+                            None
+                        }
+                    },
+                    session: Some(Deletable(name)),
+                })
+            }
+            Presence::Exited | Presence::Live => None,
+        })
+    }
+
+    pub(crate) fn conversant(&self) -> Conversant {
+        Conversant::in_session(&self.0)
+    }
+
+    /// What removing it does to the scratch directory of its name. Reads the
+    /// disk and asks git about every repo.
+    pub(crate) fn scratch(&self, svc: ops::Services<'_>) -> Result<ScratchFate, ops::Error> {
+        self.kept(svc).map(|(_, scratch)| scratch)
+    }
+
+    fn kept(&self, svc: ops::Services<'_>) -> Result<(Kept, ScratchFate), ops::Error> {
+        let name = self.name();
+        let listing = SessionListing::seen(std::slice::from_ref(&self.0), svc.layout);
+        let kept = Kept::of(svc, name, |site, named| match site {
+            Site::Main(_) => match listing.tenancy(site) {
+                Tenancy::Ours(_) => true,
+                Tenancy::Unplaced(_) => named == 1,
+                Tenancy::Vacant(_) | Tenancy::Theirs { .. } => false,
+            },
+            Site::Agent(_) => false,
+        })?;
+        let scratch = match &kept {
+            Kept::Own => OwnScratch::look(svc, name)?.into(),
+            Kept::Shared(keeper) => match svc.store.existing_scratch(name)? {
+                Some(_) => ScratchFate::Stays(keeper.clone()),
+                None => ScratchFate::Missing,
+            },
+        };
+        Ok((kept, scratch))
     }
 
     pub(crate) fn look_again(
-        self,
+        &self,
         host: &dyn SessionHost,
         own: Option<&SessionName>,
     ) -> Result<Relook, HostError> {
@@ -387,30 +464,131 @@ impl Picked {
         Ok(if started {
             Relook::Changed
         } else {
-            Relook::Same(Deletable(now.0.name))
+            Relook::Same(now)
         })
     }
 }
 
-/// An agent worktree's name when what the store keeps under it can go with
-/// the worktree: nothing else is called that, and its session isn't running.
+/// The name of an agent being removed when its scratch directory can go too:
+/// no other checkout is called that, and its session isn't running.
 #[derive(Debug)]
-pub struct OwnName(AgentName);
+pub struct OwnName(SessionName);
 
 impl OwnName {
-    pub fn agent(&self) -> &AgentName {
+    pub fn name(&self) -> &SessionName {
         &self.0
-    }
-
-    /// What the store keeps under the name, with or without a session.
-    pub(crate) fn kept(&self) -> Deletable {
-        Deletable(self.0.session())
     }
 
     /// For tests of a store outside this crate.
     #[cfg(any(test, feature = "testing"))]
-    pub fn for_testing(agent: AgentName) -> Self {
-        Self(agent)
+    pub fn for_testing(name: SessionName) -> Self {
+        Self(name)
+    }
+}
+
+/// An agent being stopped, when the conversation kept under its name is its
+/// own and not that of another agent called the same. Its background session
+/// is only looked for through this.
+#[derive(Debug)]
+pub(crate) struct Conversant {
+    name: SessionName,
+    workdir: Option<PathBuf>,
+}
+
+impl Conversant {
+    /// The last launch under a name made its session, and its conversation.
+    fn in_session(session: &SessionInfo) -> Self {
+        Self {
+            name: session.name.clone(),
+            workdir: session.cwd().map(Path::to_path_buf),
+        }
+    }
+
+    /// `None` when the session is gone, or another launched somewhere else has
+    /// its name.
+    pub(crate) fn running(
+        host: &dyn SessionHost,
+        session: &Running,
+    ) -> Result<Option<Self>, HostError> {
+        Ok(Picked::look(host, session.listed())?.map(|picked| picked.conversant()))
+    }
+
+    pub(crate) fn name(&self) -> &SessionName {
+        &self.name
+    }
+
+    /// `None` when the host doesn't know.
+    pub(crate) fn workdir(&self) -> Option<&Path> {
+        self.workdir.as_deref()
+    }
+}
+
+/// Why what is kept under a name outlives a session or worktree of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Keeper {
+    /// The checkout at this path has the name too, and starts with what is
+    /// kept under it.
+    Namesake(PathBuf),
+    /// A repo couldn't be read, and it may have the name.
+    Unread(String),
+}
+
+impl fmt::Display for Keeper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Any scratch directory stays")?;
+        match self {
+            Self::Namesake(at) => {
+                write!(f, " for the agent of the same name in {}", at.display())
+            }
+            Self::Unread(why) => write!(f, ", since another agent may have the name. {why}"),
+        }
+    }
+}
+
+/// What removing a session with no agent worktree does to the scratch
+/// directory of its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScratchFate {
+    Missing,
+    Goes,
+    /// Its conversation isn't known, so nothing looked for a background
+    /// session that may need it.
+    MayBeInUse,
+    Stays(Keeper),
+}
+
+/// What is said of a [`ScratchFate::MayBeInUse`] or a
+/// [`SessionFate::GoesButScratch`].
+pub const SCRATCH_MAY_BE_IN_USE: &str =
+    "Its scratch directory stays, since a background session may still be using it";
+
+/// [`ScratchFate`] for a name no other checkout has.
+#[derive(Debug)]
+pub(crate) enum OwnScratch {
+    Missing,
+    Goes,
+    MayBeInUse,
+}
+
+impl OwnScratch {
+    fn look(svc: ops::Services<'_>, name: &SessionName) -> Result<Self, ops::Error> {
+        if svc.store.existing_scratch(name)?.is_none() {
+            return Ok(Self::Missing);
+        }
+        Ok(match OwnConversation::of(svc.store, name)? {
+            OwnConversation::Unrecorded { .. } => Self::MayBeInUse,
+            OwnConversation::NotYet | OwnConversation::Last { .. } => Self::Goes,
+        })
+    }
+}
+
+impl From<OwnScratch> for ScratchFate {
+    fn from(scratch: OwnScratch) -> Self {
+        match scratch {
+            OwnScratch::Missing => Self::Missing,
+            OwnScratch::Goes => Self::Goes,
+            OwnScratch::MayBeInUse => Self::MayBeInUse,
+        }
     }
 }
 
@@ -431,51 +609,72 @@ impl fmt::Display for Bystander {
     }
 }
 
-/// Another repo's agent worktree of the same name, which starts with what is
-/// kept under it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Namesake(PathBuf);
-
-impl Namesake {
-    fn of(worktree: &AgentWorktree, layout: &Layout) -> io::Result<Option<Self>> {
-        let named = layout.named(worktree.name())?;
-        Ok(named
-            .into_iter()
-            .find(|(other, state)| match state {
-                WorktreeState::Ready | WorktreeState::Initialising | WorktreeState::Unlinked(_) => {
-                    other.path() != worktree.path()
-                }
-                WorktreeState::Gone => false,
-            })
-            .map(|(other, _)| Self(other.path().to_path_buf())))
-    }
-}
-
-impl fmt::Display for Namesake {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Any scratch directory stays for the agent of the same name in {}",
-            self.0.display()
-        )
-    }
-}
-
 /// What removing an agent worktree does to the session of its name, and to
 /// all that is kept under the name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionFate {
     /// Deleted, if there is any, with all that is kept.
     Goes,
-    /// Deleted, if there is any. All that is kept stays for the namesake.
-    GoesAlone(Namesake),
+    /// Deleted, if there is any, with all that is kept but the scratch
+    /// directory, as with [`ScratchFate::MayBeInUse`].
+    GoesButScratch,
+    /// Deleted, if there is any. All that is kept stays.
+    GoesAlone(Keeper),
     Stays(Bystander),
 }
 
+/// Whose what is kept under a name is: the record, activity, pin and scratch
+/// directory.
 #[derive(Debug)]
 pub(crate) enum Kept {
-    Own(AgentName),
-    Shared(Namesake),
+    Own,
+    Shared(Keeper),
+}
+
+impl Kept {
+    /// Looks for an agent worktree or main checkout called `name` other than
+    /// the one `is_it` picks, which is told how many have the name. Case is ignored, since the store's files can be
+    /// on a disk that ignores it. Reads the disk and asks git about every
+    /// repo.
+    fn of(
+        svc: ops::Services<'_>,
+        name: &SessionName,
+        is_it: impl Fn(&Site, usize) -> bool,
+    ) -> Result<Self, ops::Error> {
+        let has_name = |site: &Site| site.name().as_str().eq_ignore_ascii_case(name.as_str());
+        let worktrees = svc.layout.scan_states().map_err(|source| ops::Error::Io {
+            context: format!("scanning {}", svc.layout.root().display()),
+            source,
+        })?;
+        let worktrees = worktrees.into_iter().filter_map(|(at, state)| match state {
+            WorktreeState::Ready | WorktreeState::Initialising | WorktreeState::Unlinked(_) => {
+                Some(Site::Agent(at))
+            }
+            WorktreeState::Gone => None,
+        });
+        let main = |root: &RepoRoot| {
+            let repo = HostedRepo::admit(svc.host.name_limit(), root.clone());
+            repo.ok().map(Site::Main)
+        };
+        let listed = svc.store.repos()?;
+        let sessions = SessionListing::look(svc.host, svc.layout)?;
+        let (roots, warnings) = discover::roots(svc.vcs, &sessions, svc.layout, &listed);
+        let named: Vec<Site> = worktrees
+            .chain(roots.iter().filter_map(main))
+            .filter(&has_name)
+            .collect();
+        let other = |site: &Site| has_name(site) && !is_it(site, named.len());
+        if let Some(site) = named.iter().find(|site| other(site)) {
+            return Ok(Self::Shared(Keeper::Namesake(site.path().to_path_buf())));
+        }
+        let wanted = |root: &RepoRoot| main(root).is_some_and(|site| other(&site));
+        Ok(warnings
+            .iter()
+            .find(|warning| warning.may_hide(&listed, wanted))
+            .map_or(Self::Own, |warning| {
+                Self::Shared(Keeper::Unread(warning.to_string()))
+            }))
+    }
 }
 
 /// Whose an agent worktree's name is, for removing the worktree.
@@ -483,39 +682,38 @@ pub(crate) enum Kept {
 pub(crate) enum Holder {
     Worktree {
         session: Option<OurSession>,
-        kept: Kept,
+        claim: Claim,
     },
     Bystander(Bystander),
 }
 
-/// What goes with an agent worktree, and proof that no session of its own was
-/// running in it.
+/// [`Kept`] for a worktree, with what becomes of the scratch directory when
+/// the name is its own.
 #[derive(Debug)]
-pub(crate) struct Stopped {
-    session: Option<Deletable>,
-    name: Option<OwnName>,
+pub(crate) enum Claim {
+    Own(OwnScratch),
+    Shared(Keeper),
 }
 
-impl Stopped {
-    pub(crate) fn session(&self) -> Option<&Deletable> {
-        self.session.as_ref()
-    }
-
-    pub(crate) fn name(&self) -> Option<&OwnName> {
-        self.name.as_ref()
-    }
+/// What goes with an agent that is removed, and proof that no session of its
+/// own was running.
+#[derive(Debug)]
+pub(crate) struct Stopped {
+    pub(crate) session: Option<Deletable>,
+    /// Its record, activity and pin.
+    pub(crate) record: Option<Deletable>,
+    pub(crate) scratch: Option<OwnName>,
 }
 
 impl Holder {
-    /// Reads the disk, but only for the session of the worktree's name and
-    /// the worktrees that share it.
+    /// Reads the disk, and asks git about every repo unless the session is a
+    /// bystander.
     pub(crate) fn look(
-        host: &dyn SessionHost,
-        layout: &Layout,
+        svc: ops::Services<'_>,
         worktree: &AgentWorktree,
     ) -> Result<Self, ops::Error> {
         let site = Site::Agent(worktree.clone());
-        let session = match Tenancy::look(host, layout, &site)? {
+        let session = match Tenancy::look(svc.host, svc.layout, &site)? {
             Tenancy::Vacant(Vacancy(())) => None,
             Tenancy::Ours(session) => Some(session),
             Tenancy::Theirs { at } => {
@@ -527,62 +725,103 @@ impl Holder {
                 }));
             }
         };
-        let namesake = Namesake::of(worktree, layout).map_err(|source| ops::Error::Io {
-            context: format!("scanning {}", layout.root().display()),
-            source,
-        })?;
-        Ok(Self::Worktree {
-            session,
-            kept: namesake.map_or_else(|| Kept::Own(worktree.name().clone()), Kept::Shared),
-        })
+        let name = site.name();
+        let claim = match Kept::of(svc, &name, |other, _| *other == site)? {
+            Kept::Own => Claim::Own(OwnScratch::look(svc, &name)?),
+            Kept::Shared(keeper) => Claim::Shared(keeper),
+        };
+        Ok(Self::Worktree { session, claim })
     }
 
     pub(crate) fn fate(&self) -> SessionFate {
         match self {
             Self::Worktree {
-                kept: Kept::Own(_), ..
+                claim: Claim::Own(OwnScratch::Missing | OwnScratch::Goes),
+                ..
             } => SessionFate::Goes,
             Self::Worktree {
-                kept: Kept::Shared(namesake),
+                claim: Claim::Own(OwnScratch::MayBeInUse),
                 ..
-            } => SessionFate::GoesAlone(namesake.clone()),
+            } => SessionFate::GoesButScratch,
+            Self::Worktree {
+                claim: Claim::Shared(keeper),
+                ..
+            } => SessionFate::GoesAlone(keeper.clone()),
             Self::Bystander(bystander) => SessionFate::Stays(bystander.clone()),
         }
     }
 
-    pub(crate) fn to_stop(&self, own: Option<&SessionName>) -> ToStop {
+    /// `None` when the conversation kept under the name is, or could be,
+    /// another agent's.
+    pub(crate) fn conversant(&self, worktree: &AgentWorktree) -> Option<Conversant> {
+        match self {
+            Self::Worktree {
+                session: Some(_), ..
+            }
+            | Self::Worktree {
+                session: None,
+                claim: Claim::Own(_),
+            } => Some(Conversant {
+                name: worktree.name().session(),
+                workdir: Some(worktree.path().to_path_buf()),
+            }),
+            Self::Worktree {
+                session: None,
+                claim: Claim::Shared(_),
+            }
+            | Self::Bystander(_) => None,
+        }
+    }
+
+    pub(crate) fn presence(&self) -> Presence {
         match self {
             Self::Worktree {
                 session: Some(OurSession(session)),
                 ..
-            } => ToStop::of(&session.name, session.presence, own),
-            Self::Worktree { session: None, .. } | Self::Bystander(_) => ToStop::Nothing,
+            } => session.presence,
+            Self::Worktree { session: None, .. } | Self::Bystander(_) => Presence::Exited,
         }
     }
 
+    /// With no session, the caller can still run in what the worktree's
+    /// agent left running.
+    pub(crate) fn to_stop(&self, worktree: &AgentWorktree, own: Option<&SessionName>) -> ToStop {
+        let cwd = match self {
+            Self::Worktree {
+                session: Some(OurSession(session)),
+                ..
+            } => session.dir.launched().map(Path::to_path_buf),
+            Self::Worktree { session: None, .. } => None,
+            Self::Bystander(_) => return ToStop::Nothing,
+        };
+        let name = worktree.name().session();
+        ToStop::of(ListedSession { name, cwd }, self.presence(), own)
+    }
+
     /// `None` while the worktree's own session is running.
-    pub(crate) fn stopped(self) -> Option<Stopped> {
-        let (session, kept) = match self {
-            Self::Worktree { session, kept } => (session, kept),
-            Self::Bystander(_) => {
+    pub(crate) fn stopped(self, worktree: &AgentWorktree) -> Option<Stopped> {
+        let (session, claim) = match (self.presence(), self) {
+            (Presence::Live, _) => return None,
+            (Presence::Exited, Self::Worktree { session, claim }) => (session, claim),
+            (Presence::Exited, Self::Bystander(_)) => {
                 return Some(Stopped {
                     session: None,
-                    name: None,
+                    record: None,
+                    scratch: None,
                 });
             }
         };
-        let session = match session {
-            Some(OurSession(session)) => match session.presence {
-                Presence::Live => return None,
-                Presence::Exited => Some(Deletable(session.name)),
-            },
-            None => None,
+        let name = worktree.name().session();
+        let (record, scratch) = match claim {
+            Claim::Own(OwnScratch::Goes) => (Some(name.clone()), Some(name)),
+            Claim::Own(OwnScratch::Missing | OwnScratch::MayBeInUse) => (Some(name), None),
+            Claim::Shared(_) => (None, None),
         };
-        let name = match kept {
-            Kept::Own(agent) => Some(OwnName(agent)),
-            Kept::Shared(_) => None,
-        };
-        Some(Stopped { session, name })
+        Some(Stopped {
+            session: session.map(|OurSession(session)| Deletable(session.name)),
+            record: record.map(Deletable),
+            scratch: scratch.map(OwnName),
+        })
     }
 }
 

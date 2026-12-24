@@ -1194,11 +1194,12 @@ pub struct HarnessError {
     pub source: io::Error,
 }
 
-/// Whether a harness process that outlived its session is mid-task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether a harness process that outlived its session is mid-task. Stopping
+/// a later one interrupts more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SurvivorState {
-    Busy,
     Idle,
+    Busy,
 }
 
 /// How a harness stops a process it found. The harness builds one that
@@ -1247,7 +1248,7 @@ pub enum Lookup {
     /// survivor, or exit.
     NotYet(SurvivorState),
     /// A process of the conversation is alive in a terminal somewhere other
-    /// than the agent's checkout, which a restart can't take.
+    /// than the agent's checkout, which nothing here can stop.
     Elsewhere,
     Gone,
 }
@@ -1321,8 +1322,12 @@ pub trait Harness: Send + Sync {
     /// The process still running the agent's conversation after its session
     /// was killed, for a harness that keeps one. The default is right for a
     /// harness whose process dies with its session. Reads files: call it off
-    /// the UI thread.
-    fn survivor(&self, workdir: &Path, own: &OwnConversation) -> Result<Lookup, HarnessError> {
+    /// the UI thread. `workdir` is the agent's, `None` when it isn't known.
+    fn survivor(
+        &self,
+        workdir: Option<&Path>,
+        own: &OwnConversation,
+    ) -> Result<Lookup, HarnessError> {
         let _ = (workdir, own);
         Ok(Lookup::Gone)
     }
@@ -1899,6 +1904,22 @@ impl AgentRecord {
             }),
             launches: self.launches,
         }
+    }
+
+    /// Launched by a binary that didn't record the conversation.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn launched_unrecorded(mut self) -> Self {
+        self.launches = Launches::Unrecorded;
+        self
+    }
+
+    /// Launched into the conversation at `at`.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn launched_into(mut self, at: TranscriptRef) -> Self {
+        self.launches = Launches::Into(at);
+        self
     }
 
     pub fn launches(&self) -> &Launches {

@@ -392,15 +392,23 @@ impl Event {
         )
     }
 
-    /// Whether only a session that is being used reports it.
+    /// Whether a conversation the agent left has been gone back to, by the
+    /// user or to put a question to them.
     fn takes_the_session_up(&self) -> bool {
+        self.shows_the_user()
+            || matches!(
+                self,
+                Self::Main(MainEvent::Common(Common::Asked { .. }))
+                    | Self::Subagent(_, SubagentEvent::Common(Common::Asked { .. }))
+            )
+    }
+
+    /// Whether only a session the user is in reports it. One left running with
+    /// nobody there can ask a question.
+    fn shows_the_user(&self) -> bool {
         matches!(
             self,
-            Self::Main(
-                MainEvent::Started
-                    | MainEvent::Prompted(Input::User(_))
-                    | MainEvent::Common(Common::Asked { .. })
-            ) | Self::Subagent(_, SubagentEvent::Common(Common::Asked { .. }))
+            Self::Main(MainEvent::Started | MainEvent::Prompted(Input::User(_)))
         )
     }
 
@@ -1372,30 +1380,39 @@ impl Activity {
         (self.transcript() == Some(from)).then(|| conversation.at.clone())
     }
 
+    fn left(&self, reported: &Reported) -> bool {
+        reported
+            .conversation
+            .as_ref()
+            .is_some_and(|c| self.left_behind.contains(&c.at))
+    }
+
     /// The process a conversation moved away from can still finish what it
     /// was doing. A session starting there, the user's prompt or a question
     /// for them is the agent having gone back to it.
     fn is_from_where_it_left(&self, reported: &Reported) -> bool {
-        let left = reported
-            .conversation
-            .as_ref()
-            .is_some_and(|c| self.left_behind.contains(&c.at));
-        left && !reported.event.takes_the_session_up()
+        self.left(reported) && !reported.event.takes_the_session_up()
     }
 
     /// The process a conversation moved away from ends too, whether or not
     /// it was ever seen to move. One that outlived its session can't be
-    /// traced, so all that is believed of it is the agent being used there.
+    /// traced, and neither can one of an agent removed since when this one
+    /// joined a session already running, so all that is believed of either is
+    /// the user being there.
     fn is_left_over_from_another(&self, reported: &Reported) -> bool {
         let (Some(own), Some(from)) = (self.transcript(), &reported.conversation) else {
             return false;
         };
+        let continues = from.continues.as_ref() == Some(own);
         *own != from.at
-            && match reported.lineage {
-                Lineage::Untraced => !reported.event.takes_the_session_up(),
-                Lineage::Traced(_) => {
-                    matches!(reported.event, Event::Main(MainEvent::Ended))
-                        && from.continues.as_ref() != Some(own)
+            && !self.left(reported)
+            && match (&reported.lineage, self.session.join()) {
+                (Lineage::Untraced, _) => !reported.event.shows_the_user(),
+                (Lineage::Traced(_), Join::Untraced) => {
+                    !continues && !reported.event.shows_the_user()
+                }
+                (Lineage::Traced(_), Join::Fresh(_)) => {
+                    !continues && matches!(reported.event, Event::Main(MainEvent::Ended))
                 }
             }
     }
@@ -4132,8 +4149,9 @@ mod tests {
     #[test]
     fn a_worker_that_starts_a_new_conversation_is_still_heard() {
         let mut reports = moved_to_a_worker();
-        reports.push((21, sent_by(99, "cleared", main(finished(&[])))));
-        assert_eq!(run(reports).heard, at(21));
+        reports.push((21, sent_by(99, "cleared", main(MainEvent::Started))));
+        reports.push((22, sent_by(99, "cleared", main(finished(&[])))));
+        assert_eq!(run(reports).heard, at(22));
     }
 
     #[test]
@@ -4343,6 +4361,44 @@ mod tests {
                 assert_eq!(after, launched);
             }
         }
+    }
+
+    #[test]
+    fn a_background_session_of_a_removed_agent_cannot_move_a_new_one_that_joined_a_session() {
+        let joined = run(vec![(
+            20,
+            main(MainEvent::Launched(Launched::Into {
+                join: Join::Untraced,
+                opens: unspoken("mine"),
+                run: Run::First,
+            })),
+        )]);
+        let asks = || Common::Asked {
+            question: "may I?".into(),
+            about: About::Unknown,
+        };
+        for late in [
+            main(finished(&[])),
+            main(MainEvent::Compacted),
+            main(MainEvent::Ended),
+            main(asks()),
+            sub("a", asks()),
+        ] {
+            let theirs = Some(TranscriptRef::new("theirs"));
+            for late in [
+                sent_by(99, "theirs", late.clone()),
+                late.at_transcript(theirs),
+            ] {
+                let after = Activity::next(Some(joined.clone()), late, at(21));
+                assert_eq!(after, joined);
+            }
+        }
+        let own = Activity::next(
+            Some(joined),
+            sent_by(98, "mine", main(finished(&[]))),
+            at(22),
+        );
+        assert_eq!(own.heard, at(22));
     }
 
     #[test]

@@ -53,6 +53,23 @@ pub enum Warning {
 }
 
 impl Warning {
+    /// Whether a repo that is `wanted` may be missing from what was found. A
+    /// `listed` one says which it is by its path, even when that is gone, as
+    /// on a volume that isn't mounted.
+    pub(crate) fn may_hide(&self, listed: &[RepoRoot], wanted: impl Fn(&RepoRoot) -> bool) -> bool {
+        match self {
+            Self::Scan { .. } => true,
+            Self::Repo { path, .. } | Self::NotARepo { path } => listed
+                .iter()
+                .find(|root| root.path() == path)
+                .is_none_or(wanted),
+            Self::Unnamed { .. }
+            | Self::NameClash { .. }
+            | Self::Orphaned { .. }
+            | Self::Catalogue { .. } => false,
+        }
+    }
+
     /// Whether the warning means entries may be missing from the snapshot.
     fn hides_agents(&self) -> bool {
         match self {
@@ -136,8 +153,32 @@ pub fn observe(
     listed: &[RepoRoot],
 ) -> Result<Observation, HostError> {
     let sessions = SessionListing::look(host, layout)?;
-    let mut warnings = Vec::new();
+    let (roots, mut warnings) = roots(vcs, &sessions, layout, listed);
+    let mut repos = Vec::new();
+    for (root, result) in roots.iter().zip(parallel_map(&roots, |r| vcs.worktrees(r))) {
+        match result {
+            Ok(worktrees) => repos.push((root.clone(), worktrees)),
+            Err(error) => warnings.push(Warning::Repo {
+                path: root.path().to_path_buf(),
+                error,
+            }),
+        }
+    }
+    Ok(Observation {
+        sessions,
+        repos,
+        warnings,
+    })
+}
 
+/// The repo of every session, agent worktree and `listed` repo.
+pub(crate) fn roots(
+    vcs: &dyn Vcs,
+    sessions: &SessionListing,
+    layout: &Layout,
+    listed: &[RepoRoot],
+) -> (Vec<RepoRoot>, Vec<Warning>) {
+    let mut warnings = Vec::new();
     let mut candidates: Vec<(PathBuf, Candidate)> = sessions
         .dirs()
         .map(|dir| (dir.to_path_buf(), Candidate::Seen))
@@ -191,22 +232,7 @@ pub fn observe(
         }
     }
 
-    let roots: Vec<RepoRoot> = roots.into_iter().collect();
-    let mut repos = Vec::new();
-    for (root, result) in roots.iter().zip(parallel_map(&roots, |r| vcs.worktrees(r))) {
-        match result {
-            Ok(worktrees) => repos.push((root.clone(), worktrees)),
-            Err(error) => warnings.push(Warning::Repo {
-                path: root.path().to_path_buf(),
-                error,
-            }),
-        }
-    }
-    Ok(Observation {
-        sessions,
-        repos,
-        warnings,
-    })
+    (roots.into_iter().collect(), warnings)
 }
 
 /// The repos the pickers offer beyond the snapshot, by name: each of
@@ -494,12 +520,12 @@ impl Claims {
                     Site::Main(repo) => EntryKind::Main {
                         repo,
                         head,
-                        session: occupant.main_session(),
+                        session: occupant.session(),
                     },
                     Site::Agent(worktree) => EntryKind::Agent {
                         worktree: Hosting::admit(self.limit, worktree),
                         head,
-                        session: occupant.presence(),
+                        session: occupant.session(),
                     },
                 };
                 self.add(RepoKey::Root(root.clone()), Entry::new(name, kind));

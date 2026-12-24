@@ -1,11 +1,12 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use super::*;
 use crate::activity::{
     Activity, Current, Input, InterruptSignal, Standing, State, Talk, TaskId, ToolId, TranscriptRef,
 };
+use crate::model::Running;
 use crate::model::{Head, ListedSession, Removable};
 use crate::names::PullRequest;
 use crate::ports::{
@@ -14,6 +15,12 @@ use crate::ports::{
 };
 use crate::several::Several;
 use crate::testing::{Doing, World};
+
+/// Looks a few times without waiting between them.
+const NOW: Patience = Patience {
+    polls: 3,
+    every: Duration::ZERO,
+};
 
 fn agent(s: &str) -> AgentName {
     s.parse().expect("parses")
@@ -1106,7 +1113,12 @@ fn a_main_entry_never_removes_a_same_named_worktree() {
         .expect("succeeds")
         .elsewhere()
         .expect("succeeds");
-    assert_eq!(plan.deletes(), Deletes::Session);
+    assert_eq!(
+        plan.deletes(),
+        Deletes::Session {
+            scratch: &crate::tenancy::ScratchFate::Missing
+        }
+    );
 }
 
 #[test]
@@ -1143,7 +1155,7 @@ fn doomed(plan: &RemovalPlan) -> Vec<(BranchName, Option<BranchLoss>)> {
             .flat_map(Several::iter)
             .map(|b| (b.name().clone(), b.loss()))
             .collect(),
-        Deletes::Session => Vec::new(),
+        Deletes::Session { .. } => Vec::new(),
     }
 }
 
@@ -1252,7 +1264,7 @@ fn the_branch_the_agent_is_on_is_deleted_unless_it_is_proved_older_than_the_work
             .flat_map(Several::iter)
             .map(|b| (b.name().clone(), b.doom()))
             .collect(),
-        Deletes::Session => Vec::new(),
+        Deletes::Session { .. } => Vec::new(),
     };
     assert_eq!(
         dooms(&plan),
@@ -1623,7 +1635,12 @@ fn sessions_without_worktrees_are_only_deleted() {
     .expect("succeeds")
     .elsewhere()
     .expect("succeeds");
-    assert_eq!(plan.deletes(), Deletes::Session);
+    assert_eq!(
+        plan.deletes(),
+        Deletes::Session {
+            scratch: &crate::tenancy::ScratchFate::Missing
+        }
+    );
     remove(w.svc(), plan.approve().expect("succeeds")).expect("succeeds");
     assert_eq!(w.host.deleted.lock().expect("lock").len(), 1);
     assert!(w.vcs.deleted.lock().expect("lock").is_empty());
@@ -1633,7 +1650,7 @@ fn sessions_without_worktrees_are_only_deleted() {
 fn kill_is_resurrectable() {
     let w = World::new();
     w.add_session("fix", SessionStatus::Live { cwd: None });
-    kill(w.svc(), &Running::for_testing(session("fix"))).expect("succeeds");
+    kill(w.svc(), &Running::for_testing(session("fix")).into()).expect("succeeds");
     assert_eq!(
         w.host.sessions.lock().expect("lock")[0].status,
         SessionStatus::Exited { cwd: None }
