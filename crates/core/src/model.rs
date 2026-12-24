@@ -463,7 +463,7 @@ impl Running {
 pub(crate) enum ToStop {
     /// The caller runs in it, or in what its harness left running once it
     /// exited, so stopping either would end the caller.
-    Caller,
+    Caller(SessionName),
     Kill(Running),
     /// It isn't running, or isn't to be stopped.
     Nothing,
@@ -472,7 +472,7 @@ pub(crate) enum ToStop {
 impl ToStop {
     pub(crate) fn of(session: &SessionInfo, own: Option<&SessionName>) -> Self {
         match session.status.presence() {
-            _ if own == Some(&session.name) => Self::Caller,
+            _ if own == Some(&session.name) => Self::Caller(session.name.clone()),
             Presence::Live => Self::Kill(Running(Box::new(session.into()))),
             Presence::Exited => Self::Nothing,
         }
@@ -484,7 +484,7 @@ impl Entry {
     pub fn running(&self, own: Option<&SessionName>) -> Option<Running> {
         match ToStop::of(self.session()?, own) {
             ToStop::Kill(running) => Some(running),
-            ToStop::Caller | ToStop::Nothing => None,
+            ToStop::Caller(_) | ToStop::Nothing => None,
         }
     }
 

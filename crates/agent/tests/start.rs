@@ -1,7 +1,7 @@
 //! Starting an agent with no terminal attached, with a harness that runs and
 //! one that can't be run.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -510,4 +510,255 @@ fn a_prompt_written_while_its_name_was_taken_is_kept_and_nothing_is_made() {
     assert_eq!(prompt, "my long prompt\n");
     let worktrees = std::fs::read_dir(scratch.path("wt")).into_iter();
     assert_eq!(worktrees.flatten().count(), 0);
+}
+
+/// The agent `fix` in a worktree of its own, with `work-2` started in it and
+/// `work-3` in a folder under it, and another session called `theirs`.
+fn a_worktree_with_agents_inside(scratch: &Scratch) -> PathBuf {
+    scratch.runs();
+    assert_runs(&scratch.agent(&["attach", "fix", "--no-prompt"]), "fix");
+    let worktree = scratch.path("wt/work/fix");
+    let sub = worktree.join("sub");
+    std::fs::create_dir(&sub).expect("creates");
+    for (folder, name) in [(&worktree, "work-2"), (&sub, "work-3")] {
+        let quick = scratch.agent_in(folder, &["quick"]).output();
+        assert_runs(&quick.expect("runs"), name);
+    }
+    let host = ["session", "host", "theirs", "--spawn", "--", "cat"];
+    let theirs = scratch.agent_in(&sub, &host).output().expect("runs");
+    assert!(theirs.status.success(), "{theirs:?}");
+    worktree
+}
+
+fn listed(scratch: &Scratch) -> String {
+    said(&scratch.agent(&["ls"]).stdout)
+}
+
+#[test]
+fn removing_a_worktree_stops_and_removes_the_agents_inside_and_leaves_another_programs_session() {
+    let scratch = Scratch::new();
+    let worktree = a_worktree_with_agents_inside(&scratch);
+    std::fs::write(worktree.join("sub/notes"), "").expect("writes");
+    let refused = scratch.agent(&["rm", "fix"]);
+    let refused = said(&refused.stderr);
+    let naming = "refusing to remove fix, with work-2 (";
+    assert!(refused.contains(naming), "{refused}");
+    assert!(refused.contains("work-3 ("), "{refused}");
+    assert!(worktree.exists());
+
+    let removed = scratch.agent(&["rm", "fix", "--force"]);
+    assert_eq!(
+        said(&removed.stdout),
+        "agent rm: removed fix, with work-2, work-3 inside it. theirs (running) loses its folder but \
+         isn't stopped. It wasn't started by agent",
+        "{removed:?}"
+    );
+    assert_eq!(said(&removed.stderr), "");
+    assert!(!worktree.exists());
+    let state = scratch.path("state/agent");
+    for name in ["fix", "work-2", "work-3"] {
+        for kept in ["hosts", "records", "activity"] {
+            let kept = state.join(kept).join(format!("{name}.json"));
+            assert!(!kept.exists(), "{}", kept.display());
+        }
+        assert!(!state.join("scratch").join(name).exists());
+    }
+    let listed = listed(&scratch);
+    assert!(listed.contains("theirs"), "{listed}");
+    assert!(!listed.contains("work-"), "{listed}");
+}
+
+#[test]
+fn an_agent_inside_a_worktree_can_have_that_worktree_removed_with_itself() {
+    let scratch = Scratch::new();
+    let worktree = a_worktree_with_agents_inside(&scratch);
+    let script = format!("#!/bin/sh\n{AGENT} rm fix --force\nexec cat\n");
+    claude::stand_in(scratch.0.path(), &script);
+    let quick = scratch.agent_in(&worktree, &["quick"]).output();
+    drop(quick.expect("runs"));
+    assert!(eventually(WAIT * 3, || !worktree.exists()));
+    assert!(eventually(WAIT, || !listed(&scratch).contains("work-")));
+}
+
+#[test]
+fn rm_all_removes_only_what_it_listed_before_it_asked_and_goes_on_past_what_it_cant_plan() {
+    let scratch = Scratch::new();
+    let worktree = a_worktree_with_agents_inside(&scratch);
+    for name in ["later", "torn"] {
+        assert_runs(&scratch.agent(&["attach", name, "--no-prompt"]), name);
+    }
+    let record = scratch.path("state/agent/records/torn.json");
+    std::fs::write(record, "{").expect("writes");
+    std::fs::write(worktree.join("notes"), "").expect("writes");
+
+    let mut rm = scratch.agent_in(&scratch.work(), &["rm", "--all", "--force"]);
+    let piped = rm.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut rm = piped.stderr(Stdio::piped()).spawn().expect("runs");
+    let mut stdout = BufReader::new(rm.stdout.take().expect("piped"));
+    let mut lines = (&mut stdout).lines().map(|line| line.expect("reads"));
+    assert_eq!(lines.next().expect("asks"), "agent rm --all will remove:");
+    let row = lines.next().expect("lists fix");
+    let inside = format!("{}, with work-2 (", worktree.display());
+    assert!(row.contains(&inside), "{row}");
+    assert!(row.ends_with(" inside it: 1 uncommitted file"), "{row}");
+    let theirs =
+        "    theirs (running) loses its folder but isn't stopped. It wasn't started by agent";
+    assert_eq!(lines.next().expect("says what stays"), theirs);
+    let later = scratch.path("wt/work/later");
+    let row = lines.next().expect("lists later");
+    assert!(row.ends_with(&later.display().to_string()), "{row}");
+
+    git_at(&later, 0, &["switch", "-qc", "since"]);
+    let mut stdin = rm.stdin.take().expect("piped");
+    stdin.write_all(b"yes\n").expect("answers");
+    let removed: Vec<String> = lines.collect();
+    let done = rm.wait_with_output().expect("ends");
+    assert!(!done.status.success());
+    assert!(
+        matches!(removed.as_slice(), [one] if one.contains("removed fix, with work-2, work-3")),
+        "{removed:?}"
+    );
+    let failed = said(&done.stderr);
+    assert!(failed.contains("agent rm: torn: "), "{failed}");
+    let changed = "agent rm: later: later changed since it was shown. Check it again";
+    assert!(failed.contains(changed), "{failed}");
+    assert!(failed.contains("2 agent(s) not removed"), "{failed}");
+    assert!(!worktree.exists());
+    assert!(later.exists());
+}
+
+/// Reports to `agent` that it was given a prompt, as its harness does. Its
+/// hooks are taken to come from the process it was launched as, which this
+/// isn't.
+fn starts_working(scratch: &Scratch, agent: &str) {
+    let path = scratch.path("state/agent/activity");
+    let path = path.join(format!("{agent}.json"));
+    let read = || -> serde_json::Value {
+        let written = std::fs::read(&path).expect("reads");
+        serde_json::from_slice(&written).expect("parses")
+    };
+    let mut activity = read();
+    activity["session"]["join"] = "untraced".into();
+    std::fs::write(&path, activity.to_string()).expect("writes");
+    let mut hook = scratch.agent_in(&scratch.work(), &["event", agent]);
+    let mut hook = hook.stdin(Stdio::piped()).spawn().expect("runs");
+    let said = br#"{"hook_event_name":"UserPromptSubmit","prompt":"go"}"#;
+    let mut stdin = hook.stdin.take().expect("piped");
+    stdin.write_all(said).expect("reports");
+    drop(stdin);
+    assert!(hook.wait().expect("ends").success());
+    assert_eq!(read()["state"]["kind"], "working");
+}
+
+/// Asks to remove two worktrees called `fix`, the second with `zoo-2` inside,
+/// and has `meanwhile` run before the answer. Gives what is said on each
+/// stream, and whether the second is left.
+fn rm_all_of_two_called_fix(meanwhile: fn(&Scratch)) -> (Vec<String>, String, bool) {
+    let scratch = Scratch::new();
+    scratch.runs();
+    assert_runs(&scratch.agent(&["attach", "fix", "--no-prompt"]), "fix");
+    let zoo = scratch.path("zoo");
+    std::fs::create_dir(&zoo).expect("creates");
+    git_at(&zoo, 50, &["init", "-q", "-b", "main"]);
+    git_at(&zoo, 50, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let second = scratch.path("wt/zoo/fix");
+    let at = second.to_str().expect("utf-8");
+    git_at(&zoo, 50, &["worktree", "add", "-q", "--detach", at]);
+    let quick = scratch.agent_in(&second, &["quick"]).output();
+    assert_runs(&quick.expect("runs"), "zoo-2");
+
+    let mut rm = scratch.agent_in(&scratch.work(), &["rm", "--all"]);
+    let piped = rm.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut rm = piped.stderr(Stdio::piped()).spawn().expect("runs");
+    let mut stdout = BufReader::new(rm.stdout.take().expect("piped"));
+    let mut lines = (&mut stdout).lines().map(|line| line.expect("reads"));
+    let listed: Vec<String> = lines.by_ref().take(3).collect();
+    assert!(listed[1].ends_with("wt/work/fix"), "{listed:?}");
+    assert!(listed[2].contains("wt/zoo/fix, with zoo-2 ("), "{listed:?}");
+    meanwhile(&scratch);
+    let mut stdin = rm.stdin.take().expect("piped");
+    stdin.write_all(b"yes\n").expect("answers");
+    let removed: Vec<String> = lines.collect();
+    let done = rm.wait_with_output().expect("ends");
+    (removed, said(&done.stderr), second.exists())
+}
+
+#[test]
+fn rm_all_leaves_the_second_of_a_name_when_an_agent_inside_was_started_again_since_it_was_listed() {
+    for meanwhile in [
+        |_: &Scratch| {},
+        |scratch: &Scratch| starts_working(scratch, "zoo-2"),
+    ] {
+        let (removed, failed, left) = rm_all_of_two_called_fix(meanwhile);
+        assert_eq!(failed, "");
+        assert!(
+            removed[1].contains("removed fix, with zoo-2 inside it"),
+            "{removed:?}"
+        );
+        assert!(!left);
+    }
+
+    let (removed, failed, left) = rm_all_of_two_called_fix(|scratch| {
+        let restarted = scratch.agent(&["restart", "zoo-2", "--force"]);
+        assert!(restarted.status.success(), "{restarted:?}");
+    });
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    let changed = "agent rm: fix: fix changed since it was shown. Check it again";
+    assert!(failed.contains(changed), "{failed}");
+    assert!(left);
+}
+
+/// Asks, from the agent `fix`, to remove its worktree and one called `later`,
+/// and has `meanwhile` run in the first before the answer. Gives what is said
+/// on each stream, and the first worktree.
+fn rm_all_from_the_first(
+    scratch: &Scratch,
+    meanwhile: fn(&Path),
+) -> (Vec<String>, String, PathBuf) {
+    scratch.runs();
+    for name in ["fix", "later"] {
+        assert_runs(&scratch.agent(&["attach", name, "--no-prompt"]), name);
+    }
+    let fix = scratch.path("wt/work/fix");
+    let mut rm = scratch.agent_in(&fix, &["rm", "--all"]);
+    let piped = rm.env("AGENT_SESSION", "fix").stdin(Stdio::piped());
+    let piped = piped.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut rm = piped.spawn().expect("runs");
+    let mut stdout = BufReader::new(rm.stdout.take().expect("piped"));
+    let mut lines = (&mut stdout).lines().map(|line| line.expect("reads"));
+    let listed: Vec<String> = lines.by_ref().take(3).collect();
+    assert!(listed[1].ends_with("wt/work/fix"), "{listed:?}");
+    assert!(listed[2].ends_with("wt/work/later"), "{listed:?}");
+    meanwhile(&fix);
+    let mut stdin = rm.stdin.take().expect("piped");
+    stdin.write_all(b"yes\n").expect("answers");
+    let removed: Vec<String> = lines.collect();
+    let done = rm.wait_with_output().expect("ends");
+    (removed, said(&done.stderr), fix)
+}
+
+#[test]
+fn rm_all_removes_the_worktree_it_runs_in_last_and_only_as_it_was_listed() {
+    let scratch = Scratch::new();
+    let (removed, failed, fix) = rm_all_from_the_first(&scratch, |_| {});
+    assert_eq!(failed, "");
+    let [later, own] = removed.as_slice() else {
+        panic!("{removed:?}");
+    };
+    assert!(later.contains("removed later"), "{removed:?}");
+    let handed_over = "removing fix in the background. This session is about to end";
+    assert!(own.contains(handed_over), "{removed:?}");
+    assert!(eventually(WAIT * 3, || !fix.exists()));
+
+    let scratch = Scratch::new();
+    let (removed, failed, fix) = rm_all_from_the_first(&scratch, |fix| {
+        git_at(fix, 0, &["switch", "-qc", "since"]);
+    });
+    assert!(
+        matches!(removed.as_slice(), [one] if one.contains("removed later")),
+        "{removed:?}"
+    );
+    let changed = "agent rm: fix: fix changed since it was shown. Check it again";
+    assert!(failed.contains(changed), "{failed}");
+    assert!(fix.exists());
 }

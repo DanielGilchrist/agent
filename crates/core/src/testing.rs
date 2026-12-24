@@ -1,6 +1,6 @@
 //! In-memory ports for exercising use cases without git, a session host or a disk store.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -435,8 +435,8 @@ pub struct FakeHost {
     pub written: Mutex<Vec<(SessionName, Vec<u8>)>>,
     /// Creating a session fails, as when the host can't be reached.
     pub create_fails: Mutex<bool>,
-    /// Killing a session fails.
-    pub kill_fails: Mutex<bool>,
+    /// The sessions that can't be killed.
+    pub kill_fails: Mutex<Vec<SessionName>>,
     /// What another checkout starts under the name of the next session
     /// killed, before anything can look again.
     pub taken_over: Mutex<Option<SessionStatus>>,
@@ -455,12 +455,16 @@ pub struct FakeHost {
     lagging: Mutex<Vec<Lag>>,
     /// Another start gets in just before the next session is reserved.
     pub started_first: AtomicBool,
+    /// What happens to the sessions just before each of the next listings.
+    pub before_listing: Mutex<VecDeque<SessionsChange>>,
     reserved: Mutex<Vec<SessionName>>,
     /// How many starts were given an identity.
     launches: AtomicUsize,
     records: Records,
     pub journal: Journal,
 }
+
+pub type SessionsChange = Box<dyn FnOnce(&mut Vec<SessionInfo>) + Send>;
 
 type Records = Arc<Mutex<HashMap<SessionName, AgentRecord>>>;
 
@@ -616,6 +620,9 @@ impl SessionHost for FakeHost {
                 source: std::io::Error::other("host unreadable"),
             });
         }
+        if let Some(change) = self.before_listing.lock().expect("lock").pop_front() {
+            change(&mut self.sessions.lock().expect("lock"));
+        }
         let mut listed = self.sessions.lock().expect("lock").clone();
         let mut lagging = self.lagging.lock().expect("lock");
         for lag in lagging.iter_mut().filter(|lag| lag.listings > 0) {
@@ -720,7 +727,7 @@ impl SessionHost for FakeHost {
             },
         }
         self.journal.push(Step::Kill(name.clone()));
-        if *self.kill_fails.lock().expect("lock") {
+        if self.kill_fails.lock().expect("lock").contains(name) {
             return Err(HostError::Io {
                 context: format!("killing {name}"),
                 source: std::io::Error::other("no host"),
@@ -1150,11 +1157,15 @@ pub enum Lurking {
     Survivor(SurvivorState),
     /// Alive but not stoppable for this many more lookups.
     Appears { after: usize, state: SurvivorState },
+    /// Not there for this many more lookups, then stoppable.
+    Later { after: usize, state: SurvivorState },
     /// Alive and never stoppable, like a process still in its terminal.
     Interactive(SurvivorState),
     /// Alive in a terminal in another directory.
     Elsewhere,
 }
+
+pub type Aftermath = Box<dyn FnOnce() + Send>;
 
 type Lurkers = Arc<Mutex<HashMap<PathBuf, Lurking>>>;
 
@@ -1193,6 +1204,8 @@ pub struct FakeHarness {
     /// Processes left running after their session was killed, by workdir.
     pub survivors: Lurkers,
     pub stop: Arc<Mutex<Stopping>>,
+    /// What else happens once the next survivor is told to stop.
+    pub stopped: Arc<Mutex<Option<Aftermath>>>,
     /// Looking for a survivor fails, as when its registry can't be read.
     pub lookup_fails: AtomicBool,
     /// The harness has no key for pasting an image.
@@ -1224,6 +1237,7 @@ impl FakeHarness {
             calls: Mutex::default(),
             survivors: Lurkers::default(),
             stop: Arc::new(Mutex::new(Stopping::Works)),
+            stopped: Arc::default(),
             lookup_fails: AtomicBool::new(false),
             no_image_paste: AtomicBool::new(false),
             missing: AtomicBool::new(false),
@@ -1246,12 +1260,16 @@ struct FakeProcess {
     workdir: PathBuf,
     survivors: Lurkers,
     stop: Arc<Mutex<Stopping>>,
+    stopped: Arc<Mutex<Option<Aftermath>>>,
     journal: Journal,
 }
 
 impl Stop for FakeProcess {
     fn stop(self: Box<Self>) -> Result<(), HarnessError> {
         self.journal.push(Step::Stop(self.workdir.clone()));
+        if let Some(aftermath) = self.stopped.lock().expect("lock").take() {
+            aftermath();
+        }
         let stopping = *self.stop.lock().expect("lock");
         match stopping {
             Stopping::Works => {
@@ -1363,12 +1381,20 @@ impl Harness for FakeHarness {
                 workdir: workdir.clone(),
                 survivors: Arc::clone(&self.survivors),
                 stop: Arc::clone(&self.stop),
+                stopped: Arc::clone(&self.stopped),
                 journal: self.journal.clone(),
             })
         };
         Ok(match lurkers.get_mut(&workdir) {
             None => Lookup::Gone,
             Some(Lurking::Survivor(state)) => Lookup::Survivor(Survivor::new(*state, process())),
+            Some(Lurking::Later { after, .. }) if *after > 0 => {
+                *after -= 1;
+                Lookup::Gone
+            }
+            Some(Lurking::Later { state, .. }) => {
+                Lookup::Survivor(Survivor::new(*state, process()))
+            }
             Some(Lurking::Appears { after, state }) if *after == 0 => {
                 Lookup::Survivor(Survivor::new(*state, process()))
             }

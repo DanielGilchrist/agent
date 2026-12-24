@@ -104,7 +104,7 @@ A session has one size, so one window owns it at a time. While another window ha
 | Something that can't be undone | `y` |
 | Work: uncommitted files or unmerged commits | `Y`, with a red border |
 
-`Esc` and `n` always cancel. The box lists what will be lost, branch by branch. An action never does more than its box said: if that changes before it runs, it is refused. Restarting asks only when it would stop something or disconnect a window.
+`Esc` and `n` always cancel. The box lists what will be lost, branch by branch and agent by agent. Work that would be lost comes first, then what is stopped, then branches, then what stays. A small screen cuts only the lists, each on its own and counted, as in `+12 more agents`. The lines around them are always shown, and they count what a list holds. An action never does more than its box said: if that changes before it runs, it is refused. Restarting asks only when it would stop something or disconnect a window.
 
 ## Choosing keys
 

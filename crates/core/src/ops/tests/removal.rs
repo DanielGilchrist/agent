@@ -336,7 +336,7 @@ fn a_picked_session_that_is_as_shown_or_has_exited_since_is_deleted() {
         let approved = picked(&w);
         set_session(&w, Some(by_then(at_main)));
         let removed = remove(w.svc(), approved).expect("removes");
-        assert!(matches!(removed, Removed::Session { name, .. } if name == session("bug")));
+        assert!(matches!(removed, Removed::Session(gone) if *gone.name() == session("bug")));
         assert!(worktree.path().exists());
         let kill = Step::Kill(session("bug"));
         let was_running = matches!(by_then(None), SessionStatus::Live { .. });
@@ -599,10 +599,7 @@ fn an_agent_whose_background_session_wont_stop_stays() {
             w.harnesses.0.lurk(worktree.path(), IDLE);
             *w.harnesses.0.stop.lock().expect("lock") = how;
             let done = remove_within(w.svc(), approved_removal(&w, "bug"), NOW);
-            assert!(
-                matches!(done, Err(Error::Harness(_) | Error::Survives { .. })),
-                "{done:?}"
-            );
+            assert!(matches!(done, Err(Error::NotStopped(_))), "{done:?}");
             assert!(worktree.path().exists());
             assert_eq!(kept(&w), [true; 4]);
 

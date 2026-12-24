@@ -95,6 +95,13 @@ pub enum Error {
     ChangedWhileStarting(SessionName),
     #[error("{0} is the session this runs in. Remove it from somewhere else")]
     OwnSession(SessionName),
+    #[error("This runs in {own}, which is inside {removed}. Remove {removed} from somewhere else.")]
+    InsideRemoved {
+        own: SessionName,
+        removed: SessionName,
+    },
+    #[error("{0}")]
+    NotStopped(NotStopped),
     #[error("{0} changed since it was shown. Check it again")]
     Changed(SessionName),
     #[error("the session {0} that was listed is gone. Check it again")]
@@ -1336,12 +1343,15 @@ pub enum Planned<E, O> {
     Own(Own<O>),
 }
 
-impl<E, O> Planned<E, O> {
-    /// The plan, or [`Error::OwnSession`] when it targets the caller's own session.
+impl<E, O> Planned<E, O>
+where
+    Error: From<Own<O>>,
+{
+    /// The plan, refused when it would end the caller's own session.
     pub fn elsewhere(self) -> Result<E> {
         match self {
             Self::Elsewhere(plan) => Ok(plan),
-            Self::Own(own) => Err(Error::OwnSession(own.name)),
+            Self::Own(own) => Err(own.into()),
         }
     }
 }
@@ -1405,7 +1415,7 @@ pub fn spawn_sweep(svc: Services<'_>, removed: &[AgentWorktree]) -> Result<()> {
 }
 
 mod background;
-pub use background::{BackgroundFate, Kill, kill};
+pub use background::{BackgroundFate, Kill, NotStopped, kill};
 mod launch;
 pub use launch::{Delivery, Launch, Reached, StartFailed};
 mod quick;
@@ -1414,8 +1424,9 @@ mod recorded;
 use recorded::{Recorded, on_disk};
 mod removal;
 pub use removal::{
-    Approved, BranchLoss, Consent, Deletes, Doom, DoomedBranch, Hazard, Hazardous, OwnRemoval,
-    RemovalPlan, Removed, merged, plan_removal, removable, remove,
+    Approved, BranchLoss, Consent, Deletes, Doom, DoomedBranch, Hazard, Hazardous, Interrupted,
+    LastSeen, OwnRemoval, RemovalPlan, Removed, SessionRemoval, merged, plan_removal, removable,
+    remove,
 };
 
 mod restart;

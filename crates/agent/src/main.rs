@@ -15,16 +15,16 @@ use agent_core::model::{ListedSession, Presence, Removable};
 use agent_core::names::{AgentName, BranchName, Checkout, Prompt, SessionName};
 use agent_core::ops::{
     self, Backend, BackgroundFate, Consent, Deletes, Delivery, DoomedBranch, Hazard, Launch,
-    Planned, Reached, Removed, Services,
+    OwnRemoval, Planned, Reached, RemovalPlan, Removed, Services, SessionRemoval,
 };
 use agent_core::paths::{self, Layout, RepoRoot, WorktreeState};
 use agent_core::ports::{
     Attachment, Extent, Harness, HarnessId, Identity, LaunchId, Listing, Liveness, Rendering,
-    SessionHost, SessionStatus, Unlisting, WhenDown, Word,
+    SessionHost, SessionStatus, SurvivorState, Unlisting, WhenDown, Word,
 };
 use agent_core::process::LaunchSpec;
 use agent_core::several::Several;
-use agent_core::tenancy::{SCRATCH_MAY_BE_IN_USE, ScratchFate, SessionFate};
+use agent_core::tenancy::ScratchFate;
 use agent_git::{Git, GitHub};
 use agent_harness::Registry;
 use agent_native::Native;
@@ -156,8 +156,9 @@ enum Cmd {
     /// Remove an agent's worktree and the branches it created, with its session and scratch
     /// directory unless they may belong to another agent.
     ///
-    /// One with no worktree only loses its session and scratch directory. With no name, it is the
-    /// agent running this, refused in another agent's folder, or else the one the cwd is in,
+    /// Agents started with quick inside the worktree are stopped and removed with it. An agent with
+    /// no worktree only loses its session and scratch directory. With no name, it is the agent
+    /// running this, refused in another agent's folder, or else the one the cwd is in,
     /// refused when several are there.
     /// A background session known to be its own is stopped too, and nothing is removed if that fails
     Rm {
@@ -811,47 +812,67 @@ fn and_branches<'a>(branches: impl IntoIterator<Item = &'a BranchName>) -> Strin
     }
 }
 
-fn staying(name: &AgentName, session: &SessionFate) -> String {
-    match session {
-        SessionFate::Goes => String::new(),
-        SessionFate::GoesButScratch => format!(". {SCRATCH_MAY_BE_IN_USE}"),
-        SessionFate::GoesAlone(keeper) => format!(". {keeper}"),
-        SessionFate::Stays(bystander) => format!(". The session {name} stays. {bystander}"),
-    }
-}
-
-/// ` and stopped its background session`, or why one may be left.
-fn and_background(background: &BackgroundFate) -> String {
+/// ` and stopped its background session`, or nothing when none was.
+fn and_background(background: &BackgroundFate) -> &'static str {
     match background {
-        BackgroundFate::Stops(_) => " and stopped its background session".to_string(),
-        BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => {
-            background
-                .staying()
-                .map(|why| format!(". Any {why}"))
-                .unwrap_or_default()
-        }
+        BackgroundFate::Stops(_) => " and stopped its background session",
+        BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => "",
     }
 }
 
-fn scratch_too(scratch: &ScratchFate) -> String {
-    match scratch {
-        ScratchFate::Missing => String::new(),
-        ScratchFate::Goes => ". Its scratch directory is deleted".to_string(),
-        ScratchFate::MayBeInUse => format!(". {SCRATCH_MAY_BE_IN_USE}"),
-        ScratchFate::Stays(keeper) => format!(". {keeper}"),
-    }
-}
-
-fn planned_branches(deletes: Deletes<'_>) -> String {
+/// ` and its branches a, b, with c (working), d (exited) inside it`, or
+/// nothing when only the worktree goes. An agent's background session is named
+/// when it is working, since the agent can read as exited.
+fn planned_too(deletes: Deletes<'_>) -> String {
     match deletes {
-        Deletes::Agent { branches, .. } => and_branches(
-            branches
-                .into_iter()
-                .flat_map(Several::iter)
-                .map(DoomedBranch::name),
-        ),
+        Deletes::Agent {
+            branches, inside, ..
+        } => {
+            let branches = branches.into_iter().flat_map(Several::iter);
+            let inside = inside.iter().map(|agent| {
+                let background = match agent.background() {
+                    BackgroundFate::Stops(SurvivorState::Busy) => {
+                        ", stops its working background session"
+                    }
+                    BackgroundFate::Stops(SurvivorState::Idle)
+                    | BackgroundFate::NoneFound
+                    | BackgroundFate::Unknown
+                    | BackgroundFate::Stays(_) => "",
+                };
+                format!("{} ({}{background})", agent.name(), agent.seen())
+            });
+            format!(
+                "{}{}",
+                and_branches(branches.map(DoomedBranch::name)),
+                with_inside(inside)
+            )
+        }
         Deletes::Session { .. } => String::new(),
     }
+}
+
+fn with_inside(agents: impl Iterator<Item = String>) -> String {
+    let agents: Vec<String> = agents.collect();
+    if agents.is_empty() {
+        return String::new();
+    }
+    format!(", with {} inside it", agents.join(", "))
+}
+
+/// `Stopped the background sessions of a, b`, if any was.
+fn stopped_inside(inside: &[SessionRemoval]) -> Option<String> {
+    let stopped = |agent: &&SessionRemoval| matches!(agent.background(), BackgroundFate::Stops(_));
+    let names = inside.iter().filter(stopped);
+    let names: Vec<String> = names.map(|agent| agent.name().to_string()).collect();
+    let what = match names.len() {
+        0 => return None,
+        1 => "session",
+        _ => "sessions",
+    };
+    Some(format!(
+        "Stopped the background {what} of {}",
+        names.join(", ")
+    ))
 }
 
 fn refuse_unless_forced(
@@ -866,22 +887,34 @@ fn refuse_unless_forced(
     let why: Vec<String> = hazards.iter().map(ToString::to_string).collect();
     bail!(
         "refusing to remove {name}{}: {} (re-run with --force to discard)",
-        planned_branches(deletes),
+        planned_too(deletes),
         why.join(", ")
     );
 }
 
 fn remove(svc: Services<'_>, target: &Removable, consent: Consent) -> Result<String> {
-    let plan = match ops::plan_removal(svc, target.clone())? {
+    let plan = ops::plan_removal(svc, target.clone())?;
+    remove_planned(svc, target, plan, consent)
+}
+
+/// Removes what `plan` says goes with `target`.
+fn remove_planned(
+    svc: Services<'_>,
+    target: &Removable,
+    plan: Planned<RemovalPlan, OwnRemoval>,
+    consent: Consent,
+) -> Result<String> {
+    let plan = match plan {
         Planned::Own(own) => {
             let hazards = own.plan().hazards();
-            refuse_unless_forced(&own.name(), &hazards, own.plan().deletes(), consent)?;
+            let name = own.plan().name();
+            refuse_unless_forced(&name, &hazards, own.plan().deletes(), consent)?;
             let needed = if hazards.is_empty() {
                 Consent::Clean
             } else {
                 Consent::Discard
             };
-            return remove_own(&own.name(), target, needed);
+            return remove_own(&name, own.plan().deletes(), target, needed);
         }
         Planned::Elsewhere(plan) => plan,
     };
@@ -893,45 +926,46 @@ fn remove(svc: Services<'_>, target: &Removable, consent: Consent) -> Result<Str
             hazardous.force()
         }
     };
-    Ok(match ops::remove(svc, approved)? {
-        Removed::Session {
-            name,
-            background,
-            scratch,
-        } => {
-            let stopped_or_staying = and_background(&background);
-            let (stopped, staying) = match background {
-                BackgroundFate::Stops(_) => (stopped_or_staying.as_str(), ""),
-                BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => {
-                    ("", stopped_or_staying.as_str())
-                }
-            };
-            format!(
-                "killed {name}{stopped}. It has no worktree to remove{}{staying}",
-                scratch_too(&scratch)
-            )
+    let removed = ops::remove(svc, approved)?;
+    let mut said = match &removed {
+        Removed::Session(session) => {
+            let mut said = vec![
+                format!(
+                    "killed {}{}",
+                    session.name(),
+                    and_background(session.background())
+                ),
+                "It has no worktree to remove".to_string(),
+            ];
+            if *session.scratch() == ScratchFate::Goes {
+                said.push("Its scratch directory is deleted".to_string());
+            }
+            said
         }
         Removed::Agent {
             worktree,
             branches,
-            session,
             background,
+            inside,
             warnings,
             ..
         } => {
-            ops::spawn_sweep(svc, std::slice::from_ref(&worktree))?;
-            for warning in &warnings {
+            ops::spawn_sweep(svc, std::slice::from_ref(worktree))?;
+            for warning in warnings {
                 eprintln!("{me} rm: warning: {warning}", me = command::name());
             }
-            format!(
+            let head = format!(
                 "removed {}{}{}{}",
                 worktree.name(),
-                and_branches(&branches),
-                and_background(&background),
-                staying(worktree.name(), &session)
-            )
+                and_branches(branches),
+                and_background(background),
+                with_inside(inside.iter().map(|agent| agent.name().to_string())),
+            );
+            [head].into_iter().chain(stopped_inside(inside)).collect()
         }
-    })
+    };
+    said.extend(removed.left_behind());
+    Ok(said.join(". "))
 }
 
 /// Runs `agent <args>` in a process that outlives this one: outside the
@@ -955,7 +989,12 @@ fn detached_self(args: &[&OsStr]) -> Result<()> {
 
 /// Removing the session this runs in would kill the removal halfway, so
 /// hand it to a detached `agent rm`.
-fn remove_own(name: &SessionName, target: &Removable, consent: Consent) -> Result<String> {
+fn remove_own(
+    name: &SessionName,
+    deletes: Deletes<'_>,
+    target: &Removable,
+    consent: Consent,
+) -> Result<String> {
     let force = match consent {
         Consent::Clean => None,
         Consent::Discard => Some(OsStr::new("--force")),
@@ -964,7 +1003,8 @@ fn remove_own(name: &SessionName, target: &Removable, consent: Consent) -> Resul
     let args: Vec<&OsStr> = args.chain(HandedOver::args(target)).collect();
     detached_self(&args).context("starting the removal")?;
     Ok(format!(
-        "removing {name} in the background. This session is about to end"
+        "removing {name}{} in the background. This session is about to end",
+        planned_too(deletes)
     ))
 }
 
@@ -1084,27 +1124,107 @@ fn rm_all(svc: Services<'_>, consent: Consent) -> Result<()> {
         println!("{me} rm: nothing to remove", me = command::name());
         return Ok(());
     }
-    println!("{me} rm --all will remove:", me = command::name());
-    for wt in &worktrees {
-        println!("  {}", wt.path().display());
-    }
-    if ask_line("type 'yes' to proceed: ")? != "yes" {
-        bail!("aborted");
-    }
     let mut failed = 0;
-    for wt in &worktrees {
-        match remove(svc, &Removable::Worktree(wt.clone()), consent) {
-            Ok(message) => println!("{me} rm: {message}", me = command::name()),
-            Err(e) => {
-                failed += 1;
-                eprintln!("{me} rm: {}: {e:#}", wt.name(), me = command::name());
+    let mut fail = |name: &AgentName, why: &anyhow::Error| {
+        failed += 1;
+        eprintln!("{me} rm: {name}: {why:#}", me = command::name());
+    };
+    let mut plans = Vec::new();
+    for worktree in worktrees {
+        let target = Removable::Worktree(worktree.clone());
+        match ops::plan_removal(svc, target.clone()) {
+            Ok(plan) => plans.push((worktree, target, plan)),
+            Err(e) => fail(worktree.name(), &e.into()),
+        }
+    }
+    if !plans.is_empty() {
+        println!("{me} rm --all will remove:", me = command::name());
+        for (worktree, _, plan) in &plans {
+            println!("  {}{}", worktree.path().display(), planned_row(plan));
+            if let Deletes::Agent { strangers, .. } = planned_deletes(plan) {
+                for stranger in strangers {
+                    println!("    {stranger}");
+                }
             }
+        }
+        if ask_line("type 'yes' to proceed: ")? != "yes" {
+            bail!("aborted");
+        }
+    }
+    // Removing the one this runs in can end it.
+    plans.sort_by_key(|(_, _, plan)| matches!(plan, Planned::Own(_)));
+    let mut gone: Vec<AgentName> = Vec::new();
+    for (worktree, target, shown) in plans {
+        let name = worktree.name();
+        // Once one of two worktrees of a name went, what is kept under it is
+        // the other's alone, which its plan can't have known.
+        let is_last_of_name = gone
+            .iter()
+            .any(|gone| gone.as_str().eq_ignore_ascii_case(name.as_str()));
+        // A removal handed over plans again, so it is compared here.
+        let plan = match shown {
+            Planned::Elsewhere(_) if !is_last_of_name => Ok(shown),
+            Planned::Elsewhere(_) | Planned::Own(_) => replan(svc, &target, &shown),
+        };
+        match plan.and_then(|plan| remove_planned(svc, &target, plan, consent)) {
+            Ok(message) => {
+                println!("{me} rm: {message}", me = command::name());
+                gone.push(name.clone());
+            }
+            Err(e) => fail(worktree.name(), &e),
         }
     }
     if failed > 0 {
         bail!("{failed} {}", says("agent(s) not removed"));
     }
     Ok(())
+}
+
+/// The plan for `target` now, refused when the one `shown` doesn't cover it.
+fn replan(
+    svc: Services<'_>,
+    target: &Removable,
+    shown: &Planned<RemovalPlan, OwnRemoval>,
+) -> Result<Planned<RemovalPlan, OwnRemoval>> {
+    let plan = ops::plan_removal(svc, target.clone())?;
+    let covered = match (shown, &plan) {
+        (Planned::Elsewhere(shown), Planned::Elsewhere(now)) => shown.covers(now),
+        (Planned::Own(shown), Planned::Own(now)) => shown.plan().covers(now.plan()),
+        (Planned::Elsewhere(_), Planned::Own(_)) | (Planned::Own(_), Planned::Elsewhere(_)) => {
+            false
+        }
+    };
+    if covered {
+        Ok(plan)
+    } else {
+        let name = match plan {
+            Planned::Elsewhere(plan) => plan.name(),
+            Planned::Own(own) => own.plan().name(),
+        };
+        Err(ops::Error::Changed(name).into())
+    }
+}
+
+/// What goes with a worktree, then what would be lost.
+fn planned_row(plan: &Planned<RemovalPlan, OwnRemoval>) -> String {
+    let hazards = match plan {
+        Planned::Elsewhere(plan) => plan.hazards(),
+        Planned::Own(own) => own.plan().hazards(),
+    };
+    let hazards: Vec<String> = hazards.iter().map(ToString::to_string).collect();
+    let lost = if hazards.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", hazards.join(", "))
+    };
+    format!("{}{lost}", planned_too(planned_deletes(plan)))
+}
+
+fn planned_deletes(plan: &Planned<RemovalPlan, OwnRemoval>) -> Deletes<'_> {
+    match plan {
+        Planned::Elsewhere(plan) => plan.deletes(),
+        Planned::Own(own) => own.plan().deletes(),
+    }
 }
 
 fn ls(svc: Services<'_>) -> Result<()> {
@@ -1562,6 +1682,31 @@ mod tests {
         assert_eq!(attachment_for(&args("tui")), Attachment::Preview);
         assert_eq!(attachment_for(&args("attach fix")), Attachment::Window);
         assert_eq!(attachment_for(&args("repo")), Attachment::Window);
+    }
+
+    #[test]
+    fn an_agent_inside_is_said_to_stop_its_working_background_session() {
+        use agent_core::testing::{Doing, Lurking, World};
+
+        let w = World::new();
+        let worktree = w.agent("fix", Doing::Idle).cwd().to_path_buf();
+        for (name, state) in [
+            ("api-2", SurvivorState::Idle),
+            ("api-3", SurvivorState::Busy),
+        ] {
+            let folder = worktree.join(name);
+            std::fs::create_dir(&folder).expect("creates");
+            w.harnesses.0.lurk(&folder, Lurking::Survivor(state));
+            let cwd = Some(folder);
+            w.add_session(name, SessionStatus::Exited { cwd });
+            w.converses(name);
+        }
+        let target = ops::removable(w.svc(), &"fix".parse().expect("parses")).expect("found");
+        let plan = ops::plan_removal(w.svc(), target).expect("plans");
+        assert_eq!(
+            planned_too(planned_deletes(&plan)),
+            ", with api-3 (exited, stops its working background session), api-2 (exited) inside it"
+        );
     }
 
     #[test]

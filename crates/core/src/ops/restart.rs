@@ -10,7 +10,7 @@ use crate::conversation::OwnConversation;
 use crate::model::{Entry, OnDisk, Presence, Running, Startable, ToStop};
 use crate::names::SessionName;
 use crate::ports::{HarnessId, Lookup, SessionInfo, SurvivorState};
-use crate::tenancy::ShownSessions;
+use crate::tenancy::ShownSession;
 
 /// How long to wait for something that settles on its own, as polls `every`.
 #[derive(Debug, Clone, Copy)]
@@ -198,7 +198,7 @@ pub struct RestartPlan {
     harness: HarnessId,
     label: &'static str,
     /// The session the name had, if any.
-    saw: ShownSessions,
+    saw: ShownSession,
     was: Was,
 }
 
@@ -236,6 +236,12 @@ impl Was {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnRestart {
     stops: Option<Stops>,
+}
+
+impl From<Own<OwnRestart>> for Error {
+    fn from(own: Own<OwnRestart>) -> Self {
+        Self::OwnSession(own.name)
+    }
 }
 
 impl OwnRestart {
@@ -441,9 +447,9 @@ fn plan_for(
         });
     }
     let session = find_session(svc, &name)?;
-    let saw = ShownSessions::from(session.clone());
+    let saw = ShownSession::from(session.clone());
     if let Asked::Shown(shown) = asked
-        && !ShownSessions::from(shown).cover(&saw)
+        && !ShownSession::from(shown).covers(&saw)
     {
         return Err(Error::Changed(name));
     }
@@ -451,14 +457,14 @@ fn plan_for(
     // The caller can't be in an exited session that left nothing running.
     let was = match session {
         Some((_, ToStop::Kill(running))) => Was::Live { running },
-        Some((presence, ToStop::Caller))
+        Some((presence, ToStop::Caller(name)))
             if presence == Presence::Live || lookup.state().is_some() =>
         {
             Installed::find(harness)?;
             let stops = would_stop(activity.as_ref(), Seen::live(&lookup));
             return Ok(Planned::Own(Own::new(name, OwnRestart { stops })));
         }
-        Some((_, ToStop::Caller | ToStop::Nothing)) | None => Was::Down {
+        Some((_, ToStop::Caller(_) | ToStop::Nothing)) | None => Was::Down {
             survivor: lookup.state(),
             then,
         },
@@ -556,7 +562,7 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
             ..
         } => Steps::OnlyStop,
     };
-    if !plan.saw.cover(&find_session(svc, &name)?.into()) {
+    if !plan.saw.covers(&find_session(svc, &name)?.into()) {
         return Err(Error::Changed(name));
     }
     let own = OwnConversation::of(svc.store, &name)?;

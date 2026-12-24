@@ -25,7 +25,7 @@ use agent_core::ports::{
     ActivityDetail, CallKind, Change, ClientId, FileState, HarnessId, Observation, Place, Progress,
     Readiness, Uncommitted, WorktreeFacts,
 };
-use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal};
+use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal, truncate_end};
 use ratatui::layout::Rect;
 
 use crate::cause::Cause;
@@ -1708,12 +1708,16 @@ pub enum Answer {
 /// A key a [`Proposal`] offers.
 pub struct Offer {
     pub key: char,
-    pub label: &'static str,
+    pub label: String,
     pub effect: OfferEffect,
 }
 
 /// Stops the session and keeps everything else, when it's running.
 const KILL_ONLY: char = 'd';
+
+/// The most of a name [`KILL_ONLY`]'s label shows, which leaves the box room
+/// for its other keys at 80 columns.
+const KILL_ONLY_COLUMNS: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfferEffect {
@@ -1735,6 +1739,13 @@ impl Proposal {
         match self {
             Self::Clean(approved) => approved.plan(),
             Self::Hazardous(hazardous) => hazardous.plan(),
+        }
+    }
+
+    pub fn loses_work(&self) -> bool {
+        match self {
+            Self::Clean(_) => false,
+            Self::Hazardous(_) => true,
         }
     }
 
@@ -1761,12 +1772,18 @@ impl Proposal {
         let (key, label) = self.primary();
         let remove = Offer {
             key,
-            label,
+            label: label.to_string(),
             effect: OfferEffect::Destroys,
         };
-        let kill = self.plan().kill_only().map(|_| Offer {
+        let plan = self.plan();
+        let label = if plan.inside().is_empty() {
+            "kill only".to_string()
+        } else {
+            kill_only_label(&plan.name())
+        };
+        let kill = plan.kill_only().map(|_| Offer {
             key: KILL_ONLY,
-            label: "kill only",
+            label,
             effect: OfferEffect::Keeps,
         });
         std::iter::once(remove).chain(kill).collect()
@@ -1782,6 +1799,11 @@ impl Proposal {
             _ => Err(self),
         }
     }
+}
+
+fn kill_only_label(name: &SessionName) -> String {
+    let name = truncate_end(name.as_str(), KILL_ONLY_COLUMNS);
+    format!("kill {name} only")
 }
 
 /// An agent that can be messaged.
@@ -5702,6 +5724,16 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keys_of_a_removal_fit_80_columns_however_long_its_agents_name_is() {
+        let long = "a-name-as-long-as-any-agent-can-be-given-to-it";
+        let label = kill_only_label(&long.parse().expect("parses"));
+        let keys = format!(" Y discard and remove  d {label}  n/Esc cancel ");
+        assert!(keys.chars().count() <= 74, "{keys}");
+        assert!(label.starts_with("kill a-name"), "{label}");
+        assert!(label.ends_with(" only"), "{label}");
+    }
 
     #[test]
     fn the_next_start_is_the_one_after_going_forward_and_this_sections_going_back_from_inside_it() {

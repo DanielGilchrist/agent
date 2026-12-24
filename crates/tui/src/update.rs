@@ -1,6 +1,7 @@
 use agent_core::brand::says;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1403,23 +1404,23 @@ fn report(m: &mut Model, outcome: Outcome) {
             "killed {name}{} · ⏎ resurrects",
             and_staying(&background)
         )),
-        Outcome::Removed {
-            name,
-            background,
-            warnings,
-        } if warnings.is_empty() => {
-            m.info(format!("removed {name}{}", and_staying(&background)));
-        }
-        Outcome::Removed {
-            name,
-            background,
-            warnings,
-        } => {
-            let staying = and_staying(&background);
-            m.error(format!(
-                "removed {name}{staying}, but {}",
-                warnings.join(", ")
-            ));
+        Outcome::Removed(removed) => {
+            let mut head = format!("removed {}", removed.name());
+            if !removed.inside().is_empty() {
+                let inside = crate::view::agent_count(removed.inside().len());
+                let _ = write!(head, " and {inside} inside it");
+            }
+            let warnings = removed.warnings();
+            if !warnings.is_empty() {
+                let _ = write!(head, ", but {}", warnings.join(", "));
+            }
+            let said: Vec<String> = [head].into_iter().chain(removed.left_behind()).collect();
+            let said = said.join(". ");
+            if warnings.is_empty() {
+                m.info(said);
+            } else {
+                m.error(said);
+            }
         }
         Outcome::Pinned(name) => m.info(format!("pinned {name}")),
         Outcome::Listed(listed) => {
@@ -4229,6 +4230,9 @@ fn let_go_of(m: &mut Model, name: &SessionName) {
 }
 
 fn remove(m: &mut Model, approved: Approved) -> Vec<Effect> {
+    for agent in approved.plan().inside() {
+        let_go_of(m, agent.name());
+    }
     match approved.plan().deletes() {
         Deletes::Session { .. }
         | Deletes::Agent {

@@ -3143,7 +3143,7 @@ mod tests {
             let all = screen(restart_of_the_fleet);
             for wanted in [
                 "Restart 8 · stop 1 exited · 7 busy",
-                "+2 more busy",
+                "a-7  working",
                 "1 idle",
                 "1 exited stop their fake",
                 "y restart 9",

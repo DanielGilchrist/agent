@@ -206,11 +206,7 @@ pub enum Outcome {
         name: SessionName,
         background: BackgroundFate,
     },
-    Removed {
-        name: SessionName,
-        background: BackgroundFate,
-        warnings: Vec<String>,
-    },
+    Removed(Box<Removed>),
     Pinned(SessionName),
     Unpinned(SessionName),
     /// A repo was asked into the list.
@@ -1387,31 +1383,15 @@ fn stop(svc: ops::Services<'_>, kill: &Kill) -> ops::Result<Outcome> {
 }
 
 fn remove(svc: ops::Services<'_>, approved: Approved) -> Result<Outcome, Cause> {
-    match ops::remove(svc, approved).map_err(|e| Cause::of(&e))? {
-        Removed::Session {
-            name, background, ..
-        } => Ok(Outcome::Removed {
-            name,
-            background,
-            warnings: Vec::new(),
-        }),
-        Removed::Agent {
-            worktree,
-            background,
-            mut warnings,
-            ..
-        } => {
-            let name = worktree.name().session();
-            if let Err(e) = ops::spawn_sweep(svc, &[worktree]) {
-                warnings.push(Cause::of(&e).to_string());
-            }
-            Ok(Outcome::Removed {
-                name,
-                background,
-                warnings,
-            })
-        }
+    let mut removed = ops::remove(svc, approved).map_err(|e| Cause::of(&e))?;
+    if let Removed::Agent {
+        worktree, warnings, ..
+    } = &mut removed
+        && let Err(e) = ops::spawn_sweep(svc, std::slice::from_ref(worktree))
+    {
+        warnings.push(Cause::of(&e).to_string());
     }
+    Ok(Outcome::Removed(Box::new(removed)))
 }
 
 fn close_elsewhere(
