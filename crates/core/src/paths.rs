@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,6 +9,7 @@ use crate::complete::{SOURCE_BUDGET, bounded};
 use crate::names::AgentName;
 
 const TRASH_DIR: &str = ".trash";
+const OWN_FOLDERS_DIR: &str = ".no-repo";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PathError {
@@ -124,6 +126,53 @@ impl RepoRoot {
     }
 }
 
+/// A directory named after the agent it is for.
+pub trait AgentDir {
+    fn agent(&self) -> &AgentName;
+}
+
+impl AgentDir for AgentWorktree {
+    fn agent(&self) -> &AgentName {
+        &self.name
+    }
+}
+
+impl AgentDir for OwnFolder {
+    fn agent(&self) -> &AgentName {
+        &self.name
+    }
+}
+
+/// `<root>/.no-repo/<agent name>`, where an agent with no repo works. Only
+/// [`Layout`] constructs these.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OwnFolder {
+    path: PathBuf,
+    name: AgentName,
+}
+
+impl OwnFolder {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn name(&self) -> &AgentName {
+        &self.name
+    }
+}
+
+/// A directory git may be asked the repo of: never one in
+/// [`own_folders_dir`](Layout::own_folders_dir), since what an agent with no
+/// repo made in its folder is none.
+#[derive(Debug, Clone, Copy)]
+pub struct Searchable<'a>(&'a Path);
+
+impl<'a> Searchable<'a> {
+    pub fn path(self) -> &'a Path {
+        self.0
+    }
+}
+
 /// `<root>/<repo dir>/<agent name>`. Only [`Layout`] constructs these, so the
 /// path always lies directly under the worktrees root.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -139,6 +188,10 @@ impl AgentWorktree {
 
     pub fn name(&self) -> &AgentName {
         &self.name
+    }
+
+    pub fn searchable(&self) -> Searchable<'_> {
+        Searchable(&self.path)
     }
 
     /// What's at the worktree's path.
@@ -208,6 +261,12 @@ pub enum WorktreeState {
     Unlinked(Unlink),
     /// No `.git`: a directory left behind by a removal.
     Gone,
+}
+
+/// Whether an entry of the worktrees root is one of `agent`'s own rather than
+/// a repo's.
+fn is_hidden(name: &OsStr) -> bool {
+    name.to_string_lossy().starts_with('.')
 }
 
 fn default_root(installed: &str) -> String {
@@ -303,7 +362,7 @@ impl Layout {
         else {
             return None;
         };
-        if repo.to_string_lossy().starts_with('.') {
+        if is_hidden(repo) {
             return None;
         }
         let name: AgentName = name.to_str()?.parse().ok()?;
@@ -335,7 +394,7 @@ impl Layout {
         let mut found = Vec::new();
         for repo in repos {
             let repo = repo?;
-            if !repo.file_type()?.is_dir() {
+            if is_hidden(&repo.file_name()) || !repo.file_type()?.is_dir() {
                 continue;
             }
             for agent in std::fs::read_dir(repo.path())? {
@@ -357,6 +416,59 @@ impl Layout {
             .into_iter()
             .filter(|(wt, _)| &wt.name == name)
             .collect())
+    }
+
+    pub fn own_folders_dir(&self) -> PathBuf {
+        self.root.join(OWN_FOLDERS_DIR)
+    }
+
+    pub fn own_folder(&self, name: AgentName) -> OwnFolder {
+        OwnFolder {
+            path: self.own_folders_dir().join(name.as_str()),
+            name,
+        }
+    }
+
+    /// Whether `path` is under [`own_folders_dir`](Self::own_folders_dir), by
+    /// its path alone.
+    pub(crate) fn among_own_folders(&self, path: &Path) -> bool {
+        path.starts_with(self.own_folders_dir())
+    }
+
+    /// `None` for a path among the own folders.
+    pub fn searchable<'a>(&self, path: &'a Path) -> Option<Searchable<'a>> {
+        (!self.among_own_folders(path)).then_some(Searchable(path))
+    }
+
+    /// The folder containing `path` (or equal to it), by its path alone.
+    pub fn enclosing_folder(&self, path: &Path) -> Option<OwnFolder> {
+        let inside = path.strip_prefix(self.own_folders_dir()).ok()?;
+        let Component::Normal(name) = inside.components().next()? else {
+            return None;
+        };
+        Some(self.own_folder(name.to_str()?.parse().ok()?))
+    }
+
+    /// Every folder of an agent with no repo that's there, by name.
+    pub fn own_folders(&self) -> io::Result<Vec<OwnFolder>> {
+        let entries = match std::fs::read_dir(self.own_folders_dir()) {
+            Ok(entries) => entries,
+            Err(e) => {
+                return match e.kind() {
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(Vec::new()),
+                    _ => Err(e),
+                };
+            }
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                found.extend(self.enclosing_folder(&entry.path()));
+            }
+        }
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(found)
     }
 
     pub fn trash(&self) -> PathBuf {
@@ -512,6 +624,45 @@ mod tests {
             "/w/api/.hidden",
         ] {
             assert!(layout().enclosing(Path::new(path)).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn own_folders_are_the_directories_in_no_repo_whatever_is_in_them() {
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        let layout = Layout::new(tmp.path().join("w")).expect("absolute");
+        assert_eq!(layout.own_folders().expect("scans"), []);
+        let dir = layout.root().join(".no-repo");
+        for made in ["stats/.git", "empty", ".hidden", "stats/sub"] {
+            std::fs::create_dir_all(dir.join(made)).expect("creates");
+        }
+        std::fs::write(dir.join("file"), "").expect("writes");
+        std::os::unix::fs::symlink(tmp.path(), dir.join("link")).expect("links");
+        let folder = |name: &str| layout.own_folder(name.parse().expect("parses"));
+        assert_eq!(folder("stats").path(), dir.join("stats"));
+        assert_eq!(
+            layout.own_folders().expect("scans"),
+            [folder("empty"), folder("stats")]
+        );
+        assert_eq!(layout.scan_states().expect("scans"), []);
+    }
+
+    #[test]
+    fn a_path_in_an_own_folder_is_that_folders_and_in_no_worktree() {
+        let stats = layout().own_folder("stats".parse().expect("parses"));
+        for path in ["/w/.no-repo/stats", "/w/.no-repo/stats/api/fix"] {
+            let path = Path::new(path);
+            assert_eq!(layout().enclosing_folder(path), Some(stats.clone()));
+            assert_eq!(layout().enclosing(path), None);
+            assert!(layout().searchable(path).is_none());
+        }
+        for path in [
+            "/w/.no-repo",
+            "/w/api/stats",
+            "/w/.no-repo/.x",
+            "/elsewhere",
+        ] {
+            assert_eq!(layout().enclosing_folder(Path::new(path)), None, "{path}");
         }
     }
 

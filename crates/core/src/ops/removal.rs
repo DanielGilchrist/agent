@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 
 use super::background::{BackgroundFate, Halted, Kill, Shown, beside, halt};
 use super::{
-    Error, Own, Patience, Planned, Result, Services, find_session, find_worktree, io_error,
+    Error, Home, Own, Patience, Planned, Result, Services, find_home, find_session, io_error,
 };
 use crate::model::{Checkout, ListedSession, Removable, Running, ToStop};
 use crate::names::{AgentName, BranchName, SessionName};
@@ -470,12 +470,16 @@ impl RemovalPlan {
 /// What `name` refers to for removal: its agent worktree if it has one,
 /// otherwise its session.
 pub fn removable(svc: Services<'_>, name: &SessionName) -> Result<Removable> {
+    let session = find_session(svc, name)?;
     if let Ok(agent) = name.as_str().parse::<AgentName>()
-        && let Some(worktree) = find_worktree(svc, &agent)?
+        && let Some(home) = find_home(svc, &agent, session.as_ref())?
     {
-        return Ok(Removable::Worktree(worktree));
+        return match home {
+            Home::Worktree(worktree) => Ok(Removable::Worktree(worktree)),
+            Home::Folder(_) => Err(Error::NotRemovableYet(name.clone())),
+        };
     }
-    match find_session(svc, name)? {
+    match session {
         Some(session) => Ok(Removable::Session(ListedSession::from(&session))),
         None => Err(Error::NotFound(name.clone())),
     }
@@ -536,7 +540,7 @@ pub fn plan_removal(
 
 fn repo_of(svc: Services<'_>, worktree: &AgentWorktree) -> Result<RepoRoot> {
     svc.vcs
-        .repo_of(worktree.path())?
+        .repo_of(worktree.searchable())?
         .ok_or_else(|| Error::NotARepo(worktree.path().to_path_buf()))
 }
 
@@ -758,7 +762,7 @@ fn delete_branches(
 pub fn merged(svc: Services<'_>) -> Result<Vec<(AgentWorktree, Option<BranchName>)>> {
     let mut clean = Vec::new();
     for worktree in svc.layout.scan().map_err(io_error("scanning worktrees"))? {
-        let Some(repo) = svc.vcs.repo_of(worktree.path())? else {
+        let Some(repo) = svc.vcs.repo_of(worktree.searchable())? else {
             continue;
         };
         let survey = Survey::take(svc, &repo, &worktree)?;

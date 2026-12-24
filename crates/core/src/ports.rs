@@ -16,7 +16,7 @@ use crate::activity::{
 use crate::conversation::OwnConversation;
 use crate::model::{self, Head, Presence, Running, Worktree};
 use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName};
-use crate::paths::{AgentWorktree, RepoRoot};
+use crate::paths::{AgentWorktree, RepoRoot, Searchable};
 use crate::process::{CommandError, LaunchSpec};
 use crate::size::TermSize;
 use crate::tenancy::{Deletable, DeletableSession, OwnName};
@@ -547,7 +547,7 @@ pub enum BranchState {
 
 pub trait Vcs: Send + Sync {
     /// The repo containing `dir`, or `None` when it isn't in one.
-    fn repo_of(&self, dir: &Path) -> Result<Option<RepoRoot>, CommandError>;
+    fn repo_of(&self, dir: Searchable<'_>) -> Result<Option<RepoRoot>, CommandError>;
     fn worktrees(&self, repo: &RepoRoot) -> Result<RepoWorktrees, CommandError>;
     fn head(&self, checkout: &model::Checkout) -> Result<Head, CommandError>;
     fn add_worktree(

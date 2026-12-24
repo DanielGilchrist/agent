@@ -583,6 +583,12 @@ pub fn pending_files(n: usize) -> Vec<Change> {
 /// its agents), in states cycling through every kind a card shows, with
 /// git facts that overlap within a repo.
 pub fn fleet(n: usize) -> Model {
+    fleet_beside(n, &[])
+}
+
+/// A [`fleet`] and live agents with no repo called `folders`.
+pub fn fleet_beside(n: usize, folders: &[&str]) -> Model {
+    let layout = Layout::new("/w".into()).expect("absolute");
     let mut sessions = Vec::new();
     let mut repos = Vec::new();
     let mut activities = HashMap::new();
@@ -622,14 +628,23 @@ pub fn fleet(n: usize) -> Model {
             },
         ));
     }
+    sessions.extend(
+        folders
+            .iter()
+            .map(|folder| live(folder, &format!("/w/.no-repo/{folder}"))),
+    );
     let observation = Observation {
         sessions: agent_core::testing::standing(sessions),
         repos,
+        folders: folders
+            .iter()
+            .map(|folder| layout.own_folder(folder.parse().expect("parses")))
+            .collect(),
         warnings: Vec::new(),
     };
     let snapshot = assemble(
         &observation,
-        &Layout::new("/w".into()).expect("absolute"),
+        &layout,
         &pins,
         agent_core::testing::NAME_LIMIT,
     )
@@ -746,6 +761,7 @@ pub fn branches_with_auth_on(auth_branch: &str) -> agent_core::model::Snapshot {
                 },
             ),
         ],
+        folders: Vec::new(),
         warnings: Vec::new(),
     };
     assemble(
@@ -771,6 +787,7 @@ pub fn main_checkout_on_a_feature_branch() -> Model {
                 linked: vec![on_branch("/w/api/auth", "fix-login")],
             },
         )],
+        folders: Vec::new(),
         warnings: Vec::new(),
     };
     let snapshot = assemble(
@@ -805,6 +822,7 @@ pub fn pinned_main_checkouts() -> Model {
                 )
             })
             .collect(),
+        folders: Vec::new(),
         warnings: Vec::new(),
     };
     let snapshot = assemble(

@@ -17,7 +17,7 @@ use crate::conversation::OwnConversation;
 use crate::model::{self, Head, HostedWorktree, ListedSession, Running, Startable, Worktree};
 use crate::names::{BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
 use crate::ops::Services;
-use crate::paths::{AgentWorktree, Layout, RepoRoot};
+use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Searchable};
 use crate::ports::{
     AgentRecord, Attachment, Began, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches,
     CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase,
@@ -77,6 +77,8 @@ pub struct FakeVcs {
     pub not_repos: Mutex<Vec<PathBuf>>,
     /// Paths inside some other repo than `root`.
     pub other_repos: Mutex<HashMap<PathBuf, RepoRoot>>,
+    /// Every directory whose repo was asked for.
+    pub asked_of: Mutex<Vec<PathBuf>>,
     /// Branches on origin that a fetch would bring in.
     pub on_origin: Mutex<Vec<BranchName>>,
     pub fetched: Mutex<Vec<BranchName>>,
@@ -105,6 +107,7 @@ impl FakeVcs {
             older: Mutex::default(),
             not_repos: Mutex::default(),
             other_repos: Mutex::default(),
+            asked_of: Mutex::default(),
             on_origin: Mutex::default(),
             fetched: Mutex::default(),
             pull_requests: Mutex::default(),
@@ -145,7 +148,9 @@ impl FakeVcs {
 }
 
 impl Vcs for FakeVcs {
-    fn repo_of(&self, dir: &Path) -> Result<Option<RepoRoot>, CommandError> {
+    fn repo_of(&self, dir: Searchable<'_>) -> Result<Option<RepoRoot>, CommandError> {
+        let dir = dir.path();
+        self.asked_of.lock().expect("lock").push(dir.into());
         if self
             .not_repos
             .lock()
@@ -1485,15 +1490,27 @@ impl World {
         wt
     }
 
+    /// The empty folder of the agent with no repo `name`.
+    pub fn own_folder(&self, name: &str) -> OwnFolder {
+        let folder = self.layout.own_folder(name.parse().expect("parses"));
+        std::fs::create_dir_all(folder.path()).expect("creates");
+        folder
+    }
+
+    /// `name` has a record, and was never launched.
+    pub fn records(&self, name: &str) {
+        self.store.records.lock().expect("lock").insert(
+            name.parse().expect("parses"),
+            AgentRecord::new(self.harness().id().clone(), None),
+        );
+    }
+
     /// An agent with a record, a live session launched in its worktree and an
     /// activity.
     pub fn agent(&self, name: &str, doing: Doing) -> Startable {
         let wt = self.existing_worktree(name);
         let session: SessionName = name.parse().expect("parses");
-        self.store.records.lock().expect("lock").insert(
-            session.clone(),
-            AgentRecord::new(self.harness().id().clone(), None),
-        );
+        self.records(name);
         let cwd = Some(wt.path().to_path_buf());
         self.add_session(name, SessionStatus::Live { cwd });
         let event = match doing {
@@ -1508,7 +1525,9 @@ impl World {
             session,
             Activity::next(None, Reported::main(event), SystemTime::UNIX_EPOCH),
         );
-        Startable::worktree(HostedWorktree::admit(NAME_LIMIT, wt).expect("admitted"))
+        HostedWorktree::admit(NAME_LIMIT, wt)
+            .expect("admitted")
+            .into()
     }
 
     /// `name` has background commands running, as `(id, command line)`, each

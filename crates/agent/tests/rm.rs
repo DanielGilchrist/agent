@@ -374,3 +374,38 @@ fn restart_from_inside_the_agents_own_session_starts_it_again() {
     assert!(again, "started {} times", count());
     assert!(removed.status.success(), "{}", text(&removed.stderr));
 }
+
+#[test]
+fn an_agent_with_no_repo_is_listed_without_one_and_not_removed_even_after_git_init() {
+    let scratch = Scratch::new();
+    let folder = scratch.path("wt/.no-repo/stats");
+    std::fs::create_dir_all(&folder).expect("creates");
+    git_at(&folder, 50, &["init", "-q"]);
+
+    let refusal = "Error: stats can't be removed yet";
+    let by_name = scratch.agent(&["rm", "stats"]);
+    assert_eq!(text(&by_name.stderr), refusal);
+    let inside = |args: &[&str]| {
+        let mut command = scratch.command(args);
+        command.current_dir(&folder).output().expect("runs")
+    };
+    assert_eq!(text(&inside(&["rm"]).stderr), refusal);
+    assert!(!inside(&["repo"]).status.success());
+    assert!(!inside(&["add"]).status.success());
+    assert!(inside(&["pin"]).status.success(), "it is the one meant");
+
+    let listed = scratch.agent(&["ls"]);
+    assert_eq!(text(&listed.stderr), "");
+    let rows: Vec<Vec<String>> = text(&listed.stdout)
+        .lines()
+        .map(|line| line.split_whitespace().map(String::from).collect())
+        .collect();
+    let path = folder.display().to_string();
+    assert_eq!(
+        rows,
+        [
+            vec!["REPO", "NAME", "STATE", "PIN", "PATH"],
+            vec!["-", "stats", "idle", "pinned", &path],
+        ]
+    );
+}

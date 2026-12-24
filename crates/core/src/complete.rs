@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use crate::config::Sources;
 use crate::discover;
+use crate::model::RepoKey;
 use crate::names::SessionName;
 use crate::ops::{self, Services};
 use crate::ports::Liveness;
@@ -145,10 +146,10 @@ pub fn bounded<T: Send + 'static>(
     heard.recv_timeout(limit).map_err(|_| Slow { what, limit })
 }
 
-/// The agents a command can name: worktrees under the worktrees root, the
-/// main-checkout sessions of listed repos, every stored record and every
-/// session the host lists, so whatever `agent ls` shows is offered, such as
-/// a session whose repo is gone. Live agents come first.
+/// The agents a command can name: worktrees and own folders under the
+/// worktrees root, the main-checkout sessions of listed repos, every stored
+/// record and every session the host lists, so whatever `agent ls` shows is
+/// offered, such as a session whose repo is gone. Live agents come first.
 pub fn agents(svc: Services<'_>) -> Completion {
     agents_within(svc, SOURCE_BUDGET)
 }
@@ -168,6 +169,14 @@ fn agents_within(svc: Services<'_>, budget: Duration) -> Completion {
             .and_then(Path::file_name)
             .map(|dir| dir.to_string_lossy().into_owned());
         known.insert(worktree.name().session(), repo);
+    }
+    let layout = svc.layout.clone();
+    let scanned = bounded("reading the folders", budget, move || layout.own_folders())
+        .map_err(|slow| slow.to_string());
+    for folder in done.settle(scanned.and_then(|r| r.map_err(|e| e.to_string()))) {
+        known
+            .entry(folder.name().session())
+            .or_insert(Some(RepoKey::NoRepo.name().into_owned()));
     }
     for repo in done.settle(svc.store.repos()) {
         let name = repo.name().into_owned();
@@ -388,6 +397,7 @@ mod tests {
             AgentRecord::new("claude".parse().expect("parses"), None),
         );
         w.store.list_repo(&w.vcs.root).expect("lists");
+        w.own_folder("stats");
         host_session(&w, "stray", SessionStatus::Exited { cwd: None });
         host_session(&w, "recorded", SessionStatus::Live { cwd: None });
         let done = agents_within(w.svc(), PATIENCE);
@@ -398,6 +408,7 @@ mod tests {
                 "recorded\tlive".to_string(),
                 "stray\texited".to_string(),
                 format!("{repo}\tno session · {repo}"),
+                "stats\tno session · no repo".to_string(),
             ]
         );
     }

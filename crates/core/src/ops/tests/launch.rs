@@ -196,7 +196,7 @@ fn a_restart_that_times_out_leaves_the_agent_starting() {
 #[test]
 fn a_harness_that_couldnt_be_run_ends_the_record() {
     let w = World::new();
-    record_for_fix(&w);
+    w.records("fix");
     let ran = exec(w.svc(), &session("fix"), Path::new("/x"), |_| {
         Err::<(), _>(Error::NotStarted(session("fix")))
     });

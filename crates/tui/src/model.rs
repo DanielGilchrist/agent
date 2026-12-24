@@ -11,7 +11,7 @@ use agent_core::activity::{
 };
 use agent_core::model::{
     Entry, EntryKind, EntryState, Removable, Repo, RepoKey, Revival, Running, Snapshot, Startable,
-    Unstartable,
+    Unremovable, Unstartable,
 };
 use agent_core::names::{
     AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName,
@@ -529,7 +529,13 @@ pub fn shows_readiness(entry: &Entry, status: &AgentStatus, readiness: Readiness
         }
         (Readiness::Dirty { .. }, _)
         | (Readiness::Behind { .. } | Readiness::Ready { .. }, EntryKind::Agent { .. }) => true,
-        (_, EntryKind::Main { .. } | EntryKind::Adopted { .. } | EntryKind::Orphan { .. }) => false,
+        (
+            _,
+            EntryKind::Main { .. }
+            | EntryKind::Adopted { .. }
+            | EntryKind::Orphan { .. }
+            | EntryKind::NoRepo { .. },
+        ) => false,
     }
 }
 
@@ -1414,7 +1420,7 @@ pub enum Reach {
     Other {
         enter: Enter,
         kill: Option<Running>,
-        remove: Option<Removable>,
+        remove: Result<Box<Removable>, Unremovable>,
         restart: Result<Box<Startable>, Unrestartable>,
     },
 }
@@ -4041,7 +4047,7 @@ impl Model {
         Reach::Other {
             enter,
             kill: entry.running(self.own_session.as_ref()),
-            remove: entry.removable(),
+            remove: entry.removable().map(Box::new),
             restart: match (entry.presence(), entry.startable()) {
                 (None, _) => Err(Unrestartable::NoSession),
                 (Some(_), Err(why)) => Err(Unrestartable::Nowhere(why)),
@@ -4064,10 +4070,15 @@ impl Model {
     /// The entry a repo is listed as, with no repo row: the only one [1]
     /// shows of it, when that is the main checkout, which goes by the repo's
     /// name. An agent alone in view keeps the repo row, which says whose it
-    /// is, and so does a repo whose row the cursor is on.
+    /// is, and so does a repo whose row the cursor is on. Agents with no repo
+    /// are always under their heading.
     fn sole<'a>(&self, repo: &'a Repo) -> Option<&'a Entry> {
         if matches!(self.cursor(), Some(Cursor::Repo(key)) if key == repo.key()) {
             return None;
+        }
+        match repo.key() {
+            RepoKey::NoRepo => return None,
+            RepoKey::Root(_) | RepoKey::Orphan(_) => {}
         }
         let mut shown = repo.entries().iter().filter(|e| self.shown(e));
         let only = shown.next()?;
@@ -4801,7 +4812,7 @@ pub enum NameCheck {
         name: AgentName,
         repo: String,
     },
-    /// An agent worktree with no session: ⏎ starts it with the task.
+    /// An agent worktree or folder with no session: ⏎ starts it with the task.
     Idle {
         name: AgentName,
         repo: String,
@@ -4847,12 +4858,13 @@ impl NameCheck {
             (_, EntryState::Live) => Self::Live { name, repo },
             (_, EntryState::Exited(Revival::Resurrect)) => Self::Exited { name, repo },
             (
-                EntryKind::Agent { .. },
+                EntryKind::Agent { .. } | EntryKind::NoRepo { .. },
                 EntryState::Idle(at) | EntryState::Exited(Revival::Restart(at)),
             ) => Self::Idle { name, repo, at },
-            (_, EntryState::Exited(Revival::Restart(_)) | EntryState::Idle(_)) => {
-                Self::MainCheckout { repo }
-            }
+            (
+                EntryKind::Main { .. } | EntryKind::Adopted { .. } | EntryKind::Orphan { .. },
+                EntryState::Exited(Revival::Restart(_)) | EntryState::Idle(_),
+            ) => Self::MainCheckout { repo },
             (_, EntryState::Unhostable(why)) => Self::Invalid(why.to_string()),
         }
     }

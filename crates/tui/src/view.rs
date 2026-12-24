@@ -1470,7 +1470,7 @@ fn name_message(
                     yellow,
                 ),
                 Submission::Ready(Launchable::Start { .. }) => {
-                    ("an idle worktree · ⏎ starts it".to_string(), yellow)
+                    ("idle · ⏎ starts it".to_string(), yellow)
                 }
                 Submission::Ready(Launchable::Create { .. }) | Submission::Blocked(_) => {
                     (String::new(), yellow)

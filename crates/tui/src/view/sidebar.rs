@@ -2087,7 +2087,7 @@ mod tests {
     use ratatui::style::{Color, Modifier};
 
     use super::*;
-    use crate::fixtures::{fleet, name, reported, reports};
+    use crate::fixtures::{fleet, fleet_beside, name, reported, reports};
     use crate::model::{Overlay, Tab, Visibility};
 
     const SIZES: [(u16, u16); 3] = [(200, 50), (100, 30), (80, 24)];
@@ -2633,15 +2633,19 @@ mod tests {
             ]
         };
         for size in SIZES {
-            for agents in FLEETS {
+            for (agents, folders) in FLEETS
+                .into_iter()
+                .flat_map(|agents| [(agents, &[][..]), (agents, &["pull-stats"][..])])
+            {
                 for (view, panel) in Tab::ALL
                     .into_iter()
                     .flat_map(|view| panels().map(|panel| (view, panel)))
                 {
-                    let mut m = fleet(agents);
+                    let mut m = fleet_beside(agents, folders);
                     m.show_view(view);
                     m.panel = panel.clone();
-                    let context = format!("{size:?}, {agents} agents, {view:?}, {panel:?}");
+                    let context =
+                        format!("{size:?}, {agents} agents, {folders:?}, {view:?}, {panel:?}");
                     let laid = laid(&mut m, size);
                     let column = column(&m, size);
                     let focused_lower = match laid.focus {
@@ -2685,6 +2689,23 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn agents_with_no_repo_are_named_under_their_own_heading_after_every_repo() {
+        for size in SIZES {
+            for agents in [0, 1, 5] {
+                let mut m = fleet_beside(agents, &["pull-stats"]);
+                m.show_view(Tab::Overview);
+                m.set_cursor(Cursor::Entry(name("pull-stats")));
+                let listed = texts(&laid(&mut m, size).list.lines);
+                let context = format!("{size:?}, {agents} agents: {listed:?}");
+                let heading = listed.iter().position(|l| l.contains("▾ no repo"));
+                let heading = heading.expect(&context);
+                assert!(listed[heading + 1].contains("pull-stats"), "{context}");
+                assert!(!listed[heading + 1..].iter().any(|l| l.contains('▾')));
             }
         }
     }

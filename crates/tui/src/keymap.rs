@@ -269,7 +269,7 @@ fn reach_keys(reach: &Reach, moves_here: bool) -> ReachKeys {
                 .verb()
                 .map(|verb| if moves_here { MOVE_HERE } else { verb }),
             kill: Avail::of(kill.as_ref()),
-            remove: Avail::of(remove.as_ref()),
+            remove: Avail::from(remove.is_ok()),
             restart: Avail::from(restart.is_ok()),
             peek,
         },

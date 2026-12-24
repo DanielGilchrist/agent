@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use crate::names::{BranchName, HostName, NameError, NameLimit, SessionName};
-use crate::paths::{AgentWorktree, RepoRoot};
+use crate::paths::{AgentDir, AgentWorktree, OwnFolder, RepoRoot};
 use crate::ports::{Identity, SessionInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +69,7 @@ pub enum EntryKind {
     },
     /// An agent worktree, named after its directory.
     Agent {
-        worktree: Hosting,
+        worktree: Hosting<AgentWorktree>,
         head: Head,
         session: Option<SessionInfo>,
     },
@@ -81,22 +81,30 @@ pub enum EntryKind {
     },
     /// A session inside no repo we know of.
     Orphan { session: SessionInfo },
+    /// An agent with no repo, named after the folder it works in.
+    NoRepo {
+        folder: Hosting<OwnFolder>,
+        session: Option<SessionInfo>,
+    },
 }
 
-/// An agent worktree and the session name the host takes for it.
+/// An agent's directory and the session name the host takes for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostedWorktree {
-    at: AgentWorktree,
+pub struct Hosted<D> {
+    at: D,
     host: HostName,
 }
 
-impl HostedWorktree {
-    pub fn admit(limit: NameLimit, at: AgentWorktree) -> Result<Self, NameError> {
-        let host = limit.admit(at.name().session())?;
+pub type HostedWorktree = Hosted<AgentWorktree>;
+pub type HostedFolder = Hosted<OwnFolder>;
+
+impl<D: AgentDir> Hosted<D> {
+    pub fn admit(limit: NameLimit, at: D) -> Result<Self, NameError> {
+        let host = limit.admit(at.agent().session())?;
         Ok(Self { at, host })
     }
 
-    pub fn at(&self) -> &AgentWorktree {
+    pub fn at(&self) -> &D {
         &self.at
     }
 
@@ -127,26 +135,36 @@ impl HostedRepo {
     }
 }
 
-/// An agent worktree, hosted unless its name is over the host's limit. One
-/// that isn't can be removed but not started.
+/// An agent's directory, hosted unless its name is over the host's limit. One
+/// that isn't can't be started.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Hosting {
-    Hosted(HostedWorktree),
-    Unhosted { at: AgentWorktree, why: NameError },
+pub enum Hosting<D> {
+    Hosted(Hosted<D>),
+    Unhosted { at: D, why: NameError },
 }
 
-impl Hosting {
-    pub fn admit(limit: NameLimit, at: AgentWorktree) -> Self {
-        match HostedWorktree::admit(limit, at.clone()) {
+impl<D: AgentDir + Clone> Hosting<D> {
+    pub fn admit(limit: NameLimit, at: D) -> Self {
+        match Hosted::admit(limit, at.clone()) {
             Ok(hosted) => Self::Hosted(hosted),
             Err(why) => Self::Unhosted { at, why },
         }
     }
 
-    pub fn at(&self) -> &AgentWorktree {
+    pub fn at(&self) -> &D {
         match self {
             Self::Hosted(hosted) => hosted.at(),
             Self::Unhosted { at, .. } => at,
+        }
+    }
+
+    pub(crate) fn startable(&self) -> Result<Startable, NameError>
+    where
+        Startable: From<Hosted<D>>,
+    {
+        match self {
+            Self::Hosted(hosted) => Ok(hosted.clone().into()),
+            Self::Unhosted { why, .. } => Err(why.clone()),
         }
     }
 }
@@ -155,10 +173,11 @@ impl Hosting {
 enum Start {
     Main(HostedRepo),
     Agent(HostedWorktree),
+    NoRepo(HostedFolder),
 }
 
-/// Somewhere a new session can be started: an idle main checkout or agent
-/// worktree, with the session name that place implies.
+/// Somewhere a new session can be started: an idle main checkout, agent
+/// worktree or folder, with the session name that place implies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Startable(Start);
 
@@ -178,7 +197,7 @@ pub enum EntryState {
     /// Dead but resurrectable.
     Exited(Revival),
     Idle(Startable),
-    /// An agent worktree whose name the session host can't take.
+    /// An agent whose name the session host can't take.
     Unhostable(NameError),
 }
 
@@ -194,11 +213,19 @@ pub enum Revival {
     Resurrect,
 }
 
-impl Startable {
-    pub fn worktree(worktree: HostedWorktree) -> Self {
+impl From<HostedWorktree> for Startable {
+    fn from(worktree: HostedWorktree) -> Self {
         Self(Start::Agent(worktree))
     }
+}
 
+impl From<HostedFolder> for Startable {
+    fn from(folder: HostedFolder) -> Self {
+        Self(Start::NoRepo(folder))
+    }
+}
+
+impl Startable {
     /// A repo's main checkout, in a session named after the repo.
     pub fn main(repo: HostedRepo) -> Self {
         Self(Start::Main(repo))
@@ -206,6 +233,7 @@ impl Startable {
 
     pub fn host_name(&self) -> &HostName {
         match &self.0 {
+            Start::NoRepo(folder) => folder.host(),
             Start::Main(repo) => repo.host(),
             Start::Agent(worktree) => worktree.host(),
         }
@@ -219,6 +247,7 @@ impl Startable {
         match &self.0 {
             Start::Main(repo) => repo.root().path(),
             Start::Agent(worktree) => worktree.at().path(),
+            Start::NoRepo(folder) => folder.at().path(),
         }
     }
 }
@@ -231,6 +260,16 @@ pub enum Removable {
     /// A session with no agent worktree (a main checkout, an adopted or
     /// orphan session): only the session goes.
     Session(ListedSession),
+}
+
+/// What is said of an agent [`Unremovable::NoRepo`], after its name.
+pub const NOT_REMOVABLE_YET: &str = "can't be removed yet";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unremovable {
+    /// A main checkout with no session.
+    NothingThere,
+    NoRepo,
 }
 
 /// A session as it was listed, so another that has its name by the time it is
@@ -369,7 +408,9 @@ impl Entry {
     /// The session it is shown with.
     pub fn session(&self) -> Option<&SessionInfo> {
         match &self.kind {
-            EntryKind::Main { session, .. } | EntryKind::Agent { session, .. } => session.as_ref(),
+            EntryKind::Main { session, .. }
+            | EntryKind::Agent { session, .. }
+            | EntryKind::NoRepo { session, .. } => session.as_ref(),
             EntryKind::Adopted { session, .. } | EntryKind::Orphan { session } => Some(session),
         }
     }
@@ -379,7 +420,7 @@ impl Entry {
             EntryKind::Main { head, .. }
             | EntryKind::Agent { head, .. }
             | EntryKind::Adopted { head, .. } => Some(head),
-            EntryKind::Orphan { .. } => None,
+            EntryKind::Orphan { .. } | EntryKind::NoRepo { .. } => None,
         }
     }
 
@@ -388,7 +429,7 @@ impl Entry {
             EntryKind::Main { repo, .. } => Some(Checkout::Main(repo.root().clone())),
             EntryKind::Agent { worktree, .. } => Some(Checkout::Agent(worktree.at().clone())),
             EntryKind::Adopted { checkout, .. } => Some(checkout.clone()),
-            EntryKind::Orphan { .. } => None,
+            EntryKind::Orphan { .. } | EntryKind::NoRepo { .. } => None,
         }
     }
 
@@ -398,6 +439,7 @@ impl Entry {
             EntryKind::Agent { worktree, .. } => Some(worktree.at().path()),
             EntryKind::Adopted { checkout, .. } => Some(checkout.path()),
             EntryKind::Orphan { session } => session.cwd(),
+            EntryKind::NoRepo { folder, .. } => Some(folder.at().path()),
         }
     }
 
@@ -409,7 +451,10 @@ impl Entry {
     pub fn worktree(&self) -> Option<&AgentWorktree> {
         match &self.kind {
             EntryKind::Agent { worktree, .. } => Some(worktree.at()),
-            EntryKind::Main { .. } | EntryKind::Adopted { .. } | EntryKind::Orphan { .. } => None,
+            EntryKind::Main { .. }
+            | EntryKind::Adopted { .. }
+            | EntryKind::Orphan { .. }
+            | EntryKind::NoRepo { .. } => None,
         }
     }
 
@@ -418,22 +463,25 @@ impl Entry {
     pub fn startable(&self) -> Result<Startable, Unstartable> {
         match &self.kind {
             EntryKind::Main { repo, .. } => Ok(Startable::main(repo.clone())),
-            EntryKind::Agent {
-                worktree: Hosting::Hosted(hosted),
-                ..
-            } => Ok(Startable::worktree(hosted.clone())),
-            EntryKind::Agent {
-                worktree: Hosting::Unhosted { why, .. },
-                ..
-            } => Err(Unstartable::Unhosted(why.clone())),
+            EntryKind::Agent { worktree, .. } => {
+                worktree.startable().map_err(Unstartable::Unhosted)
+            }
+            EntryKind::NoRepo { folder, .. } => folder.startable().map_err(Unstartable::Unhosted),
             EntryKind::Adopted { .. } | EntryKind::Orphan { .. } => Err(Unstartable::NotOurs),
         }
     }
 
-    pub fn removable(&self) -> Option<Removable> {
-        match self.worktree() {
-            Some(worktree) => Some(Removable::Worktree(worktree.clone())),
-            None => self.session().map(|s| Removable::Session(s.into())),
+    pub fn removable(&self) -> Result<Removable, Unremovable> {
+        match &self.kind {
+            EntryKind::Agent { worktree, .. } => Ok(Removable::Worktree(worktree.at().clone())),
+            EntryKind::Main { session, .. } => session
+                .as_ref()
+                .map(|session| Removable::Session(session.into()))
+                .ok_or(Unremovable::NothingThere),
+            EntryKind::Adopted { session, .. } | EntryKind::Orphan { session } => {
+                Ok(Removable::Session(session.into()))
+            }
+            EntryKind::NoRepo { .. } => Err(Unremovable::NoRepo),
         }
     }
 
@@ -442,24 +490,11 @@ impl Entry {
         if self.presence() == Some(Presence::Live) {
             return EntryState::Live;
         }
-        let down = |at: Startable, session: &Option<SessionInfo>| match session {
-            Some(_) => EntryState::Exited(Revival::Restart(at)),
-            None => EntryState::Idle(at),
-        };
-        match &self.kind {
-            EntryKind::Main { repo, session, .. } => down(Startable::main(repo.clone()), session),
-            EntryKind::Agent {
-                worktree: Hosting::Hosted(hosted),
-                session,
-                ..
-            } => down(Startable::worktree(hosted.clone()), session),
-            EntryKind::Agent {
-                worktree: Hosting::Unhosted { why, .. },
-                ..
-            } => EntryState::Unhostable(why.clone()),
-            EntryKind::Adopted { .. } | EntryKind::Orphan { .. } => {
-                EntryState::Exited(Revival::Resurrect)
-            }
+        match (self.startable(), self.session()) {
+            (Ok(at), Some(_)) => EntryState::Exited(Revival::Restart(at)),
+            (Ok(at), None) => EntryState::Idle(at),
+            (Err(Unstartable::Unhosted(why)), _) => EntryState::Unhostable(why),
+            (Err(Unstartable::NotOurs), _) => EntryState::Exited(Revival::Resurrect),
         }
     }
 
@@ -497,6 +532,8 @@ pub enum RepoKey {
     Root(RepoRoot),
     /// A session that doesn't belong to any repo we know of.
     Orphan(SessionName),
+    /// Every agent with no repo.
+    NoRepo,
 }
 
 impl RepoKey {
@@ -504,20 +541,23 @@ impl RepoKey {
         match self {
             Self::Root(root) => root.name(),
             Self::Orphan(name) => Cow::Borrowed(name.as_str()),
+            Self::NoRepo => Cow::Borrowed("no repo"),
         }
     }
 
     pub fn root(&self) -> Option<&RepoRoot> {
         match self {
             Self::Root(root) => Some(root),
-            Self::Orphan(_) => None,
+            Self::Orphan(_) | Self::NoRepo => None,
         }
     }
 
-    fn rank(&self) -> (String, u8, &Path, &str) {
+    fn rank(&self) -> (u8, String, u8, &Path, &str) {
         match self {
-            Self::Root(root) => (root.name().to_lowercase(), 0, root.path(), ""),
+            Self::Root(root) => (0, root.name().to_lowercase(), 0, root.path(), ""),
+            Self::NoRepo => (1, String::new(), 0, Path::new(""), ""),
             Self::Orphan(name) => (
+                0,
                 name.as_str().to_lowercase(),
                 1,
                 Path::new(""),
@@ -546,7 +586,7 @@ pub struct Counts {
     pub idle: usize,
 }
 
-/// A repo and its entries. Never empty.
+/// A repo, or another group of entries, and those in it. Never empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
     key: RepoKey,
@@ -666,5 +706,12 @@ mod tests {
         let a = RepoKey::Orphan("Api".parse().expect("parses"));
         let b = RepoKey::Orphan("api".parse().expect("parses"));
         assert_ne!(a.cmp(&b), Ordering::Equal);
+    }
+
+    #[test]
+    fn agents_with_no_repo_come_after_every_repo_and_orphan() {
+        let zoo = RepoKey::Root(RepoRoot::new("/src/zoo".into()).expect("absolute"));
+        let zzz = RepoKey::Orphan("zzz".parse().expect("parses"));
+        assert!(RepoKey::NoRepo > zoo && RepoKey::NoRepo > zzz);
     }
 }

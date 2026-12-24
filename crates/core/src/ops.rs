@@ -12,11 +12,14 @@ use crate::activity::{
 };
 use crate::conversation::OwnConversation;
 use crate::discover::{self, Warning};
-use crate::model::{self, HostedRepo, HostedWorktree, Presence, Snapshot, Startable};
+use crate::model::{
+    self, HostedRepo, HostedWorktree, Hosting, NOT_REMOVABLE_YET, Presence, Snapshot, Startable,
+    Unremovable,
+};
 use crate::names::{
     AgentName, BranchName, Checkout, InvalidPrompt, NameError, NameLimit, Prompt, SessionName,
 };
-use crate::paths::{AgentWorktree, Layout, PathError, RepoRoot, WorktreeState};
+use crate::paths::{AgentWorktree, Layout, OwnFolder, PathError, RepoRoot, WorktreeState};
 use crate::ports::{
     ActivityDetail, AgentRecord, Attachment, BranchPullRequest, CommandOutput, Fetch, Forge,
     Harness, HarnessError, HarnessId, Harnesses, HostError, LaunchCtx, ListError, Listing, Probe,
@@ -24,7 +27,7 @@ use crate::ports::{
     WhenDown, Word, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec, can_run};
-use crate::tenancy::{Occupant, Site, Tenancy};
+use crate::tenancy::{self, Named, Occupant, SessionListing, Site, Tenancy};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -55,6 +58,8 @@ pub enum Error {
     },
     #[error("{none} named {0}", none = says("no agent or session"))]
     NotFound(SessionName),
+    #[error("{0} {NOT_REMOVABLE_YET}")]
+    NotRemovableYet(SessionName),
     #[error("{0} is still being created. Try again in a moment")]
     Creating(AgentName),
     #[error("not inside a git repository (pass --repo)")]
@@ -113,6 +118,11 @@ pub enum Error {
     NotStartedYet(SessionName),
     #[error("{name} is already the session for {}", .path.display())]
     SessionElsewhere { name: SessionName, path: PathBuf },
+    #[error("{name} is already the session for {}", .folder.path().display())]
+    InOwnFolder {
+        name: SessionName,
+        folder: OwnFolder,
+    },
     #[error("{0} appeared since it was checked. Try again")]
     Appeared(AgentName),
     #[error("{branch} is checked out at {}, {}", .path.display(), says("outside the agent worktrees"))]
@@ -188,6 +198,16 @@ impl Backend {
             exe: &self.exe,
             own: self.own.as_ref(),
             attachment: self.attachment,
+        }
+    }
+}
+
+impl Error {
+    /// Why `name` wasn't removed.
+    pub fn unremovable(name: SessionName, why: Unremovable) -> Self {
+        match why {
+            Unremovable::NothingThere => Self::NotFound(name),
+            Unremovable::NoRepo => Self::NotRemovableYet(name),
         }
     }
 }
@@ -284,7 +304,7 @@ pub fn pin(svc: Services<'_>, name: &SessionName) -> Result<()> {
 }
 
 pub fn repo_for(svc: Services<'_>, dir: &Path) -> Result<Option<RepoRoot>> {
-    Ok(svc.vcs.repo_of(dir)?)
+    Ok(discover::repo_of(svc.vcs, svc.layout, dir)?)
 }
 
 /// Keeps the repo containing `dir` in the list, so the TUI shows it with
@@ -376,6 +396,88 @@ fn is_live(svc: Services<'_>, name: &SessionName) -> Result<bool> {
     ))
 }
 
+/// The session a checkout called `name` is opened with. One launched in an own
+/// folder is refused, and any other goes by name.
+fn checkout_session(svc: Services<'_>, name: &SessionName) -> Result<Option<SessionInfo>> {
+    let session = find_session(svc, name)?;
+    let folder = session
+        .as_ref()
+        .and_then(|session| tenancy::own_folder(session, svc.layout));
+    match folder {
+        Some(folder) => Err(Error::InOwnFolder {
+            name: name.clone(),
+            folder,
+        }),
+        None => Ok(session),
+    }
+}
+
+fn find_folder(svc: Services<'_>, name: &AgentName) -> Result<Option<OwnFolder>> {
+    let context = format!("scanning {}", svc.layout.own_folders_dir().display());
+    let folders = svc.layout.own_folders().map_err(io_error(context))?;
+    Ok(folders.into_iter().find(|folder| folder.name() == name))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Home {
+    Worktree(AgentWorktree),
+    Folder(OwnFolder),
+}
+
+impl Home {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Worktree(worktree) => worktree.path(),
+            Self::Folder(folder) => folder.path(),
+        }
+    }
+
+    fn startable(&self, limit: NameLimit) -> Result<Startable, NameError> {
+        match self {
+            Self::Worktree(worktree) => Hosting::admit(limit, worktree.clone()).startable(),
+            Self::Folder(folder) => Hosting::admit(limit, folder.clone()).startable(),
+        }
+    }
+}
+
+/// Where the agent `name` works, if it has a directory. `session` is the one of
+/// its name. Whether a folder has the name is up to [`Tenancy::in_folder`], as
+/// in discovery, and is settled before any worktree is looked for.
+fn find_home(
+    svc: Services<'_>,
+    name: &AgentName,
+    session: Option<&SessionInfo>,
+) -> Result<Option<Home>> {
+    let sessions = SessionListing::seen(session.map_or(&[], std::slice::from_ref), svc.layout);
+    let (folder, unread) = match find_folder(svc, name) {
+        Ok(folder) => (folder, None),
+        Err(unread) => (None, Some(unread)),
+    };
+    if let Some(folder) = folder {
+        let holder = || holder(svc, &name.session());
+        let tenancy = sessions.tenancy(&Site::NoRepo(folder.clone()));
+        if let Named::Folder(_) = tenancy.in_folder(holder)? {
+            return Ok(Some(Home::Folder(folder)));
+        }
+    }
+    let launched_in_one = sessions.dirs().any(|dir| svc.layout.among_own_folders(dir));
+    let worktree = find_worktree(svc, name)?;
+    match unread {
+        // The name may be a folder's when its session was launched in one, or
+        // when nothing else has it.
+        Some(unread) if launched_in_one || (worktree.is_none() && session.is_none()) => Err(unread),
+        Some(_) | None => Ok(worktree.map(Home::Worktree)),
+    }
+}
+
+/// Where the checkout that discovery finds under `name` is. Asks git about
+/// every repo.
+fn holder(svc: Services<'_>, name: &SessionName) -> Result<Option<PathBuf>> {
+    let listed = svc.store.repos()?;
+    let seen = discover::observe(svc.vcs, svc.host, svc.layout, &listed)?;
+    Ok(seen.checkout_named(name, svc.layout, svc.host.name_limit()))
+}
+
 /// The one agent worktree named `name`, if any.
 /// One git is still creating is an error rather than absent, so nothing
 /// tries to start or replace it. An unlinked one is still the agent's,
@@ -405,7 +507,7 @@ fn find_worktree(svc: Services<'_>, name: &AgentName) -> Result<Option<AgentWork
 
 pub(crate) struct AttachFacts<'a> {
     pub name: &'a AgentName,
-    pub existing: Option<&'a AgentWorktree>,
+    pub existing: Option<&'a Home>,
     pub session: Option<&'a SessionInfo>,
     pub repo: Option<&'a RepoRoot>,
     pub layout: &'a Layout,
@@ -467,20 +569,17 @@ pub(crate) fn plan_attach(facts: &AttachFacts<'_>) -> Result<AttachPlan> {
         // An exited agent starts again through `agent exec` rather than
         // whatever command the session host cached, so it gets today's launch.
         (
-            Some(wt),
+            Some(home),
             None
             | Some(SessionInfo {
                 status: SessionStatus::Exited { .. },
                 ..
             }),
-        ) => {
-            let hosted = HostedWorktree::admit(facts.limit, wt.clone())?;
-            Plan::Start(Start::Existing(Startable::worktree(hosted)))
-        }
-        (Some(wt), Some(s)) => Plan::Attach {
+        ) => Plan::Start(Start::Existing(home.startable(facts.limit)?)),
+        (Some(home), Some(s)) => Plan::Attach {
             session: s.name.clone(),
             presence: s.status.presence(),
-            cwd: Some(wt.path().to_path_buf()),
+            cwd: Some(home.path().to_path_buf()),
         },
         (None, Some(s)) => match &s.status {
             SessionStatus::Exited { .. } => Plan::Attach {
@@ -550,11 +649,29 @@ pub fn plan_session(svc: Services<'_>, name: &SessionName) -> Result<AttachPlan>
 
 /// Gathers the facts for `name` and plans how to reach it.
 pub fn plan(svc: Services<'_>, name: &AgentName, repo: Option<&RepoRoot>) -> Result<AttachPlan> {
-    let existing = find_worktree(svc, name)?;
     let session = find_session(svc, &name.session())?;
+    let existing = find_home(svc, name, session.as_ref())?;
     plan_attach(&AttachFacts {
         name,
         existing: existing.as_ref(),
+        session: session.as_ref(),
+        repo,
+        layout: svc.layout,
+        limit: svc.host.name_limit(),
+    })
+}
+
+/// As [`plan`], but for a checkout, so never the agent of an own folder.
+fn plan_checkout(
+    svc: Services<'_>,
+    name: &AgentName,
+    existing: Option<AgentWorktree>,
+    repo: Option<&RepoRoot>,
+) -> Result<AttachPlan> {
+    let session = checkout_session(svc, &name.session())?;
+    plan_attach(&AttachFacts {
+        name,
+        existing: existing.map(Home::Worktree).as_ref(),
         session: session.as_ref(),
         repo,
         layout: svc.layout,
@@ -905,12 +1022,7 @@ pub fn execute(
             let before = svc.store.record(&session)?;
             let opened = AgentRecord::in_new_worktree(installed.0.id().clone());
             recorded::replace(svc, &session, before.as_ref(), &opened)?;
-            start_found(
-                svc,
-                &Startable::worktree(worktree),
-                installed,
-                task.cloned(),
-            )
+            start_found(svc, &worktree.into(), installed, task.cloned())
         }
         Plan::Start(Start::Existing(at)) => start(svc, &at, harness, task.cloned()),
     }
@@ -996,7 +1108,8 @@ pub fn open_repo(svc: Services<'_>, repo: &RepoRoot, harness: &dyn Harness) -> R
 
 /// Attach to the agent whose worktree is `worktree`, starting its session
 /// if it exited or never began. Nothing is created: a worktree without a
-/// checkout is reported, not replaced.
+/// checkout is reported, not replaced. Refused when the session of its name
+/// was launched in an own folder.
 pub fn attach_here(
     svc: Services<'_>,
     worktree: &AgentWorktree,
@@ -1012,15 +1125,7 @@ pub fn attach_here(
             });
         }
     }
-    let session = find_session(svc, &worktree.name().session())?;
-    let plan = plan_attach(&AttachFacts {
-        name: worktree.name(),
-        existing: Some(worktree),
-        session: session.as_ref(),
-        repo: None,
-        layout: svc.layout,
-        limit: svc.host.name_limit(),
-    })?;
+    let plan = plan_checkout(svc, worktree.name(), Some(worktree.clone()), None)?;
     execute(svc, plan, None, harness)
 }
 
@@ -1110,7 +1215,7 @@ fn launch_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<
 /// no `name`, a pull request's agent is named after its number and branch.
 /// A pull request from the repo itself is its branch, so the agent can push
 /// to it. One from a fork is its head under `pr/N`.
-pub fn checkout(
+fn checkout(
     svc: Services<'_>,
     repo: &RepoRoot,
     target: &Checkout,
@@ -1194,7 +1299,14 @@ fn checkout_from(
             on: head.branch().cloned(),
         });
     }
+    if let Some(folder) = find_folder(svc, &name)? {
+        return Err(Error::InOwnFolder {
+            name: name.session(),
+            folder,
+        });
+    }
     let new = HostedWorktree::admit(svc.host.name_limit(), at)?;
+    checkout_session(svc, new.host().session())?;
     Installed::for_agent(svc, new.host().session(), harness)?;
     let start = match fetch {
         Fetch::PullRequest(_) => {
@@ -1227,8 +1339,8 @@ fn checkout_from(
     Ok(name)
 }
 
-/// Checks `target` out as the agent `name` in `repo` and plans reaching
-/// it with no prompt, as `checkout` then `attach` would.
+/// Checks `target` out as the agent `name` in `repo` and attaches to it with
+/// no prompt.
 pub fn checkout_launch(
     svc: Services<'_>,
     repo: &RepoRoot,
@@ -1237,7 +1349,7 @@ pub fn checkout_launch(
     harness: &dyn Harness,
 ) -> Result<Launch> {
     let name = checkout(svc, repo, target, name, harness)?;
-    let plan = plan(svc, &name, Some(repo))?;
+    let plan = plan_checkout(svc, &name, find_worktree(svc, &name)?, Some(repo))?;
     execute(svc, plan, None, harness)
 }
 

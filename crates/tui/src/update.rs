@@ -8,7 +8,9 @@ use std::time::Duration;
 use agent_core::actions::{Action, CommandLine, Context, EventName, Invocation};
 use agent_core::activity::{Activity, AgentId, Hold, Standing, State, TranscriptRef};
 use agent_core::config::KeyField;
-use agent_core::model::{Checkout, Entry, EntryState, RepoKey, Snapshot};
+use agent_core::model::{
+    Checkout, Entry, EntryState, NOT_REMOVABLE_YET, RepoKey, Snapshot, Unremovable,
+};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
 use agent_core::ops::{Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed};
 use agent_core::paths::{RepoRoot, Typed, typed_path};
@@ -3290,19 +3292,24 @@ fn request_removal(m: &mut Model) -> Vec<Effect> {
             entry.name()
         )),
         Reach::Other {
-            remove: Some(target),
-            ..
+            remove: Ok(target), ..
         } => {
             let ticket = m.ticket();
             m.overlay = Overlay::Planning {
                 ticket,
                 planning: Planning::Removal(entry.name().clone()),
             };
-            return vec![Effect::Job(Job::PlanRemoval { target, ticket })];
+            return vec![Effect::Job(Job::PlanRemoval {
+                target: *target,
+                ticket,
+            })];
         }
-        Reach::Other { remove: None, .. } => {
-            m.info(format!("{} has nothing to remove", entry.name()));
-        }
+        Reach::Other {
+            remove: Err(why), ..
+        } => m.info(match why {
+            Unremovable::NothingThere => format!("{} has nothing to remove", entry.name()),
+            Unremovable::NoRepo => format!("{} {NOT_REMOVABLE_YET}", entry.name()),
+        }),
         Reach::Restarting => m.info(format!("{} is restarting", entry.name())),
     }
     Vec::new()
@@ -4423,6 +4430,38 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn removing_an_agent_with_no_repo_is_refused_and_asks_for_nothing() {
+        let mut m = crate::fixtures::fleet_beside(1, &["stats"]);
+        m.set_cursor(Cursor::Entry(name("stats")));
+        let effects = update(&mut m, key(KeyCode::Char('D')));
+        assert!(effects.is_empty());
+        assert!(matches!(m.overlay, Overlay::None));
+        let status = m.status.expect("says why");
+        assert_eq!(status.text, "stats can't be removed yet");
+    }
+
+    #[test]
+    fn typing_the_name_of_an_idle_agent_with_no_repo_starts_it_in_its_folder() {
+        let layout = Layout::new("/w".into()).expect("absolute");
+        let folder = layout.own_folder("stats".parse().expect("parses"));
+        let obs = Observation {
+            folders: vec![folder.clone()],
+            ..Observation::default()
+        };
+        let snapshot = assemble(&obs, &layout, &[], agent_core::testing::NAME_LIMIT).0;
+        let mut m = crate::fixtures::model("/elsewhere");
+        update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+        let mut form = NewAgent::new(FormKind::New, None);
+        form.name = "stats".into();
+        let submission = m.derive(&form).submission;
+        assert!(
+            matches!(&submission, Submission::Ready(Launchable::Start { at, .. })
+                if at.cwd() == folder.path()),
+            "{submission:?}"
+        );
+    }
+
     fn snapshot(sessions: Vec<SessionInfo>, pins: &[&str]) -> agent_core::model::Snapshot {
         let obs = Observation {
             sessions: agent_core::testing::standing(sessions),
@@ -4442,6 +4481,7 @@ mod tests {
                     },
                 ),
             ],
+            folders: Vec::new(),
             warnings: Vec::new(),
         };
         let pins: Vec<SessionName> = pins.iter().map(|p| name(p)).collect();
@@ -4478,6 +4518,7 @@ mod tests {
                     },
                 ),
             ],
+            folders: Vec::new(),
             warnings: Vec::new(),
         };
         for path in extra {
@@ -4751,6 +4792,7 @@ mod tests {
                     linked: vec![wt(&format!("/w/api/{long}"))],
                 },
             )],
+            folders: Vec::new(),
             warnings: Vec::new(),
         };
         let snapshot = assemble(
@@ -6060,6 +6102,7 @@ mod tests {
                     linked: vec![on_branch("/w/api/fix", "feature/x"), wt("/w/api/idle")],
                 },
             )],
+            folders: Vec::new(),
             warnings: Vec::new(),
         };
         let snapshot = assemble(
@@ -7769,6 +7812,7 @@ mod tests {
                 identity: Identity::Unidentified,
             }]),
             repos,
+            folders: Vec::new(),
             warnings: Vec::new(),
         };
         let pins = [name("api")];
@@ -7953,6 +7997,7 @@ mod tests {
                     )
                 })
                 .into(),
+            folders: Vec::new(),
             warnings: Vec::new(),
         };
         let snapshot = assemble(
@@ -8459,6 +8504,7 @@ mod tests {
                 "/w/helpcentre0/obs-layout-4",
             )]),
             repos: Vec::new(),
+            folders: Vec::new(),
             warnings: Vec::new(),
         };
         let layout = agent_core::paths::Layout::new("/w".into()).expect("absolute");

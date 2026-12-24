@@ -413,7 +413,7 @@ fn a_session_shown_without_a_worktree_is_removed_as_the_host_listed_it() {
             .expect("shown");
         assert_eq!(
             shown.removable(),
-            Some(Removable::Session(ListedSession::from(&sessions(&w)[0])))
+            Ok(Removable::Session(ListedSession::from(&sessions(&w)[0])))
         );
     }
 }

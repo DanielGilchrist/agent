@@ -11,7 +11,7 @@ use agent_core::brand::{self, says};
 use agent_core::command;
 use agent_core::config::Config;
 use agent_core::editor::{Editor, EditorError, Target};
-use agent_core::model::{Entry, ListedSession, Presence, Removable};
+use agent_core::model::{Entry, ListedSession, Presence, Removable, RepoKey};
 use agent_core::names::{AgentName, BranchName, Checkout, Prompt, SessionName};
 use agent_core::ops::{
     self, Backend, BackgroundFate, Consent, Deletes, Delivery, DoomedBranch, Hazard, Launch,
@@ -564,7 +564,8 @@ fn repo_arg(svc: Services<'_>, repo: Option<PathBuf>) -> Result<Option<RepoRoot>
     Ok(ops::repo_for(svc, &dir)?)
 }
 
-/// The session for the agent worktree or repo checkout containing the cwd.
+/// The session for the agent worktree, own folder or repo checkout containing
+/// the cwd.
 fn infer_name(svc: Services<'_>, name: Option<SessionName>) -> Result<SessionName> {
     if let Some(name) = name {
         return Ok(name);
@@ -572,6 +573,9 @@ fn infer_name(svc: Services<'_>, name: Option<SessionName>) -> Result<SessionNam
     let cwd = cwd()?;
     if let Some(wt) = svc.layout.enclosing(&cwd) {
         return Ok(wt.name().session());
+    }
+    if let Some(folder) = svc.layout.enclosing_folder(&cwd) {
+        return Ok(folder.name().session());
     }
     Ok(entry_around(svc, &cwd)?.name().clone())
 }
@@ -597,9 +601,12 @@ fn infer_removable(svc: Services<'_>) -> Result<Removable> {
         }
         Some((_, WorktreeState::Gone)) | None => {}
     }
+    if let Some(folder) = svc.layout.enclosing_folder(&cwd) {
+        return Err(ops::Error::NotRemovableYet(folder.name().session()).into());
+    }
     let entry = entry_around(svc, &cwd)?;
     let target = entry.removable();
-    Ok(target.ok_or_else(|| ops::Error::NotFound(entry.name().clone()))?)
+    Ok(target.map_err(|why| ops::Error::unremovable(entry.name().clone(), why))?)
 }
 
 fn read_prompt(file: &Path) -> Result<Prompt> {
@@ -1099,13 +1106,11 @@ fn ls(svc: Services<'_>) -> Result<()> {
             let path = e
                 .path()
                 .map_or_else(|| "-".into(), |p| p.display().to_string());
-            [
-                repo.name().into_owned(),
-                e.name().to_string(),
-                state.into(),
-                pin,
-                path,
-            ]
+            let group = match repo.key() {
+                RepoKey::Root(_) | RepoKey::Orphan(_) => repo.name().into_owned(),
+                RepoKey::NoRepo => "-".into(),
+            };
+            [group, e.name().to_string(), state.into(), pin, path]
         })
         .collect();
     if rows.is_empty() {
@@ -1328,15 +1333,8 @@ fn checkout_command(
     harness: &dyn Harness,
 ) -> Result<()> {
     let repo = repo_arg(svc, repo)?.ok_or(ops::Error::NoRepo)?;
-    let name = ops::checkout(svc, &repo, branch, name, harness)?;
-    attach(
-        svc,
-        &Attachable::Agent(name),
-        Seed::None,
-        Some(&repo),
-        frontend,
-        harness,
-    )
+    let launch = ops::checkout_launch(svc, &repo, branch, name, harness)?;
+    finish(launch, frontend)
 }
 
 /// The TUI embeds sessions in its own pane, everything else attaches the

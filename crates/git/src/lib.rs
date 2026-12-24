@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use agent_core::model::{self, Head, Worktree};
 use agent_core::names::{self, BranchName, NameError, PullRequest};
-use agent_core::paths::{AgentWorktree, RepoRoot};
+use agent_core::paths::{AgentWorktree, RepoRoot, Searchable};
 use agent_core::ports::{
     Added, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change, ChangeKind,
     Checkout, Compared, DiffBase, Edit, Fetch, FileDiff, FileState, Forge, Lines, ListError,
@@ -755,7 +755,8 @@ impl Git {
 }
 
 impl Vcs for Git {
-    fn repo_of(&self, dir: &Path) -> Result<Option<RepoRoot>, CommandError> {
+    fn repo_of(&self, dir: Searchable<'_>) -> Result<Option<RepoRoot>, CommandError> {
+        let dir = dir.path();
         if !dir.is_dir() {
             return Ok(None);
         }
@@ -1379,7 +1380,7 @@ mod tests {
     fn fetching_a_ref_origin_lacks_is_nothing_fetched_not_a_failure() {
         let (_tmp, origin, work) = clone_with(&[]);
         let work = work.canonicalize().expect("exists");
-        let repo = Git.repo_of(&work).expect("succeeds").expect("a repo");
+        let repo = repo_of(&work).expect("a repo");
         let branch = |name: &str| name.parse::<BranchName>().expect("parses");
         Git.fetch(&repo, &Fetch::Branch(branch("nosuch")))
             .expect("a branch origin lacks is nothing fetched");
@@ -1453,7 +1454,7 @@ mod tests {
         ]);
 
         let dir = dir.canonicalize().expect("exists");
-        let repo = Git.repo_of(&dir).expect("succeeds").expect("succeeds");
+        let repo = repo_of(&dir).expect("a repo");
         assert_eq!(repo.path(), dir);
         assert_eq!(
             Git.head(&at(&dir)).expect("succeeds"),
@@ -1469,7 +1470,7 @@ mod tests {
                 .expect("succeeds"),
             None
         );
-        assert!(Git.repo_of(Path::new("/")).expect("succeeds").is_none());
+        assert!(repo_of(Path::new("/")).is_none());
         assert_eq!(
             Git.branch_state(&repo, &main).expect("succeeds"),
             BranchState::Unknown,
@@ -1593,6 +1594,12 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn repo_of(dir: &Path) -> Option<RepoRoot> {
+        let layout = agent_core::paths::Layout::new("/w".into()).expect("absolute");
+        let dir = layout.searchable(dir).expect("no own folder");
+        Git.repo_of(dir).expect("succeeds")
     }
 
     /// An origin on `main` committed with `files`, and a clone of it.
@@ -2102,7 +2109,7 @@ mod tests {
                 "{commit} init && git remote add origin ../origin.git && git push -q -u origin main && git remote set-head origin main"
             ),
         );
-        let repo = Git.repo_of(&work).expect("succeeds").expect("succeeds");
+        let repo = repo_of(&work).expect("a repo");
 
         sh(
             &work,

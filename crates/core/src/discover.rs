@@ -1,5 +1,6 @@
 use std::collections::hash_map::{self, HashMap};
 use std::collections::{BTreeSet, HashSet};
+use std::convert::Infallible;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,10 +9,10 @@ use crate::model::{
     Checkout, Entry, EntryKind, Head, HostedRepo, Hosting, Repo, RepoKey, Snapshot, Worktree,
 };
 use crate::names::{NameError, NameLimit, SessionName};
-use crate::paths::{Layout, RepoRoot, Unlink, WorktreeState};
-use crate::ports::{HostError, RepoWorktrees, SessionHost, Vcs};
+use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Unlink, WorktreeState};
+use crate::ports::{HostError, RepoWorktrees, SessionHost, SessionInfo, Vcs};
 use crate::process::{CommandError, parallel_map};
-use crate::tenancy::{Occupant, SessionListing, Site, Stray, Tenancy};
+use crate::tenancy::{Named, Occupant, SessionListing, Site, Stray, Tenancy};
 
 /// Something discovery skipped, without failing as a whole.
 #[derive(Debug)]
@@ -128,7 +129,37 @@ impl fmt::Display for Warning {
 pub struct Observation {
     pub sessions: SessionListing,
     pub repos: Vec<(RepoRoot, RepoWorktrees)>,
+    pub folders: Vec<OwnFolder>,
     pub warnings: Vec<Warning>,
+}
+
+impl Observation {
+    /// Every main checkout and agent worktree, repo by repo.
+    fn in_repos(
+        &self,
+        layout: &Layout,
+        limit: NameLimit,
+        warnings: &mut Vec<Warning>,
+    ) -> Vec<Found<'_>> {
+        self.repos
+            .iter()
+            .flat_map(|(root, worktrees)| in_repo(layout, limit, root, worktrees, warnings))
+            .collect()
+    }
+
+    /// The path of the first checkout that wants `name`.
+    pub(crate) fn checkout_named(
+        &self,
+        name: &SessionName,
+        layout: &Layout,
+        limit: NameLimit,
+    ) -> Option<PathBuf> {
+        self.in_repos(layout, limit, &mut Vec::new())
+            .iter()
+            .map(Found::site)
+            .find(|site| site.name() == *name)
+            .map(|site| site.path().to_path_buf())
+    }
 }
 
 /// Where a candidate path came from, which decides what not being in a
@@ -164,11 +195,37 @@ pub fn observe(
             }),
         }
     }
+    let folders = own_folders(layout).unwrap_or_else(|warning| {
+        warnings.push(warning);
+        Vec::new()
+    });
     Ok(Observation {
         sessions,
         repos,
+        folders,
         warnings,
     })
+}
+
+pub(crate) fn own_folders(layout: &Layout) -> Result<Vec<OwnFolder>, Warning> {
+    layout.own_folders().map_err(|error| Warning::Scan {
+        root: layout.own_folders_dir(),
+        error,
+    })
+}
+
+/// The repo `dir` is in. What an agent with no repo made in its folder is
+/// none, even when `dir` only links to it.
+pub(crate) fn repo_of(
+    vcs: &dyn Vcs,
+    layout: &Layout,
+    dir: &Path,
+) -> Result<Option<RepoRoot>, CommandError> {
+    let Some(dir) = layout.searchable(dir) else {
+        return Ok(None);
+    };
+    let repo = vcs.repo_of(dir)?;
+    Ok(repo.filter(|root| !layout.among_own_folders(root.path())))
 }
 
 /// The repo of every session, agent worktree and `listed` repo.
@@ -206,7 +263,7 @@ pub(crate) fn roots(
     let mut roots = BTreeSet::new();
     for ((path, candidate), result) in candidates
         .iter()
-        .zip(parallel_map(&paths, |p| vcs.repo_of(p)))
+        .zip(parallel_map(&paths, |p| repo_of(vcs, layout, p)))
     {
         match (result, candidate) {
             (Ok(Some(root)), _) => {
@@ -297,7 +354,9 @@ fn has_git_dir(path: &Path) -> bool {
 /// session was launched there, then in the order the repos came. One that is
 /// [`Tenancy::Theirs`] never does, and is hidden with a warning. Any session
 /// left joins the innermost checkout holding its cwd, or becomes a
-/// single-entry orphan repo.
+/// single-entry orphan repo. The folder of an agent with no repo makes its
+/// entry, with or without a session, when [`Tenancy::in_folder`] says it has
+/// the name.
 pub fn assemble(
     obs: &Observation,
     layout: &Layout,
@@ -305,11 +364,7 @@ pub fn assemble(
     limit: NameLimit,
 ) -> (Snapshot, Vec<Warning>) {
     let mut warnings = Vec::new();
-    let found: Vec<Found<'_>> = obs
-        .repos
-        .iter()
-        .flat_map(|(root, worktrees)| sites(layout, limit, root, worktrees, &mut warnings))
-        .collect();
+    let found = obs.in_repos(layout, limit, &mut warnings);
     let mut claims = Claims {
         limit,
         holders: HashMap::new(),
@@ -319,15 +374,26 @@ pub fn assemble(
 
     let mut unproven = Vec::new();
     for found in found {
-        match obs.sessions.tenancy(&found.site) {
+        let site = found.site();
+        match obs.sessions.tenancy(&site) {
             Tenancy::Ours(session) => claims.claim(found, &session.into()),
             Tenancy::Unplaced(session) => unproven.push((found, session.into())),
             Tenancy::Vacant(vacancy) => unproven.push((found, vacancy.into())),
-            Tenancy::Theirs { at } => claims.hide(&found.site, at),
+            Tenancy::Theirs { at } => claims.hide(&site, at),
         }
     }
     for (found, occupant) in unproven {
         claims.claim(found, &occupant);
+    }
+    for folder in &obs.folders {
+        let found = Found::NoRepo(folder.clone());
+        let site = found.site();
+        let holder = || Ok::<_, Infallible>(claims.holders.get(&site.name()).cloned());
+        let Ok(named) = obs.sessions.tenancy(&site).in_folder(holder);
+        match named {
+            Named::Folder(occupant) => claims.claim(found, &occupant),
+            Named::Other(at) => claims.hide(&site, at),
+        }
     }
 
     let checkouts: Vec<(&RepoRoot, &Worktree, Checkout)> = obs
@@ -340,7 +406,7 @@ pub fn assemble(
         .strays(|name| claims.holders.contains_key(name))
         .collect();
     for stray in strays {
-        let (key, kind) = placement(&stray, &checkouts);
+        let (key, kind) = placement(&stray, layout, &checkouts);
         claims.add(key, Entry::new(stray.name().clone(), kind));
     }
 
@@ -374,8 +440,8 @@ impl VanishedPins {
 /// [`assemble`], plus the pins to drop. A pin is dropped only when no entry,
 /// no session and no repo (observed or in the catalogue) has its name, and
 /// only when discovery skipped nothing: no warning that hides agents, an
-/// unreadable catalogue dir, or no agent worktree on disk at all, which is
-/// what a different or missing worktrees root looks like.
+/// unreadable catalogue dir, or no agent worktree or own folder on disk at
+/// all, which is what a different or missing worktrees root looks like.
 pub fn assemble_checked(
     obs: &Observation,
     layout: &Layout,
@@ -403,11 +469,12 @@ pub fn assemble_checked(
         .filter(|pin| snapshot.entry(pin).is_none() && !repo_names.contains(*pin))
         .cloned()
         .collect();
-    let saw_agents = obs
+    let saw_worktrees = obs
         .repos
         .iter()
         .flat_map(|(_, worktrees)| &worktrees.linked)
         .any(|wt| layout.worktree_at(&wt.path).is_some());
+    let saw_agents = saw_worktrees || !obs.folders.is_empty();
     let vanished = if hidden || !saw_agents {
         VanishedPins::default()
     } else {
@@ -420,14 +487,63 @@ pub fn assemble_checked(
     }
 }
 
-struct Found<'a> {
-    root: &'a RepoRoot,
-    head: &'a Head,
-    site: Site,
+enum Found<'a> {
+    Main {
+        repo: HostedRepo,
+        head: &'a Head,
+    },
+    Agent {
+        root: &'a RepoRoot,
+        worktree: AgentWorktree,
+        head: &'a Head,
+    },
+    NoRepo(OwnFolder),
+}
+
+impl Found<'_> {
+    fn site(&self) -> Site {
+        match self {
+            Self::Main { repo, .. } => Site::Main(repo.clone()),
+            Self::Agent { worktree, .. } => Site::Agent(worktree.clone()),
+            Self::NoRepo(folder) => Site::NoRepo(folder.clone()),
+        }
+    }
+
+    fn shown(self, limit: NameLimit, session: Option<SessionInfo>) -> (RepoKey, EntryKind) {
+        match self {
+            Self::Main { repo, head } => (
+                RepoKey::Root(repo.root().clone()),
+                EntryKind::Main {
+                    repo,
+                    head: head.clone(),
+                    session,
+                },
+            ),
+            Self::Agent {
+                root,
+                worktree,
+                head,
+            } => (
+                RepoKey::Root(root.clone()),
+                EntryKind::Agent {
+                    worktree: Hosting::admit(limit, worktree),
+                    head: head.clone(),
+                    session,
+                },
+            ),
+            Self::NoRepo(folder) => (
+                RepoKey::NoRepo,
+                EntryKind::NoRepo {
+                    folder: Hosting::admit(limit, folder),
+                    session,
+                },
+            ),
+        }
+    }
 }
 
 /// One repo's main checkout, then its agent worktrees.
-fn sites<'a>(
+fn in_repo<'a>(
     layout: &Layout,
     limit: NameLimit,
     root: &'a RepoRoot,
@@ -435,10 +551,9 @@ fn sites<'a>(
     warnings: &mut Vec<Warning>,
 ) -> Vec<Found<'a>> {
     let main = match HostedRepo::admit(limit, root.clone()) {
-        Ok(repo) => Some(Found {
-            root,
+        Ok(repo) => Some(Found::Main {
+            repo,
             head: &worktrees.main.head,
-            site: Site::Main(repo),
         }),
         Err(error) => {
             warnings.push(Warning::Unnamed {
@@ -449,10 +564,10 @@ fn sites<'a>(
         }
     };
     let agents = worktrees.linked.iter().filter_map(|wt| {
-        Some(Found {
+        Some(Found::Agent {
             root,
+            worktree: layout.worktree_at(&wt.path)?,
             head: &wt.head,
-            site: Site::Agent(layout.worktree_at(&wt.path)?),
         })
     });
     main.into_iter().chain(agents).collect()
@@ -476,14 +591,17 @@ fn checkouts<'a>(
         .collect()
 }
 
-/// Where a session that no checkout claimed is shown.
+/// Where a session that no checkout claimed is shown. One launched among the
+/// folders of agents with no repo is in none, even when a repo holds them all.
 fn placement(
     stray: &Stray<'_>,
+    layout: &Layout,
     checkouts: &[(&RepoRoot, &Worktree, Checkout)],
 ) -> (RepoKey, EntryKind) {
+    let own_folders = layout.own_folders_dir();
     let innermost = checkouts
         .iter()
-        .filter(|(_, wt, _)| stray.is_within(&wt.path))
+        .filter(|(_, wt, _)| stray.is_within(&wt.path) && !stray.is_within(&own_folders))
         .max_by_key(|(_, wt, _)| wt.path.as_os_str().len());
     match innermost {
         Some((root, wt, checkout)) => (
@@ -506,7 +624,7 @@ struct Claims {
 impl Claims {
     /// Shows the site under its name, or hides it if the name is taken.
     fn claim(&mut self, found: Found<'_>, occupant: &Occupant) {
-        let Found { root, head, site } = found;
+        let site = found.site();
         let name = site.name();
         match self.holders.entry(name.clone()) {
             hash_map::Entry::Occupied(taken) => {
@@ -515,20 +633,8 @@ impl Claims {
             }
             hash_map::Entry::Vacant(free) => {
                 free.insert(site.path().to_path_buf());
-                let head = head.clone();
-                let kind = match site {
-                    Site::Main(repo) => EntryKind::Main {
-                        repo,
-                        head,
-                        session: occupant.session(),
-                    },
-                    Site::Agent(worktree) => EntryKind::Agent {
-                        worktree: Hosting::admit(self.limit, worktree),
-                        head,
-                        session: occupant.session(),
-                    },
-                };
-                self.add(RepoKey::Root(root.clone()), Entry::new(name, kind));
+                let (key, kind) = found.shown(self.limit, occupant.session());
+                self.add(key, Entry::new(name, kind));
             }
         }
     }
@@ -566,7 +672,7 @@ fn pin_present(grouped: &mut [(RepoKey, Vec<Entry>)], pins: &[SessionName]) {
 mod tests {
     use super::*;
     use crate::model::{EntryState, Presence};
-    use crate::ports::{Identity, SessionInfo, SessionStatus};
+    use crate::ports::{Identity, SessionStatus};
     use crate::tenancy::Now;
     use crate::testing::NAME_LIMIT;
 
@@ -629,7 +735,7 @@ mod tests {
     }
 
     fn removed(n: &str, presence: Presence, cwd: &str) -> Seen {
-        session(n, presence, Some(cwd), Now::RemovedWorktree)
+        session(n, presence, Some(cwd), Now::RemovedAgent)
     }
 
     fn unknown(n: &str, presence: Presence) -> Seen {
@@ -658,6 +764,7 @@ mod tests {
         let obs = Observation {
             sessions: listing(sessions),
             repos,
+            folders: Vec::new(),
             warnings: Vec::new(),
         };
         let (snap, warnings) = assemble(&obs, &layout(), &[], NAME_LIMIT);
@@ -673,6 +780,7 @@ mod tests {
                     EntryKind::Agent { .. } => "agent",
                     EntryKind::Adopted { .. } => "adopted",
                     EntryKind::Orphan { .. } => "orphan",
+                    EntryKind::NoRepo { .. } => "no repo",
                 };
                 let path = entry.path().map(|p| p.display().to_string());
                 (kind, path.unwrap_or_default(), entry.presence())
@@ -788,6 +896,21 @@ mod tests {
     }
 
     #[test]
+    fn a_session_whose_own_folder_is_gone_isnt_adopted_by_a_repo_holding_the_worktrees_root() {
+        let layout = Layout::new("/home/d/w".into()).expect("absolute");
+        for (cwd, orphan) in [("/home/d/w/.no-repo/stats", true), ("/home/d/w/x", false)] {
+            let obs = Observation {
+                sessions: listing(&[removed("stats", Presence::Live, cwd)]),
+                repos: vec![repo("/home/d", &[])],
+                ..Observation::default()
+            };
+            let (snap, _) = assemble(&obs, &layout, &[], NAME_LIMIT);
+            let (_, entry) = snap.entry(&name("stats")).expect("listed");
+            assert_eq!(matches!(entry.kind(), EntryKind::Orphan { .. }), orphan);
+        }
+    }
+
+    #[test]
     fn a_checkout_whose_own_path_is_gone_still_has_its_session_before_any_other() {
         for repos in both_orders(vec![
             repo("/src/api", &[]),
@@ -855,6 +978,7 @@ mod tests {
         let obs = Observation {
             sessions: listing(&[live("fix", "/w/api/fix"), exited("api")]),
             repos: vec![repo("/src/api", &["/w/api/fix", "/w/api/idle"])],
+            folders: Vec::new(),
             warnings: Vec::new(),
         };
         let snap = snapshot(&obs, &[]);
@@ -887,6 +1011,7 @@ mod tests {
         let obs = Observation {
             sessions: SessionListing::default(),
             repos: vec![repo("/src/api", &["/w/api/a-worktree-name-over-the-limit"])],
+            folders: Vec::new(),
             warnings: Vec::new(),
         };
         let snap = snapshot(&obs, &[]);
@@ -897,7 +1022,7 @@ mod tests {
             long.state(),
             EntryState::Unhostable(NameError::TooLong { limit: 20, .. })
         ));
-        assert!(long.removable().is_some());
+        assert!(long.removable().is_ok());
     }
 
     #[test]
@@ -944,6 +1069,7 @@ mod tests {
         let obs = Observation {
             sessions: listing(&[live("scratch", "/src/api/sub/dir")]),
             repos: vec![repo("/src/api", &[])],
+            folders: Vec::new(),
             warnings: Vec::new(),
         };
         let snap = snapshot(&obs, &[]);
@@ -973,6 +1099,7 @@ mod tests {
         let obs = Observation {
             sessions: listing(&[exited("api")]),
             repos: vec![repo("/a/api", &[]), repo("/b/api", &[])],
+            folders: Vec::new(),
             warnings: Vec::new(),
         };
         let (snap, warnings) = assemble(&obs, &layout(), &[], NAME_LIMIT);
@@ -1139,10 +1266,13 @@ mod tests {
     }
 
     #[test]
-    fn no_agent_worktree_on_disk_withholds_the_pruning() {
-        let obs = api_with(&[]);
+    fn no_agent_worktree_or_own_folder_on_disk_withholds_the_pruning() {
+        let mut obs = api_with(&[]);
         let found = checked(&obs, &[name("gone")], &Catalogue::default());
         assert_eq!(vanished(&found), [] as [&str; 0]);
+        obs.folders = vec![layout().own_folder("stats".parse().expect("parses"))];
+        let found = checked(&obs, &[name("gone"), name("stats")], &Catalogue::default());
+        assert_eq!(vanished(&found), ["gone"]);
     }
 
     #[test]

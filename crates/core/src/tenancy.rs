@@ -1,6 +1,6 @@
-//! Which checkout a session belongs to. Session names are global, so two
-//! checkouts can want the same one, and the directory a session was launched
-//! in says whose it is.
+//! Which checkout or folder a session belongs to. Session names are global, so
+//! two can want the same one, and the directory a session was launched in says
+//! whose it is.
 
 use std::fmt;
 use std::io;
@@ -13,7 +13,7 @@ use crate::model::{
 };
 use crate::names::SessionName;
 use crate::ops;
-use crate::paths::{AgentWorktree, Layout, RepoRoot, WorktreeState, resolved};
+use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, WorktreeState, resolved};
 use crate::ports::{
     AgentRecord, HostError, Replaced, Reserved, SessionHost, SessionInfo, SessionStatus, Store,
 };
@@ -23,9 +23,9 @@ use crate::process::parallel_map;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Now {
     Standing,
-    /// Gone from where agent worktrees live. A main checkout never lived
-    /// there, so none can have moved from it.
-    RemovedWorktree,
+    /// Gone from where agent worktrees or own folders live. A main checkout
+    /// never lived there, so none can have moved from it.
+    RemovedAgent,
     /// Gone from anywhere else, as when a repo is moved or renamed.
     Gone,
 }
@@ -45,9 +45,9 @@ impl Now {
             Self::Standing
         } else if [launched, real]
             .iter()
-            .any(|path| layout.enclosing(path).is_some())
+            .any(|path| layout.enclosing(path).is_some() || layout.among_own_folders(path))
         {
-            Self::RemovedWorktree
+            Self::RemovedAgent
         } else {
             Self::Gone
         }
@@ -74,6 +74,25 @@ impl LaunchDir {
             launched,
             real,
         }
+    }
+}
+
+/// The folder of an agent with no repo that `session` was launched in, while
+/// that directory stands. Reads the disk.
+pub(crate) fn own_folder(session: &SessionInfo, layout: &Layout) -> Option<OwnFolder> {
+    match LaunchDir::look(session.cwd()?.to_path_buf(), layout) {
+        LaunchDir::Known {
+            launched,
+            real,
+            now: Now::Standing,
+        } => [launched, real]
+            .iter()
+            .find_map(|path| layout.enclosing_folder(path)),
+        LaunchDir::Known {
+            now: Now::RemovedAgent | Now::Gone,
+            ..
+        }
+        | LaunchDir::Unknown => None,
     }
 }
 
@@ -107,7 +126,7 @@ impl SessionListing {
         Ok(Self::seen(&host.sessions()?, layout))
     }
 
-    fn seen(sessions: &[SessionInfo], layout: &Layout) -> Self {
+    pub(crate) fn seen(sessions: &[SessionInfo], layout: &Layout) -> Self {
         Self(parallel_map(sessions, |session| {
             SeenSession::placed(session.clone(), |cwd| LaunchDir::look(cwd, layout))
         }))
@@ -139,7 +158,7 @@ impl SessionListing {
             }
             LaunchDir::Known {
                 launched,
-                now: Now::Standing | Now::RemovedWorktree,
+                now: Now::Standing | Now::RemovedAgent,
                 ..
             } => Tenancy::Theirs {
                 at: launched.clone(),
@@ -204,11 +223,13 @@ impl Stray<'_> {
     }
 }
 
-/// A checkout that can have a session of its own, launched at its path.
+/// A checkout or folder that can have a session of its own, launched at its
+/// path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Site {
     Main(HostedRepo),
     Agent(AgentWorktree),
+    NoRepo(OwnFolder),
 }
 
 impl Site {
@@ -216,6 +237,7 @@ impl Site {
         match self {
             Self::Main(repo) => repo.host().session().clone(),
             Self::Agent(worktree) => worktree.name().session(),
+            Self::NoRepo(folder) => folder.name().session(),
         }
     }
 
@@ -223,6 +245,7 @@ impl Site {
         match self {
             Self::Main(repo) => repo.root().path(),
             Self::Agent(worktree) => worktree.path(),
+            Self::NoRepo(folder) => folder.path(),
         }
     }
 }
@@ -247,7 +270,7 @@ pub(crate) enum Tenancy {
     Vacant(Vacancy),
     Ours(OurSession),
     /// Launched `at` another directory, which is still there or was an
-    /// agent's worktree.
+    /// agent's.
     Theirs {
         at: PathBuf,
     },
@@ -268,6 +291,33 @@ impl Tenancy {
         sessions.retain(|session| session.name == name);
         Ok(SessionListing::seen(&sessions, layout).tenancy(site))
     }
+
+    /// Who has the name of the folder this is the tenancy of. A `checkout`
+    /// with the name has it unless the session was launched in the folder. It
+    /// is looked for only when the session doesn't say.
+    pub(crate) fn in_folder<E>(
+        self,
+        checkout: impl FnOnce() -> Result<Option<PathBuf>, E>,
+    ) -> Result<Named, E> {
+        let occupant: Occupant = match self {
+            Self::Ours(session) => return Ok(Named::Folder(session.into())),
+            Self::Theirs { at } => return Ok(Named::Other(at)),
+            Self::Vacant(vacancy) => vacancy.into(),
+            Self::Unplaced(session) => session.into(),
+        };
+        Ok(match checkout()? {
+            Some(at) => Named::Other(at),
+            None => Named::Folder(occupant),
+        })
+    }
+}
+
+/// Who has a name that an own folder wants.
+#[derive(Debug)]
+pub(crate) enum Named {
+    Folder(Occupant),
+    /// The checkout or launch directory at this path.
+    Other(PathBuf),
 }
 
 /// The session a checkout is shown and opened with, or that it has none.
@@ -484,7 +534,7 @@ impl Picked {
                 Tenancy::Unplaced(_) => named == 1,
                 Tenancy::Vacant(_) | Tenancy::Theirs { .. } => false,
             },
-            Site::Agent(_) => false,
+            Site::Agent(_) | Site::NoRepo(_) => false,
         })?;
         let scratch = match &kept {
             Kept::Own => OwnScratch::look(svc, name)?.into(),
@@ -574,7 +624,7 @@ pub enum Keeper {
     /// The checkout at this path has the name too, and starts with what is
     /// kept under it.
     Namesake(PathBuf),
-    /// A repo couldn't be read, and it may have the name.
+    /// A repo or the own folders couldn't be read, and may have the name.
     Unread(String),
 }
 
@@ -677,10 +727,10 @@ pub(crate) enum Kept {
 }
 
 impl Kept {
-    /// Looks for an agent worktree or main checkout called `name` other than
-    /// the one `is_it` picks, which is told how many have the name. Case is ignored, since the store's files can be
-    /// on a disk that ignores it. Reads the disk and asks git about every
-    /// repo.
+    /// Looks for an agent worktree, main checkout or own folder called `name`
+    /// other than the one `is_it` picks, which is told how many have the name.
+    /// Case is ignored, since the store's files can be on a disk that ignores
+    /// it. Reads the disk and asks git about every repo.
     fn of(
         svc: ops::Services<'_>,
         name: &SessionName,
@@ -691,6 +741,10 @@ impl Kept {
             context: format!("scanning {}", svc.layout.root().display()),
             source,
         })?;
+        let (folders, unread) = match discover::own_folders(svc.layout) {
+            Ok(folders) => (folders, None),
+            Err(warning) => (Vec::new(), Some(warning)),
+        };
         let worktrees = worktrees.into_iter().filter_map(|(at, state)| match state {
             WorktreeState::Ready | WorktreeState::Initialising | WorktreeState::Unlinked(_) => {
                 Some(Site::Agent(at))
@@ -706,6 +760,7 @@ impl Kept {
         let (roots, warnings) = discover::roots(svc.vcs, &sessions, svc.layout, &listed);
         let named: Vec<Site> = worktrees
             .chain(roots.iter().filter_map(main))
+            .chain(folders.into_iter().map(Site::NoRepo))
             .filter(&has_name)
             .collect();
         let other = |site: &Site| has_name(site) && !is_it(site, named.len());
@@ -713,8 +768,9 @@ impl Kept {
             return Ok(Self::Shared(Keeper::Namesake(site.path().to_path_buf())));
         }
         let wanted = |root: &RepoRoot| main(root).is_some_and(|site| other(&site));
-        Ok(warnings
+        Ok(unread
             .iter()
+            .chain(&warnings)
             .find(|warning| warning.may_hide(&listed, wanted))
             .map_or(Self::Own, |warning| {
                 Self::Shared(Keeper::Unread(warning.to_string()))
@@ -1002,9 +1058,9 @@ mod tests {
         ] {
             assert_eq!(now(&gone, &layout), Now::Gone, "{}", gone.display());
         }
-        for removed in ["w/web/api", "w/web/api/sub"] {
+        for removed in ["w/web/api", "w/web/api/sub", "w/.no-repo/api"] {
             let removed = base.path().join(removed);
-            assert_eq!(now(&removed, &layout), Now::RemovedWorktree);
+            assert_eq!(now(&removed, &layout), Now::RemovedAgent);
             std::fs::create_dir_all(&removed).expect("creates");
             assert_eq!(now(&removed, &layout), Now::Standing);
             std::fs::remove_dir_all(base.path().join("w")).expect("removes");

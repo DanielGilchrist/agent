@@ -431,7 +431,7 @@ fn a_start_that_cannot_mark_its_launch_withdraws_its_prompt_and_creates_nothing(
 #[test]
 fn a_launch_leaves_a_record_replaced_before_it_could_acknowledge_the_prompt() {
     let w = World::new();
-    record_for_fix(&w);
+    w.records("fix");
     let pending = stored(&w).relaunched(Some(prompt("seen")));
     w.store
         .records
@@ -714,9 +714,9 @@ fn restarts_keep_the_agents_recorded_harness() {
         .insert(session("fix"), record);
     let result = start(
         w.svc(),
-        &Startable::worktree(
-            HostedWorktree::admit(crate::testing::NAME_LIMIT, wt.clone()).expect("admitted"),
-        ),
+        &HostedWorktree::admit(crate::testing::NAME_LIMIT, wt.clone())
+            .expect("admitted")
+            .into(),
         w.harness(),
         None,
     );
@@ -2049,13 +2049,6 @@ fn a_record_from_an_earlier_run_reads_as_booting_as_soon_as_the_session_starts()
     assert_eq!(hold_of_fix(&w), Some(Hold::Booting));
 }
 
-fn record_for_fix(w: &World) {
-    w.store.records.lock().expect("lock").insert(
-        session("fix"),
-        AgentRecord::new(w.harness().id().clone(), None),
-    );
-}
-
 #[test]
 fn a_session_agent_did_not_start_is_not_marked_when_it_resurrects() {
     let w = World::new();
@@ -2078,7 +2071,7 @@ fn a_session_that_cannot_be_created_ends_instead_of_booting_for_good() {
 #[test]
 fn a_launch_mark_that_cannot_be_written_does_not_stop_the_launch() {
     let w = World::new();
-    record_for_fix(&w);
+    w.records("fix");
     *w.store.mark_fails.lock().expect("lock") = true;
     let spec = exec_spec(w.svc(), &session("fix"), Path::new("/x"));
     assert!(spec.is_ok(), "{spec:?}");
@@ -2096,7 +2089,7 @@ fn a_launch_that_cannot_start_the_harness_ends_instead_of_booting_for_good() {
 fn resurrecting_an_exited_session_marks_its_record_booting_first() {
     let w = World::new();
     w.existing_worktree("fix");
-    record_for_fix(&w);
+    w.records("fix");
     w.add_session("fix", SessionStatus::Exited { cwd: None });
     w.store
         .activities
@@ -2503,6 +2496,7 @@ fn a_start_found_after_the_command_asked_again_leaves_the_newer_question_open() 
 }
 
 mod launch;
+mod no_repo;
 mod removal;
 mod restart;
 
