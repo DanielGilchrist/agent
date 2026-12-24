@@ -12,7 +12,7 @@ use crate::activity::{
 };
 use crate::conversation::OwnConversation;
 use crate::discover::{self, Warning};
-use crate::model::{HostedRepo, HostedWorktree, Presence, Snapshot, Startable};
+use crate::model::{self, HostedRepo, HostedWorktree, Presence, Snapshot, Startable};
 use crate::names::{
     AgentName, BranchName, Checkout, InvalidPrompt, NameError, NameLimit, Prompt, SessionName,
 };
@@ -1169,6 +1169,7 @@ fn checkout_from(
     };
     let at = svc.layout.worktree(repo, name.clone());
     if let Some(existing) = find_worktree(svc, &name)? {
+        let checkout = model::Checkout::Agent(existing.clone());
         // Only this repo's own path can be the branch's worktree: another
         // repo's branches are its own. The scan above misses this path
         // only when git can't read it.
@@ -1177,12 +1178,12 @@ fn checkout_from(
                 name,
                 on: svc
                     .vcs
-                    .head(existing.path())
+                    .head(&checkout)
                     .ok()
                     .and_then(|h| h.branch().cloned()),
             });
         }
-        let Ok(head) = svc.vcs.head(existing.path()) else {
+        let Ok(head) = svc.vcs.head(&checkout) else {
             return Err(Error::Occupied(existing.path().to_path_buf()));
         };
         if head.branch() == Some(&branch) {

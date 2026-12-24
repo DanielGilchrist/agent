@@ -90,6 +90,7 @@ Boundaries:
 - Directories and environment variables go by the name the program is installed under, through `command::installed` and `command::variable`. Never write `AGENT_` or `agent` into one.
 - `tui` reaches the world only through `Backend` on worker threads, and never imports an adapter crate.
 - A host's limits, such as its session name length, are declared by its adapter. `core` and `tui` speak of "the session host's limit".
+- Git facts, diffs and documents are read only in a `Checkout`. The TUI gets one from `Entry::checkout`, which gives none for a session in no repo.
 
 Launching, stopping and removing:
 
@@ -140,8 +141,8 @@ UI copy (status messages, errors, help text) and docs say what happened or what 
 
 ```rust
 // Bad: says what the name and the signature already say
-/// Asks for git facts about an agent's worktree.
-pub fn inspect(&self, name: SessionName, worktree: PathBuf, events: Option<u64>);
+/// Asks for git facts about an agent's checkout.
+pub fn inspect(&self, name: SessionName, checkout: Checkout, events: Option<u64>);
 
 // Good: states what the signature can't, and who relies on it
 /// A request still waiting for `key` is replaced and never answered.

@@ -14,7 +14,7 @@ use crate::activity::{
     ToolId, TranscriptRef,
 };
 use crate::conversation::OwnConversation;
-use crate::model::{Head, HostedWorktree, ListedSession, Running, Startable, Worktree};
+use crate::model::{self, Head, HostedWorktree, ListedSession, Running, Startable, Worktree};
 use crate::names::{BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
 use crate::ops::Services;
 use crate::paths::{AgentWorktree, Layout, RepoRoot};
@@ -189,12 +189,12 @@ impl Vcs for FakeVcs {
         })
     }
 
-    fn head(&self, dir: &Path) -> Result<Head, CommandError> {
+    fn head(&self, checkout: &model::Checkout) -> Result<Head, CommandError> {
         Ok(self
             .heads
             .lock()
             .expect("succeeds")
-            .get(dir)
+            .get(checkout.path())
             .cloned()
             .unwrap_or(Head::Detached))
     }
@@ -286,7 +286,8 @@ impl Vcs for FakeVcs {
             .unwrap_or(BranchState::Safe))
     }
 
-    fn dirty_files(&self, worktree: &Path) -> Result<usize, CommandError> {
+    fn dirty_files(&self, checkout: &model::Checkout) -> Result<usize, CommandError> {
+        let worktree = checkout.path();
         let left = |journal: &Journal| {
             journal
                 .steps()
@@ -310,27 +311,32 @@ impl Vcs for FakeVcs {
             .unwrap_or(0))
     }
 
-    fn unreachable_commits(&self, worktree: &Path) -> Result<usize, CommandError> {
+    fn unreachable_commits(&self, checkout: &model::Checkout) -> Result<usize, CommandError> {
         Ok(self
             .detached_commits
             .lock()
             .expect("succeeds")
-            .get(worktree)
+            .get(checkout.path())
             .copied()
             .unwrap_or(0))
     }
 
-    fn facts(&self, _: &Path) -> Result<WorktreeFacts, CommandError> {
+    fn facts(&self, _: &model::Checkout) -> Result<WorktreeFacts, CommandError> {
         Ok(WorktreeFacts::unchanged(Compared::NoBase {
             checkout: Checkout::Detached("0000000".into()),
         }))
     }
 
-    fn branch_log(&self, _: &Path) -> Result<BranchLog, CommandError> {
+    fn branch_log(&self, _: &model::Checkout) -> Result<BranchLog, CommandError> {
         Ok(BranchLog::default())
     }
 
-    fn file_diff(&self, _: &Path, _: &Change, _: DiffBase) -> Result<FileDiff, CommandError> {
+    fn file_diff(
+        &self,
+        _: &model::Checkout,
+        _: &Change,
+        _: DiffBase,
+    ) -> Result<FileDiff, CommandError> {
         Ok(FileDiff::Text {
             lines: Vec::new(),
             more: 0,
@@ -345,13 +351,13 @@ impl Vcs for FakeVcs {
         Ok(())
     }
 
-    fn created_branches(&self, worktree: &Path) -> Result<Vec<LocalBranch>, CommandError> {
+    fn created_branches(&self, worktree: &AgentWorktree) -> Result<Vec<LocalBranch>, CommandError> {
         let deleted = self.deleted.lock().expect("lock");
         Ok(self
             .created
             .lock()
             .expect("lock")
-            .get(worktree)
+            .get(worktree.path())
             .into_iter()
             .flatten()
             .filter(|b| !deleted.contains(b))
@@ -360,12 +366,16 @@ impl Vcs for FakeVcs {
             .collect())
     }
 
-    fn branch_age(&self, worktree: &Path, branch: &BranchName) -> Result<BranchAge, CommandError> {
+    fn branch_age(
+        &self,
+        worktree: &AgentWorktree,
+        branch: &BranchName,
+    ) -> Result<BranchAge, CommandError> {
         let older = self
             .older
             .lock()
             .expect("lock")
-            .get(worktree)
+            .get(worktree.path())
             .is_some_and(|older| older.contains(branch));
         Ok(if older {
             BranchAge::PredatesWorktree

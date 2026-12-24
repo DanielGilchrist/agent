@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use agent_core::model::{Head, Worktree};
+use agent_core::model::{self, Head, Worktree};
 use agent_core::names::{self, BranchName, NameError, PullRequest};
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
@@ -508,6 +508,22 @@ fn parse_worktrees(porcelain: &str) -> Result<Vec<Worktree>, String> {
 }
 
 impl Git {
+    fn head_at(dir: &Path) -> Result<Head, CommandError> {
+        let mut cmd = git(dir);
+        cmd.args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+        let out = process::output(&mut cmd)?;
+        match out.status.code() {
+            Some(0) => {
+                let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                name.parse()
+                    .map(Head::Branch)
+                    .map_err(|e: agent_core::names::NameError| parse_error(&cmd, e.to_string()))
+            }
+            Some(1) => Ok(Head::Detached),
+            _ => Err(process::failed(&cmd, &out)),
+        }
+    }
+
     fn config(repo: &RepoRoot, key: &str) -> Result<Option<String>, CommandError> {
         let mut cmd = git(repo.path());
         cmd.args(["config", "--get", key]);
@@ -767,20 +783,8 @@ impl Vcs for Git {
         parse_repo_worktrees(&stdout).map_err(|e| parse_error(&cmd, e))
     }
 
-    fn head(&self, dir: &Path) -> Result<Head, CommandError> {
-        let mut cmd = git(dir);
-        cmd.args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
-        let out = process::output(&mut cmd)?;
-        match out.status.code() {
-            Some(0) => {
-                let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                name.parse()
-                    .map(Head::Branch)
-                    .map_err(|e: agent_core::names::NameError| parse_error(&cmd, e.to_string()))
-            }
-            Some(1) => Ok(Head::Detached),
-            _ => Err(process::failed(&cmd, &out)),
-        }
+    fn head(&self, checkout: &model::Checkout) -> Result<Head, CommandError> {
+        Self::head_at(checkout.path())
     }
 
     fn add_worktree(
@@ -903,15 +907,19 @@ impl Vcs for Git {
         }
     }
 
-    fn dirty_files(&self, worktree: &Path) -> Result<usize, CommandError> {
-        Ok(Self::status(worktree)?.len())
+    fn dirty_files(&self, checkout: &model::Checkout) -> Result<usize, CommandError> {
+        Ok(Self::status(checkout.path())?.len())
     }
 
-    fn unreachable_commits(&self, worktree: &Path) -> Result<usize, CommandError> {
-        Self::count(worktree, &["HEAD", "--not", "--branches", "--remotes"])
+    fn unreachable_commits(&self, checkout: &model::Checkout) -> Result<usize, CommandError> {
+        Self::count(
+            checkout.path(),
+            &["HEAD", "--not", "--branches", "--remotes"],
+        )
     }
 
-    fn facts(&self, worktree: &Path) -> Result<WorktreeFacts, CommandError> {
+    fn facts(&self, checkout: &model::Checkout) -> Result<WorktreeFacts, CommandError> {
+        let worktree = checkout.path();
         let status = Status::read(worktree, Self::status(worktree)?);
         let pending = Self::pending(worktree, &status)?;
         let base = Self::default_base(worktree)?;
@@ -933,7 +941,8 @@ impl Vcs for Git {
         })
     }
 
-    fn branch_log(&self, worktree: &Path) -> Result<BranchLog, CommandError> {
+    fn branch_log(&self, checkout: &model::Checkout) -> Result<BranchLog, CommandError> {
+        let worktree = checkout.path();
         let uncommitted = Self::status(worktree)?;
         let Some(base) = Self::default_base(worktree)? else {
             return Ok(BranchLog {
@@ -956,9 +965,10 @@ impl Vcs for Git {
 
     fn commit_diff(
         &self,
-        worktree: &Path,
+        checkout: &model::Checkout,
         sha: &str,
     ) -> Result<Vec<(Change, FileDiff)>, CommandError> {
+        let worktree = checkout.path();
         let mut cmd = git(worktree);
         cmd.args([
             "show",
@@ -978,10 +988,11 @@ impl Vcs for Git {
 
     fn file_diff(
         &self,
-        worktree: &Path,
+        checkout: &model::Checkout,
         change: &Change,
         base: DiffBase,
     ) -> Result<FileDiff, CommandError> {
+        let worktree = checkout.path();
         let path = change.path.as_path();
         let binary = || FileDiff::Binary {
             bytes: std::fs::metadata(worktree.join(path)).ok().map(|m| m.len()),
@@ -1025,8 +1036,9 @@ impl Vcs for Git {
         process::run(git(repo.path()).args(["branch", "-D", branch.name().as_str()])).map(drop)
     }
 
-    fn created_branches(&self, worktree: &Path) -> Result<Vec<LocalBranch>, CommandError> {
-        let current = self.head(worktree)?.into_branch();
+    fn created_branches(&self, worktree: &AgentWorktree) -> Result<Vec<LocalBranch>, CommandError> {
+        let worktree = worktree.path();
+        let current = Self::head_at(worktree)?.into_branch();
         let arrivals = reflog::arrivals(&Self::reflog(worktree, "HEAD")?, current.as_ref());
         let mut created = Vec::new();
         for branch in reflog::candidates(&arrivals) {
@@ -1041,7 +1053,12 @@ impl Vcs for Git {
         Ok(created)
     }
 
-    fn branch_age(&self, worktree: &Path, branch: &BranchName) -> Result<BranchAge, CommandError> {
+    fn branch_age(
+        &self,
+        worktree: &AgentWorktree,
+        branch: &BranchName,
+    ) -> Result<BranchAge, CommandError> {
+        let worktree = worktree.path();
         Ok(reflog::age(
             &Self::reflog(worktree, "HEAD")?,
             &Self::reflog(worktree, &format!("refs/heads/{branch}"))?,
@@ -1208,6 +1225,10 @@ fn parse_diff(out: &str, keep: usize, cut: bool) -> Option<FileDiff> {
 mod tests {
     use super::*;
     use agent_core::ports::Readiness;
+
+    fn at(dir: &Path) -> model::Checkout {
+        model::Checkout::Main(RepoRoot::new(dir.to_path_buf()).expect("absolute"))
+    }
 
     fn branch(name: &str) -> BranchName {
         name.parse().expect("parses")
@@ -1435,7 +1456,7 @@ mod tests {
         let repo = Git.repo_of(&dir).expect("succeeds").expect("succeeds");
         assert_eq!(repo.path(), dir);
         assert_eq!(
-            Git.head(&dir).expect("succeeds"),
+            Git.head(&at(&dir)).expect("succeeds"),
             Head::Branch("main".parse().expect("parses"))
         );
         let main: BranchName = "main".parse().expect("parses");
@@ -1460,7 +1481,7 @@ mod tests {
     fn facts_classify_the_checkout_against_the_default_branch() {
         let (_tmp, _origin, work) = clone_with(&[]);
         let run = run_git;
-        let compared = || Git.facts(&work).expect("succeeds").compared;
+        let compared = || Git.facts(&at(&work)).expect("succeeds").compared;
         let branch = |name: &str| -> BranchName { name.parse().expect("parses") };
         let base = || -> RemoteRef { "origin/main".parse().expect("parses") };
         assert_eq!(
@@ -1506,7 +1527,7 @@ mod tests {
             &["commit", "-q", "--allow-empty", "-m", "upstream"],
         );
         git(&work, &["fetch", "-q"]);
-        let facts = Git.facts(&work).expect("succeeds");
+        let facts = Git.facts(&at(&work)).expect("succeeds");
         assert_eq!((facts.ahead, facts.behind, facts.dirty()), (1, 1, 1));
         assert_eq!(
             facts.compared,
@@ -1517,7 +1538,7 @@ mod tests {
         );
         std::fs::write(work.join("new.txt"), "x\n").expect("writes");
         let new_txt = || Change::untracked("new.txt", Added::Counted(1));
-        let facts = Git.facts(&work).expect("succeeds");
+        let facts = Git.facts(&at(&work)).expect("succeeds");
         assert_eq!(
             facts.changed,
             [
@@ -1634,7 +1655,7 @@ mod tests {
         std::fs::write(work.join("empty.txt"), "").expect("writes");
         std::fs::write(work.join("logo.bin"), b"\x89PNG\0\0").expect("writes");
         run_git(&work, &["checkout", "-q", "-b", "topic"]);
-        let facts = Git.facts(&work).expect("succeeds");
+        let facts = Git.facts(&at(&work)).expect("succeeds");
         let added = |changes: &[Change], path: &str| {
             let change = changes
                 .iter()
@@ -1689,7 +1710,7 @@ mod tests {
         std::fs::create_dir_all(&inner).expect("creates");
         run_git(&inner, &["init", "-q", "-b", "main"]);
         std::fs::write(inner.join("f.txt"), "x\n").expect("writes");
-        let facts = Git.facts(&work).expect("succeeds");
+        let facts = Git.facts(&at(&work)).expect("succeeds");
         assert_eq!(facts.pending.len(), 1, "the nested repo is one entry");
         for change in &facts.pending {
             assert_eq!(
@@ -1712,7 +1733,7 @@ mod tests {
         std::fs::write(work.join("a_first.log"), &lines).expect("writes");
         std::fs::write(work.join("b_second.log"), &lines).expect("writes");
         std::fs::write(work.join("c_small.txt"), "x\n").expect("writes");
-        let facts = Git.facts(&work).expect("succeeds");
+        let facts = Git.facts(&at(&work)).expect("succeeds");
         let kinds: Vec<_> = facts.pending.iter().map(|c| c.kind).collect();
         assert_eq!(
             kinds,
@@ -1743,7 +1764,7 @@ mod tests {
         run_git(&work, &["commit", "-q", "-m", "drop"]);
         run_git(&work, &["rm", "-q", "staged.txt"]);
         std::fs::remove_file(work.join("unstaged.txt")).expect("removes");
-        let facts = Git.facts(&work).expect("succeeds");
+        let facts = Git.facts(&at(&work)).expect("succeeds");
         assert_eq!(
             facts.pending_diff(),
             stat(0, 5, 2),
@@ -1779,7 +1800,7 @@ mod tests {
     }
 
     fn pending_states(dir: &Path) -> Vec<(String, FileState)> {
-        let facts = Git.facts(dir).expect("succeeds");
+        let facts = Git.facts(&at(dir)).expect("succeeds");
         assert_eq!(facts.dirty(), facts.pending.len());
         let mut states: Vec<_> = facts
             .pending
@@ -1842,7 +1863,7 @@ mod tests {
             ],
             "UU and UD"
         );
-        let facts = Git.facts(dir.path()).expect("succeeds");
+        let facts = Git.facts(&at(dir.path())).expect("succeeds");
         assert!(matches!(facts.readiness(), Readiness::Dirty { .. }));
     }
 
@@ -1925,7 +1946,7 @@ mod tests {
             },
         );
         let FileDiff::Text { lines, more } = Git
-            .file_diff(&work, &counted, DiffBase::Fork)
+            .file_diff(&at(&work), &counted, DiffBase::Fork)
             .expect("succeeds")
         else {
             panic!("a text diff");
@@ -1937,7 +1958,7 @@ mod tests {
             "committed and uncommitted together"
         );
         let FileDiff::Text { lines, .. } = Git
-            .file_diff(&work, &counted, DiffBase::Head)
+            .file_diff(&at(&work), &counted, DiffBase::Head)
             .expect("succeeds")
         else {
             panic!("a text diff");
@@ -1949,7 +1970,7 @@ mod tests {
         );
         let FileDiff::Text { lines, .. } = Git
             .file_diff(
-                &work,
+                &at(&work),
                 &Change::untracked("new.txt", Added::Unread),
                 DiffBase::Fork,
             )
@@ -1958,14 +1979,18 @@ mod tests {
             panic!("a text diff");
         };
         assert_eq!(lines[1..], ["+x", "+y"]);
-        let log = Git.branch_log(&work).expect("succeeds");
+        let log = Git.branch_log(&at(&work)).expect("succeeds");
         assert_eq!(log.commits.len(), 1);
         assert!(log.commits[0].ends_with(" two"), "{:?}", log.commits);
         let files: Vec<&Path> = log.uncommitted.iter().map(|f| f.path.as_path()).collect();
         assert_eq!(files, [Path::new("a.txt"), Path::new("new.txt")]);
         assert_eq!(
-            Git.file_diff(&work, &tracked("new.txt", Lines::Binary), DiffBase::Fork)
-                .expect("succeeds"),
+            Git.file_diff(
+                &at(&work),
+                &tracked("new.txt", Lines::Binary),
+                DiffBase::Fork
+            )
+            .expect("succeeds"),
             FileDiff::Binary { bytes: Some(4) }
         );
     }
@@ -2145,12 +2170,12 @@ mod tests {
         };
         let commit = "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m";
         sh(&format!("git init -q -b main && {commit} init"));
-        assert_eq!(Git.dirty_files(&dir).expect("succeeds"), 0);
+        assert_eq!(Git.dirty_files(&at(&dir)).expect("succeeds"), 0);
         sh("echo x > new.txt && echo y > other.txt");
-        assert_eq!(Git.dirty_files(&dir).expect("succeeds"), 2);
-        assert_eq!(Git.unreachable_commits(&dir).expect("succeeds"), 0);
+        assert_eq!(Git.dirty_files(&at(&dir)).expect("succeeds"), 2);
+        assert_eq!(Git.unreachable_commits(&at(&dir)).expect("succeeds"), 0);
         sh(&format!("git checkout -q --detach && {commit} detached"));
-        assert_eq!(Git.unreachable_commits(&dir).expect("succeeds"), 1);
+        assert_eq!(Git.unreachable_commits(&at(&dir)).expect("succeeds"), 1);
     }
 
     #[test]

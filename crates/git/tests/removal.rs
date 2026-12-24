@@ -263,15 +263,15 @@ fn the_branch_a_worktree_was_made_on_and_a_renamed_branch_count_as_created_there
     git_at(born.path(), 310, &["checkout", "-q", "-b", "draft"]);
     git_at(born.path(), 320, &["branch", "-m", "renamed"]);
     git_at(born.path(), 330, &["checkout", "-q", "reviewed"]);
-    let names = |path: &Path| -> Vec<String> {
-        Git.created_branches(path)
+    let names = |worktree: &AgentWorktree| -> Vec<String> {
+        Git.created_branches(worktree)
             .expect("reads the reflogs")
             .iter()
             .map(|b| b.name().to_string())
             .collect()
     };
-    assert_eq!(names(born.path()), ["renamed", "reviewed"]);
-    assert_eq!(names(f.worktree.path()), Vec::<String>::new());
+    assert_eq!(names(&born), ["renamed", "reviewed"]);
+    assert_eq!(names(&f.worktree), Vec::<String>::new());
 }
 
 fn expire_reflogs(repo: &RepoRoot) {

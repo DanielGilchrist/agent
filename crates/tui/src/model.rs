@@ -3319,7 +3319,7 @@ impl Model {
 
     /// What [3]'s cursor is on and the checkout it's in, unless the keys are
     /// going to the agent.
-    fn changes_hover(&self) -> Option<(Hover, PathBuf)> {
+    fn changes_hover(&self) -> Option<(Hover, agent_core::model::Checkout)> {
         let Listed::Changes { file } = self.panel.list() else {
             return None;
         };
@@ -3328,7 +3328,7 @@ impl Model {
         }
         let entry = self.selected_entry()?;
         let row = file.min(self.change_rows().checked_sub(1)?);
-        let root = entry.path()?.to_path_buf();
+        let checkout = entry.checkout()?;
         let name = entry.name().clone();
         let epoch = self.tracked(&name)?.facts.as_ref()?.epoch;
         if self.panel.in_main()
@@ -3350,7 +3350,7 @@ impl Model {
                     epoch,
                 }),
             };
-            return Some((hover, root));
+            return Some((hover, checkout));
         }
         let folder = self.folder_under_cursor().map(|r| r.path);
         let hover = match (self.change_at(row), folder, self.facts(&name)) {
@@ -3378,13 +3378,13 @@ impl Model {
             }),
             (None, None, _) => return None,
         };
-        Some((hover, root))
+        Some((hover, checkout))
     }
 
     /// The document a read has to produce for what the cursor is on, and
     /// the checkout to read it in.
-    pub fn hovered_document(&self) -> Option<(Key, PathBuf)> {
-        let (hover, root) = self.changes_hover()?;
+    pub fn hovered_document(&self) -> Option<(Key, agent_core::model::Checkout)> {
+        let (hover, checkout) = self.changes_hover()?;
         let key = match hover {
             Hover::Diff(key) => Key::Diff(key),
             Hover::Branch(key) => Key::Branch(key),
@@ -3394,7 +3394,7 @@ impl Model {
                 return None;
             }
         };
-        Some((key, root))
+        Some((key, checkout))
     }
 
     /// Which item of its panel the cursor is on, of how many, for [0]'s

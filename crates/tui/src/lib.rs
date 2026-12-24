@@ -531,14 +531,14 @@ impl Runtime {
                 Effect::CheckElsewhere(look) => self.workers.look_elsewhere(look),
                 Effect::Inspect {
                     name,
-                    worktree,
+                    checkout,
                     events,
-                } => self.workers.inspect(name, worktree, events),
+                } => self.workers.inspect(name, checkout, events),
                 Effect::ReadDocument {
                     key,
-                    worktree,
+                    checkout,
                     reuse,
-                } => self.workers.read_document(key, worktree, reuse),
+                } => self.workers.read_document(key, checkout, reuse),
                 Effect::ReadSubagent { name, id, workdir } => {
                     self.workers.read_subagent(name, id, workdir);
                 }

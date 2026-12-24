@@ -6,7 +6,7 @@ use super::*;
 use crate::activity::{
     Activity, Current, Input, InterruptSignal, Standing, State, Talk, TaskId, ToolId, TranscriptRef,
 };
-use crate::model::{Head, ListedSession, Removable, Running};
+use crate::model::{self, Head, ListedSession, Removable, Running};
 use crate::names::PullRequest;
 use crate::ports::{
     BranchState, CallSeen, Identity, Launches, LocalBranch, Probe, PullRequestHead, RemoteRef,
@@ -41,6 +41,11 @@ fn on_branch(s: &str) -> Checkout {
     Checkout::Branch(branch(s))
 }
 
+fn head_of(w: &World, repo: &RepoRoot, name: AgentName) -> Head {
+    let checkout = model::Checkout::Agent(w.layout.worktree(repo, name));
+    w.vcs.head(&checkout).expect("succeeds")
+}
+
 #[test]
 fn checkout_fetches_a_branch_it_doesnt_know_and_refuses_one_it_cant_find() {
     let w = World::new();
@@ -50,12 +55,7 @@ fn checkout_fetches_a_branch_it_doesnt_know_and_refuses_one_it_cant_find() {
     w.vcs.on_origin.lock().expect("lock").push(branch("pushed"));
     let name = checkout(w.svc(), &repo, &on_branch("pushed"), None, w.harness()).expect("succeeds");
     assert_eq!(name, agent("pushed"));
-    assert_eq!(
-        w.vcs
-            .head(w.layout.worktree(&repo, name).path())
-            .expect("succeeds"),
-        Head::Branch(branch("pushed"))
-    );
+    assert_eq!(head_of(&w, &repo, name), Head::Branch(branch("pushed")));
     assert!(matches!(
         checkout(w.svc(), &repo, &on_branch("nowhere"), None, w.harness()),
         Err(Error::BranchNotFound(b)) if b == branch("nowhere")
@@ -143,9 +143,7 @@ fn a_pull_request_from_the_repo_is_checked_out_by_its_branch() {
         .expect("succeeds");
     assert_eq!(launch.session, session("pr-482"), "a given name is kept");
     assert_eq!(
-        w.vcs
-            .head(w.layout.worktree(&repo, agent("pr-482")).path())
-            .expect("succeeds"),
+        head_of(&w, &repo, agent("pr-482")),
         Head::Branch(branch("feature/x"))
     );
     let (unknown, _) = pull_request("https://github.com/acme/api/pull/1");
@@ -169,12 +167,7 @@ fn a_pull_request_with_no_name_given_is_named_by_its_number_and_branch() {
     );
     let name = checkout(w.svc(), &repo, &target, None, w.harness()).expect("succeeds");
     assert_eq!(name, agent("pr-69181-chore-enum"));
-    assert_eq!(
-        w.vcs
-            .head(w.layout.worktree(&repo, name).path())
-            .expect("succeeds"),
-        Head::Branch(head)
-    );
+    assert_eq!(head_of(&w, &repo, name), Head::Branch(head));
 }
 
 #[test]
@@ -195,9 +188,7 @@ fn a_fork_pull_request_is_fetched_by_its_pull_ref_whatever_origin_calls_its_bran
     let launch = checkout_launch(w.svc(), &repo, &target, None, w.harness()).expect("succeeds");
     assert_eq!(launch.session, session("pr-7-main"));
     assert_eq!(
-        w.vcs
-            .head(w.layout.worktree(&repo, agent("pr-7-main")).path())
-            .expect("succeeds"),
+        head_of(&w, &repo, agent("pr-7-main")),
         Head::Branch(branch("pr/7")),
         "origin's main is the base repo's, not the fork's"
     );

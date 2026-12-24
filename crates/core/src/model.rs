@@ -383,6 +383,15 @@ impl Entry {
         }
     }
 
+    pub fn checkout(&self) -> Option<Checkout> {
+        match &self.kind {
+            EntryKind::Main { repo, .. } => Some(Checkout::Main(repo.root().clone())),
+            EntryKind::Agent { worktree, .. } => Some(Checkout::Agent(worktree.at().clone())),
+            EntryKind::Adopted { checkout, .. } => Some(checkout.clone()),
+            EntryKind::Orphan { .. } => None,
+        }
+    }
+
     pub fn path(&self) -> Option<&Path> {
         match &self.kind {
             EntryKind::Main { repo, .. } => Some(repo.root().path()),
@@ -400,7 +409,7 @@ impl Entry {
     pub fn worktree(&self) -> Option<&AgentWorktree> {
         match &self.kind {
             EntryKind::Agent { worktree, .. } => Some(worktree.at()),
-            _ => None,
+            EntryKind::Main { .. } | EntryKind::Adopted { .. } | EntryKind::Orphan { .. } => None,
         }
     }
 

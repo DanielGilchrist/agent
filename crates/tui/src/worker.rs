@@ -11,7 +11,7 @@ use agent_core::actions::CommandLine;
 use agent_core::activity::{Activity, AgentId, Hold, Standing, TaskId, TranscriptRef};
 use agent_core::config::Sources;
 use agent_core::discover;
-use agent_core::model::{Removable, Snapshot, Startable};
+use agent_core::model::{Checkout, Removable, Snapshot, Startable};
 use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
 use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, Fleet, Kill, Launch, Reached, RemovalPlan, Removed,
@@ -148,7 +148,7 @@ pub enum Msg {
         repos: Vec<RepoRoot>,
         warnings: Vec<String>,
     },
-    /// Git facts about an agent's worktree.
+    /// Git facts about an agent's checkout.
     Inspected {
         name: SessionName,
         read: Result<Inspected, Cause>,
@@ -406,18 +406,18 @@ pub struct Workers {
 }
 
 impl Workers {
-    /// Asks for git facts about an agent's worktree.
+    /// Asks for git facts about an agent's checkout.
     /// `events` is how many the agent has reported, which the answer carries.
-    pub fn inspect(&self, name: SessionName, worktree: PathBuf, events: Option<u64>) {
-        self.inspector.request(name, (worktree, events));
+    pub fn inspect(&self, name: SessionName, checkout: Checkout, events: Option<u64>) {
+        self.inspector.request(name, (checkout, events));
     }
 
-    /// Asks for a document about the agent's `worktree`.
+    /// Asks for a document about the agent's `checkout`.
     /// `reuse` holds diffs already read, for a folder's to take.
-    pub fn read_document(&self, key: Key, worktree: PathBuf, reuse: Vec<(PathBuf, FileDiff)>) {
+    pub fn read_document(&self, key: Key, checkout: Checkout, reuse: Vec<(PathBuf, FileDiff)>) {
         let at = key.slot().1;
         self.documents
-            .request((key.name().clone(), at), (worktree, key, reuse));
+            .request((key.name().clone(), at), (checkout, key, reuse));
     }
 
     /// Asks for what subagent `id` of an agent working in `workdir` has done.
@@ -569,7 +569,7 @@ impl<K: Clone + Eq + std::hash::Hash, V> Queue<K, V> {
 }
 
 /// Reads git facts on [`INSPECTORS`] threads.
-type Inspector = Queue<SessionName, (PathBuf, Option<u64>)>;
+type Inspector = Queue<SessionName, (Checkout, Option<u64>)>;
 
 fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector> {
     let inspector = Arc::new(Inspector::new());
@@ -579,13 +579,13 @@ fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector
         let msgs = msgs.clone();
         thread::spawn(move || {
             loop {
-                let (name, (worktree, asked_events)) = inspector.next();
+                let (name, (checkout, asked_events)) = inspector.next();
                 let read = backend
                     .vcs
-                    .facts(&worktree)
+                    .facts(&checkout)
                     .map(|facts| Inspected {
                         facts,
-                        real_root: std::fs::canonicalize(&worktree).ok(),
+                        real_root: std::fs::canonicalize(checkout.path()).ok(),
                         asked_events,
                     })
                     .map_err(|e| Cause::of(&e));
@@ -602,7 +602,7 @@ fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector
 /// Reads documents (diffs and branch logs) on [`DOCUMENT_READERS`] threads,
 /// one per agent and file at a time.
 type DocumentReader =
-    Queue<(SessionName, Option<PathBuf>), (PathBuf, Key, Vec<(PathBuf, FileDiff)>)>;
+    Queue<(SessionName, Option<PathBuf>), (Checkout, Key, Vec<(PathBuf, FileDiff)>)>;
 
 fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<DocumentReader> {
     let reader = Arc::new(DocumentReader::new());
@@ -612,17 +612,17 @@ fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Doc
         let msgs = msgs.clone();
         thread::spawn(move || {
             loop {
-                let (at, (worktree, key, reuse)) = reader.next();
+                let (at, (checkout, key, reuse)) = reader.next();
                 let result = match &key {
                     Key::Diff(diff) => backend
                         .vcs
-                        .file_diff(&worktree, &diff.change, diff.base)
+                        .file_diff(&checkout, &diff.change, diff.base)
                         .map(Doc::Diff),
-                    Key::Branch(_) => backend.vcs.branch_log(&worktree).map(Doc::Branch),
+                    Key::Branch(_) => backend.vcs.branch_log(&checkout).map(Doc::Branch),
                     Key::Commit(commit) => {
                         backend
                             .vcs
-                            .commit_diff(&worktree, &commit.sha)
+                            .commit_diff(&checkout, &commit.sha)
                             .map(|files| {
                                 let changes: Vec<_> =
                                     files.iter().map(|(c, _)| c.clone()).collect();
@@ -635,7 +635,7 @@ fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Doc
                     Key::Folder(folder) => Ok(Doc::Folder(assemble(&folder.files, reuse, |c| {
                         backend
                             .vcs
-                            .file_diff(&worktree, c, folder.base)
+                            .file_diff(&checkout, c, folder.base)
                             .map_err(|e| Cause::of(&e))
                     }))),
                 }

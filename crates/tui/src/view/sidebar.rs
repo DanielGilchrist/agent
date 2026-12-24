@@ -1542,7 +1542,7 @@ fn work_of<'m>(m: &'m Model, entry: &Entry) -> Work<'m> {
         Some(Err(e)) => Work::Vacant(Vacancy::Unreadable(e.clone())),
         None => {
             let asked = m.tracked(entry.name()).and_then(|t| t.inspection);
-            Work::Vacant(match (entry.head(), asked) {
+            Work::Vacant(match (entry.checkout(), asked) {
                 (None, _) => Vacancy::NoCheckout,
                 (Some(_), Some(_)) => Vacancy::Reading,
                 (Some(_), None) => Vacancy::NotRead,

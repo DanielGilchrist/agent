@@ -7,7 +7,7 @@ use super::background::{BackgroundFate, Halted, Kill, Shown, beside, halt};
 use super::{
     Error, Own, Patience, Planned, Result, Services, find_session, find_worktree, io_error,
 };
-use crate::model::{ListedSession, Removable, Running, ToStop};
+use crate::model::{Checkout, ListedSession, Removable, Running, ToStop};
 use crate::names::{AgentName, BranchName, SessionName};
 use crate::paths::{AgentWorktree, RepoRoot, TrashSlot};
 use crate::ports::{BranchAge, BranchState};
@@ -185,13 +185,13 @@ fn doomed_branches(
 ) -> Result<Option<Several<DoomedBranch>>> {
     let mut named: Vec<(BranchName, Doom)> = svc
         .vcs
-        .created_branches(worktree.path())?
+        .created_branches(worktree)?
         .into_iter()
         .map(|local| (local.name().clone(), Doom::Created))
         .collect();
     if let Some(head) = head
         && !named.iter().any(|(name, _)| name == head)
-        && svc.vcs.branch_age(worktree.path(), head)? == BranchAge::Unproven
+        && svc.vcs.branch_age(worktree, head)? == BranchAge::Unproven
     {
         named.push((head.clone(), Doom::Head));
     }
@@ -233,13 +233,14 @@ struct Survey {
 
 impl Survey {
     fn take(svc: Services<'_>, repo: &RepoRoot, worktree: &AgentWorktree) -> Result<Self> {
-        let head = svc.vcs.head(worktree.path())?.into_branch();
+        let checkout = Checkout::Agent(worktree.clone());
+        let head = svc.vcs.head(&checkout)?.into_branch();
         let mut losses = Vec::new();
-        if let Some(files) = NonZeroUsize::new(svc.vcs.dirty_files(worktree.path())?) {
+        if let Some(files) = NonZeroUsize::new(svc.vcs.dirty_files(&checkout)?) {
             losses.push(WorktreeLoss::Uncommitted { files });
         }
         if head.is_none()
-            && let Some(commits) = NonZeroUsize::new(svc.vcs.unreachable_commits(worktree.path())?)
+            && let Some(commits) = NonZeroUsize::new(svc.vcs.unreachable_commits(&checkout)?)
         {
             losses.push(WorktreeLoss::Detached { commits });
         }

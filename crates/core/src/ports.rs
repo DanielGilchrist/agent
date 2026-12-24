@@ -14,7 +14,7 @@ use crate::activity::{
     TranscriptRef,
 };
 use crate::conversation::OwnConversation;
-use crate::model::{Head, Presence, Running, Worktree};
+use crate::model::{self, Head, Presence, Running, Worktree};
 use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName};
 use crate::paths::{AgentWorktree, RepoRoot};
 use crate::process::{CommandError, LaunchSpec};
@@ -549,7 +549,7 @@ pub trait Vcs: Send + Sync {
     /// The repo containing `dir`, or `None` when it isn't in one.
     fn repo_of(&self, dir: &Path) -> Result<Option<RepoRoot>, CommandError>;
     fn worktrees(&self, repo: &RepoRoot) -> Result<RepoWorktrees, CommandError>;
-    fn head(&self, dir: &Path) -> Result<Head, CommandError>;
+    fn head(&self, checkout: &model::Checkout) -> Result<Head, CommandError>;
     fn add_worktree(
         &self,
         repo: &RepoRoot,
@@ -580,10 +580,10 @@ pub trait Vcs: Send + Sync {
         branch: &BranchName,
     ) -> Result<BranchState, CommandError>;
     /// Modified, staged and untracked files in a worktree.
-    fn dirty_files(&self, worktree: &Path) -> Result<usize, CommandError>;
+    fn dirty_files(&self, checkout: &model::Checkout) -> Result<usize, CommandError>;
     /// Commits reachable from the worktree's HEAD but from no branch or
     /// remote ref (work on a detached HEAD).
-    fn unreachable_commits(&self, worktree: &Path) -> Result<usize, CommandError>;
+    fn unreachable_commits(&self, checkout: &model::Checkout) -> Result<usize, CommandError>;
     fn delete_branch(&self, repo: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError>;
     /// The local branches created in `worktree` while it existed, read from
     /// reflogs, which `git worktree prune` deletes with the worktree's
@@ -593,28 +593,32 @@ pub trait Vcs: Send + Sync {
     /// checkout -b`, `git switch -c`, `git worktree add -b`). Renames of the
     /// checked-out branch are followed. Missing or expired reflogs leave a
     /// branch out, never in.
-    fn created_branches(&self, worktree: &Path) -> Result<Vec<LocalBranch>, CommandError>;
+    fn created_branches(&self, worktree: &AgentWorktree) -> Result<Vec<LocalBranch>, CommandError>;
     /// Whether `branch` existed before `worktree` was made, read from the
     /// same reflogs as [`Vcs::created_branches`], so call it before pruning
     /// too. Only a complete record of the worktree's first entry and an
     /// older entry in the branch's own log prove it.
-    fn branch_age(&self, worktree: &Path, branch: &BranchName) -> Result<BranchAge, CommandError>;
+    fn branch_age(
+        &self,
+        worktree: &AgentWorktree,
+        branch: &BranchName,
+    ) -> Result<BranchAge, CommandError>;
     /// Origin's default branch, `origin/main`, if origin has one.
     fn trunk(&self, repo: &RepoRoot) -> Result<Option<RemoteRef>, CommandError>;
     /// What a worktree has done since it forked from the default branch,
     /// without taking locks the agent working in it might need.
-    fn facts(&self, worktree: &Path) -> Result<WorktreeFacts, CommandError>;
+    fn facts(&self, checkout: &model::Checkout) -> Result<WorktreeFacts, CommandError>;
     /// The worktree's commits since it forked, and its uncommitted files.
     /// Slow on a big repo: call it off the UI thread.
-    fn branch_log(&self, worktree: &Path) -> Result<BranchLog, CommandError>;
+    fn branch_log(&self, checkout: &model::Checkout) -> Result<BranchLog, CommandError>;
     /// The files commit `sha` changed, each with its diff against its
     /// parent. Slow on big commits: call it off the UI thread.
     fn commit_diff(
         &self,
-        worktree: &Path,
+        checkout: &model::Checkout,
         sha: &str,
     ) -> Result<Vec<(Change, FileDiff)>, CommandError> {
-        let _ = (worktree, sha);
+        let _ = (checkout, sha);
         Ok(Vec::new())
     }
     /// `change`'s file against `base`: the last commit, or the fork point
@@ -623,7 +627,7 @@ pub trait Vcs: Send + Sync {
     /// thread.
     fn file_diff(
         &self,
-        worktree: &Path,
+        checkout: &model::Checkout,
         change: &Change,
         base: DiffBase,
     ) -> Result<FileDiff, CommandError>;

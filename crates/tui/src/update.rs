@@ -8,7 +8,7 @@ use std::time::Duration;
 use agent_core::actions::{Action, CommandLine, Context, EventName, Invocation};
 use agent_core::activity::{Activity, AgentId, Hold, Standing, State, TranscriptRef};
 use agent_core::config::KeyField;
-use agent_core::model::{Entry, EntryState, RepoKey, Snapshot};
+use agent_core::model::{Checkout, Entry, EntryState, RepoKey, Snapshot};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
 use agent_core::ops::{Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed};
 use agent_core::paths::{RepoRoot, Typed, typed_path};
@@ -127,17 +127,17 @@ pub enum Effect {
     Job(Job),
     /// Hand restarts to the restart thread, which runs them in order.
     Restart(Vec<agent_core::ops::Restart>),
-    /// Read git facts about an agent's worktree.
+    /// Read git facts about an agent's checkout.
     Inspect {
         name: SessionName,
-        worktree: PathBuf,
+        checkout: Checkout,
         /// How many events the agent has reported.
         events: Option<u64>,
     },
-    /// Read a diff or a branch log in a worktree.
+    /// Read a diff or a branch log in a checkout.
     ReadDocument {
         key: Key,
-        worktree: PathBuf,
+        checkout: Checkout,
         /// Diffs already read, for a folder's to take.
         reuse: Vec<(PathBuf, agent_core::ports::FileDiff)>,
     },
@@ -348,7 +348,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
     }
 }
 
-/// Git facts about an agent's worktree were read, unless it is no longer
+/// Git facts about an agent's checkout were read, unless it is no longer
 /// asked about.
 fn on_inspected(m: &mut Model, name: &SessionName, read: Result<Inspected, Cause>) -> Vec<Effect> {
     if m.tracked(name).is_some_and(|t| t.inspection.is_some()) {
@@ -1522,7 +1522,7 @@ fn forget_unlisted(m: &mut Model) {
 
 /// Asks for what [3]'s cursor is on once it has rested there.
 fn read_document(m: &mut Model) -> Option<Effect> {
-    let (key, worktree) = m.hovered_document()?;
+    let (key, checkout) = m.hovered_document()?;
     let due = m.docs.due(m.clock.mono())?;
     debug_assert_eq!(due, key);
     let reuse = match &due {
@@ -1534,7 +1534,7 @@ fn read_document(m: &mut Model) -> Option<Effect> {
     };
     Some(Effect::ReadDocument {
         key: due,
-        worktree,
+        checkout,
         reuse,
     })
 }
@@ -1751,7 +1751,6 @@ fn inspect(m: &mut Model) -> Vec<Effect> {
     let now = m.clock.mono();
     let due: Vec<_> = snapshot
         .entries()
-        .filter(|(_, e)| e.head().is_some())
         .filter_map(|(_, entry)| {
             let events = m.activity(entry.name()).map(|a| a.events);
             let failing = matches!(m.facts(entry.name()), Some(Err(_)));
@@ -1765,16 +1764,11 @@ fn inspect(m: &mut Model) -> Vec<Effect> {
             if !due {
                 return None;
             }
-            Some((
-                entry.name().clone(),
-                entry.path()?.to_path_buf(),
-                events,
-                unreported,
-            ))
+            Some((entry.name().clone(), entry.checkout()?, events, unreported))
         })
         .collect();
     due.into_iter()
-        .map(|(name, worktree, events, unreported)| {
+        .map(|(name, checkout, events, unreported)| {
             m.track(&name).inspection = Some(Inspection {
                 events,
                 unreported,
@@ -1782,7 +1776,7 @@ fn inspect(m: &mut Model) -> Vec<Effect> {
             });
             Effect::Inspect {
                 name,
-                worktree,
+                checkout,
                 events,
             }
         })
@@ -8395,12 +8389,12 @@ mod tests {
             .filter_map(|e| match e {
                 Effect::ReadDocument {
                     key: Key::Diff(key),
-                    worktree,
+                    checkout,
                     ..
                 } => Some(format!(
                     "{} {}",
                     key.change.path.display(),
-                    worktree.display()
+                    checkout.path().display()
                 )),
                 _ => None,
             })
@@ -8454,6 +8448,35 @@ mod tests {
         paged(&mut m, 10);
         update(&mut m, key(KeyCode::Char('J')));
         assert_eq!(m.docs.scroll, 0, "the terminal doesn't scroll from NAV");
+    }
+
+    #[test]
+    fn a_session_whose_worktree_is_gone_asks_for_no_document() {
+        let mut m = on_changes("obs-layout-4");
+        let observation = agent_core::discover::Observation {
+            sessions: agent_core::testing::standing(vec![crate::fixtures::live(
+                "obs-layout-4",
+                "/w/helpcentre0/obs-layout-4",
+            )]),
+            repos: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let layout = agent_core::paths::Layout::new("/w".into()).expect("absolute");
+        let (snapshot, _) = agent_core::discover::assemble(
+            &observation,
+            &layout,
+            &[],
+            agent_core::testing::NAME_LIMIT,
+        );
+        update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+        let entry = m.selected_entry().expect("still listed");
+        assert!(matches!(
+            entry.kind(),
+            agent_core::model::EntryKind::Orphan { .. }
+        ));
+        assert!(m.facts(entry.name()).is_some(), "facts read before it went");
+        let rested = m.clock.after(crate::document::REST);
+        assert_eq!(diff_reads(tick_at(&mut m, rested)), [""; 0]);
     }
 
     fn on_changes(name_of: &str) -> Model {
