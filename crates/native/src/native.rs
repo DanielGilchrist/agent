@@ -12,20 +12,20 @@ use std::time::{Duration, Instant};
 
 use agent_core::complete::bounded;
 use agent_core::config::{Detach, Osc52};
-use agent_core::model::Running;
+use agent_core::model::{ListedSession, Running};
 use agent_core::names::{HostName, NameLimit, SessionName};
 use agent_core::ports::{
-    Attachment, ClientControl, ClientId, Extent, HostError, Liveness, Observation, PaneCommand,
-    Rendering, SessionHost, SessionInfo, SessionStatus, Sighting, WhenDown, Window, WindowHandle,
-    Word,
+    Attachment, ClientControl, ClientId, Extent, HostError, Identity, Liveness, Observation,
+    PaneCommand, Rendering, Reserved, SessionHost, SessionInfo, SessionStatus, Sighting, WhenDown,
+    Window, WindowHandle, Word,
 };
 use agent_core::process::{LaunchSpec, parallel_map};
-use agent_core::tenancy::Deletable;
+use agent_core::tenancy::DeletableSession;
 use agent_host::{ClientInfo, ClientRef, Purpose, Scrollback, Style};
 use agent_places::Processes;
 use agent_session::{
-    Control, ControlError, Creation, HostFiles, HostRecord, RuntimeDir, Starter, Timing, forget,
-    handover_variable, probe,
+    Control, ControlError, Creation, HostFiles, HostRecord, LockError, RecordError, Reservation,
+    RuntimeDir, Starter, Timing, handover_variable, probe,
 };
 
 /// The longest session name the native host takes before the socket path
@@ -117,13 +117,20 @@ impl Native {
             .args(flags.iter().copied())
     }
 
-    fn wait_until_dead(&self, name: &SessionName) -> Result<(), HostError> {
+    /// Returns once `meant` doesn't run, even if another start of it does.
+    fn wait_until_dead(&self, meant: &ListedSession) -> Result<(), HostError> {
+        let name = &meant.name;
         let record = self.files.record(name);
         let within = Timing::default().longest_kill() + KILL_SLACK;
         let deadline = Instant::now() + within;
         loop {
             match probe(&record).map_err(failed(format!("probing {name}")))? {
-                agent_session::Liveness::Live => {}
+                agent_session::Liveness::Live => {
+                    let now = listed(name, HostRecord::read(&record));
+                    if now.identity != Identity::Unreadable && now != *meant {
+                        return Ok(());
+                    }
+                }
                 agent_session::Liveness::Dead | agent_session::Liveness::Unrecorded => {
                     return Ok(());
                 }
@@ -138,7 +145,10 @@ impl Native {
         }
     }
 
-    fn stop(&self, name: &SessionName) -> Result<(), HostError> {
+    /// Stops `meant`, and no other start that is running. One whose record
+    /// can't be read isn't known to be it.
+    fn stop(&self, meant: &ListedSession) -> Result<(), HostError> {
+        let name = &meant.name;
         let record = self.files.record(name);
         if probe(&record).map_err(failed(format!("probing {name}")))?
             != agent_session::Liveness::Live
@@ -146,7 +156,15 @@ impl Native {
             return Ok(());
         }
         match self.control(name) {
-            Ok(mut control) => control.kill().map_err(failed(format!("stopping {name}")))?,
+            Ok(mut control) => {
+                // A host writes its record before it listens, so the record
+                // is of the host that was reached or of one after it.
+                let now = HostRecord::read(&record).map_err(failed(format!("stopping {name}")))?;
+                if listed(name, Ok(now)) != *meant {
+                    return Err(HostError::Replaced(name.clone()));
+                }
+                control.kill().map_err(failed(format!("stopping {name}")))?;
+            }
             Err(error) => {
                 if self.ended(name) {
                     return Ok(());
@@ -154,7 +172,7 @@ impl Native {
                 return Err(error);
             }
         }
-        self.wait_until_dead(name)
+        self.wait_until_dead(meant)
     }
 
     fn ended(&self, name: &SessionName) -> bool {
@@ -310,6 +328,37 @@ fn failed<E: std::fmt::Display>(context: impl Into<String>) -> impl FnOnce(E) ->
     }
 }
 
+/// The session `name` as its record says, which is how one is listed and
+/// known again.
+fn listed(name: &SessionName, record: Result<HostRecord, RecordError>) -> ListedSession {
+    let (cwd, identity) = match record {
+        Ok(record) => (
+            Some(record.command.cwd),
+            record
+                .launch
+                .map_or(Identity::Unidentified, Identity::Start),
+        ),
+        Err(_) => (None, Identity::Unreadable),
+    };
+    ListedSession {
+        name: name.clone(),
+        cwd,
+        identity,
+    }
+}
+
+struct Held {
+    name: SessionName,
+    reservation: Reservation,
+}
+
+impl Reserved for Held {
+    fn delete(self: Box<Self>) -> Result<(), HostError> {
+        let deleted = self.reservation.delete();
+        deleted.map_err(failed(format!("forgetting {}", self.name)))
+    }
+}
+
 fn record_name(path: &Path) -> Option<SessionName> {
     if path.extension()? != "json" {
         return None;
@@ -328,15 +377,20 @@ impl SessionHost for Native {
             .into_iter()
             .map(|(name, liveness)| {
                 let record = self.files.record(&name);
-                let cwd = HostRecord::read(&record)
-                    .ok()
-                    .flatten()
-                    .map(|record| record.cwd);
+                let ListedSession {
+                    name,
+                    cwd,
+                    identity,
+                } = listed(&name, HostRecord::read(&record));
                 let status = match liveness {
                     Liveness::Live => SessionStatus::Live { cwd },
                     Liveness::Exited => SessionStatus::Exited { cwd },
                 };
-                Ok(SessionInfo { name, status })
+                Ok(SessionInfo {
+                    name,
+                    status,
+                    identity,
+                })
             })
             .collect()
     }
@@ -394,10 +448,9 @@ impl SessionHost for Native {
         match probe(&path).map_err(failed(format!("probing {name}")))? {
             agent_session::Liveness::Live => Ok(Word::Never),
             agent_session::Liveness::Dead => {
-                let record = HostRecord::read(&path)
-                    .map_err(failed(format!("starting {name} detached")))?
-                    .ok_or_else(missing)?;
-                match self.spawn(name, record.program.as_ref(), Vec::new()) {
+                let record =
+                    HostRecord::read(&path).map_err(failed(format!("starting {name} detached")))?;
+                match self.spawn(name, record.command.program.as_ref(), Vec::new()) {
                     Err(HostError::Live(_)) => Ok(Word::Never),
                     spawned => spawned,
                 }
@@ -407,14 +460,26 @@ impl SessionHost for Native {
     }
 
     fn kill(&self, session: &Running) -> Result<(), HostError> {
-        self.stop(session.name())
+        self.stop(session.listed())
     }
 
-    fn delete(&self, session: &Deletable) -> Result<(), HostError> {
-        let name = session.name();
-        self.stop(name)?;
-        forget(&self.files.record(name), &self.files.log(name))
-            .map_err(failed(format!("forgetting {name}")))
+    fn reserve(&self, session: &DeletableSession) -> Result<Box<dyn Reserved + '_>, HostError> {
+        let meant = session.listed();
+        let name = &meant.name;
+        let held = Reservation::on(&self.files, name);
+        let mut reservation = held.map_err(|error| match error {
+            LockError::Held | LockError::Reserved | LockError::Missing => {
+                HostError::Replaced(name.clone())
+            }
+            error @ LockError::Io { .. } => failed(format!("forgetting {name}"))(error),
+        })?;
+        if listed(name, reservation.record()) != *meant {
+            return Err(HostError::Replaced(name.clone()));
+        }
+        Ok(Box::new(Held {
+            name: name.clone(),
+            reservation,
+        }))
     }
 
     fn write(&self, name: &SessionName, bytes: &[u8]) -> Result<(), HostError> {
@@ -511,25 +576,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_killed_session_whose_record_cant_be_read_for_now_is_still_waited_for() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let native = native(dir.path());
+        let meant = ListedSession {
+            name: "slow".parse().expect("a name"),
+            cwd: Some("/".into()),
+            identity: Identity::Unidentified,
+        };
+        let record = native.files.record(&meant.name);
+        let running = std::fs::File::create(&record).expect("creates");
+        running.lock().expect("locks");
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| done.send(native.wait_until_dead(&meant)));
+            ended
+                .recv_timeout(KILL_POLL * 5)
+                .expect_err("it still runs");
+            drop(running);
+            ended.recv().expect("an answer").expect("it ended");
+        });
+    }
+
+    #[test]
     fn a_session_that_ended_during_a_look_is_left_out_and_not_a_failure() {
         let dir = tempfile::tempdir().expect("a temp dir");
+        let native = native(dir.path());
+        let ended: SessionName = "ended".parse().expect("a name");
+        let record = r#"{"program":"sh","args":[],"cwd":"/"}"#;
+        std::fs::write(native.files.record(&ended), record).expect("writes");
+        let sighting = native.sighting(&ended, &Processes::scan_shared(), None);
+        assert!(sighting.is_none(), "{sighting:?}");
+    }
+
+    fn native(dir: &Path) -> Native {
         let native = Native::new(
-            dir.path().join("agent"),
-            RuntimeDir::locate(
-                Some(dir.path().join("run")),
-                None,
-                nix::unistd::Uid::current(),
-            ),
+            dir.join("agent"),
+            RuntimeDir::locate(Some(dir.join("run")), None, nix::unistd::Uid::current()),
             PathBuf::from("agent"),
             Osc52::Off,
             Detach::default(),
             |_| false,
         );
         native.files.create_dir().expect("the host directory");
-        let ended: SessionName = "ended".parse().expect("a name");
-        let record = r#"{"program":"sh","args":[],"cwd":"/"}"#;
-        std::fs::write(native.files.record(&ended), record).expect("writes");
-        let sighting = native.sighting(&ended, &Processes::scan_shared(), None);
-        assert!(sighting.is_none(), "{sighting:?}");
+        native
     }
 }

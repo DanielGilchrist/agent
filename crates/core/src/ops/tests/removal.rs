@@ -1,7 +1,7 @@
 use super::*;
 use crate::ops::background::kill_within;
 use crate::ops::removal::remove_within;
-use crate::ports::SurvivorState;
+use crate::ports::{Identity, LaunchId, SurvivorState};
 use crate::tenancy::{Keeper, ScratchFate, SessionFate};
 use crate::testing::{Lurking, Step, Stopping};
 
@@ -62,6 +62,13 @@ fn kept(w: &World) -> [bool; 4] {
         w.store.existing_scratch(&api).expect("reads").is_some(),
         pins(w).contains(&api),
     ]
+}
+
+/// The session `bug` is now from the start `id`.
+fn started_as(w: &World, id: &str) {
+    for session in w.host.sessions.lock().expect("lock").iter_mut() {
+        session.identity = Identity::Start(LaunchId::new(id));
+    }
 }
 
 fn sessions(w: &World) -> Vec<SessionInfo> {
@@ -245,10 +252,7 @@ fn a_session_the_caller_came_to_run_in_after_the_plan_is_never_killed() {
     let approved = approved_removal(&w, "bug");
     w.own = Some(session("bug"));
     set_session(&w, Some(Launched::Worktree.live(&w)));
-    assert!(matches!(
-        remove(w.svc(), approved),
-        Err(Error::OwnSession(_))
-    ));
+    assert!(matches!(remove(w.svc(), approved), Err(Error::Changed(_))));
     assert!(worktree.path().exists());
     assert_eq!(w.journal().steps(), []);
 }
@@ -436,12 +440,6 @@ fn stop_at(path: &Path) -> Step {
     Step::Stop(path.to_path_buf())
 }
 
-fn running(w: &World, name: &str) -> Kill {
-    let (snapshot, _) = snapshot(w.svc()).expect("discovers");
-    let (_, entry) = snapshot.entry(&session(name)).expect("listed");
-    entry.running(None).expect("live").into()
-}
-
 fn lurkers(w: &World) -> usize {
     w.harnesses.0.survivors.lock().expect("lock").len()
 }
@@ -456,7 +454,7 @@ fn killing_an_agent_stops_the_background_session_its_terminal_left() {
         w.harnesses
             .0
             .lurk(at.cwd(), Lurking::Appears { after, state });
-        kill_within(w.svc(), &running(&w, "bug"), NOW).expect("kills");
+        kill_within(w.svc(), &running(&w, "bug").into(), NOW).expect("kills");
         assert_eq!(
             w.journal().steps(),
             [Step::Kill(session("bug")), stop_at(at.cwd())]
@@ -496,7 +494,8 @@ fn a_background_session_that_cant_be_stopped_is_the_error_of_a_kill_that_ended_t
         let at = w.agent("bug", Doing::Idle);
         w.converses("bug");
         arrange(&w, at.cwd());
-        let error = kill_within(w.svc(), &running(&w, "bug"), NOW).expect_err("left running");
+        let error =
+            kill_within(w.svc(), &running(&w, "bug").into(), NOW).expect_err("left running");
         assert_eq!(error.to_string(), why);
         assert_eq!(w.journal().steps()[0], Step::Kill(session("bug")));
         assert!(matches!(
@@ -523,7 +522,7 @@ fn a_kill_looks_only_for_a_conversation_known_to_be_the_agents_own() {
         records.insert(session("bug"), record);
         drop(records);
         w.harnesses.0.lurk(agent.cwd(), IDLE);
-        kill_within(w.svc(), &running(&w, "bug"), NOW).expect("kills");
+        kill_within(w.svc(), &running(&w, "bug").into(), NOW).expect("kills");
         let looked_for = w.harnesses.0.looked_for.lock().expect("lock");
         assert_eq!(!looked_for.is_empty(), looks);
         assert_eq!(lurkers(&w), usize::from(!looks));
@@ -808,12 +807,12 @@ fn killing_a_session_that_is_gone_or_was_launched_elsewhere_stops_nothing_and_sa
         let worktree = conversing(&w);
         set_session(&w, Some(Launched::Worktree.live(&w)));
         w.harnesses.0.lurk(worktree.path(), IDLE);
-        let kill = running(&w, "bug");
+        let kill = running(&w, "bug").into();
         change(&w);
         let error = kill_within(w.svc(), &kill, NOW).expect_err("not the one shown");
         assert_eq!(
             error.to_string(),
-            "the session bug that was listed is gone. Check it again"
+            "bug changed since it was shown. Check it again"
         );
         assert_eq!(w.journal().steps(), []);
         assert_eq!(lurkers(&w), 1);
@@ -848,7 +847,7 @@ fn a_background_session_of_a_conversation_another_agent_is_in_too_is_left_and_sa
         shares_its_conversation(&w, "other");
         set_session(&w, Some(Launched::Worktree.live(&w)));
         w.harnesses.0.lurk(worktree.path(), lurking);
-        let did = kill_within(w.svc(), &running(&w, "bug"), NOW).expect("kills");
+        let did = kill_within(w.svc(), &running(&w, "bug").into(), NOW).expect("kills");
         assert_eq!(did, stays);
         assert_eq!(w.journal().steps(), [Step::Kill(session("bug"))]);
     }
@@ -998,7 +997,7 @@ fn an_agent_whose_harness_isnt_available_isnt_offered_removal() {
     let planned = plan_removal(w.svc(), Removable::Worktree(worktree));
     assert!(matches!(planned, Err(Error::UnknownHarness(_))));
     set_session(&w, Some(Launched::Worktree.live(&w)));
-    let killed = kill_within(w.svc(), &running(&w, "bug"), NOW);
+    let killed = kill_within(w.svc(), &running(&w, "bug").into(), NOW);
     assert!(matches!(killed, Err(Error::UnknownHarness(_))));
 }
 
@@ -1010,7 +1009,7 @@ fn a_removal_of_a_session_that_fails_part_way_leaves_it_listed_to_be_tried_again
         w.store.scratch_fails.store(true, Ordering::SeqCst);
         remove_within(w.svc(), picked(&w), NOW).expect_err("can't delete it");
         assert_eq!(sessions(&w).len(), 1);
-        assert!(kept(&w)[0] && kept(&w)[2]);
+        assert!(kept(&w)[2]);
 
         w.store.scratch_fails.store(false, Ordering::SeqCst);
         remove_within(w.svc(), picked(&w), NOW).expect("removes");
@@ -1063,5 +1062,205 @@ fn killing_only_the_session_of_a_removal_stops_no_more_than_the_removal_said() {
             assert_eq!(lurkers(&w), 0);
         }
         assert!(worktree.path().exists());
+    }
+}
+
+#[test]
+fn a_picked_session_made_again_in_the_same_directory_is_left_alone() {
+    for shown in LAUNCHED {
+        for by_then in LAUNCHED {
+            let w = World::new();
+            lone(&w, shown);
+            started_as(&w, "shown");
+            let approved = picked(&w);
+            lone(&w, by_then);
+            started_as(&w, "another");
+            let before = sessions(&w);
+            let refused = remove(w.svc(), approved);
+            assert!(matches!(refused, Err(Error::Changed(_))), "{refused:?}");
+            assert_eq!(w.journal().steps(), []);
+            assert_eq!(sessions(&w), before);
+            assert!(kept(&w)[0] && kept(&w)[2]);
+        }
+    }
+}
+
+#[test]
+fn a_picked_session_made_again_once_it_was_killed_keeps_all_under_its_name() {
+    let [live, exited] = LAUNCHED;
+    let w = World::new();
+    lone(&w, live);
+    started_as(&w, "shown");
+    let approved = picked(&w);
+    *w.host.taken_over.lock().expect("lock") = Some(exited(Launched::Main.cwd(&w)));
+    let refused = remove(w.svc(), approved);
+    assert!(matches!(refused, Err(Error::Changed(_))), "{refused:?}");
+    assert_eq!(w.journal().steps(), [Step::Kill(session("bug"))]);
+    assert_eq!(sessions(&w).len(), 1);
+    assert!(kept(&w)[0] && kept(&w)[2]);
+}
+
+#[test]
+fn a_kill_of_a_session_made_again_since_it_was_shown_is_refused() {
+    let [live, _] = LAUNCHED;
+    let w = World::new();
+    lone(&w, live);
+    started_as(&w, "shown");
+    let unlooked = running(&w, "bug").into();
+    let looked = picked(&w).plan().kill_only().expect("live");
+    started_as(&w, "another");
+    for kill in [unlooked, looked] {
+        let refused = kill_within(w.svc(), &kill, NOW);
+        assert!(matches!(refused, Err(Error::Changed(_))), "{refused:?}");
+    }
+    assert_eq!(w.journal().steps(), []);
+}
+
+#[test]
+fn a_listed_session_isnt_taken_for_one_made_again_in_the_same_directory_when_planning() {
+    let [live, _] = LAUNCHED;
+    let w = World::new();
+    lone(&w, live);
+    started_as(&w, "shown");
+    let shown = Removable::Session(ListedSession::from(&sessions(&w)[0]));
+    started_as(&w, "another");
+    let planned = plan_removal(w.svc(), shown);
+    assert!(matches!(planned, Err(Error::SessionGone(_))), "{planned:?}");
+}
+
+#[test]
+fn a_worktrees_session_that_isnt_the_one_shown_refuses_the_removal_untouched() {
+    let [live, exited] = LAUNCHED;
+    for (shown, by_then) in [
+        (None, (live, "another")),
+        (None, (exited, "another")),
+        (Some(live), (live, "another")),
+        (Some(live), (exited, "another")),
+        (Some(exited), (exited, "another")),
+        (Some(exited), (live, "shown")),
+    ] {
+        let w = World::new();
+        let worktree = worktree(&w);
+        let own = |status: fn(Option<PathBuf>) -> SessionStatus| status(Launched::Worktree.cwd(&w));
+        set_session(&w, shown.map(own));
+        started_as(&w, "shown");
+        let approved = approved_removal(&w, "bug");
+        set_session(&w, Some(own(by_then.0)));
+        started_as(&w, by_then.1);
+        let before = sessions(&w);
+        let refused = remove(w.svc(), approved);
+        assert!(matches!(refused, Err(Error::Changed(_))), "{refused:?}");
+        assert!(worktree.path().exists());
+        assert_eq!(w.journal().steps(), []);
+        assert_eq!(sessions(&w), before);
+        assert_eq!(kept(&w), [true; 4]);
+    }
+}
+
+#[test]
+fn a_worktrees_session_that_exited_or_went_since_it_was_shown_doesnt_keep_the_worktree() {
+    let [live, exited] = LAUNCHED;
+    for (shown, by_then) in [(live, Some(exited)), (live, None), (exited, None)] {
+        let w = World::new();
+        let worktree = worktree(&w);
+        let own = |status: fn(Option<PathBuf>) -> SessionStatus| status(Launched::Worktree.cwd(&w));
+        set_session(&w, Some(own(shown)));
+        let approved = approved_removal(&w, "bug");
+        set_session(&w, by_then.map(own));
+        let removed = remove(w.svc(), approved).expect("removes");
+        assert_gone_with_its_branch(&w, &worktree, &removed);
+        assert_eq!(sessions(&w), []);
+        assert_eq!(kept(&w), [false; 4]);
+    }
+}
+
+#[test]
+fn a_session_started_between_the_last_look_and_the_cleanup_keeps_all_under_its_name() {
+    let [_, exited] = LAUNCHED;
+    let refused = |w: &World, approved| {
+        w.host.started_first.store(true, Ordering::SeqCst);
+        let refused = remove(w.svc(), approved);
+        assert!(matches!(refused, Err(Error::Changed(_))), "{refused:?}");
+        assert_eq!(w.journal().steps(), []);
+        assert_eq!(sessions(w)[0].status.presence(), Presence::Live);
+    };
+    let w = World::new();
+    lone(&w, exited);
+    refused(&w, picked(&w));
+    assert!(kept(&w)[0] && kept(&w)[2]);
+
+    let w = World::new();
+    let worktree = worktree(&w);
+    set_session(&w, Some(exited(Launched::Worktree.cwd(&w))));
+    refused(&w, approved_removal(&w, "bug"));
+    assert!(worktree.path().exists());
+    assert_eq!(kept(&w), [true; 4]);
+}
+
+#[test]
+fn a_start_with_no_session_shown_keeps_all_under_its_name_once_its_record_is_stored() {
+    let w = World::new();
+    let worktree = worktree(&w);
+    let approved = approved_removal(&w, "bug");
+    let record = w
+        .store
+        .record(&session("bug"))
+        .expect("reads")
+        .expect("one");
+    let started = record.relaunched(Some("go".parse().expect("a prompt")));
+    *w.store.overtaking.lock().expect("lock") = Some(started);
+    let removed = remove(w.svc(), approved).expect("removes the worktree");
+    let Removed::Agent { warnings, .. } = removed else {
+        panic!("{removed:?}");
+    };
+    assert_eq!(
+        warnings,
+        ["forgetting the agent: bug changed since it was shown. Check it again"]
+    );
+    assert!(!worktree.path().exists());
+    assert_eq!(kept(&w), [true; 4]);
+}
+
+#[test]
+fn a_worktrees_session_that_ran_again_once_it_was_killed_keeps_the_worktree() {
+    let [_, exited] = LAUNCHED;
+    let w = World::new();
+    let worktree = worktree(&w);
+    set_session(&w, Some(Launched::Worktree.live(&w)));
+    started_as(&w, "shown");
+    let approved = approved_removal(&w, "bug");
+    *w.host.taken_over.lock().expect("lock") = Some(exited(Launched::Worktree.cwd(&w)));
+    let refused = remove(w.svc(), approved);
+    assert!(matches!(refused, Err(Error::Changed(_))), "{refused:?}");
+    assert!(worktree.path().exists());
+    assert_eq!(kept(&w), [true; 4]);
+}
+
+#[test]
+fn a_damaged_record_keeps_a_worktree_only_when_the_name_is_its_own() {
+    let bystander = |w: &World| set_session(w, Some(Launched::Main.live(w)));
+    let shared = |w: &World| drop(namesake(w));
+    let own = |_: &World| {};
+    for (arrange, removable) in [
+        (&bystander as &dyn Fn(&World), true),
+        (&shared, true),
+        (&own, false),
+    ] {
+        let w = World::new();
+        let worktree = worktree(&w);
+        arrange(&w);
+        w.store.record_fails.store(true, Ordering::SeqCst);
+        match plan_removal(w.svc(), Removable::Worktree(worktree.clone())) {
+            Err(refused) => assert!(!removable, "{refused:?}"),
+            Ok(plan) => {
+                assert!(removable);
+                let plan = plan.elsewhere().expect("not own");
+                let removed = remove(w.svc(), plan.approve().expect("no hazards"));
+                assert_gone_with_its_branch(&w, &worktree, &removed.expect("removes"));
+            }
+        }
+        w.store.record_fails.store(false, Ordering::SeqCst);
+        assert_eq!(kept(&w), [true; 4]);
+        assert_eq!(worktree.path().exists(), !removable);
     }
 }

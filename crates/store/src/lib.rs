@@ -381,17 +381,21 @@ impl Store for FsStore {
         write_atomic(&self.selection_path(), &json)
     }
 
-    fn forget(&self, session: &Deletable) -> Result<(), StoreError> {
+    fn forget(&self, session: &Deletable) -> Result<Replaced, StoreError> {
         let name = session.name();
-        self.unpin(name)?;
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
+        if self.record(name)?.as_ref() != session.record() {
+            return Ok(Replaced::Changed);
+        }
         for path in [self.record_path(name), self.activity_path(name)] {
             match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_err(&path)(e)),
                 _ => {}
             }
         }
-        Ok(())
+        drop(lock);
+        self.unpin(name)?;
+        Ok(Replaced::Done)
     }
 
     fn scratch(&self, name: &SessionName) -> Result<PathBuf, StoreError> {
@@ -566,10 +570,11 @@ mod tests {
         );
         put(&store, "a", &record);
         store.pin(&name("a")).expect("succeeds");
-        assert_eq!(store.record(&name("a")).expect("succeeds"), Some(record));
-        store
-            .forget(&Deletable::for_testing(name("a")))
-            .expect("succeeds");
+        assert_eq!(
+            store.record(&name("a")).expect("succeeds"),
+            Some(record.clone())
+        );
+        forget(&store, Some(&record));
         assert_eq!(store.record(&name("a")).expect("succeeds"), None);
         assert_eq!(
             store.pinned().expect("succeeds"),
@@ -580,6 +585,12 @@ mod tests {
     fn put(store: &dyn Store, agent: &str, record: &AgentRecord) {
         let replaced = store.replace_record(&name(agent), None, record);
         assert_eq!(replaced.expect("writes"), Replaced::Done);
+    }
+
+    /// Forgets `a`, whose record is `record`.
+    fn forget(store: &dyn Store, record: Option<&AgentRecord>) {
+        let a = Deletable::for_testing(name("a"), record.cloned());
+        assert_eq!(store.forget(&a).expect("succeeds"), Replaced::Done);
     }
 
     fn asking(prompt: &str) -> AgentRecord {
@@ -653,14 +664,22 @@ mod tests {
         }
     }
 
-    fn forgetting_unpins_and_drops_the_record(store: &dyn Store) {
+    fn forgetting_unpins_and_drops_only_the_record_that_was_read(store: &dyn Store) {
         let record = AgentRecord::new("claude".parse().expect("parses"), None);
         put(store, "a", &record);
         store.pin(&name("a")).expect("succeeds");
         store.pin(&name("b")).expect("succeeds");
-        store
-            .forget(&Deletable::for_testing(name("a")))
-            .expect("succeeds");
+        for read in [None, Some(asking("another"))] {
+            let stale = Deletable::for_testing(name("a"), read);
+            let forgot = store.forget(&stale).expect("succeeds");
+            assert_eq!(forgot, Replaced::Changed);
+        }
+        assert_eq!(
+            store.record(&name("a")).expect("succeeds").as_ref(),
+            Some(&record)
+        );
+        assert_eq!(store.pinned().expect("succeeds"), [name("a"), name("b")]);
+        forget(store, Some(&record));
         assert_eq!(store.record(&name("a")).expect("succeeds"), None);
         assert_eq!(store.pinned().expect("succeeds"), [name("b")]);
     }
@@ -675,9 +694,7 @@ mod tests {
         let other = store.scratch(&name("b")).expect("succeeds");
         assert_eq!(store.scratch(&name("a")).expect("succeeds"), scratch);
         assert!(scratch.join("notes.txt").exists());
-        store
-            .forget(&Deletable::for_testing(name("a")))
-            .expect("succeeds");
+        forget(&store, None);
         assert!(scratch.join("notes.txt").exists());
         let own = OwnName::for_testing(name("a"));
         store.remove_scratch(&own).expect("succeeds");
@@ -721,8 +738,12 @@ mod tests {
     #[test]
     fn the_in_memory_store_forgets_like_the_file_store() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        forgetting_unpins_and_drops_the_record(&FsStore::new(dir.path().to_path_buf()));
-        forgetting_unpins_and_drops_the_record(&agent_core::testing::MemStore::default());
+        forgetting_unpins_and_drops_only_the_record_that_was_read(&FsStore::new(
+            dir.path().to_path_buf(),
+        ));
+        forgetting_unpins_and_drops_only_the_record_that_was_read(
+            &agent_core::testing::MemStore::default(),
+        );
     }
 
     #[test]

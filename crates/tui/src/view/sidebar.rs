@@ -3402,7 +3402,7 @@ mod tests {
         let world = agent_core::testing::World::new();
         let at = world.agent("payroll-fix", Doing::Idle);
         world.runs_commands("payroll-fix", commands);
-        let plan = agent_core::ops::plan_restart(world.svc(), at)
+        let plan = agent_core::ops::plan_restart(world.svc(), at, agent_core::ops::Asked::ByName)
             .expect("plans")
             .elsewhere()
             .expect("not own");

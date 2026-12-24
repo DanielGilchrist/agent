@@ -125,6 +125,7 @@ fn a_mark_goes_when_its_agent_leaves_the_snapshot_and_doesnt_come_back_with_it()
         status: SessionStatus::Live {
             cwd: Some("/w/api/fix".into()),
         },
+        identity: Identity::Unidentified,
     }];
     update(
         &mut m,

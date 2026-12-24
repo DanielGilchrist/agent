@@ -36,9 +36,7 @@ fn a_failed_start_speaks_of_a_prompt_only_when_it_carried_one_of_the_users() {
     let failed = |w: &World, task: Option<&str>| {
         next_start(w, no_program());
         let failed = why(create_fix(w, task).expect("creates").wait());
-        w.host
-            .kill(&Running::for_testing(session("fix")))
-            .expect("kills");
+        kill_fix(w);
         failed
     };
     let bare = "fix didn't start: no such program";
@@ -166,7 +164,8 @@ fn resurrecting_a_session_that_is_live_joins_it_and_changes_nothing() {
 }
 
 fn restart_fix(w: &World, at: Startable) -> Result<Restarted> {
-    let Planned::Elsewhere(approval) = plan_restart(w.svc(), at).expect("plans") else {
+    let Planned::Elsewhere(approval) = plan_restart(w.svc(), at, Asked::ByName).expect("plans")
+    else {
         panic!("not our own session");
     };
     super::restart(w.svc(), approval.proceed())

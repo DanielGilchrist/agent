@@ -19,7 +19,7 @@ use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullReque
 use crate::paths::{AgentWorktree, RepoRoot};
 use crate::process::{CommandError, LaunchSpec};
 use crate::size::TermSize;
-use crate::tenancy::{Deletable, OwnName};
+use crate::tenancy::{Deletable, DeletableSession, OwnName};
 
 /// A repository's worktrees: the main checkout and the linked ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -766,10 +766,40 @@ pub enum SessionStatus {
     },
 }
 
+/// Tells one start of a session from every other, so one made again under the
+/// same name in the same directory isn't taken for it. Only the session host
+/// knows what is in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LaunchId(String);
+
+impl LaunchId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Which start a session is from, or was when it ran, as its host recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Identity {
+    Start(LaunchId),
+    /// A host too old to say started it, so it is told from others only by
+    /// its name and directory.
+    Unidentified,
+    /// The record can't be read. A running session is never taken for one.
+    Unreadable,
+}
+
+/// A session as the host listed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     pub name: SessionName,
     pub status: SessionStatus,
+    pub identity: Identity,
 }
 
 impl SessionInfo {
@@ -823,6 +853,10 @@ pub enum HostError {
     /// host came up late.
     #[error("{0} is already running")]
     Live(SessionName),
+    /// The session that was to be stopped or deleted is gone, or was started
+    /// again since.
+    #[error("{0} is gone or was started again since")]
+    Replaced(SessionName),
 }
 
 /// A terminal application, by the short name it goes by (`wezterm`, `iTerm`).
@@ -1003,6 +1037,11 @@ pub enum WhenDown {
     Start,
 }
 
+/// A session no host can start while this is held.
+pub trait Reserved {
+    fn delete(self: Box<Self>) -> Result<(), HostError>;
+}
+
 pub trait SessionHost: Send + Sync {
     /// What the host accepts as a session name.
     fn name_limit(&self) -> NameLimit;
@@ -1021,10 +1060,14 @@ pub trait SessionHost: Send + Sync {
     /// Run `name` with no client attached. A live session is left alone.
     /// Otherwise it starts with the pane its last `create` set up.
     fn start_detached(&self, name: &SessionName) -> Result<Word, HostError>;
-    /// Stop a session. It can be resurrected later.
+    /// Stop a session. It can be resurrected later. Another start of its
+    /// name that is running is left, and is [`HostError::Replaced`].
     fn kill(&self, session: &Running) -> Result<(), HostError>;
-    /// Stop a session and forget it.
-    fn delete(&self, session: &Deletable) -> Result<(), HostError>;
+    /// Keeps a session that isn't running from being started until what this
+    /// returns is dropped. It stays listed as exited, and starting it fails.
+    /// One that is running, gone or another start is left, and is
+    /// [`HostError::Replaced`].
+    fn reserve(&self, session: &DeletableSession) -> Result<Box<dyn Reserved + '_>, HostError>;
     /// Raw input for the session's focused pane.
     fn write(&self, name: &SessionName, bytes: &[u8]) -> Result<(), HostError>;
     fn screen(
@@ -2005,8 +2048,9 @@ pub trait Store: Send + Sync {
         before: Option<&AgentRecord>,
         record: &AgentRecord,
     ) -> Result<Replaced, StoreError>;
-    /// Drops the session's pin, record and activity.
-    fn forget(&self, session: &Deletable) -> Result<(), StoreError>;
+    /// Drops the session's pin, record and activity if its record is still
+    /// the one `session` was made with. Otherwise nothing is dropped.
+    fn forget(&self, session: &Deletable) -> Result<Replaced, StoreError>;
     /// `name`'s own directory for temporary files, made if missing. It
     /// outlives the session, and only [`remove_scratch`](Self::remove_scratch)
     /// deletes it.
@@ -2043,8 +2087,8 @@ pub trait Store: Send + Sync {
     fn unlist_repo(&self, repo: &RepoRoot) -> Result<Unlisting, StoreError>;
 }
 
-/// What replacing a record did.
-#[must_use = "a record that had changed was not replaced"]
+/// What replacing or forgetting a record did.
+#[must_use = "a record that had changed was left as it is"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Replaced {
     Done,

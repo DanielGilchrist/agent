@@ -4,7 +4,8 @@ use agent_core::ops::{Fleet, Restart, RestartApproval, StopPolicy};
 use super::{Effect, Job, let_go_of, waiting_on};
 use crate::cause::Cause;
 use crate::model::{
-    Confirm, Finish, FleetAsk, Model, Overlay, Planning, Reach, RestartAsk, Ticket, Unrestartable,
+    Batch, Confirm, Finish, FleetAsk, Model, Overlay, Planning, Reach, RestartAsk, Ticket,
+    Unrestartable,
 };
 use agent_core::model::Unstartable;
 
@@ -25,7 +26,11 @@ pub(super) fn request_restart(m: &mut Model) -> Vec<Effect> {
                 ticket,
                 planning: Planning::Restart(name),
             };
-            return vec![Effect::Job(Job::PlanRestart { at: *at, ticket })];
+            return vec![Effect::Job(Job::PlanRestart {
+                at: *at,
+                shown: entry.session().cloned(),
+                ticket,
+            })];
         }
         Reach::Other {
             restart: Err(Unrestartable::NoSession),
@@ -53,7 +58,8 @@ pub(super) fn request_restarts(m: &mut Model) -> Vec<Effect> {
         ticket,
         planning: Planning::Restarts,
     };
-    vec![Effect::Job(Job::PlanRestarts { ticket })]
+    let restarting = m.restarts.as_ref().map_or_else(Vec::new, Batch::names);
+    vec![Effect::Job(Job::PlanRestarts { ticket, restarting })]
 }
 
 pub(super) fn on_restart_planned(

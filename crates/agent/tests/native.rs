@@ -9,10 +9,10 @@ use agent_core::config::Osc52;
 use agent_core::model::Running;
 use agent_core::names::SessionName;
 use agent_core::ports::{
-    ClientControl, ClientId, HostError, Liveness, PaneCommand, Place, SessionHost, SessionStatus,
-    WhenDown, Window, WindowHandle, Word,
+    ClientControl, ClientId, HostError, Identity, Liveness, PaneCommand, Place, SessionHost,
+    SessionInfo, SessionStatus, WhenDown, Window, WindowHandle, Word,
 };
-use agent_core::tenancy::Deletable;
+use agent_core::tenancy::DeletableSession;
 use agent_host::{HostFrame, Role, Take};
 use agent_native::Native;
 use agent_session::testing::{Conn, WAIT, eventually, size};
@@ -39,7 +39,9 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let started = self.started.lock().map(|s| s.clone()).unwrap_or_default();
         for session in started {
-            let _ = self.native.kill(&Running::for_testing(session));
+            if let Some(listed) = self.listed(&session) {
+                let _ = self.native.kill(&Running::for_testing((&listed).into()));
+            }
         }
     }
 }
@@ -97,6 +99,21 @@ impl Fixture {
         assert!(matches!(created, Ok(Word::Never)), "{created:?}");
     }
 
+    fn listed(&self, session: &SessionName) -> Option<SessionInfo> {
+        let listed = self.native.sessions().expect("lists");
+        listed.into_iter().find(|listed| &listed.name == session)
+    }
+
+    fn try_kill(&self, session: &SessionName) -> Result<(), HostError> {
+        let listed = self.listed(session).expect("listed");
+        self.native.kill(&Running::for_testing((&listed).into()))
+    }
+
+    fn delete(&self, session: &SessionInfo) -> Result<(), HostError> {
+        let session = DeletableSession::for_testing(session.into());
+        self.native.reserve(&session)?.delete()
+    }
+
     fn liveness(&self, session: &SessionName) -> Option<Liveness> {
         self.native
             .liveness(WAIT)
@@ -143,9 +160,7 @@ impl Fixture {
     }
 
     fn kill(&self, session: &SessionName) {
-        self.native
-            .kill(&Running::for_testing(session.clone()))
-            .expect("kills");
+        self.try_kill(session).expect("kills");
     }
 }
 
@@ -383,9 +398,8 @@ fn a_record_whose_host_is_gone_is_an_exited_session_and_other_files_are_not_sess
             cwd: Some("/old/place".into())
         }
     );
-    f.native
-        .delete(&Deletable::for_testing(name("stale")))
-        .expect("deletes");
+    let stale = f.listed(&name("stale")).expect("listed");
+    f.delete(&stale).expect("deletes");
     assert_eq!(f.native.sessions().expect("lists"), Vec::new());
     assert!(!files.log(&name("stale")).exists());
 }
@@ -438,13 +452,13 @@ fn a_session_with_no_state_directory_has_no_sessions() {
 }
 
 #[test]
-fn deleting_a_live_session_stops_it_and_forgets_it() {
+fn a_killed_session_is_listed_until_it_is_deleted() {
     let f = Fixture::new();
     f.create("gone", ECHO);
     let gone = name("gone");
     assert!(f.screen_shows(&gone, "READY"));
-    f.native
-        .delete(&Deletable::for_testing(gone.clone()))
+    f.kill(&gone);
+    f.delete(&f.listed(&gone).expect("listed"))
         .expect("deletes");
     assert_eq!(f.liveness(&gone), None);
     assert!(!f.files().record(&gone).exists());
@@ -555,4 +569,78 @@ fn the_attach_command_starts_an_exited_session_from_its_record() {
 fn a_panes_environment_loses_the_session_name_a_native_host_sets() {
     let f = Fixture::new();
     assert_eq!(f.native.nesting_env(), ["AGENT_SESSION"]);
+}
+
+#[test]
+fn another_start_of_a_session_is_left_alone() {
+    let f = Fixture::new();
+    f.create("quick", ECHO);
+    agent_core::testing::another_start_is_left_alone(&f.native, &name("quick"));
+}
+
+#[test]
+fn a_running_session_whose_record_names_no_start_is_stopped_and_deleted_as_before() {
+    let f = Fixture::new();
+    f.create("older", ECHO);
+    let older = name("older");
+    let record = f.files().record(&older);
+    let cwd = f.dir.path().display();
+    let written = format!(r#"{{"program":"sh","args":["-c","read x"],"cwd":"{cwd}"}}"#);
+    std::fs::write(&record, written).expect("writes");
+    let listed = f.listed(&older).expect("listed");
+    assert_eq!(listed.identity, Identity::Unidentified);
+    f.kill(&older);
+    assert_eq!(f.liveness(&older), Some(Liveness::Exited));
+    f.delete(&listed).expect("deletes");
+    assert_eq!(f.liveness(&older), None);
+}
+
+#[test]
+fn a_session_whose_record_cant_be_read_is_never_killed_and_goes_only_when_shown_as_such() {
+    let f = Fixture::new();
+    f.create("torn", ECHO);
+    let torn = name("torn");
+    let shown = f.listed(&torn).expect("listed");
+    let record = f.files().record(&torn);
+    let whole = std::fs::read(&record).expect("reads");
+    for unreadable in [&b"{"[..], b""] {
+        std::fs::write(&record, unreadable).expect("writes");
+        let now = f.listed(&torn).expect("listed");
+        assert_eq!(now.identity, Identity::Unreadable);
+        assert!(matches!(f.try_kill(&torn), Err(HostError::Io { .. })));
+        assert_eq!(f.liveness(&torn), Some(Liveness::Live));
+    }
+    std::fs::write(&record, whole).expect("writes");
+    f.kill(&torn);
+    std::fs::write(&record, b"{").expect("writes");
+    assert!(matches!(f.delete(&shown), Err(HostError::Replaced(_))));
+    f.delete(&f.listed(&torn).expect("listed"))
+        .expect("deletes");
+    assert_eq!(f.liveness(&torn), None);
+}
+
+#[test]
+fn a_start_of_a_session_being_removed_says_so_and_leaves_its_log_alone() {
+    let f = Fixture::new();
+    f.create("doomed", ECHO);
+    let doomed = name("doomed");
+    f.kill(&doomed);
+    let log = f.files().log(&doomed);
+    std::fs::write(&log, "kept").expect("writes");
+    let listed = f.listed(&doomed).expect("listed");
+    let session = DeletableSession::for_testing((&listed).into());
+    let reserved = f.native.reserve(&session).expect("nothing runs it");
+    assert_eq!(f.listed(&doomed), Some(listed));
+    let admitted = f.native.name_limit().admit(doomed.clone()).expect("fits");
+    for refused in [
+        f.native.start_detached(&doomed),
+        f.native.create(&admitted, &f.pane(ECHO)),
+    ] {
+        let why = refused.expect_err("it is being removed").to_string();
+        assert!(why.contains("the session is being removed"), "{why}");
+    }
+    assert_eq!(std::fs::read_to_string(&log).expect("reads"), "kept");
+    drop(reserved);
+    let started = f.native.start_detached(&doomed);
+    assert!(started.is_ok(), "{started:?}");
 }

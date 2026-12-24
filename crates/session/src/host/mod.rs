@@ -37,7 +37,7 @@ use crate::egress::Policy;
 use crate::environment::ChildEnvironment;
 use crate::paths::{HostFiles, Runtime, SocketPath, SocketPathTooLong};
 use crate::peer::PeerPolicy;
-use crate::record::{HostLock, HostRecord, LockError, Presence, RecordError};
+use crate::record::{HostCommand, HostLock, HostRecord, LockError, Presence, RecordError};
 use crate::screen::{ScrollbackCap, Vt100Screen};
 
 use self::core::Core;
@@ -134,7 +134,7 @@ impl Default for Timing {
 /// What the host runs: a command it records, or the one recorded earlier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Launch {
-    Command(HostRecord),
+    Command(HostCommand),
     Recorded,
 }
 
@@ -392,13 +392,14 @@ fn launch_host(start: Start, mut lock: HostLock) -> Result<Running, HostError> {
         timing,
         max_connections,
     } = start;
-    let record = match launch {
-        Launch::Command(record) => {
-            lock.store(&record).map_err(HostError::Record)?;
-            record
-        }
-        Launch::Recorded => lock.load()?.ok_or(HostError::Unrecorded)?,
+    let ran = match launch {
+        Launch::Command(command) => command,
+        Launch::Recorded => lock.load()?.ok_or(HostError::Unrecorded)?.command,
     };
+    // Before the socket is bound, so whoever reaches this host finds its own
+    // start in the record.
+    lock.store(&HostRecord::started(ran.clone()))
+        .map_err(HostError::Record)?;
     let log = Arc::new(Log::create(&files.log(&name)).map_err(HostError::Files)?);
     log.install_panic_hook();
     let shared = Arc::new(Shared {
@@ -428,9 +429,9 @@ fn launch_host(start: Start, mut lock: HostLock) -> Result<Running, HostError> {
         }
     };
     let command = agent_term::HostedCommand {
-        program: OsString::from(&record.program),
-        args: record.args.iter().map(OsString::from).collect(),
-        cwd: record.cwd.clone(),
+        program: OsString::from(&ran.program),
+        args: ran.args.iter().map(OsString::from).collect(),
+        cwd: ran.cwd.clone(),
         environment: ChildEnvironment::from_spawner(name, inherited).build(),
     };
     let program = match child::start(&command, size, &inbox, &shared.input) {
@@ -438,7 +439,7 @@ fn launch_host(start: Start, mut lock: HostLock) -> Result<Running, HostError> {
         Err(source) => {
             listener.remove();
             return Err(HostError::Spawn {
-                program: record.program,
+                program: ran.program,
                 source,
             });
         }

@@ -20,7 +20,7 @@ use agent_core::ops::{
 use agent_core::paths::RepoRoot;
 use agent_core::ports::{
     ActivityDetail, BranchPullRequest, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint,
-    HostError, Log, Observation, Place, Probe, PullRequestHead, Rendering, Sighting,
+    HostError, Log, Observation, Place, Probe, PullRequestHead, Rendering, SessionInfo, Sighting,
     TranscriptStamp,
 };
 use agent_core::process::LaunchSpec;
@@ -294,11 +294,16 @@ pub enum Job {
     },
     Remove(Approved),
     PlanRestart {
+        /// The session it is shown with.
+        shown: Option<SessionInfo>,
         at: Startable,
         ticket: Ticket,
     },
     PlanRestarts {
         ticket: Ticket,
+        /// Agents that were restarting when it was asked for, which it leaves
+        /// out.
+        restarting: Vec<SessionName>,
     },
     Pin(SessionName),
     Unpin(SessionName),
@@ -1251,15 +1256,15 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
                 .map_err(err),
         },
         Job::Remove(approved) => Msg::Done(remove(svc, approved)),
-        Job::PlanRestart { at, ticket } => Msg::RestartPlanned {
+        Job::PlanRestart { at, shown, ticket } => Msg::RestartPlanned {
             ticket,
-            result: ops::plan_restart(svc, at)
+            result: ops::plan_restart(svc, at, ops::Asked::Shown(shown))
                 .and_then(ops::Planned::elsewhere)
                 .map_err(err),
         },
-        Job::PlanRestarts { ticket } => Msg::FleetPlanned {
+        Job::PlanRestarts { ticket, restarting } => Msg::FleetPlanned {
             ticket,
-            result: ops::plan_restarts(svc).map_err(err),
+            result: ops::plan_restarts(svc, &restarting).map_err(err),
         },
         Job::CloseElsewhere { name, own } => Msg::ClosedElsewhere {
             closed: close_elsewhere(svc, &name, own).map_err(|e| Cause::of(&e)),
@@ -1519,11 +1524,12 @@ mod tests {
         ) -> Result<(), agent_core::ports::HostError> {
             self.0.kill(session)
         }
-        fn delete(
+        fn reserve(
             &self,
-            session: &agent_core::tenancy::Deletable,
-        ) -> Result<(), agent_core::ports::HostError> {
-            self.0.delete(session)
+            session: &agent_core::tenancy::DeletableSession,
+        ) -> Result<Box<dyn agent_core::ports::Reserved + '_>, agent_core::ports::HostError>
+        {
+            self.0.reserve(session)
         }
         fn write(
             &self,

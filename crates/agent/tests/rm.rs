@@ -201,6 +201,14 @@ fn has_session(scratch: &Scratch, name: &str) -> bool {
         .exists()
 }
 
+/// Which start of the session `name` its record is of.
+fn launch(scratch: &Scratch, name: &str) -> String {
+    let record = scratch.path(&format!("state/agent/hosts/{name}.json"));
+    let record = std::fs::read(record).expect("reads");
+    let record: serde_json::Value = serde_json::from_slice(&record).expect("json");
+    record["launch"].as_str().expect("a start").to_owned()
+}
+
 #[test]
 fn rm_with_no_name_in_a_repo_removes_its_session_and_never_an_agent_of_its_name() {
     let scratch = Scratch::new();
@@ -263,8 +271,23 @@ fn rm_in_the_background_removes_only_the_session_it_was_handed() {
         );
     }
     assert!(!handed(&[]).status.success());
+    let at = work.to_str().expect("utf-8");
+    let first = launch(&scratch, "work");
+    let removed = handed(&["--launched-in", at, "--launch", &first]);
+    assert!(removed.status.success(), "{}", text(&removed.stderr));
+    scratch.host("work", &work, "read x");
+    let second = launch(&scratch, "work");
+    for other in [
+        &["--launched-in", at, "--launch", &first][..],
+        &["--launched-in", at],
+    ] {
+        assert_eq!(
+            text(&handed(other).stderr),
+            "Error: the session work that was listed is gone. Check it again"
+        );
+    }
     assert!(has_session(&scratch, "work"));
-    let removed = handed(&["--launched-in", work.to_str().expect("utf-8")]);
+    let removed = handed(&["--launched-in", at, "--launch", &second]);
     assert!(removed.status.success(), "{}", text(&removed.stderr));
     assert!(!has_session(&scratch, "work"));
 }

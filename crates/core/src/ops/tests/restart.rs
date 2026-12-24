@@ -6,7 +6,7 @@ use crate::ports::SurvivorState;
 use crate::testing::{Doing, Lurking, Step, Stopping};
 
 fn plan(w: &World, at: &Startable) -> RestartApproval {
-    plan_restart(w.svc(), at.clone())
+    plan_restart(w.svc(), at.clone(), Asked::ByName)
         .expect("plans")
         .elsewhere()
         .expect("not own")
@@ -50,7 +50,7 @@ fn a_session_agent_did_not_start_has_no_record_to_restart() {
     let at = w.agent("other", Doing::Idle);
     w.store.records.lock().expect("lock").clear();
     assert!(matches!(
-        plan_restart(w.svc(), at),
+        plan_restart(w.svc(), at, Asked::ByName),
         Err(Error::NoRecord(name)) if name == session("other")
     ));
 }
@@ -238,7 +238,7 @@ fn the_callers_own_session_has_a_plan_that_cant_be_approved() {
     let mut w = World::new();
     w.own = Some(session("fix"));
     let at = w.agent("fix", Doing::Working);
-    let planned = plan_restart(w.svc(), at).expect("plans");
+    let planned = plan_restart(w.svc(), at, Asked::ByName).expect("plans");
     assert!(matches!(
         planned,
         Planned::Own(ref own)
@@ -329,7 +329,7 @@ fn a_fleet_splits_idle_from_busy_sets_own_aside_and_skips_what_is_not_agents() {
         .lock()
         .expect("lock")
         .remove(&session("stranger"));
-    let fleet = plan_restarts(w.svc()).expect("plans");
+    let fleet = plan_restarts(w.svc(), &[]).expect("plans");
     assert_eq!(
         fleet.idle().iter().map(Restart::name).collect::<Vec<_>>(),
         vec![session("idle")]
@@ -351,7 +351,7 @@ fn a_fleet_stops_exited_agents_processes_and_leaves_them_exited() {
     let w = World::new();
     let with_process = w.ghost("ghost", Lurking::Survivor(SurvivorState::Idle));
     w.exited("quiet");
-    let fleet = plan_restarts(w.svc()).expect("plans");
+    let fleet = plan_restarts(w.svc(), &[]).expect("plans");
     assert_eq!(
         fleet.idle().len(),
         1,
@@ -372,11 +372,11 @@ fn a_fleet_approval_skips_busy_agents_or_forces_them() {
     let w = World::new();
     w.agent("idle", Doing::Idle);
     w.agent("busy", Doing::Working);
-    let skipped = plan_restarts(w.svc())
+    let skipped = plan_restarts(w.svc(), &[])
         .expect("plans")
         .approve(StopPolicy::Skip);
     assert_eq!((skipped.restarts.len(), skipped.skipped.len()), (1, 1));
-    let forced = plan_restarts(w.svc())
+    let forced = plan_restarts(w.svc(), &[])
         .expect("plans")
         .approve(StopPolicy::Allow);
     assert_eq!((forced.restarts.len(), forced.skipped.len()), (2, 0));
@@ -387,12 +387,12 @@ fn a_fleets_summary_leaves_out_the_parts_that_are_zero() {
     let w = World::new();
     w.agent("idle", Doing::Idle);
     assert_eq!(
-        plan_restarts(w.svc()).expect("plans").summary(),
+        plan_restarts(w.svc(), &[]).expect("plans").summary(),
         "restart 1"
     );
     w.agent("busy", Doing::Working);
     w.ghost("ghost", Lurking::Survivor(SurvivorState::Idle));
-    let fleet = plan_restarts(w.svc()).expect("plans");
+    let fleet = plan_restarts(w.svc(), &[]).expect("plans");
     assert_eq!(fleet.summary(), "restart 2 · stop 1 exited · 1 busy");
     assert_eq!(fleet.title(), "Restart 2 · stop 1 exited · 1 busy");
     assert_eq!((fleet.starts(), fleet.stops(), fleet.total()), (2, 1, 3));
@@ -400,7 +400,7 @@ fn a_fleets_summary_leaves_out_the_parts_that_are_zero() {
     let only_stops = World::new();
     only_stops.ghost("ghost", Lurking::Survivor(SurvivorState::Idle));
     assert_eq!(
-        plan_restarts(only_stops.svc()).expect("plans").title(),
+        plan_restarts(only_stops.svc(), &[]).expect("plans").title(),
         "Stop 1 exited"
     );
 }
@@ -417,7 +417,7 @@ fn a_process_open_in_another_terminal_is_refused_before_the_session_is_killed() 
     ));
     assert_eq!(steps(&w), vec![], "the session is left running");
     assert!(matches!(
-        plan_restart(w.svc(), at),
+        plan_restart(w.svc(), at, Asked::ByName),
         Err(Error::OpenElsewhere { .. })
     ));
 }
@@ -514,7 +514,7 @@ fn the_callers_own_exited_session_is_only_handed_over_when_something_of_it_still
         Lurking::Interactive(SurvivorState::Idle),
     ] {
         lurk(&w, &at, lurking);
-        let planned = plan_restart(w.svc(), at.clone()).expect("plans");
+        let planned = plan_restart(w.svc(), at.clone(), Asked::ByName).expect("plans");
         assert!(matches!(planned, Planned::Own(_)), "{planned:?}");
     }
 }
@@ -525,7 +525,7 @@ fn the_callers_own_session_reports_its_commands_too() {
     w.own = Some(session("fix"));
     let at = w.agent("fix", Doing::Idle);
     w.runs_commands("fix", &[BUILD]);
-    let Planned::Own(own) = plan_restart(w.svc(), at).expect("plans") else {
+    let Planned::Own(own) = plan_restart(w.svc(), at, Asked::ByName).expect("plans") else {
         panic!("own session")
     };
     assert_eq!(
@@ -540,7 +540,7 @@ fn a_fleet_idle_only_skips_idle_agents_running_commands_and_forcing_restarts_the
     w.agent("quiet", Doing::Idle);
     w.agent("serving", Doing::Idle);
     w.runs_commands("serving", &[SERVER]);
-    let fleet = plan_restarts(w.svc()).expect("plans");
+    let fleet = plan_restarts(w.svc(), &[]).expect("plans");
     assert_eq!(
         fleet
             .would_stop()
@@ -572,7 +572,7 @@ fn a_fleet_idle_only_skips_idle_agents_running_commands_and_forcing_restarts_the
         )]
     );
 
-    let forced = plan_restarts(w.svc())
+    let forced = plan_restarts(w.svc(), &[])
         .expect("plans")
         .approve(StopPolicy::Allow);
     assert_eq!(forced.restarts.len(), 2);
@@ -708,8 +708,113 @@ fn a_restart_stops_nothing_when_the_harness_is_missing() {
         Err(Error::NotInstalled { label: "fake", .. })
     ));
     assert!(matches!(
-        plan_restart(w.svc(), at),
+        plan_restart(w.svc(), at, Asked::ByName),
         Err(Error::NotInstalled { label: "fake", .. })
     ));
     assert_eq!(steps(&w), Vec::new());
+}
+
+#[test]
+fn a_restart_of_a_session_started_again_since_the_plan_is_refused_untouched() {
+    let w = World::new();
+    let at = w.agent("fix", Doing::Idle);
+    let stale = go(&w, &at);
+    run(&w, go(&w, &at)).expect("restarts");
+    let before = steps(&w);
+    let refused = run(&w, stale);
+    assert!(matches!(refused, Err(Error::Changed(_))), "{refused:?}");
+    assert_eq!(steps(&w), before);
+    run(&w, plan(&w, &at).proceed()).expect("a new plan restarts it again");
+}
+
+#[test]
+fn a_fleet_leaves_out_the_agents_it_is_told_are_restarting() {
+    let w = World::new();
+    w.agent("idle", Doing::Idle);
+    w.agent("busy", Doing::Working);
+    w.agent("other", Doing::Idle);
+    let left = [session("idle"), session("busy")];
+    let fleet = plan_restarts(w.svc(), &left).expect("plans");
+    assert_eq!(fleet.total(), 1);
+    assert_eq!(fleet.idle()[0].name(), session("other"));
+}
+
+#[test]
+fn a_restart_of_a_session_started_again_and_exited_since_the_plan_is_refused_untouched() {
+    let w = World::new();
+    let at = w.agent("fix", Doing::Idle);
+    let stale = go(&w, &at);
+    run(&w, go(&w, &at)).expect("restarts");
+    kill_fix(&w);
+    let before = steps(&w);
+    let refused = run(&w, stale);
+    assert!(matches!(refused, Err(Error::Changed(_))), "{refused:?}");
+    assert_eq!(steps(&w), before);
+}
+
+#[test]
+fn a_restart_is_planned_only_for_the_session_that_was_shown() {
+    let w = World::new();
+    let at = w.agent("fix", Doing::Idle);
+    let now = || w.host.sessions().expect("lists").pop();
+    let ask = |shown| plan_restart(w.svc(), at.clone(), Asked::Shown(shown));
+    let shown = now();
+    ask(shown.clone()).expect("plans what was shown");
+    assert!(matches!(ask(None), Err(Error::Changed(_))));
+    kill_fix(&w);
+    ask(shown.clone()).expect("one that exited since is started again");
+    let exited = now();
+    assert!(w.host.start_detached(&session("fix")).is_ok());
+    for stale in [shown, exited] {
+        assert!(matches!(ask(stale), Err(Error::Changed(_))));
+    }
+    ask(now()).expect("plans what is shown now");
+}
+
+#[test]
+fn a_restart_of_an_exited_agent_started_again_since_the_plan_stops_nothing() {
+    let exited_with_a_survivor = || {
+        let w = World::new();
+        let at = w.ghost("fix", Lurking::Survivor(SurvivorState::Idle));
+        (w, at)
+    };
+    let by_name = |w: &World, at: &Startable| go(w, at);
+    let fleet = |w: &World, _: &Startable| {
+        let fleet = plan_restarts(w.svc(), &[]).expect("plans");
+        let mut approved = fleet.approve(StopPolicy::Skip).restarts;
+        approved.pop().expect("one to stop")
+    };
+    for (ask, end) in [
+        (
+            &by_name as &dyn Fn(&World, &Startable) -> Restart,
+            End::Started,
+        ),
+        (&fleet, End::LeftExited),
+    ] {
+        let (w, at) = exited_with_a_survivor();
+        let done = run(&w, ask(&w, &at)).expect("nothing changed");
+        assert_eq!(done.end, end);
+
+        let (w, at) = exited_with_a_survivor();
+        let stale = ask(&w, &at);
+        assert!(w.host.start_detached(&session("fix")).is_ok());
+        let before = steps(&w);
+        let refused = run(&w, stale);
+        assert!(matches!(refused, Err(Error::Changed(_))), "{refused:?}");
+        assert_eq!(steps(&w), before);
+    }
+}
+
+#[test]
+fn a_restart_of_an_agent_with_no_session_is_refused_once_it_has_one() {
+    let w = World::new();
+    let at = w.agent("fix", Doing::Idle);
+    w.host.sessions.lock().expect("lock").clear();
+    lurk(&w, &at, Lurking::Survivor(SurvivorState::Idle));
+    let stale = go(&w, &at);
+    assert!(w.host.start_detached(&session("fix")).is_ok());
+    let before = steps(&w);
+    let refused = run(&w, stale);
+    assert!(matches!(refused, Err(Error::Changed(_))), "{refused:?}");
+    assert_eq!(steps(&w), before);
 }

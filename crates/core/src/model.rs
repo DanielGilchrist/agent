@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::names::{BranchName, HostName, NameError, NameLimit, SessionName};
 use crate::paths::{AgentWorktree, RepoRoot};
-use crate::ports::SessionInfo;
+use crate::ports::{Identity, SessionInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Head {
@@ -58,15 +58,6 @@ impl Checkout {
     }
 }
 
-/// The session of a main checkout or an agent worktree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckoutSession {
-    pub presence: Presence,
-    /// Where it was launched, if the host knows. The checkout may have moved
-    /// since.
-    pub cwd: Option<PathBuf>,
-}
-
 /// How an entry relates to repos and sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryKind {
@@ -74,26 +65,22 @@ pub enum EntryKind {
     Main {
         repo: HostedRepo,
         head: Head,
-        session: Option<CheckoutSession>,
+        session: Option<SessionInfo>,
     },
     /// An agent worktree, named after its directory.
     Agent {
         worktree: Hosting,
         head: Head,
-        session: Option<CheckoutSession>,
+        session: Option<SessionInfo>,
     },
     /// A session with its own name whose terminal is inside a known checkout.
     Adopted {
         checkout: Checkout,
         head: Head,
-        cwd: Option<PathBuf>,
-        presence: Presence,
+        session: SessionInfo,
     },
     /// A session inside no repo we know of.
-    Orphan {
-        cwd: Option<PathBuf>,
-        presence: Presence,
-    },
+    Orphan { session: SessionInfo },
 }
 
 /// An agent worktree and the session name the host takes for it.
@@ -253,6 +240,7 @@ pub struct ListedSession {
     pub name: SessionName,
     /// Where it was launched, `None` when the host doesn't know.
     pub cwd: Option<PathBuf>,
+    pub identity: Identity,
 }
 
 impl From<&SessionInfo> for ListedSession {
@@ -260,6 +248,7 @@ impl From<&SessionInfo> for ListedSession {
         Self {
             name: session.name.clone(),
             cwd: session.cwd().map(Path::to_path_buf),
+            identity: session.identity.clone(),
         }
     }
 }
@@ -306,15 +295,16 @@ impl Running {
         &self.0.name
     }
 
-    pub(crate) fn listed(&self) -> &ListedSession {
+    /// What a host compares with the session it finds.
+    pub fn listed(&self) -> &ListedSession {
         &self.0
     }
 
     /// For tests of a host outside this crate, which can't see a session
     /// the way discovery does.
     #[cfg(any(test, feature = "testing"))]
-    pub fn for_testing(name: SessionName) -> Self {
-        Self(Box::new(ListedSession { name, cwd: None }))
+    pub fn for_testing(session: ListedSession) -> Self {
+        Self(Box::new(session))
     }
 }
 
@@ -330,10 +320,10 @@ pub(crate) enum ToStop {
 }
 
 impl ToStop {
-    pub(crate) fn of(session: ListedSession, seen: Presence, own: Option<&SessionName>) -> Self {
-        match seen {
+    pub(crate) fn of(session: &SessionInfo, own: Option<&SessionName>) -> Self {
+        match session.status.presence() {
             _ if own == Some(&session.name) => Self::Caller,
-            Presence::Live => Self::Kill(Running(Box::new(session))),
+            Presence::Live => Self::Kill(Running(Box::new(session.into()))),
             Presence::Exited => Self::Nothing,
         }
     }
@@ -342,7 +332,7 @@ impl ToStop {
 impl Entry {
     /// Its session, if it's running and isn't `own`.
     pub fn running(&self, own: Option<&SessionName>) -> Option<Running> {
-        match ToStop::of(self.session()?, self.presence()?, own) {
+        match ToStop::of(self.session()?, own) {
             ToStop::Kill(running) => Some(running),
             ToStop::Caller | ToStop::Nothing => None,
         }
@@ -373,13 +363,14 @@ impl Entry {
     }
 
     pub fn presence(&self) -> Option<Presence> {
+        self.session().map(|session| session.status.presence())
+    }
+
+    /// The session it is shown with.
+    pub fn session(&self) -> Option<&SessionInfo> {
         match &self.kind {
-            EntryKind::Main { session, .. } | EntryKind::Agent { session, .. } => {
-                session.as_ref().map(|s| s.presence)
-            }
-            EntryKind::Adopted { presence, .. } | EntryKind::Orphan { presence, .. } => {
-                Some(*presence)
-            }
+            EntryKind::Main { session, .. } | EntryKind::Agent { session, .. } => session.as_ref(),
+            EntryKind::Adopted { session, .. } | EntryKind::Orphan { session } => Some(session),
         }
     }
 
@@ -397,7 +388,7 @@ impl Entry {
             EntryKind::Main { repo, .. } => Some(repo.root().path()),
             EntryKind::Agent { worktree, .. } => Some(worktree.at().path()),
             EntryKind::Adopted { checkout, .. } => Some(checkout.path()),
-            EntryKind::Orphan { cwd, .. } => cwd.as_deref(),
+            EntryKind::Orphan { session } => session.cwd(),
         }
     }
 
@@ -433,96 +424,33 @@ impl Entry {
     pub fn removable(&self) -> Option<Removable> {
         match self.worktree() {
             Some(worktree) => Some(Removable::Worktree(worktree.clone())),
-            None => self.session().map(Removable::Session),
+            None => self.session().map(|s| Removable::Session(s.into())),
         }
-    }
-
-    fn session(&self) -> Option<ListedSession> {
-        let cwd = match &self.kind {
-            EntryKind::Main { session, .. } | EntryKind::Agent { session, .. } => {
-                &session.as_ref()?.cwd
-            }
-            EntryKind::Adopted { cwd, .. } | EntryKind::Orphan { cwd, .. } => cwd,
-        };
-        Some(ListedSession {
-            name: self.name.clone(),
-            cwd: cwd.clone(),
-        })
     }
 
     /// Its session, or where one can start when there's none.
     pub fn state(&self) -> EntryState {
-        let agent = |worktree: &Hosting| match worktree {
-            Hosting::Hosted(hosted) => Ok(Startable::worktree(hosted.clone())),
-            Hosting::Unhosted { why, .. } => Err(why.clone()),
+        if self.presence() == Some(Presence::Live) {
+            return EntryState::Live;
+        }
+        let down = |at: Startable, session: &Option<SessionInfo>| match session {
+            Some(_) => EntryState::Exited(Revival::Restart(at)),
+            None => EntryState::Idle(at),
         };
         match &self.kind {
-            EntryKind::Main {
-                session:
-                    Some(CheckoutSession {
-                        presence: Presence::Live,
-                        ..
-                    }),
-                ..
-            }
-            | EntryKind::Agent {
-                session:
-                    Some(CheckoutSession {
-                        presence: Presence::Live,
-                        ..
-                    }),
-                ..
-            }
-            | EntryKind::Adopted {
-                presence: Presence::Live,
-                ..
-            }
-            | EntryKind::Orphan {
-                presence: Presence::Live,
-                ..
-            } => EntryState::Live,
-            EntryKind::Main {
-                repo,
-                session:
-                    Some(CheckoutSession {
-                        presence: Presence::Exited,
-                        ..
-                    }),
-                ..
-            } => EntryState::Exited(Revival::Restart(Startable::main(repo.clone()))),
+            EntryKind::Main { repo, session, .. } => down(Startable::main(repo.clone()), session),
             EntryKind::Agent {
-                worktree,
-                session:
-                    Some(CheckoutSession {
-                        presence: Presence::Exited,
-                        ..
-                    }),
+                worktree: Hosting::Hosted(hosted),
+                session,
                 ..
-            } => match agent(worktree) {
-                Ok(at) => EntryState::Exited(Revival::Restart(at)),
-                Err(why) => EntryState::Unhostable(why),
-            },
-            EntryKind::Adopted {
-                presence: Presence::Exited,
-                ..
-            }
-            | EntryKind::Orphan {
-                presence: Presence::Exited,
-                ..
-            } => EntryState::Exited(Revival::Resurrect),
-            EntryKind::Main {
-                repo,
-                session: None,
-                ..
-            } => EntryState::Idle(Startable::main(repo.clone())),
+            } => down(Startable::worktree(hosted.clone()), session),
             EntryKind::Agent {
-                worktree,
-                session: None,
+                worktree: Hosting::Unhosted { why, .. },
                 ..
-            } => match agent(worktree) {
-                Ok(at) => EntryState::Idle(at),
-                Err(why) => EntryState::Unhostable(why),
-            },
+            } => EntryState::Unhostable(why.clone()),
+            EntryKind::Adopted { .. } | EntryKind::Orphan { .. } => {
+                EntryState::Exited(Revival::Resurrect)
+            }
         }
     }
 

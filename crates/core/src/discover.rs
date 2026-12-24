@@ -566,7 +566,7 @@ fn pin_present(grouped: &mut [(RepoKey, Vec<Entry>)], pins: &[SessionName]) {
 mod tests {
     use super::*;
     use crate::model::{EntryState, Presence};
-    use crate::ports::{SessionInfo, SessionStatus};
+    use crate::ports::{Identity, SessionInfo, SessionStatus};
     use crate::tenancy::Now;
     use crate::testing::NAME_LIMIT;
 
@@ -615,6 +615,7 @@ mod tests {
                 Presence::Live => SessionStatus::Live { cwd },
                 Presence::Exited => SessionStatus::Exited { cwd },
             },
+            identity: Identity::Unidentified,
         };
         (info, now)
     }

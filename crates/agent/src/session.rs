@@ -17,8 +17,9 @@ use agent_core::process::Argv;
 use agent_core::size::TermSize;
 use agent_host::{ExitStatus, Purpose, Take};
 use agent_session::{
-    Console, Creation, DetachKey, Ended, Fate, HostConfig, HostFiles, HostRecord, Launch,
-    RuntimeDir, ScrollbackCap, Seat, Timing, detach_from_terminal, serve, spawn_host,
+    Console, Creation, DetachKey, Ended, Fate, HostCommand, HostConfig, HostError, HostFiles,
+    Launch, LockError, RuntimeDir, ScrollbackCap, Seat, Timing, detach_from_terminal, serve,
+    spawn_host,
 };
 use agent_store::FsStore;
 use anyhow::{Context, Result, bail};
@@ -195,7 +196,7 @@ fn host(args: HostArgs) -> Result<()> {
         return Ok(());
     }
     let launch = match args.command.split_first() {
-        Some((program, rest)) => Launch::Command(HostRecord {
+        Some((program, rest)) => Launch::Command(HostCommand {
             program: program.clone(),
             args: rest.to_vec(),
             cwd,
@@ -226,6 +227,8 @@ fn host(args: HostArgs) -> Result<()> {
     match serve(config) {
         Ok(_) => Ok(()),
         Err(error) if error.already_running() => std::process::exit(EXIT_ALREADY_RUNNING),
+        // The log goes with the session, so one written now could be left behind.
+        Err(HostError::Lock(LockError::Reserved)) => std::process::exit(1),
         Err(error) => {
             if let Ok(mut log) = std::fs::OpenOptions::new()
                 .write(true)

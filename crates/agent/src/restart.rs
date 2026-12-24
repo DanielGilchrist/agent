@@ -111,7 +111,7 @@ pub fn one(
     on_stops: OnStops,
     console: &mut Console<'_>,
 ) -> Result<()> {
-    let approval = match ops::plan_restart(svc, startable(svc, name)?)? {
+    let approval = match ops::plan_restart(svc, startable(svc, name)?, ops::Asked::ByName)? {
         Planned::Own(own) => {
             if let (OnStops::Ask, Terminal::Attached, Some(stops)) =
                 (on_stops, console.terminal, own.plan().stops())
@@ -187,7 +187,7 @@ fn said(fleet: &Fleet, own: bool) -> String {
 }
 
 pub fn all(svc: Services<'_>, policy: Policy, console: &mut Console<'_>) -> Result<()> {
-    let fleet = ops::plan_restarts(svc)?;
+    let fleet = ops::plan_restarts(svc, &[])?;
     for (name, why) in fleet.unplanned() {
         writeln!(
             console.err,

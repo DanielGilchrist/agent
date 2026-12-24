@@ -6,9 +6,10 @@ use super::{
 };
 use crate::activity::{Activity, BackgroundCommands, Busy, counted_commands};
 use crate::conversation::OwnConversation;
-use crate::model::{Presence, Running, Startable, ToStop};
+use crate::model::{Entry, Presence, Running, Startable, ToStop};
 use crate::names::SessionName;
-use crate::ports::{HarnessId, Lookup, SurvivorState};
+use crate::ports::{HarnessId, Lookup, SessionInfo, SurvivorState};
+use crate::tenancy::ShownSessions;
 
 /// How long to wait for something that settles on its own, as polls `every`.
 #[derive(Debug, Clone, Copy)]
@@ -195,6 +196,8 @@ pub struct RestartPlan {
     at: Startable,
     harness: HarnessId,
     label: &'static str,
+    /// The session the name had, if any.
+    saw: ShownSessions,
     was: Was,
 }
 
@@ -405,9 +408,20 @@ fn would_stop(activity: Option<&Activity>, seen: Seen) -> Option<Stops> {
     }
 }
 
+/// Whose restart is asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    /// The agent of the name, whichever session it has.
+    ByName,
+    /// The agent as shown with this session, or with none. Refused with
+    /// [`Error::Changed`] when it has another by then.
+    Shown(Option<SessionInfo>),
+}
+
 fn plan_for(
     svc: Services<'_>,
     at: Startable,
+    asked: Asked,
     then: OnExited,
 ) -> Result<Planned<RestartApproval, OwnRestart>> {
     let name = at.name();
@@ -425,10 +439,14 @@ fn plan_for(
             label: harness.label(),
         });
     }
-    let session = find_session(svc, &name)?.map(|session| {
-        let presence = session.status.presence();
-        (presence, ToStop::of((&session).into(), presence, svc.own))
-    });
+    let session = find_session(svc, &name)?;
+    let saw = ShownSessions::from(session.clone());
+    if let Asked::Shown(shown) = asked
+        && !ShownSessions::from(shown).cover(&saw)
+    {
+        return Err(Error::Changed(name));
+    }
+    let session = session.map(|session| (session.status.presence(), ToStop::of(&session, svc.own)));
     // The caller can't be in an exited session that left nothing running.
     let was = match session {
         Some((_, ToStop::Kill(running))) => Was::Live { running },
@@ -455,6 +473,7 @@ fn plan_for(
         at,
         harness: record.harness().clone(),
         label: harness.label(),
+        saw,
         was,
     };
     Ok(Planned::Elsewhere(match stops {
@@ -471,8 +490,9 @@ fn plan_for(
 pub fn plan_restart(
     svc: Services<'_>,
     at: Startable,
+    asked: Asked,
 ) -> Result<Planned<RestartApproval, OwnRestart>> {
-    plan_for(svc, at, OnExited::Start)
+    plan_for(svc, at, asked, OnExited::Start)
 }
 
 /// Stops the harness process a killed session left behind, then starts the
@@ -497,6 +517,9 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
         End::Started => Some(Installed::find(harness)?),
         End::LeftExited => None,
     };
+    if !plan.saw.cover(&find_session(svc, &name)?.into()) {
+        return Err(Error::Changed(name));
+    }
     let own = OwnConversation::of(svc.store, &name)?;
     let activity = svc.store.activities()?.remove(&name);
     let looked = || match harness.survivor(Some(plan.at.cwd()), &own)? {
@@ -515,7 +538,7 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
             stops: Box::new(stops),
         });
     }
-    if let Was::Live { running, .. } = &plan.was
+    if let Was::Live { running } = &plan.was
         && is_live(svc, &name)?
     {
         svc.host.kill(running)?;
@@ -691,8 +714,9 @@ impl Fleet {
 }
 
 /// Every agent with a session, or an exited one whose harness left a process
-/// running. Agents `agent` didn't start have no record and aren't listed.
-pub fn plan_restarts(svc: Services<'_>) -> Result<Fleet> {
+/// running, less those called one of `left_out`. Agents `agent` didn't start
+/// have no record and aren't listed.
+pub fn plan_restarts(svc: Services<'_>, left_out: &[SessionName]) -> Result<Fleet> {
     let (found, _) = snapshot(svc)?;
     let mut fleet = Fleet {
         idle: Vec::new(),
@@ -700,7 +724,8 @@ pub fn plan_restarts(svc: Services<'_>) -> Result<Fleet> {
         own: None,
         unplanned: Vec::new(),
     };
-    for (_, entry) in found.entries() {
+    let wanted = |entry: &Entry| !left_out.contains(entry.name());
+    for (_, entry) in found.entries().filter(|(_, entry)| wanted(entry)) {
         let (Ok(at), Some(presence)) = (entry.startable(), entry.presence()) else {
             continue;
         };
@@ -708,7 +733,8 @@ pub fn plan_restarts(svc: Services<'_>) -> Result<Fleet> {
             Presence::Live => OnExited::Start,
             Presence::Exited => OnExited::Leave,
         };
-        match plan_for(svc, at, then) {
+        let shown = Asked::Shown(entry.session().cloned());
+        match plan_for(svc, at, shown, then) {
             Ok(Planned::Own(own)) => fleet.own = Some(own),
             Ok(Planned::Elsewhere(approval)) if approval.plan().has_nothing_to_stop() => {}
             Err(Error::NoRecord(_)) => {}

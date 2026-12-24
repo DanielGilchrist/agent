@@ -30,7 +30,7 @@ pub use paths::{
     runtime_variable,
 };
 pub use peer::Foreign;
-pub use record::{HostRecord, Liveness, LockError, RecordError, forget, probe};
+pub use record::{HostCommand, HostRecord, Liveness, LockError, RecordError, Reservation, probe};
 pub use screen::ScrollbackCap;
 pub use spawn::{SpawnError, spawn_host};
 

@@ -24,7 +24,7 @@ use nix::sys::stat::Mode;
 use nix::unistd::{Pid, Uid, mkfifo};
 
 use crate::paths::{Creation, HostFiles, Runtime, RuntimeDir, SocketPath};
-use crate::record::HostRecord;
+use crate::record::HostCommand;
 use crate::screen::ScrollbackCap;
 use crate::{Fate, HostConfig, HostError, Launch, Timing, serve};
 
@@ -132,7 +132,7 @@ impl Sandbox {
             name: name.clone(),
             files: self.files.clone(),
             runtime: self.runtime.clone(),
-            launch: Launch::Command(HostRecord {
+            launch: Launch::Command(HostCommand {
                 program: "sh".into(),
                 args: vec!["-c".into(), script.into()],
                 cwd: std::env::temp_dir(),

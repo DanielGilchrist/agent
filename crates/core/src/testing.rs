@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -14,7 +14,7 @@ use crate::activity::{
     ToolId, TranscriptRef,
 };
 use crate::conversation::OwnConversation;
-use crate::model::{Head, HostedWorktree, Running, Startable, Worktree};
+use crate::model::{Head, HostedWorktree, ListedSession, Running, Startable, Worktree};
 use crate::names::{BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
 use crate::ops::Services;
 use crate::paths::{AgentWorktree, Layout, RepoRoot};
@@ -22,14 +22,14 @@ use crate::ports::{
     AgentRecord, Attachment, Began, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches,
     CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase,
     Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError, HarnessId, Harnesses, Hint,
-    HostError, LaunchCtx, Launching, ListError, Listing, Liveness, LocalBranch, Lookup,
-    Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch, RemoteRef,
-    Rendering, Replaced, RepoWorktrees, Seen, SessionHost, SessionInfo, SessionStatus, Stop, Store,
-    StoreError, Survivor, SurvivorState, TranscriptStamp, Unlisted, Unlisting, Vcs, WhenDown, Word,
-    WorktreeFacts, WorktreeStart,
+    HostError, Identity, LaunchCtx, LaunchId, Launching, ListError, Listing, Liveness, LocalBranch,
+    Lookup, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch,
+    RemoteRef, Rendering, Replaced, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo,
+    SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState, TranscriptStamp, Unlisted,
+    Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
-use crate::tenancy::{Deletable, Now, OwnName, SessionListing};
+use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
 
 /// What the fakes did to the world, in order, so a test can assert that one
 /// port was used before another.
@@ -451,6 +451,11 @@ pub struct FakeHost {
     /// How many listings go by before a session started detached shows.
     pub start_lag: Mutex<usize>,
     lagging: Mutex<Vec<Lag>>,
+    /// Another start gets in just before the next session is reserved.
+    pub started_first: AtomicBool,
+    reserved: Mutex<Vec<SessionName>>,
+    /// How many starts were given an identity.
+    launches: AtomicUsize,
     records: Records,
     pub journal: Journal,
 }
@@ -490,7 +495,7 @@ impl Handover for Told {
 struct Lag {
     name: SessionName,
     listings: usize,
-    shown: Option<SessionStatus>,
+    shown: Option<SessionInfo>,
 }
 
 impl FakeHost {
@@ -532,9 +537,31 @@ impl FakeHost {
     }
 
     fn status(&self, name: &SessionName) -> Option<SessionStatus> {
+        self.listed(name).map(|s| s.status)
+    }
+
+    fn next_start(&self) -> Identity {
+        let n = self.launches.fetch_add(1, Ordering::SeqCst);
+        Identity::Start(LaunchId::new(format!("start-{n}")))
+    }
+
+    fn listed(&self, name: &SessionName) -> Option<SessionInfo> {
         let sessions = self.sessions.lock().expect("lock");
-        let known = sessions.iter().find(|s| &s.name == name);
-        known.map(|s| s.status.clone())
+        sessions.iter().find(|s| &s.name == name).cloned()
+    }
+
+    fn is_reserved(&self, name: &SessionName) -> bool {
+        self.reserved.lock().expect("lock").contains(name)
+    }
+
+    fn refuse_reserved(&self, name: &SessionName) -> Result<(), HostError> {
+        if self.is_reserved(name) {
+            return Err(HostError::Io {
+                context: format!("starting {name}"),
+                source: std::io::Error::other("the session is being removed"),
+            });
+        }
+        Ok(())
     }
 
     /// Lists `name` as live, once the listings it lags by have gone by.
@@ -544,6 +571,7 @@ impl FakeHost {
         sessions.push(SessionInfo {
             name: name.clone(),
             status: SessionStatus::Live { cwd },
+            identity: self.next_start(),
         });
         let listings = std::mem::take(&mut *self.start_lag.lock().expect("lock"));
         if listings > 0 {
@@ -585,12 +613,7 @@ impl SessionHost for FakeHost {
         for lag in lagging.iter_mut().filter(|lag| lag.listings > 0) {
             lag.listings -= 1;
             listed.retain(|s| s.name != lag.name);
-            if let Some(status) = lag.shown.clone() {
-                listed.push(SessionInfo {
-                    name: lag.name.clone(),
-                    status,
-                });
-            }
+            listed.extend(lag.shown.clone());
         }
         lagging.retain(|lag| lag.listings > 0);
         Ok(listed)
@@ -641,6 +664,7 @@ impl SessionHost for FakeHost {
         if let Some(SessionStatus::Live { .. }) = self.status(name) {
             return Err(HostError::Live(name.clone()));
         }
+        self.refuse_reserved(name)?;
         self.journal.push(Step::Create(name.clone()));
         self.created.lock().expect("succeeds").push(Created {
             pane: pane.clone(),
@@ -658,6 +682,7 @@ impl SessionHost for FakeHost {
                 source: std::io::Error::other("no host"),
             });
         }
+        self.refuse_reserved(name)?;
         match self.status(name) {
             Some(SessionStatus::Live { .. }) => return Ok(Word::Never),
             Some(SessionStatus::Exited { cwd }) => self.brings_up(name, cwd),
@@ -668,6 +693,24 @@ impl SessionHost for FakeHost {
 
     fn kill(&self, session: &Running) -> Result<(), HostError> {
         let name = session.name();
+        match self.listed(name) {
+            None => return Ok(()),
+            Some(now) => match (&now.status, &now.identity) {
+                (SessionStatus::Exited { .. }, _) => return Ok(()),
+                (SessionStatus::Live { .. }, Identity::Unreadable) => {
+                    return Err(HostError::Io {
+                        context: format!("reading the record of {name}"),
+                        source: std::io::Error::other("not a record"),
+                    });
+                }
+                (SessionStatus::Live { .. }, _)
+                    if ListedSession::from(&now) != *session.listed() =>
+                {
+                    return Err(HostError::Replaced(name.clone()));
+                }
+                (SessionStatus::Live { .. }, _) => {}
+            },
+        }
         self.journal.push(Step::Kill(name.clone()));
         if *self.kill_fails.lock().expect("lock") {
             return Err(HostError::Io {
@@ -677,17 +720,11 @@ impl SessionHost for FakeHost {
         }
         let listings = std::mem::take(&mut *self.kill_lag.lock().expect("lock"));
         if listings > 0 {
-            let cwd = self
-                .sessions
-                .lock()
-                .expect("lock")
-                .iter()
-                .find(|s| &s.name == name)
-                .and_then(|s| s.cwd().map(Path::to_path_buf));
+            let shown = self.listed(name);
             self.lagging.lock().expect("lock").push(Lag {
                 name: name.clone(),
                 listings,
-                shown: Some(SessionStatus::Live { cwd }),
+                shown,
             });
         }
         for s in self
@@ -699,20 +736,31 @@ impl SessionHost for FakeHost {
         {
             let cwd = s.cwd().map(Path::to_path_buf);
             let taken_over = self.taken_over.lock().expect("lock").take();
+            if taken_over.is_some() {
+                s.identity = self.next_start();
+            }
             s.status = taken_over.unwrap_or(SessionStatus::Exited { cwd });
         }
         Ok(())
     }
 
-    fn delete(&self, session: &Deletable) -> Result<(), HostError> {
-        let name = session.name();
-        self.journal.push(Step::Delete(name.clone()));
-        self.deleted.lock().expect("lock").push(name.clone());
-        self.sessions
-            .lock()
-            .expect("lock")
-            .retain(|s| &s.name != name);
-        Ok(())
+    fn reserve(&self, session: &DeletableSession) -> Result<Box<dyn Reserved + '_>, HostError> {
+        let name = &session.listed().name;
+        if self.started_first.swap(false, Ordering::SeqCst) {
+            self.brings_up(name, session.listed().cwd.clone());
+        }
+        let meant = |now: &SessionInfo| match now.status {
+            SessionStatus::Live { .. } => false,
+            SessionStatus::Exited { .. } => ListedSession::from(now) == *session.listed(),
+        };
+        if self.is_reserved(name) || !self.listed(name).is_some_and(|now| meant(&now)) {
+            return Err(HostError::Replaced(name.clone()));
+        }
+        self.reserved.lock().expect("lock").push(name.clone());
+        Ok(Box::new(FakeReserved {
+            host: self,
+            name: name.clone(),
+        }))
     }
 
     fn write(&self, name: &SessionName, bytes: &[u8]) -> Result<(), HostError> {
@@ -740,10 +788,90 @@ impl SessionHost for FakeHost {
     }
 }
 
+struct FakeReserved<'a> {
+    host: &'a FakeHost,
+    name: SessionName,
+}
+
+impl Reserved for FakeReserved<'_> {
+    fn delete(self: Box<Self>) -> Result<(), HostError> {
+        let Self { host, name } = &*self;
+        host.journal.push(Step::Delete(name.clone()));
+        host.deleted.lock().expect("lock").push(name.clone());
+        host.sessions
+            .lock()
+            .expect("lock")
+            .retain(|s| &s.name != name);
+        Ok(())
+    }
+}
+
+impl Drop for FakeReserved<'_> {
+    fn drop(&mut self) {
+        let mut reserved = self.host.reserved.lock().expect("lock");
+        reserved.retain(|name| name != &self.name);
+    }
+}
+
+/// What every [`SessionHost`] does with a session once another start has its
+/// name, or while it is reserved. `name` is running.
+pub fn another_start_is_left_alone(host: &dyn SessionHost, name: &SessionName) {
+    let now = || {
+        let listed = host.sessions().expect("lists");
+        listed.into_iter().find(|s| &s.name == name)
+    };
+    let kill = |s: &SessionInfo| host.kill(&Running::for_testing(s.into()));
+    let reserve = |s: &SessionInfo| host.reserve(&DeletableSession::for_testing(s.into()));
+    let refused = |done: Result<(), HostError>| {
+        assert!(matches!(done, Err(HostError::Replaced(_))), "{done:?}");
+    };
+    let first = now().expect("listed");
+    kill(&first).expect("kills");
+    assert_eq!(now().map(|s| s.identity), Some(first.identity.clone()));
+    assert!(host.start_detached(name).is_ok());
+    let live = now().expect("listed");
+    assert_ne!(live.identity, first.identity);
+    let unidentified = SessionInfo {
+        identity: Identity::Unidentified,
+        ..first.clone()
+    };
+    for other in [&first, &unidentified] {
+        refused(kill(other));
+        refused(reserve(other).map(drop));
+        assert_eq!(now().as_ref(), Some(&live));
+    }
+    refused(reserve(&live).map(drop));
+
+    kill(&live).expect("kills");
+    let exited = now();
+    for other in [&first, &unidentified] {
+        kill(other).expect("has nothing to stop");
+        refused(reserve(other).map(drop));
+        assert_eq!(now(), exited);
+    }
+
+    let reserved = reserve(&live).expect("nothing runs it");
+    assert_eq!(now(), exited, "it is listed as it was");
+    let started = host.start_detached(name).map_err(|e| e.to_string());
+    assert!(
+        matches!(&started, Err(why) if why.contains("is being removed")),
+        "{started:?}"
+    );
+    refused(reserve(&live).map(drop));
+    drop(reserved);
+    assert_eq!(now(), exited, "nothing started it");
+    let reserved = reserve(&live).expect("nothing runs it");
+    reserved.delete().expect("deletes");
+    assert_eq!(now(), None);
+    refused(reserve(&live).map(drop));
+}
+
 #[derive(Default)]
 pub struct MemStore {
     pub pins: Mutex<Vec<SessionName>>,
     pub records: Records,
+    /// Reading a record fails, as when it is damaged.
+    pub record_fails: AtomicBool,
     /// Another writer's record for the same agent, which lands just before
     /// the next replace.
     pub overtaking: Mutex<Option<AgentRecord>>,
@@ -811,6 +939,12 @@ impl Store for MemStore {
     }
 
     fn record(&self, name: &SessionName) -> Result<Option<AgentRecord>, StoreError> {
+        if self.record_fails.load(Ordering::SeqCst) {
+            return Err(StoreError::Corrupt {
+                path: name.as_str().into(),
+                detail: "not a record".into(),
+            });
+        }
         Ok(self.records.lock().expect("lock").get(name).cloned())
     }
 
@@ -835,12 +969,19 @@ impl Store for MemStore {
         Ok(self.records.lock().expect("lock").keys().cloned().collect())
     }
 
-    fn forget(&self, session: &Deletable) -> Result<(), StoreError> {
+    fn forget(&self, session: &Deletable) -> Result<Replaced, StoreError> {
         let name = session.name();
-        self.unpin(name)?;
-        self.records.lock().expect("lock").remove(name);
+        let mut records = self.records.lock().expect("lock");
+        if let Some(theirs) = self.overtaking.lock().expect("lock").take() {
+            records.insert(name.clone(), theirs);
+        }
+        if records.get(name) != session.record() {
+            return Ok(Replaced::Changed);
+        }
+        records.remove(name);
         self.activities.lock().expect("lock").remove(name);
-        Ok(())
+        self.unpin(name)?;
+        Ok(Replaced::Done)
     }
 
     fn scratch(&self, name: &SessionName) -> Result<std::path::PathBuf, StoreError> {
@@ -1310,6 +1451,7 @@ impl World {
         self.host.sessions.lock().expect("lock").push(SessionInfo {
             name: name.parse().expect("parses"),
             status,
+            identity: Identity::Unidentified,
         });
     }
 
@@ -1446,5 +1588,18 @@ impl World {
 impl Default for World {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_start_of_a_session_is_left_alone() {
+        let w = World::new();
+        w.agent("fix", Doing::Idle);
+        let fix: SessionName = "fix".parse().expect("parses");
+        another_start_is_left_alone(&w.host, &fix);
     }
 }

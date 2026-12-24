@@ -6,12 +6,11 @@ use super::*;
 use crate::activity::{
     Activity, Current, Input, InterruptSignal, Standing, State, Talk, TaskId, ToolId, TranscriptRef,
 };
-use crate::model::Running;
-use crate::model::{Head, ListedSession, Removable};
+use crate::model::{Head, ListedSession, Removable, Running};
 use crate::names::PullRequest;
 use crate::ports::{
-    BranchState, CallSeen, Launches, LocalBranch, Probe, PullRequestHead, RemoteRef, SessionStatus,
-    TranscriptStamp,
+    BranchState, CallSeen, Identity, Launches, LocalBranch, Probe, PullRequestHead, RemoteRef,
+    SessionStatus, TranscriptStamp,
 };
 use crate::several::Several;
 use crate::testing::{Doing, World};
@@ -326,9 +325,7 @@ fn an_exited_agent_started_again_with_a_prompt_launches_with_that_one() {
     let w = World::new();
     let at = w.exited("fix");
     start_fix(&w, &at, Some("first")).expect("starts");
-    w.host
-        .kill(&Running::for_testing(session("fix")))
-        .expect("kills");
+    kill_fix(&w);
     start_fix(&w, &at, Some("second")).expect("starts");
     assert_eq!(launched_with(&w).as_deref(), Some("second"));
 }
@@ -364,9 +361,7 @@ fn create_fix(w: &World, task: Option<&str>) -> Result<Launch> {
 fn a_new_worktrees_intro_goes_before_every_prompt_until_the_agent_has_seen_it() {
     let w = World::new();
     create_fix(&w, Some("first")).expect("creates");
-    w.host
-        .kill(&Running::for_testing(session("fix")))
-        .expect("kills");
+    kill_fix(&w);
     create_fix(&w, Some("second")).expect("starts");
     let sent = launched_with(&w).expect("a prompt");
     assert!(sent.contains("git checkout -b"), "{sent}");
@@ -374,9 +369,7 @@ fn a_new_worktrees_intro_goes_before_every_prompt_until_the_agent_has_seen_it() 
     assert!(!sent.contains("first"), "{sent}");
 
     w.harnesses.0.active.store(true, Ordering::SeqCst);
-    w.host
-        .kill(&Running::for_testing(session("fix")))
-        .expect("kills");
+    kill_fix(&w);
     create_fix(&w, Some("third")).expect("starts");
     assert_eq!(launched_with(&w).as_deref(), Some("third"));
 }
@@ -694,9 +687,7 @@ fn restarting_with_a_prompt_replaces_the_pending_one() {
         w.harness(),
     )
     .expect("succeeds");
-    w.host
-        .kill(&Running::for_testing(session("fix")))
-        .expect("kills");
+    kill_fix(&w);
     attach(
         w.svc(),
         &agent("fix"),
@@ -1108,6 +1099,7 @@ fn a_main_entry_never_removes_a_same_named_worktree() {
     let main = ListedSession {
         name: session("api"),
         cwd: Some(w.vcs.root.path().into()),
+        identity: Identity::Unidentified,
     };
     let plan = plan_removal(w.svc(), Removable::Session(main))
         .expect("succeeds")
@@ -1601,7 +1593,7 @@ fn pinning_an_unknown_name_is_refused_and_a_known_one_pinned() {
 }
 
 #[test]
-fn removal_deletes_a_session_started_after_the_plan() {
+fn removal_refuses_a_session_started_after_the_plan() {
     let w = World::new();
     let wt = w.existing_worktree("fix");
     let approved = plan_removal(
@@ -1615,8 +1607,9 @@ fn removal_deletes_a_session_started_after_the_plan() {
     .expect("succeeds");
     let cwd = Some(wt.path().to_path_buf());
     w.add_session("fix", SessionStatus::Live { cwd });
-    remove(w.svc(), approved).expect("succeeds");
-    assert_eq!(*w.host.deleted.lock().expect("lock"), [session("fix")]);
+    assert!(matches!(remove(w.svc(), approved), Err(Error::Changed(_))));
+    assert_eq!(w.journal().steps(), []);
+    assert!(wt.path().exists());
 }
 
 #[test]
@@ -1650,7 +1643,7 @@ fn sessions_without_worktrees_are_only_deleted() {
 fn kill_is_resurrectable() {
     let w = World::new();
     w.add_session("fix", SessionStatus::Live { cwd: None });
-    kill(w.svc(), &Running::for_testing(session("fix")).into()).expect("succeeds");
+    kill(w.svc(), &running(&w, "fix").into()).expect("succeeds");
     assert_eq!(
         w.host.sessions.lock().expect("lock")[0].status,
         SessionStatus::Exited { cwd: None }
@@ -2121,9 +2114,7 @@ fn resurrecting_an_exited_session_marks_its_record_booting_first() {
         .insert(session("fix"), finished_long_ago());
     attach(w.svc(), &agent("fix"), None, None, w.harness()).expect("succeeds");
     assert_eq!(hold_of_fix(&w), Some(Hold::Booting));
-    w.host
-        .kill(&Running::for_testing(session("fix")))
-        .expect("kills");
+    kill_fix(&w);
     w.store
         .activities
         .lock()
@@ -2131,6 +2122,17 @@ fn resurrecting_an_exited_session_marks_its_record_booting_first() {
         .insert(session("fix"), finished_long_ago());
     resurrect(w.svc(), &session("fix")).expect("succeeds");
     assert_eq!(hold_of_fix(&w), Some(Hold::Booting));
+}
+
+/// The session `name` as it is running now.
+fn running(w: &World, name: &str) -> Running {
+    let (snapshot, _) = snapshot(w.svc()).expect("discovers");
+    let (_, entry) = snapshot.entry(&session(name)).expect("listed");
+    entry.running(None).expect("live")
+}
+
+fn kill_fix(w: &World) {
+    w.host.kill(&running(w, "fix")).expect("kills");
 }
 
 /// A report from a harness that leaves what its user did to its transcript.

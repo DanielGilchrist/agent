@@ -1594,6 +1594,11 @@ impl Batch {
         self.pending.contains(name)
     }
 
+    /// Those that haven't answered.
+    pub fn names(&self) -> Vec<SessionName> {
+        self.pending.clone()
+    }
+
     /// Restarts that haven't begun, which quitting drops. The first pending
     /// one is the one in flight.
     pub fn queued(&self) -> usize {

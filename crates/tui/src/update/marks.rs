@@ -309,7 +309,11 @@ fn request_restarts(m: &mut Model, marks: &Marks) -> Vec<Effect> {
             } => {
                 let ticket = m.ticket();
                 asked.push((ticket, name.clone()));
-                effects.push(Effect::Job(Job::PlanRestart { at: *at, ticket }));
+                effects.push(Effect::Job(Job::PlanRestart {
+                    at: *at,
+                    shown: entry.session().cloned(),
+                    ticket,
+                }));
             }
             Reach::Other {
                 restart: Err(why), ..

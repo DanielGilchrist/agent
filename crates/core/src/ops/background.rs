@@ -79,14 +79,16 @@ enum Looked {
     Unrecorded,
 }
 
-/// What is said of an agent that nothing is looked for.
-fn unlooked(svc: Services<'_>, name: &SessionName) -> Result<BackgroundFate> {
-    Ok(match OwnConversation::of(svc.store, name)? {
-        OwnConversation::NotYet => BackgroundFate::NoneFound,
-        OwnConversation::Last { .. } | OwnConversation::Unrecorded { .. } => {
+/// What is said of an agent that nothing is looked for. Nothing is stopped or
+/// deleted by it, so a record that can't be read is only a conversation that
+/// isn't known.
+fn unlooked(svc: Services<'_>, name: &SessionName) -> BackgroundFate {
+    match OwnConversation::of(svc.store, name) {
+        Ok(OwnConversation::NotYet) => BackgroundFate::NoneFound,
+        Ok(OwnConversation::Last { .. } | OwnConversation::Unrecorded { .. }) | Err(_) => {
             BackgroundFate::Unknown
         }
-    })
+    }
 }
 
 /// Where the background session of an agent about to be stopped is looked
@@ -191,7 +193,7 @@ pub(super) fn beside(
 ) -> Result<BackgroundFate> {
     match Background::of(svc, agent)? {
         Some(background) => background.beside(seen),
-        None => unlooked(svc, name),
+        None => Ok(unlooked(svc, name)),
     }
 }
 
@@ -221,7 +223,7 @@ pub(super) fn halt(
     let background = Background::of(svc, agent)?;
     let found = match &background {
         Some(background) => background.beside(seen)?,
-        None => unlooked(svc, name)?,
+        None => unlooked(svc, name),
     };
     if found.stops() > shown.stops() {
         return Err(Error::Changed(name.clone()));
@@ -260,7 +262,7 @@ pub(super) fn kill_within(
 ) -> Result<BackgroundFate> {
     let name = running.name();
     let agent =
-        Conversant::running(svc.host, running)?.ok_or_else(|| Error::SessionGone(name.clone()))?;
+        Conversant::running(svc.host, running)?.ok_or_else(|| Error::Changed(name.clone()))?;
     match shown {
         Shown::Looked(shown) => {
             let halted = halt(svc, name, Some(agent), Some(running), shown, patience)?;

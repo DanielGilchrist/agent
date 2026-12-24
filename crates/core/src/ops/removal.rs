@@ -12,7 +12,7 @@ use crate::names::{AgentName, BranchName, SessionName};
 use crate::paths::{AgentWorktree, RepoRoot, TrashSlot};
 use crate::ports::{BranchAge, BranchState};
 use crate::several::Several;
-use crate::tenancy::{Holder, Picked, Relook, ScratchFate, SessionFate, Stopped};
+use crate::tenancy::{Holder, Picked, Relook, ScratchFate, SessionFate, ShownHolder};
 
 /// Something a removal would destroy that exists nowhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,7 +295,7 @@ enum Target {
         worktree: AgentWorktree,
         repo: RepoRoot,
         survey: Box<Survey>,
-        session: SessionFate,
+        shown: ShownHolder,
     },
     Session {
         picked: Picked,
@@ -431,11 +431,11 @@ impl RemovalPlan {
             Target::Agent {
                 worktree,
                 survey,
-                session,
+                shown,
                 repo: _,
             } => Deletes::Agent {
                 worktree,
-                session,
+                session: &shown.fate,
                 branches: survey.branches.as_ref(),
             },
             Target::Session { scratch, .. } => Deletes::Session { scratch },
@@ -513,7 +513,7 @@ pub fn plan_removal(
                 worktree,
                 repo,
                 survey,
-                session: holder.fate(),
+                shown: holder.shown(),
             };
             (target, to_stop, background)
         }
@@ -560,15 +560,15 @@ pub enum Removed {
     },
 }
 
-/// Whose the worktree's name is now, refused when that isn't what the plan
-/// `showed`.
+/// Whose the worktree's name is now, refused when that or a session isn't
+/// what was `shown`.
 fn holder_as_shown(
     svc: Services<'_>,
     worktree: &AgentWorktree,
-    showed: &SessionFate,
+    shown: &ShownHolder,
 ) -> Result<Holder> {
     let holder = Holder::look(svc, worktree)?;
-    if holder.fate() == *showed {
+    if shown.covers(&holder.shown()) {
         Ok(holder)
     } else {
         Err(Error::Changed(worktree.name().session()))
@@ -584,8 +584,7 @@ fn look_again(svc: Services<'_>, picked: &Picked) -> Result<Picked> {
 }
 
 /// Removes a session that has no agent worktree. Stopping can take seconds,
-/// so everything is looked at again after it. The session goes last: until it
-/// does it is listed, so a removal that failed part way can be tried again.
+/// so everything is looked at again after it.
 fn remove_session(
     svc: Services<'_>,
     picked: &Picked,
@@ -605,18 +604,11 @@ fn remove_session(
     };
     let agent = Some(picked.conversant());
     let halted = halt(svc, &name, agent, running.as_ref(), shown, patience)?;
-    let stopped = look_again(svc, &picked.killed())?
+    look_again(svc, &picked.killed())?
         .stopped(svc, &scratch)?
-        .ok_or_else(|| Error::Changed(name.clone()))?;
-    if let Some(own) = &stopped.scratch {
-        svc.store.remove_scratch(own)?;
-    }
-    if let Some(record) = &stopped.record {
-        svc.store.forget(record)?;
-    }
-    if let Some(session) = &stopped.session {
-        svc.host.delete(session)?;
-    }
+        .ok_or_else(|| Error::Changed(name.clone()))?
+        .reserve(svc.host)?
+        .delete(svc.store)?;
     Ok(Removed::Session {
         name,
         background: halted.into_background(),
@@ -640,7 +632,7 @@ pub(super) fn remove_within(
         Approval::Forced(plan) => (plan, Recheck::TargetOnly),
     };
     let name = plan.name();
-    let (worktree, repo, planned, session) = match plan.target {
+    let (worktree, repo, planned, shown) = match plan.target {
         Target::Session { picked, scratch } => {
             return remove_session(svc, &picked, scratch, &plan.background, patience);
         }
@@ -648,15 +640,15 @@ pub(super) fn remove_within(
             worktree,
             repo,
             survey,
-            session,
-        } => (worktree, repo, survey, session),
+            shown,
+        } => (worktree, repo, survey, shown),
     };
 
     // Stop the agent (resurrectably) and its background session, which works
     // in the same worktree, so nothing changes under the final check. Only
     // once the worktree is safely in the trash is the session deleted for
-    // good. The session may have been started since the plan.
-    let holder = holder_as_shown(svc, &worktree, &session)?;
+    // good.
+    let holder = holder_as_shown(svc, &worktree, &shown)?;
     let running = match holder.to_stop(&worktree, svc.own) {
         ToStop::Caller => return Err(Error::OwnSession(name)),
         ToStop::Kill(running) => Some(running),
@@ -688,12 +680,13 @@ pub(super) fn remove_within(
     std::fs::create_dir_all(&trash).map_err(io_error(format!("creating {}", trash.display())))?;
     let slot = svc.layout.trash_slot(worktree.name());
     // The name can have changed hands since the kill, or the session be running
-    // again and have written files since the survey. No lock is held across a
-    // start and a removal, so a session started under the name between this
-    // look and the deletes below is still deleted.
-    let stopped = holder_as_shown(svc, &worktree, &session)?
+    // again and have written files since the survey. An exited session can't
+    // be started from here on. With none, one can be, and then keeps what is
+    // under its name but not its worktree.
+    let doomed = holder_as_shown(svc, &worktree, &holder.shown().killed())?
         .stopped(&worktree)
-        .ok_or(Error::Changed(name))?;
+        .ok_or(Error::Changed(name))?
+        .reserve(svc.host)?;
     std::fs::rename(worktree.path(), slot.path()).map_err(io_error(format!(
         "moving {} to the trash",
         worktree.path().display()
@@ -707,7 +700,7 @@ pub(super) fn remove_within(
             false
         }
     };
-    delete_kept(svc, &stopped, &mut warn);
+    warn(&says("forgetting the agent"), doomed.delete(svc.store));
     warn(
         "pruning worktrees",
         svc.vcs.prune_worktrees(&repo).map_err(Error::from),
@@ -726,37 +719,10 @@ pub(super) fn remove_within(
         worktree,
         trashed: slot,
         branches,
-        session,
+        session: shown.fate,
         background: halted.into_background(),
         warnings,
     })
-}
-
-/// Deletes the session, and what is kept under its name, that go with a
-/// worktree, saying through `warn` what couldn't be.
-fn delete_kept(
-    svc: Services<'_>,
-    stopped: &Stopped,
-    warn: &mut impl FnMut(&str, Result<()>) -> bool,
-) {
-    if let Some(session) = &stopped.session {
-        warn(
-            "deleting the session",
-            svc.host.delete(session).map_err(Error::from),
-        );
-    }
-    if let Some(record) = &stopped.record {
-        warn(
-            &says("forgetting the agent"),
-            svc.store.forget(record).map_err(Error::from),
-        );
-    }
-    if let Some(own) = &stopped.scratch {
-        warn(
-            "deleting its scratch directory",
-            svc.store.remove_scratch(own).map_err(Error::from),
-        );
-    }
 }
 
 /// Deletes `branches`, saying through `warn` which couldn't be, and returns

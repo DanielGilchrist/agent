@@ -37,7 +37,7 @@ pub enum Error {
     #[error(transparent)]
     Command(#[from] CommandError),
     #[error(transparent)]
-    Host(#[from] HostError),
+    Host(HostError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -79,7 +79,7 @@ pub enum Error {
     ChangedWhileStarting(SessionName),
     #[error("{0} is the session this runs in. Remove it from somewhere else")]
     OwnSession(SessionName),
-    #[error("{0} changed since it was confirmed. Check it again")]
+    #[error("{0} changed since it was shown. Check it again")]
     Changed(SessionName),
     #[error("the session {0} that was listed is gone. Check it again")]
     SessionGone(SessionName),
@@ -188,6 +188,17 @@ impl Backend {
             exe: &self.exe,
             own: self.own.as_ref(),
             attachment: self.attachment,
+        }
+    }
+}
+
+impl From<HostError> for Error {
+    fn from(error: HostError) -> Self {
+        match error {
+            HostError::Replaced(name) => Self::Changed(name),
+            error @ (HostError::Io { .. } | HostError::Detach { .. } | HostError::Live(_)) => {
+                Self::Host(error)
+            }
         }
     }
 }
@@ -1319,9 +1330,9 @@ pub use removal::{
 
 mod restart;
 pub use restart::{
-    Approvals, End, Fleet, Interrupts, OnExited, OwnRestart, Patience, Restart, RestartApproval,
-    RestartPlan, Restarted, StopPolicy, Stops, WouldStop, plan_restart, plan_restarts, restart,
-    restart_within,
+    Approvals, Asked, End, Fleet, Interrupts, OnExited, OwnRestart, Patience, Restart,
+    RestartApproval, RestartPlan, Restarted, StopPolicy, Stops, WouldStop, plan_restart,
+    plan_restarts, restart, restart_within,
 };
 
 #[cfg(test)]

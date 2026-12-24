@@ -19,8 +19,8 @@ use agent_core::ops::{
 };
 use agent_core::paths::{self, Layout, RepoRoot, WorktreeState};
 use agent_core::ports::{
-    Attachment, Extent, Harness, HarnessId, Listing, Liveness, Rendering, SessionHost,
-    SessionStatus, Unlisting, WhenDown, Word,
+    Attachment, Extent, Harness, HarnessId, Identity, LaunchId, Listing, Liveness, Rendering,
+    SessionHost, SessionStatus, Unlisting, WhenDown, Word,
 };
 use agent_core::process::LaunchSpec;
 use agent_core::several::Several;
@@ -238,6 +238,12 @@ struct HandedOver {
     /// The host doesn't know where it was launched
     #[arg(long, hide = true, requires = "session", group = "launched")]
     launched_unknown: bool,
+    /// Which start of the session it is, left out when the host doesn't say
+    #[arg(long, hide = true, requires = "session")]
+    launch: Option<String>,
+    /// The record that says which start it is can't be read
+    #[arg(long, hide = true, requires = "session", conflicts_with = "launch")]
+    launch_unreadable: bool,
 }
 
 impl HandedOver {
@@ -246,11 +252,22 @@ impl HandedOver {
             Removable::Worktree(worktree) => {
                 vec![OsStr::new("--worktree"), worktree.path().as_os_str()]
             }
-            Removable::Session(ListedSession { name, cwd }) => {
+            Removable::Session(ListedSession {
+                name,
+                cwd,
+                identity,
+            }) => {
                 let mut args = vec![OsStr::new("--session"), OsStr::new(name.as_str())];
                 match cwd {
                     Some(cwd) => args.extend([OsStr::new("--launched-in"), cwd.as_os_str()]),
                     None => args.push(OsStr::new("--launched-unknown")),
+                }
+                match identity {
+                    Identity::Start(launch) => {
+                        args.extend([OsStr::new("--launch"), OsStr::new(launch.as_str())]);
+                    }
+                    Identity::Unidentified => {}
+                    Identity::Unreadable => args.push(OsStr::new("--launch-unreadable")),
                 }
                 args
             }
@@ -264,7 +281,16 @@ impl HandedOver {
                 (None, true) => None,
                 (None, false) => bail!("where {name} was launched is missing"),
             };
-            return Ok(Some(Removable::Session(ListedSession { name, cwd })));
+            let identity = match (self.launch, self.launch_unreadable) {
+                (Some(launch), _) => Identity::Start(LaunchId::new(launch)),
+                (None, true) => Identity::Unreadable,
+                (None, false) => Identity::Unidentified,
+            };
+            return Ok(Some(Removable::Session(ListedSession {
+                name,
+                cwd,
+                identity,
+            })));
         }
         let Some(path) = self.worktree else {
             return Ok(None);

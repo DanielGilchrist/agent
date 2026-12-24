@@ -295,7 +295,7 @@ mod tests {
     use crate::PATIENCE;
     use crate::model::Head;
     use crate::names::AgentName;
-    use crate::ports::{AgentRecord, Branches, SessionInfo, SessionStatus, Store};
+    use crate::ports::{AgentRecord, Branches, Identity, SessionInfo, SessionStatus, Store};
     use crate::testing::World;
 
     fn lines(done: &Completion, notes: Notes) -> Vec<String> {
@@ -317,6 +317,7 @@ mod tests {
         w.host.sessions.lock().expect("lock").push(SessionInfo {
             name: session(name),
             status,
+            identity: Identity::Unidentified,
         });
     }
 

@@ -4402,7 +4402,7 @@ mod tests {
     use agent_core::activity::Hold;
     use agent_core::discover::{Observation, assemble};
     use agent_core::paths::{Layout, RepoRoot};
-    use agent_core::ports::{RepoWorktrees, SessionInfo, SessionStatus};
+    use agent_core::ports::{Identity, RepoWorktrees, SessionInfo, SessionStatus};
     use crossterm::event::KeyEvent;
 
     use super::*;
@@ -4726,10 +4726,12 @@ mod tests {
                 status: SessionStatus::Live {
                     cwd: Some("/w/api/fix".into()),
                 },
+                identity: Identity::Unidentified,
             },
             SessionInfo {
                 name: name("api"),
                 status: SessionStatus::Exited { cwd: None },
+                identity: Identity::Unidentified,
             },
         ];
         let mut m = crate::fixtures::model("/w/api/fix/src");
@@ -6055,6 +6057,7 @@ mod tests {
                 status: SessionStatus::Live {
                     cwd: Some("/w/api/fix".into()),
                 },
+                identity: Identity::Unidentified,
             }]),
             repos: vec![(
                 root("/src/api"),
@@ -7086,12 +7089,14 @@ mod tests {
                 status: SessionStatus::Live {
                     cwd: Some("/w/api/fix".into()),
                 },
+                identity: Identity::Unidentified,
             },
             SessionInfo {
                 name: name("web"),
                 status: SessionStatus::Live {
                     cwd: Some("/src/web".into()),
                 },
+                identity: Identity::Unidentified,
             },
         ];
         let mut m = crate::fixtures::model("/elsewhere");
@@ -7126,12 +7131,14 @@ mod tests {
                 status: SessionStatus::Live {
                     cwd: Some("/w/api/fix".into()),
                 },
+                identity: Identity::Unidentified,
             },
             SessionInfo {
                 name: name("web"),
                 status: SessionStatus::Live {
                     cwd: Some("/src/web".into()),
                 },
+                identity: Identity::Unidentified,
             },
         ];
         let mut m = crate::fixtures::model("/w/api/fix/src");
@@ -7152,12 +7159,14 @@ mod tests {
                 status: SessionStatus::Live {
                     cwd: Some("/w/api/fix".into()),
                 },
+                identity: Identity::Unidentified,
             },
             SessionInfo {
                 name: name("web"),
                 status: SessionStatus::Live {
                     cwd: Some("/src/web".into()),
                 },
+                identity: Identity::Unidentified,
             },
         ];
         let mut m = crate::fixtures::model("/elsewhere");
@@ -7763,6 +7772,7 @@ mod tests {
                 status: SessionStatus::Live {
                     cwd: Some("/w/api/fix".into()),
                 },
+                identity: Identity::Unidentified,
             }]),
             repos,
             warnings: Vec::new(),

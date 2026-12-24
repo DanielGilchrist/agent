@@ -12,8 +12,8 @@ use agent_core::model::{Head, Worktree};
 use agent_core::names::SessionName;
 use agent_core::paths::{Layout, RepoRoot};
 use agent_core::ports::{
-    Added, CallSeen, CallsSeen, Change, Checkout, Compared, Lines, Place, Probe, RepoWorktrees,
-    SessionInfo, SessionStatus, TrackedState, TranscriptStamp, WorktreeFacts,
+    Added, CallSeen, CallsSeen, Change, Checkout, Compared, Identity, Lines, Place, Probe,
+    RepoWorktrees, SessionInfo, SessionStatus, TrackedState, TranscriptStamp, WorktreeFacts,
 };
 
 use crate::model::{Company, Connection, Cursor, Mode, Model, Moment, Pane};
@@ -462,6 +462,7 @@ fn session(k: usize, cwd: &str, name: &SessionName) -> Option<SessionInfo> {
     Some(SessionInfo {
         name: name.clone(),
         status,
+        identity: Identity::Unidentified,
     })
 }
 
@@ -678,14 +679,14 @@ pub fn restart_approval(
     doing: agent_core::testing::Doing,
 ) -> agent_core::ops::RestartApproval {
     let at = world.agent(agent, doing);
-    agent_core::ops::plan_restart(world.svc(), at)
+    agent_core::ops::plan_restart(world.svc(), at, agent_core::ops::Asked::ByName)
         .expect("plans")
         .elsewhere()
         .expect("not own")
 }
 
 pub fn restart_fleet(world: &agent_core::testing::World) -> agent_core::ops::Fleet {
-    agent_core::ops::plan_restarts(world.svc()).expect("plans")
+    agent_core::ops::plan_restarts(world.svc(), &[]).expect("plans")
 }
 
 fn on_branch(path: &str, branch: &str) -> Worktree {
@@ -701,6 +702,7 @@ pub fn live(agent: &str, cwd: &str) -> SessionInfo {
         status: SessionStatus::Live {
             cwd: Some(cwd.into()),
         },
+        identity: Identity::Unidentified,
     }
 }
 

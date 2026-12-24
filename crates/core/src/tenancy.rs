@@ -9,13 +9,14 @@ use std::path::{Path, PathBuf};
 use crate::conversation::OwnConversation;
 use crate::discover;
 use crate::model::{
-    Checkout, CheckoutSession, EntryKind, Head, HostedRepo, ListedSession, Presence, Running,
-    ToStop,
+    Checkout, EntryKind, Head, HostedRepo, ListedSession, Presence, Running, ToStop,
 };
 use crate::names::SessionName;
 use crate::ops;
 use crate::paths::{AgentWorktree, Layout, RepoRoot, WorktreeState, resolved};
-use crate::ports::{HostError, SessionHost, SessionInfo, SessionStatus};
+use crate::ports::{
+    AgentRecord, HostError, Replaced, Reserved, SessionHost, SessionInfo, SessionStatus, Store,
+};
 use crate::process::parallel_map;
 
 /// What is at the directory a session was launched in.
@@ -74,30 +75,21 @@ impl LaunchDir {
             real,
         }
     }
-
-    fn launched(&self) -> Option<&Path> {
-        match self {
-            Self::Unknown => None,
-            Self::Known { launched, .. } => Some(launched),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SeenSession {
-    name: SessionName,
-    presence: Presence,
+    info: SessionInfo,
     dir: LaunchDir,
 }
 
 impl SeenSession {
     fn placed(session: SessionInfo, place: impl FnOnce(PathBuf) -> LaunchDir) -> Self {
         Self {
-            presence: session.status.presence(),
             dir: session
                 .cwd()
                 .map_or(LaunchDir::Unknown, |cwd| place(cwd.to_path_buf())),
-            name: session.name,
+            info: session,
         }
     }
 }
@@ -136,7 +128,7 @@ impl SessionListing {
 
     pub(crate) fn tenancy(&self, site: &Site) -> Tenancy {
         let name = site.name();
-        let Some(session) = self.0.iter().find(|s| s.name == name) else {
+        let Some(session) = self.0.iter().find(|s| s.info.name == name) else {
             return Tenancy::Vacant(Vacancy(()));
         };
         match &session.dir {
@@ -173,7 +165,7 @@ impl SessionListing {
     ) -> impl Iterator<Item = Stray<'_>> {
         self.0
             .iter()
-            .filter(move |session| !claimed(&session.name))
+            .filter(move |session| !claimed(&session.info.name))
             .map(Stray)
     }
 }
@@ -185,7 +177,7 @@ pub(crate) struct Stray<'a>(&'a SeenSession);
 
 impl Stray<'_> {
     pub(crate) fn name(&self) -> &SessionName {
-        &self.0.name
+        &self.0.info.name
     }
 
     pub(crate) fn is_within(&self, path: &Path) -> bool {
@@ -201,15 +193,13 @@ impl Stray<'_> {
         EntryKind::Adopted {
             checkout,
             head,
-            cwd: self.0.dir.launched().map(Path::to_path_buf),
-            presence: self.0.presence,
+            session: self.0.info.clone(),
         }
     }
 
     pub(crate) fn orphan(&self) -> EntryKind {
         EntryKind::Orphan {
-            cwd: self.0.dir.launched().map(Path::to_path_buf),
-            presence: self.0.presence,
+            session: self.0.info.clone(),
         }
     }
 }
@@ -288,14 +278,12 @@ pub(crate) struct Occupant(Option<SeenSession>);
 
 impl Occupant {
     pub(crate) fn presence(&self) -> Option<Presence> {
-        self.0.as_ref().map(|session| session.presence)
+        let session = self.0.as_ref();
+        session.map(|session| session.info.status.presence())
     }
 
-    pub(crate) fn session(&self) -> Option<CheckoutSession> {
-        self.0.as_ref().map(|session| CheckoutSession {
-            presence: session.presence,
-            cwd: session.dir.launched().map(Path::to_path_buf),
-        })
+    pub(crate) fn session(&self) -> Option<SessionInfo> {
+        self.0.as_ref().map(|session| session.info.clone())
     }
 }
 
@@ -317,22 +305,91 @@ impl From<UnplacedSession> for Occupant {
     }
 }
 
-/// Proof that a session, and the record and activity kept under its name,
-/// can be deleted: the user picked the session itself, or it goes with the
-/// worktree it belongs to. It is only as good as the look it was made from,
-/// so it can't be cloned or kept in a plan.
+/// Proof that a session can be deleted: the user picked it, or it goes with
+/// the worktree it belongs to. It is only as good as the look it was made
+/// from, so it can't be cloned or kept in a plan, and it is of that one start.
 #[derive(Debug)]
-pub struct Deletable(SessionName);
+pub struct DeletableSession(ListedSession);
 
-impl Deletable {
-    pub fn name(&self) -> &SessionName {
+impl DeletableSession {
+    /// What a host compares with the session it finds.
+    pub fn listed(&self) -> &ListedSession {
         &self.0
     }
 
-    /// For tests of a host or a store outside this crate.
+    /// For tests of a host outside this crate.
     #[cfg(any(test, feature = "testing"))]
-    pub fn for_testing(name: SessionName) -> Self {
-        Self(name)
+    pub fn for_testing(session: ListedSession) -> Self {
+        Self(session)
+    }
+}
+
+/// Proof that the record and activity kept under a session's name can be
+/// deleted, as long as the record is still the one that was read.
+#[derive(Debug)]
+pub struct Deletable {
+    name: SessionName,
+    record: Option<Box<AgentRecord>>,
+}
+
+impl Deletable {
+    pub fn name(&self) -> &SessionName {
+        &self.name
+    }
+
+    pub fn record(&self) -> Option<&AgentRecord> {
+        self.record.as_deref()
+    }
+
+    /// For tests of a store outside this crate.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn for_testing(name: SessionName, record: Option<AgentRecord>) -> Self {
+        let record = record.map(Box::new);
+        Self { name, record }
+    }
+}
+
+/// Sessions as the user was shown them. Each has a name of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShownSessions(Vec<SessionInfo>);
+
+impl ShownSessions {
+    /// Whether each of `now` was shown, is from the same start and isn't
+    /// running if it had exited. One that is gone since is no change.
+    pub(crate) fn cover(&self, now: &Self) -> bool {
+        now.0
+            .iter()
+            .all(|now| self.0.iter().any(|shown| is_still(shown, now)))
+    }
+
+    /// The same sessions once they were killed, so that finding one running
+    /// again is a change.
+    pub(crate) fn killed(self) -> Self {
+        Self(self.0.into_iter().map(killed).collect())
+    }
+}
+
+impl From<Option<SessionInfo>> for ShownSessions {
+    fn from(session: Option<SessionInfo>) -> Self {
+        Self(session.into_iter().collect())
+    }
+}
+
+/// A host too old to give each start an identity can have started `shown`
+/// again, so one that had exited and is running is another.
+fn is_still(shown: &SessionInfo, now: &SessionInfo) -> bool {
+    let ran_again = match (shown.status.presence(), now.status.presence()) {
+        (Presence::Exited, Presence::Live) => true,
+        (Presence::Live, _) | (Presence::Exited, Presence::Exited) => false,
+    };
+    ListedSession::from(shown) == ListedSession::from(now) && !ran_again
+}
+
+fn killed(session: SessionInfo) -> SessionInfo {
+    let cwd = session.cwd().map(Path::to_path_buf);
+    SessionInfo {
+        status: SessionStatus::Exited { cwd },
+        ..session
     }
 }
 
@@ -345,15 +402,16 @@ pub(crate) struct Picked(SessionInfo);
 #[derive(Debug)]
 pub(crate) enum Relook {
     Same(Picked),
-    /// It is gone, was launched somewhere else, or had exited and is running.
+    /// It is gone, another start has its name, or it had exited and is
+    /// running.
     Changed,
     /// The caller runs in it.
     Caller,
 }
 
 impl Picked {
-    /// `None` when the session that was `listed` is gone, even if another
-    /// launched somewhere else has its name.
+    /// `None` when the session that was `listed` is gone, even if another has
+    /// its name.
     pub(crate) fn look(
         host: &dyn SessionHost,
         listed: &ListedSession,
@@ -373,17 +431,12 @@ impl Picked {
     }
 
     pub(crate) fn to_stop(&self, own: Option<&SessionName>) -> ToStop {
-        ToStop::of(ListedSession::from(&self.0), self.presence(), own)
+        ToStop::of(&self.0, own)
     }
 
-    /// The same session once it was killed, so that finding it running again
-    /// is a change.
+    /// As [`ShownSessions::killed`].
     pub(crate) fn killed(self) -> Self {
-        let cwd = self.0.cwd().map(Path::to_path_buf);
-        Self(SessionInfo {
-            name: self.0.name,
-            status: SessionStatus::Exited { cwd },
-        })
+        Self(killed(self.0))
     }
 
     /// What goes with it, `None` while it is running or when its scratch
@@ -393,24 +446,21 @@ impl Picked {
         svc: ops::Services<'_>,
         shown: &ScratchFate,
     ) -> Result<Option<Stopped>, ops::Error> {
+        let name = self.name().clone();
+        let record = svc.store.record(&name)?.map(Box::new);
         let (kept, scratch) = self.kept(svc)?;
         Ok(match self.presence() {
-            Presence::Exited if scratch == *shown => {
-                let name = self.0.name;
-                Some(Stopped {
-                    record: match kept {
-                        Kept::Own => Some(Deletable(name.clone())),
-                        Kept::Shared(_) => None,
-                    },
-                    scratch: match scratch {
-                        ScratchFate::Goes => Some(OwnName(name.clone())),
-                        ScratchFate::Missing | ScratchFate::MayBeInUse | ScratchFate::Stays(_) => {
-                            None
-                        }
-                    },
-                    session: Some(Deletable(name)),
-                })
-            }
+            Presence::Exited if scratch == *shown => Some(Stopped {
+                kept: match (kept, scratch) {
+                    (Kept::Own, ScratchFate::Goes) => Some(KeptUnder::all(name, record)),
+                    (
+                        Kept::Own,
+                        ScratchFate::Missing | ScratchFate::MayBeInUse | ScratchFate::Stays(_),
+                    ) => Some(KeptUnder::but_scratch(name, record)),
+                    (Kept::Shared(_), _) => None,
+                },
+                session: Some(DeletableSession((&self.0).into())),
+            }),
             Presence::Exited | Presence::Live => None,
         })
     }
@@ -457,14 +507,10 @@ impl Picked {
         if let ToStop::Caller = now.to_stop(own) {
             return Ok(Relook::Caller);
         }
-        let started = match (self.0.status.presence(), now.0.status.presence()) {
-            (Presence::Exited, Presence::Live) => true,
-            (Presence::Live, _) | (Presence::Exited, Presence::Exited) => false,
-        };
-        Ok(if started {
-            Relook::Changed
-        } else {
+        Ok(if is_still(&self.0, &now.0) {
             Relook::Same(now)
+        } else {
+            Relook::Changed
         })
     }
 }
@@ -504,8 +550,7 @@ impl Conversant {
         }
     }
 
-    /// `None` when the session is gone, or another launched somewhere else has
-    /// its name.
+    /// `None` when the session is gone, or another has its name.
     pub(crate) fn running(
         host: &dyn SessionHost,
         session: &Running,
@@ -687,22 +732,106 @@ pub(crate) enum Holder {
     Bystander(Bystander),
 }
 
-/// [`Kept`] for a worktree, with what becomes of the scratch directory when
-/// the name is its own.
+/// [`Kept`] for a worktree, with the record and what becomes of the scratch
+/// directory when the name is its own.
 #[derive(Debug)]
 pub(crate) enum Claim {
-    Own(OwnScratch),
+    Own {
+        scratch: OwnScratch,
+        record: Option<Box<AgentRecord>>,
+    },
     Shared(Keeper),
 }
 
+/// What a removal of a worktree was shown to do to the sessions of its agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShownHolder {
+    pub(crate) fate: SessionFate,
+    pub(crate) sessions: ShownSessions,
+}
+
+impl ShownHolder {
+    pub(crate) fn covers(&self, now: &Self) -> bool {
+        self.fate == now.fate && self.sessions.cover(&now.sessions)
+    }
+
+    /// As [`ShownSessions::killed`].
+    pub(crate) fn killed(self) -> Self {
+        Self {
+            sessions: self.sessions.killed(),
+            ..self
+        }
+    }
+}
+
+/// Proof that what is kept under an agent's name can be deleted: its record,
+/// activity and pin, then its scratch directory.
+#[derive(Debug)]
+struct KeptUnder {
+    record: Deletable,
+    scratch: Option<OwnName>,
+}
+
+impl KeptUnder {
+    fn all(name: SessionName, record: Option<Box<AgentRecord>>) -> Self {
+        Self {
+            scratch: Some(OwnName(name.clone())),
+            ..Self::but_scratch(name, record)
+        }
+    }
+
+    fn but_scratch(name: SessionName, record: Option<Box<AgentRecord>>) -> Self {
+        Self {
+            record: Deletable { name, record },
+            scratch: None,
+        }
+    }
+}
+
 /// What goes with an agent that is removed, and proof that no session of its
-/// own was running.
+/// own was running. Nothing can be deleted before it is reserved.
 #[derive(Debug)]
 pub(crate) struct Stopped {
-    pub(crate) session: Option<Deletable>,
-    /// Its record, activity and pin.
-    pub(crate) record: Option<Deletable>,
-    pub(crate) scratch: Option<OwnName>,
+    session: Option<DeletableSession>,
+    kept: Option<KeptUnder>,
+}
+
+impl Stopped {
+    /// [`HostError::Replaced`] when the session was started since the look.
+    pub(crate) fn reserve(self, host: &dyn SessionHost) -> Result<Doomed<'_>, HostError> {
+        let session = self.session.map(|session| host.reserve(&session));
+        Ok(Doomed {
+            session: session.transpose()?,
+            kept: self.kept,
+        })
+    }
+}
+
+/// A [`Stopped`] agent whose session, if it has one, can't be started.
+pub(crate) struct Doomed<'a> {
+    session: Option<Box<dyn Reserved + 'a>>,
+    kept: Option<KeptUnder>,
+}
+
+impl Doomed<'_> {
+    /// The session goes last, so it is listed for another try when a step
+    /// fails. With no session, only a changed record tells of a start since
+    /// the look, and then nothing is deleted.
+    pub(crate) fn delete(self, store: &dyn Store) -> Result<(), ops::Error> {
+        if let Some(kept) = self.kept {
+            match store.forget(&kept.record)? {
+                Replaced::Done => {}
+                Replaced::Changed => return Err(ops::Error::Changed(kept.record.name)),
+            }
+            if let Some(own) = &kept.scratch {
+                store.remove_scratch(own)?;
+            }
+        }
+        if let Some(session) = self.session {
+            session.delete()?;
+        }
+        Ok(())
+    }
 }
 
 impl Holder {
@@ -713,6 +842,10 @@ impl Holder {
         worktree: &AgentWorktree,
     ) -> Result<Self, ops::Error> {
         let site = Site::Agent(worktree.clone());
+        let name = site.name();
+        // Before the session, so a start since is in one or the other. One
+        // that can't be read only matters when the name is the worktree's own.
+        let record = svc.store.record(&name);
         let session = match Tenancy::look(svc.host, svc.layout, &site)? {
             Tenancy::Vacant(Vacancy(())) => None,
             Tenancy::Ours(session) => Some(session),
@@ -721,26 +854,43 @@ impl Holder {
             }
             Tenancy::Unplaced(UnplacedSession(session)) => {
                 return Ok(Self::Bystander(Bystander {
-                    launched: session.dir.launched().map(Path::to_path_buf),
+                    launched: session.info.cwd().map(Path::to_path_buf),
                 }));
             }
         };
-        let name = site.name();
         let claim = match Kept::of(svc, &name, |other, _| *other == site)? {
-            Kept::Own => Claim::Own(OwnScratch::look(svc, &name)?),
+            Kept::Own => Claim::Own {
+                record: record?.map(Box::new),
+                scratch: OwnScratch::look(svc, &name)?,
+            },
             Kept::Shared(keeper) => Claim::Shared(keeper),
         };
         Ok(Self::Worktree { session, claim })
     }
 
-    pub(crate) fn fate(&self) -> SessionFate {
+    pub(crate) fn shown(&self) -> ShownHolder {
+        ShownHolder {
+            fate: self.fate(),
+            sessions: self.session().cloned().into(),
+        }
+    }
+
+    fn fate(&self) -> SessionFate {
         match self {
             Self::Worktree {
-                claim: Claim::Own(OwnScratch::Missing | OwnScratch::Goes),
+                claim:
+                    Claim::Own {
+                        scratch: OwnScratch::Missing | OwnScratch::Goes,
+                        ..
+                    },
                 ..
             } => SessionFate::Goes,
             Self::Worktree {
-                claim: Claim::Own(OwnScratch::MayBeInUse),
+                claim:
+                    Claim::Own {
+                        scratch: OwnScratch::MayBeInUse,
+                        ..
+                    },
                 ..
             } => SessionFate::GoesButScratch,
             Self::Worktree {
@@ -760,7 +910,8 @@ impl Holder {
             }
             | Self::Worktree {
                 session: None,
-                claim: Claim::Own(_),
+                claim: Claim::Own { .. },
+                ..
             } => Some(Conversant {
                 name: worktree.name().session(),
                 workdir: Some(worktree.path().to_path_buf()),
@@ -768,60 +919,61 @@ impl Holder {
             Self::Worktree {
                 session: None,
                 claim: Claim::Shared(_),
+                ..
             }
             | Self::Bystander(_) => None,
         }
     }
 
-    pub(crate) fn presence(&self) -> Presence {
+    /// The worktree's own.
+    fn session(&self) -> Option<&SessionInfo> {
         match self {
-            Self::Worktree {
-                session: Some(OurSession(session)),
-                ..
-            } => session.presence,
-            Self::Worktree { session: None, .. } | Self::Bystander(_) => Presence::Exited,
+            Self::Worktree { session, .. } => session.as_ref().map(|ours| &ours.0.info),
+            Self::Bystander(_) => None,
         }
+    }
+
+    pub(crate) fn presence(&self) -> Presence {
+        self.session()
+            .map_or(Presence::Exited, |session| session.status.presence())
     }
 
     /// With no session, the caller can still run in what the worktree's
     /// agent left running.
     pub(crate) fn to_stop(&self, worktree: &AgentWorktree, own: Option<&SessionName>) -> ToStop {
-        let cwd = match self {
-            Self::Worktree {
-                session: Some(OurSession(session)),
-                ..
-            } => session.dir.launched().map(Path::to_path_buf),
-            Self::Worktree { session: None, .. } => None,
-            Self::Bystander(_) => return ToStop::Nothing,
-        };
-        let name = worktree.name().session();
-        ToStop::of(ListedSession { name, cwd }, self.presence(), own)
+        match (self, self.session()) {
+            (Self::Worktree { .. }, Some(session)) => ToStop::of(session, own),
+            (Self::Worktree { .. }, None) if own == Some(&worktree.name().session()) => {
+                ToStop::Caller
+            }
+            (Self::Worktree { .. }, None) | (Self::Bystander(_), _) => ToStop::Nothing,
+        }
     }
 
-    /// `None` while the worktree's own session is running.
+    /// What goes with the worktree, `None` while its own session is running.
     pub(crate) fn stopped(self, worktree: &AgentWorktree) -> Option<Stopped> {
-        let (session, claim) = match (self.presence(), self) {
-            (Presence::Live, _) => return None,
-            (Presence::Exited, Self::Worktree { session, claim }) => (session, claim),
-            (Presence::Exited, Self::Bystander(_)) => {
-                return Some(Stopped {
-                    session: None,
-                    record: None,
-                    scratch: None,
-                });
-            }
-        };
         let name = worktree.name().session();
-        let (record, scratch) = match claim {
-            Claim::Own(OwnScratch::Goes) => (Some(name.clone()), Some(name)),
-            Claim::Own(OwnScratch::Missing | OwnScratch::MayBeInUse) => (Some(name), None),
-            Claim::Shared(_) => (None, None),
-        };
-        Some(Stopped {
-            session: session.map(|OurSession(session)| Deletable(session.name)),
-            record: record.map(Deletable),
-            scratch: scratch.map(OwnName),
-        })
+        match (self.presence(), self) {
+            (Presence::Live, _) => None,
+            (Presence::Exited, Self::Bystander(_)) => Some(Stopped {
+                session: None,
+                kept: None,
+            }),
+            (Presence::Exited, Self::Worktree { session, claim }) => Some(Stopped {
+                session: session.map(|ours| DeletableSession((&ours.0.info).into())),
+                kept: match claim {
+                    Claim::Own {
+                        scratch: OwnScratch::Goes,
+                        record,
+                    } => Some(KeptUnder::all(name, record)),
+                    Claim::Own {
+                        scratch: OwnScratch::Missing | OwnScratch::MayBeInUse,
+                        record,
+                    } => Some(KeptUnder::but_scratch(name, record)),
+                    Claim::Shared(_) => None,
+                },
+            }),
+        }
     }
 }
 

@@ -4,7 +4,7 @@ use crate::model::{AgentStatus, Finish, Planning, Reach, StatusKind, Unsent};
 use agent_core::activity::Busy;
 use agent_core::ops::{End, Interrupts, Stops};
 use agent_core::ports::SurvivorState;
-use agent_core::ports::{SessionInfo, SessionStatus};
+use agent_core::ports::{Identity, SessionInfo, SessionStatus};
 use agent_core::testing::{Doing, Lurking, World};
 
 const AGENT: &str = "auth-refresh-2";
@@ -65,10 +65,12 @@ fn done(end: End) -> Finish {
 #[test]
 fn r_plans_a_restart_and_an_idle_agent_goes_ahead_with_no_question() {
     let mut m = selected();
+    let shown = m.selected_entry().expect("selected").session().cloned();
+    assert!(shown.is_some());
     let effects = press(&mut m, 'r');
     assert!(matches!(
         effects.as_slice(),
-        [Effect::Job(Job::PlanRestart { .. })]
+        [Effect::Job(Job::PlanRestart { shown: planned, .. })] if *planned == shown
     ));
     let fakes = World::new();
     let effects = planned(&mut m, &fakes, Doing::Idle);
@@ -530,6 +532,7 @@ fn a_session_agent_did_not_start_says_so_and_plans_nothing() {
                     status: SessionStatus::Live {
                         cwd: Some("/nowhere/stray".into()),
                     },
+                    identity: Identity::Unidentified,
                 }],
                 &[],
             ),
@@ -548,7 +551,7 @@ fn plan_with_commands(m: &mut Model, commands: &[(&str, &str)]) -> Vec<Effect> {
     let fakes = World::new();
     let at = fakes.agent(AGENT, Doing::Idle);
     fakes.runs_commands(AGENT, commands);
-    let plan = agent_core::ops::plan_restart(fakes.svc(), at)
+    let plan = agent_core::ops::plan_restart(fakes.svc(), at, agent_core::ops::Asked::ByName)
         .expect("plans")
         .elsewhere()
         .expect("not own");
@@ -608,7 +611,7 @@ fn a_restart_skipped_for_a_new_command_says_which_one() {
     let fakes = World::new();
     let at = fakes.agent("two", Doing::Idle);
     fakes.runs_commands("two", &[("b1", "npm run dev")]);
-    let stops = agent_core::ops::plan_restart(fakes.svc(), at)
+    let stops = agent_core::ops::plan_restart(fakes.svc(), at, agent_core::ops::Asked::ByName)
         .expect("plans")
         .elsewhere()
         .expect("not own")
@@ -623,4 +626,17 @@ fn a_restart_skipped_for_a_new_command_says_which_one() {
         batch.summary(m.clock.mono()).text,
         "skipped two: started running 1 background command: npm run dev"
     );
+}
+
+#[test]
+fn capital_r_leaves_out_what_is_already_restarting() {
+    let mut m = selected();
+    let world = World::new();
+    let restarting = restart_approval(&world, AGENT, Doing::Idle).proceed();
+    crate::update::restart::begin(&mut m, vec![restarting]);
+    let effects = press(&mut m, 'R');
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Job(Job::PlanRestarts { restarting, .. })] if *restarting == [name(AGENT)]
+    ));
 }
