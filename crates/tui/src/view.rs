@@ -36,7 +36,8 @@ use crate::model::{
     HelpState, Launchable, Load, Model, NameCheck, NameSource, NamingState, NewAgent, OfferEffect,
     Overlay, Pane, Peek, Phase, PrBranch, Proposal, Pulse, Query, Reach, RepoInput, RestartAsk,
     Screen, StatusKind, Submission, Tab, Unsent, View, Waiting, Watch, WatchView, Windows,
-    WorkRoom, elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
+    WorkRoom, cannot_start, elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars,
+    repo_matches,
 };
 use crate::palette::Palette;
 use crate::switcher::{self, SearchField, Searchable, SwitchRow, Switcher};
@@ -750,7 +751,7 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
             Reach::Other {
                 enter: Enter::Refused(why),
                 ..
-            } => Line::styled(why.to_string(), error()),
+            } => Line::styled(cannot_start(entry.name(), &why), error()),
         },
     };
     centered(frame, area, vec![line]);

@@ -41,6 +41,17 @@ fn on_branch(s: &str) -> Checkout {
     Checkout::Branch(branch(s))
 }
 
+fn checkout(
+    svc: Services<'_>,
+    repo: &RepoRoot,
+    target: &Checkout,
+    name: Option<AgentName>,
+    harness: &dyn Harness,
+) -> Result<AgentName> {
+    let launch = checkout_launch(svc, repo, target, name, harness)?;
+    Ok(agent(launch.session.as_str()))
+}
+
 #[test]
 fn checkout_fetches_a_branch_it_doesnt_know_and_refuses_one_it_cant_find() {
     let w = World::new();
@@ -561,7 +572,13 @@ fn a_first_launch_that_cannot_report_its_conversation_fails_and_the_next_starts_
 fn a_failed_start_takes_its_prompt_back_from_a_record_its_launch_rewrote() {
     let w = World::new();
     let at = w.exited("fix");
-    let recorded = Recorded::store(w.svc(), &at, w.harness(), Some(prompt("go"))).expect("stores");
+    let recorded = Recorded::store(
+        w.svc(),
+        on_disk(&at).expect("there"),
+        w.harness(),
+        Some(prompt("go")),
+    )
+    .expect("stores");
     exec_fix(&w);
     let rewritten = stored(&w);
     create_fails(&w, true);
@@ -602,8 +619,13 @@ fn an_agent_whose_conversation_was_never_recorded_is_told_which_are_the_others()
 fn a_failed_start_leaves_a_record_that_changed_after_it_was_stored() {
     let w = World::new();
     let at = w.exited("fix");
-    let recorded =
-        Recorded::store(w.svc(), &at, w.harness(), Some(prompt("loser"))).expect("stores");
+    let recorded = Recorded::store(
+        w.svc(),
+        on_disk(&at).expect("there"),
+        w.harness(),
+        Some(prompt("loser")),
+    )
+    .expect("stores");
     start_fix(&w, &at, Some("winner")).expect("starts");
     let winners = stored(&w);
     create_fails(&w, true);
@@ -1335,7 +1357,13 @@ fn command_output_is_read_in_the_scratch_directory_only_while_it_exists() {
     attach(w.svc(), &agent("fix"), None, Some(&repo), w.harness()).expect("succeeds");
     let task: TaskId = "b1".parse().expect("visible");
     let read = || {
-        command_output(w.svc(), &session("fix"), Path::new("/x"), &task).expect("succeeds");
+        command_output(
+            w.svc(),
+            &session("fix"),
+            &AgentFolder::for_testing("/x"),
+            &task,
+        )
+        .expect("succeeds");
     };
     read();
     exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("succeeds");
@@ -2512,6 +2540,7 @@ fn a_start_found_after_the_command_asked_again_leaves_the_newer_question_open() 
 }
 
 mod launch;
+mod quick;
 mod removal;
 mod restart;
 

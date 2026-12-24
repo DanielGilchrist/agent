@@ -1,7 +1,7 @@
 //! Suggested agent names from a prompt: a linked issue's identifier and
 //! title if there is one, otherwise the prompt's meaningful words.
 
-use crate::names::{AgentName, BranchName, Checkout, NameLimit, PullRequest};
+use crate::names::{AgentName, BranchName, Checkout, NameError, NameLimit, PullRequest};
 
 /// Words that carry no meaning in a name: articles, pronouns, and the way
 /// people talk to an agent ("can you figure out what's going on here").
@@ -127,6 +127,29 @@ pub(crate) fn fit<I: IntoIterator<Item = String>>(words: I, limit: NameLimit) ->
         name = joined;
     }
     limit.agent(&name).ok()
+}
+
+/// `base-<number>`, with what a name can't have in `base` replaced, and `base`
+/// cut to fit.
+pub(crate) fn numbered(
+    base: &str,
+    number: usize,
+    limit: NameLimit,
+) -> Result<AgentName, NameError> {
+    let usable: String = base
+        .chars()
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') => c,
+            _ => '-',
+        })
+        .collect();
+    let number = format!("-{number}");
+    let room = limit.bytes().saturating_sub(number.len());
+    let base = match usable.trim_matches(|c: char| !c.is_ascii_alphanumeric()) {
+        "" => "quick",
+        base => &base[..base.len().min(room)],
+    };
+    limit.agent(&format!("{}{number}", base.trim_end_matches('-')))
 }
 
 pub(crate) fn words(text: &str) -> impl Iterator<Item = String> + '_ {

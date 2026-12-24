@@ -11,6 +11,7 @@ use agent_core::activity::{
 };
 use agent_core::config::HarnessTables;
 use agent_core::conversation::OwnConversation;
+use agent_core::model::AgentFolder;
 use agent_core::names::Prompt;
 use agent_core::ports::{
     ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, Harnesses, LaunchCtx,
@@ -172,7 +173,7 @@ impl Claude {
         scratch.into_iter().chain([self.tasks.as_path()]).collect()
     }
 
-    /// Where a session of `workdir`'s project has the output file of `task`,
+    /// Where a session of `folder`'s project has the output file of `task`,
     /// if one does. A task id is unique to a command, and Claude Code names
     /// its task directory after the session its process started under, which
     /// a `/clear` or a resume leaves behind, so this finds what no transcript
@@ -180,11 +181,11 @@ impl Claude {
     /// no such file as far as this can say.
     fn task_output_in_project(
         &self,
-        workdir: &Path,
+        folder: &AgentFolder,
         roots: &[&Path],
         task: &TaskId,
     ) -> Option<PathBuf> {
-        let project = self.project_dir(workdir);
+        let project = self.project_dir(folder.path());
         let slug = project.file_name()?;
         self.task_files
             .of(roots, nix::unistd::getuid(), slug, task)
@@ -242,8 +243,8 @@ impl Claude {
         Ok(found)
     }
 
-    /// The transcript of subagent `id` in any of `workdir`'s sessions.
-    fn subagent_file(&self, workdir: &Path, id: &AgentId) -> io::Result<Option<PathBuf>> {
+    /// The transcript of subagent `id` in any of `folder`'s sessions.
+    fn subagent_file(&self, folder: &AgentFolder, id: &AgentId) -> io::Result<Option<PathBuf>> {
         let id = id.as_str();
         if id.is_empty()
             || !id
@@ -252,7 +253,7 @@ impl Claude {
         {
             return Ok(None);
         }
-        let entries = match std::fs::read_dir(self.project_dir(workdir)) {
+        let entries = match std::fs::read_dir(self.project_dir(folder.path())) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -850,13 +851,10 @@ impl Harness for Claude {
     /// Claude Code writes each subagent's transcript beside the session's,
     /// in `<session>/subagents/agent-<id>.jsonl`. The hooks name the
     /// subagent but not the session, so the project's sessions are searched.
-    fn subagent(&self, workdir: &Path, id: &AgentId) -> Result<Option<Log>, HarnessError> {
-        let workdir = workdir
-            .canonicalize()
-            .unwrap_or_else(|_| workdir.to_path_buf());
+    fn subagent(&self, folder: &AgentFolder, id: &AgentId) -> Result<Option<Log>, HarnessError> {
         let context = || format!("reading the transcript of subagent {}", id.as_str());
         let Some(file) = self
-            .subagent_file(&workdir, id)
+            .subagent_file(folder, id)
             .map_err(|source| HarnessError {
                 context: context(),
                 source,
@@ -874,14 +872,14 @@ impl Harness for Claude {
 
     fn activity_detail(
         &self,
-        workdir: &Path,
+        folder: &AgentFolder,
         own: &OwnConversation,
     ) -> Result<Option<ActivityDetail>, HarnessError> {
         let context = |source| HarnessError {
             context: "reading the transcript of the current activity".into(),
             source,
         };
-        let Some(file) = self.activity_file(workdir, own).map_err(context)? else {
+        let Some(file) = self.activity_file(folder.path(), own).map_err(context)? else {
             return Ok(None);
         };
         activity::read(&file).map_err(context)
@@ -889,7 +887,7 @@ impl Harness for Claude {
 
     fn command_output(
         &self,
-        workdir: &Path,
+        folder: &AgentFolder,
         scratch: Option<&Path>,
         own: &OwnConversation,
         task: &TaskId,
@@ -900,21 +898,21 @@ impl Harness for Claude {
         };
         let me = nix::unistd::getuid();
         let roots = self.temp_roots(scratch);
-        let named = self.task_output_in_project(workdir, &roots, task);
+        let named = self.task_output_in_project(folder, &roots, task);
         let refused = match named
             .as_deref()
             .map(|path| OutputFile::open_under(&roots, path, task, me))
         {
             Some(Ok(file)) => return file.tail(OUTPUT_BYTES).map_err(context),
             Some(Err(refusal)) => {
-                if let Some(slug) = self.project_dir(workdir).file_name() {
+                if let Some(slug) = self.project_dir(folder.path()).file_name() {
                     self.task_files.forget(slug, task);
                 }
                 Some(refusal)
             }
             None => None,
         };
-        let claimed = match self.output_named_by_transcripts(workdir, own, task) {
+        let claimed = match self.output_named_by_transcripts(folder.path(), own, task) {
             Ok(Located::At(claimed)) => claimed,
             Ok(Located::Nowhere) => {
                 return match refused {
@@ -2808,7 +2806,7 @@ mod tests {
             let read = |own: &OwnConversation| {
                 project
                     .claude
-                    .activity_detail(project.work.path(), own)
+                    .activity_detail(&AgentFolder::for_testing(project.work.path()), own)
                     .expect("reads")
                     .and_then(|t| t.log.prompt)
             };
@@ -3371,19 +3369,20 @@ mod tests {
         let work = tempfile::tempdir().expect("a temp dir");
         let claude = Claude::with_program(home.path(), "/usr/bin/true".into());
         let work_path = work.path().canonicalize().expect("exists");
+        let folder = AgentFolder::for_testing(&work_path);
         let id = AgentId::new("a1");
-        assert_eq!(claude.subagent(&work_path, &id).expect("no project"), None);
+        assert_eq!(claude.subagent(&folder, &id).expect("no project"), None);
 
         let dir = claude.project_dir(&work_path).join("sess1/subagents");
         std::fs::create_dir_all(&dir).expect("creates");
-        assert_eq!(claude.subagent(&work_path, &id).expect("no file"), None);
+        assert_eq!(claude.subagent(&folder, &id).expect("no file"), None);
 
         let transcript = dir.join("agent-a1.jsonl");
         std::fs::write(&transcript, format!("{PROMPT_LINE}\n{CALL_LINE}\n{{\"type"))
             .expect("writes");
         std::fs::write(dir.join("agent-a1.meta.json"), r#"{"finished":true}"#).expect("writes");
         let detail = claude
-            .subagent(&work_path, &id)
+            .subagent(&folder, &id)
             .expect("reads")
             .expect("found");
         assert_eq!(
@@ -3395,17 +3394,14 @@ mod tests {
 
         std::fs::write(&transcript, "").expect("writes");
         let empty = claude
-            .subagent(&work_path, &id)
+            .subagent(&folder, &id)
             .expect("reads")
             .expect("found");
         assert_eq!(empty.prompt, None);
         assert_eq!(empty.log, []);
 
         let hostile = AgentId::new("../x");
-        assert_eq!(
-            claude.subagent(&work_path, &hostile).expect("refused"),
-            None
-        );
+        assert_eq!(claude.subagent(&folder, &hostile).expect("refused"), None);
     }
 
     #[test]
@@ -3464,7 +3460,7 @@ mod tests {
         write("aaa-new", 5);
         write("mmm-older", 0);
         let found = claude
-            .subagent_file(&work_path, &AgentId::new("a1"))
+            .subagent_file(&AgentFolder::for_testing(&work_path), &AgentId::new("a1"))
             .expect("reads")
             .expect("found");
         assert!(found.to_string_lossy().contains("aaa-new"));
@@ -3522,7 +3518,7 @@ mod tests {
 
         let detail = |own: &OwnConversation| {
             claude
-                .activity_detail(work.path(), own)
+                .activity_detail(&AgentFolder::for_testing(work.path()), own)
                 .expect("reads")
                 .and_then(|t| t.log.prompt)
         };
@@ -3599,7 +3595,7 @@ mod tests {
         fn read(s: &Setup) -> CommandOutput {
             s.claude
                 .command_output(
-                    Path::new("/unused"),
+                    &AgentFolder::for_testing("/unused"),
                     None,
                     &last(&s.transcript, []),
                     &task(),
@@ -3642,7 +3638,7 @@ mod tests {
             let failed = s
                 .claude
                 .command_output(
-                    Path::new("/unused"),
+                    &AgentFolder::for_testing("/unused"),
                     None,
                     &last(&s.transcript, []),
                     &task(),
@@ -3754,7 +3750,7 @@ mod tests {
 
             fn try_read(&self) -> Result<CommandOutput, HarnessError> {
                 self.claude.command_output(
-                    self.work.path(),
+                    &AgentFolder::for_testing(self.work.path()),
                     Some(self.scratch.path()),
                     &last(&self.main_in_b, []),
                     &task(),

@@ -1,6 +1,6 @@
 //! In-memory ports for exercising use cases without git, a session host or a disk store.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -14,19 +14,21 @@ use crate::activity::{
     ToolId, TranscriptRef,
 };
 use crate::conversation::OwnConversation;
-use crate::model::{Head, HostedWorktree, ListedSession, Running, Startable, Worktree};
+use crate::model::{
+    AgentFolder, Head, HostedWorktree, ListedSession, Running, Startable, Worktree,
+};
 use crate::names::{BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
 use crate::ops::Services;
 use crate::paths::{AgentWorktree, Layout, RepoRoot};
 use crate::ports::{
     AgentRecord, Attachment, Began, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches,
     CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase,
-    Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError, HarnessId, Harnesses, Hint,
-    HostError, Identity, LaunchCtx, LaunchId, Launching, ListError, Listing, Liveness, LocalBranch,
-    Lookup, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch,
-    RemoteRef, Rendering, Replaced, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo,
-    SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState, TranscriptStamp, Unlisted,
-    Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
+    Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError, HarnessId, Harnesses,
+    HeldName, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching, ListError, Listing,
+    Liveness, LocalBranch, Lookup, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead,
+    RemoteBranch, RemoteRef, Rendering, Replaced, RepoWorktrees, Reserved, Seen, SessionHost,
+    SessionInfo, SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState, TranscriptStamp,
+    Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
@@ -182,7 +184,7 @@ impl Vcs for FakeVcs {
             .collect();
         Ok(RepoWorktrees {
             main: Worktree {
-                path: self.root.path().into(),
+                path: repo.path().into(),
                 head: Head::Detached,
             },
             linked,
@@ -591,7 +593,13 @@ impl FakeHost {
 /// The sessions as seen while every directory they were launched in is there,
 /// for an [`Observation`](crate::discover::Observation) of made-up paths.
 pub fn standing(sessions: Vec<SessionInfo>) -> SessionListing {
-    SessionListing::made_up(sessions.into_iter().map(|session| (session, Now::Standing)))
+    standing_recorded(sessions, &[])
+}
+
+/// [`standing`], where the ones that are `recorded` have an agent record.
+pub fn standing_recorded(sessions: Vec<SessionInfo>, recorded: &[SessionName]) -> SessionListing {
+    let standing = sessions.into_iter().map(|session| (session, Now::Standing));
+    SessionListing::made_up(standing, recorded)
 }
 
 pub const NAME_LIMIT: NameLimit = NameLimit::new(NonZeroUsize::new(20).expect("nonzero"));
@@ -888,7 +896,22 @@ pub struct MemStore {
     pub scratches: Mutex<Vec<SessionName>>,
     /// Deleting a scratch directory fails.
     pub scratch_fails: AtomicBool,
+    /// The names being held, in lower case.
+    pub held: Mutex<HashSet<String>>,
     pub journal: Journal,
+}
+
+struct MemHeld<'a> {
+    store: &'a MemStore,
+    name: String,
+}
+
+impl HeldName for MemHeld<'_> {}
+
+impl Drop for MemHeld<'_> {
+    fn drop(&mut self) {
+        self.store.held.lock().expect("lock").remove(&self.name);
+    }
 }
 
 impl MemStore {
@@ -963,6 +986,19 @@ impl Store for MemStore {
         }
         records.insert(name.clone(), record.clone());
         Ok(Replaced::Done)
+    }
+
+    fn hold(&self, name: &SessionName) -> Result<Option<Box<dyn HeldName + '_>>, StoreError> {
+        let name = name.as_str().to_ascii_lowercase();
+        let is_free = self.held.lock().expect("lock").insert(name.clone());
+        Ok(is_free.then(|| -> Box<dyn HeldName> { Box::new(MemHeld { store: self, name }) }))
+    }
+
+    fn kept(&self) -> Result<Vec<SessionName>, StoreError> {
+        let mut names = self.recorded()?;
+        names.extend(self.activities.lock().expect("lock").keys().cloned());
+        names.extend(self.scratches.lock().expect("lock").iter().cloned());
+        Ok(names)
     }
 
     fn recorded(&self) -> Result<Vec<SessionName>, StoreError> {
@@ -1289,7 +1325,7 @@ impl Harness for FakeHarness {
 
     fn command_output(
         &self,
-        _: &Path,
+        _: &AgentFolder,
         scratch: Option<&Path>,
         _: &OwnConversation,
         _: &TaskId,

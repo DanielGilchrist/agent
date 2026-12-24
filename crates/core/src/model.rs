@@ -77,10 +77,116 @@ pub enum EntryKind {
     Adopted {
         checkout: Checkout,
         head: Head,
-        session: SessionInfo,
+        session: Unclaimed,
     },
     /// A session inside no repo we know of.
-    Orphan { session: SessionInfo },
+    Orphan { session: Unclaimed },
+}
+
+/// The folder an agent runs in, which its harness keeps files under. Only an
+/// entry's launch folder gives one, since a checkout's root can be around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentFolder(PathBuf);
+
+impl AgentFolder {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn for_testing(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+/// An entry's launch folder, as discovery found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Folder {
+    There(AgentFolder),
+    Gone(AgentFolder),
+    /// The host doesn't say where it was launched.
+    Unknown,
+}
+
+impl Folder {
+    /// The folder, even when it's gone, since its harness still has files on
+    /// it.
+    pub fn known(self) -> Option<AgentFolder> {
+        match self {
+            Self::There(folder) | Self::Gone(folder) => Some(folder),
+            Self::Unknown => None,
+        }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::There(folder) | Self::Gone(folder) => Some(folder.path()),
+            Self::Unknown => None,
+        }
+    }
+
+    fn there(&self) -> Result<&AgentFolder, Stuck> {
+        match self {
+            Self::There(folder) => Ok(folder),
+            Self::Gone(folder) => Err(Stuck::FolderGone(folder.path().to_path_buf())),
+            Self::Unknown => Err(Stuck::FolderUnknown),
+        }
+    }
+}
+
+/// A session no checkout was found for by its name. Only discovery decides
+/// whose it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unclaimed {
+    session: SessionInfo,
+    folder: Folder,
+    whose: Whose,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Whose {
+    /// The agent worktree's of its name, which it was launched in. Git didn't
+    /// list it, or it was removed.
+    Worktree(Hosting),
+    /// A quick agent, with its name as the host takes it.
+    Quick(Result<HostName, NameError>),
+    /// This app never launched it.
+    Foreign,
+}
+
+impl Unclaimed {
+    pub(crate) fn new(session: SessionInfo, folder: Folder, whose: Whose) -> Self {
+        Self {
+            session,
+            folder,
+            whose,
+        }
+    }
+
+    pub(crate) fn startable(&self) -> Result<Startable, Unstartable> {
+        let at = match &self.whose {
+            Whose::Worktree(worktree) => self.folder.there().and_then(|_| worktree.startable()),
+            Whose::Quick(host) => self.folder.there().and_then(|folder| {
+                let host = host.clone().map_err(Stuck::Unhosted)?;
+                Ok(Startable::quick(host, folder.path().to_path_buf()))
+            }),
+            Whose::Foreign => return Err(Unstartable::NotOurs),
+        };
+        at.map_err(Unstartable::Stuck)
+    }
+
+    /// The agent worktree it belongs to, while that is there.
+    fn worktree(&self) -> Option<&AgentWorktree> {
+        match (&self.whose, &self.folder) {
+            (Whose::Worktree(worktree), Folder::There(_)) => Some(worktree.at()),
+            (Whose::Worktree(_), Folder::Gone(_) | Folder::Unknown)
+            | (Whose::Quick(_) | Whose::Foreign, _) => None,
+        }
+    }
 }
 
 /// An agent worktree and the session name the host takes for it.
@@ -149,16 +255,25 @@ impl Hosting {
             Self::Unhosted { at, .. } => at,
         }
     }
+
+    fn startable(&self) -> Result<Startable, Stuck> {
+        match self {
+            Self::Hosted(hosted) => Ok(Startable::worktree(hosted.clone())),
+            Self::Unhosted { why, .. } => Err(Stuck::Unhosted(why.clone())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Start {
     Main(HostedRepo),
     Agent(HostedWorktree),
+    Quick { host: HostName, folder: PathBuf },
 }
 
 /// Somewhere a new session can be started: an idle main checkout or agent
-/// worktree, with the session name that place implies.
+/// worktree, with the session name that place implies, or a quick agent's
+/// folder, with the name it was given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Startable(Start);
 
@@ -167,30 +282,39 @@ pub struct Startable(Start);
 pub enum Unstartable {
     /// A session agent didn't start, in a checkout it doesn't own.
     NotOurs,
-    /// The session host can't take the agent's name.
-    Unhosted(NameError),
+    Stuck(Stuck),
 }
 
-/// An entry's session, or where one can start when there's none.
+/// Why an agent of ours can't be started.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Stuck {
+    /// The session host can't take its name.
+    #[error(transparent)]
+    Unhosted(NameError),
+    #[error("its folder {} is gone. Put it back, or start another elsewhere", .0.display())]
+    FolderGone(PathBuf),
+    #[error("the folder it was started in isn't known. Start another where you want it")]
+    FolderUnknown,
+}
+
+/// An entry's session, or that it has none, with how one starts or why it
+/// can't.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryState {
     Live,
-    /// Dead but resurrectable.
-    Exited(Revival),
-    Idle(Startable),
-    /// An agent worktree whose name the session host can't take.
-    Unhostable(NameError),
+    Exited(Result<Revival, Stuck>),
+    Idle(Result<Startable, Stuck>),
 }
 
 /// How an exited session comes back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Revival {
-    /// One of our checkouts: start it again through `agent exec`, which
+    /// One of our agents: start it again through `agent exec`, which
     /// resumes the conversation with today's launch (hooks included),
     /// whatever command the session host cached for it.
     Restart(Startable),
-    /// A session we don't own the checkout of: the session host replays its
-    /// cached command.
+    /// A session we never launched: the session host replays its cached
+    /// command.
     Resurrect,
 }
 
@@ -204,8 +328,22 @@ impl Startable {
         Self(Start::Main(repo))
     }
 
+    pub(crate) fn quick(host: HostName, folder: PathBuf) -> Self {
+        Self(Start::Quick { host, folder })
+    }
+
+    /// Looks for its folder, which can go at any time after this was made.
+    pub(crate) fn on_disk(&self) -> Result<OnDisk<'_>, Stuck> {
+        if self.cwd().is_dir() {
+            Ok(OnDisk(self))
+        } else {
+            Err(Stuck::FolderGone(self.cwd().to_path_buf()))
+        }
+    }
+
     pub fn host_name(&self) -> &HostName {
         match &self.0 {
+            Start::Quick { host, .. } => host,
             Start::Main(repo) => repo.host(),
             Start::Agent(worktree) => worktree.host(),
         }
@@ -219,7 +357,19 @@ impl Startable {
         match &self.0 {
             Start::Main(repo) => repo.root().path(),
             Start::Agent(worktree) => worktree.at().path(),
+            Start::Quick { folder, .. } => folder,
         }
+    }
+}
+
+/// Somewhere whose folder was just seen to be there, which starting a session
+/// takes, and so does stopping one to start it again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OnDisk<'a>(&'a Startable);
+
+impl<'a> OnDisk<'a> {
+    pub(crate) fn at(self) -> &'a Startable {
+        self.0
     }
 }
 
@@ -370,7 +520,16 @@ impl Entry {
     pub fn session(&self) -> Option<&SessionInfo> {
         match &self.kind {
             EntryKind::Main { session, .. } | EntryKind::Agent { session, .. } => session.as_ref(),
+            EntryKind::Adopted { session, .. } | EntryKind::Orphan { session } => {
+                Some(&session.session)
+            }
+        }
+    }
+
+    pub(crate) fn unclaimed(&self) -> Option<&Unclaimed> {
+        match &self.kind {
             EntryKind::Adopted { session, .. } | EntryKind::Orphan { session } => Some(session),
+            EntryKind::Main { .. } | EntryKind::Agent { .. } => None,
         }
     }
 
@@ -383,12 +542,25 @@ impl Entry {
         }
     }
 
+    /// The checkout it is shown in, for git and the editor, or the launch
+    /// folder of one in no repo.
     pub fn path(&self) -> Option<&Path> {
         match &self.kind {
             EntryKind::Main { repo, .. } => Some(repo.root().path()),
             EntryKind::Agent { worktree, .. } => Some(worktree.at().path()),
             EntryKind::Adopted { checkout, .. } => Some(checkout.path()),
-            EntryKind::Orphan { session } => session.cwd(),
+            EntryKind::Orphan { session } => session.folder.path(),
+        }
+    }
+
+    pub fn folder(&self) -> Folder {
+        let there = |path: &Path| Folder::There(AgentFolder::new(path.to_path_buf()));
+        match &self.kind {
+            EntryKind::Main { repo, .. } => there(repo.root().path()),
+            EntryKind::Agent { worktree, .. } => there(worktree.at().path()),
+            EntryKind::Adopted { session, .. } | EntryKind::Orphan { session } => {
+                session.folder.clone()
+            }
         }
     }
 
@@ -400,7 +572,10 @@ impl Entry {
     pub fn worktree(&self) -> Option<&AgentWorktree> {
         match &self.kind {
             EntryKind::Agent { worktree, .. } => Some(worktree.at()),
-            _ => None,
+            EntryKind::Adopted { session, .. } | EntryKind::Orphan { session } => {
+                session.worktree()
+            }
+            EntryKind::Main { .. } => None,
         }
     }
 
@@ -409,15 +584,10 @@ impl Entry {
     pub fn startable(&self) -> Result<Startable, Unstartable> {
         match &self.kind {
             EntryKind::Main { repo, .. } => Ok(Startable::main(repo.clone())),
-            EntryKind::Agent {
-                worktree: Hosting::Hosted(hosted),
-                ..
-            } => Ok(Startable::worktree(hosted.clone())),
-            EntryKind::Agent {
-                worktree: Hosting::Unhosted { why, .. },
-                ..
-            } => Err(Unstartable::Unhosted(why.clone())),
-            EntryKind::Adopted { .. } | EntryKind::Orphan { .. } => Err(Unstartable::NotOurs),
+            EntryKind::Agent { worktree, .. } => worktree.startable().map_err(Unstartable::Stuck),
+            EntryKind::Adopted { session, .. } | EntryKind::Orphan { session } => {
+                session.startable()
+            }
         }
     }
 
@@ -428,30 +598,16 @@ impl Entry {
         }
     }
 
-    /// Its session, or where one can start when there's none.
     pub fn state(&self) -> EntryState {
-        if self.presence() == Some(Presence::Live) {
-            return EntryState::Live;
-        }
-        let down = |at: Startable, session: &Option<SessionInfo>| match session {
-            Some(_) => EntryState::Exited(Revival::Restart(at)),
-            None => EntryState::Idle(at),
+        let exited = match (self.presence(), self.startable()) {
+            (Some(Presence::Live), _) => return EntryState::Live,
+            (None, Ok(at)) => return EntryState::Idle(Ok(at)),
+            (None, Err(Unstartable::Stuck(why))) => return EntryState::Idle(Err(why)),
+            (Some(Presence::Exited), Ok(at)) => Ok(Revival::Restart(at)),
+            (Some(Presence::Exited), Err(Unstartable::Stuck(why))) => Err(why),
+            (_, Err(Unstartable::NotOurs)) => Ok(Revival::Resurrect),
         };
-        match &self.kind {
-            EntryKind::Main { repo, session, .. } => down(Startable::main(repo.clone()), session),
-            EntryKind::Agent {
-                worktree: Hosting::Hosted(hosted),
-                session,
-                ..
-            } => down(Startable::worktree(hosted.clone()), session),
-            EntryKind::Agent {
-                worktree: Hosting::Unhosted { why, .. },
-                ..
-            } => EntryState::Unhostable(why.clone()),
-            EntryKind::Adopted { .. } | EntryKind::Orphan { .. } => {
-                EntryState::Exited(Revival::Resurrect)
-            }
-        }
+        EntryState::Exited(exited)
     }
 
     /// The main checkout reads best as its branch. Everything else by name.
@@ -631,12 +787,35 @@ impl Snapshot {
             .find(|(_, e)| e.pin.and_then(Pin::slot) == Some(slot))
     }
 
-    /// The deepest entry whose checkout contains `path`.
-    pub fn containing(&self, path: &Path) -> Option<(&Repo, &Entry)> {
+    /// The deepest entry whose checkout contains `dir`, a checkout's own before
+    /// another in it. A session in no repo is passed over when `dir` is in one
+    /// and isn't that session's own folder.
+    pub fn containing(&self, dir: &StartDir) -> Option<(&Repo, &Entry)> {
+        let depth = |entry: &Entry| {
+            let own = match entry.kind() {
+                EntryKind::Main { .. } | EntryKind::Agent { .. } => true,
+                EntryKind::Orphan { .. }
+                    if dir.repo.is_some() && entry.path() != Some(dir.path.as_path()) =>
+                {
+                    return None;
+                }
+                EntryKind::Adopted { .. } | EntryKind::Orphan { .. } => false,
+            };
+            let path = entry.path().filter(|path| dir.path.starts_with(path))?;
+            Some((path.components().count(), own))
+        };
         self.entries()
-            .filter(|(_, e)| e.path().is_some_and(|p| path.starts_with(p)))
-            .max_by_key(|(_, e)| e.path().map_or(0, |p| p.as_os_str().len()))
+            .filter_map(|(repo, entry)| Some((depth(entry)?, (repo, entry))))
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, found)| found)
     }
+}
+
+/// The directory a frontend was started in, and the repo git finds it in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartDir {
+    pub path: PathBuf,
+    pub repo: Option<RepoRoot>,
 }
 
 #[cfg(test)]

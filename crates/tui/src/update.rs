@@ -8,7 +8,7 @@ use std::time::Duration;
 use agent_core::actions::{Action, CommandLine, Context, EventName, Invocation};
 use agent_core::activity::{Activity, AgentId, Hold, Standing, State, TranscriptRef};
 use agent_core::config::KeyField;
-use agent_core::model::{Entry, EntryState, RepoKey, Snapshot};
+use agent_core::model::{AgentFolder, Entry, EntryState, RepoKey, Snapshot, StartDir};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
 use agent_core::ops::{Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed};
 use agent_core::paths::{RepoRoot, Typed, typed_path};
@@ -30,9 +30,10 @@ use crate::model::{
     Cursor, DirCheck, Direction, Drawn, Edge, Enter, Entering, Field, FirstLine, Focus, Follow,
     FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing, Listed, LogKey,
     Look, Missing, Mode, Model, Moment, NamingState, Need, NewAgent, Overlay, Pane, Panel, Peek,
-    Phase, Planning, PromptEdit, Query, Reach, Reply, ReplyTo, RepoInput, Screen, StatusKind,
-    Submission, TerminalFocus, Ticket, Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom,
-    elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
+    Phase, Planning, PromptEdit, Query, Reach, Reply, ReplyTo, RepoInput, Screen, Start,
+    StatusKind, Submission, TerminalFocus, Ticket, Unreachable, View, WARNING_TTL, Watch,
+    WatchView, WorkRoom, cannot_start, elsewhere_banner, fuzzy_match, match_rank, repo_matches,
+    unlisted,
 };
 pub(crate) use marks::{Untypeable, untypeable};
 
@@ -141,18 +142,18 @@ pub enum Effect {
         /// Diffs already read, for a folder's to take.
         reuse: Vec<(PathBuf, agent_core::ports::FileDiff)>,
     },
-    /// Read what a subagent of an agent working in `workdir` has done.
+    /// Read what a subagent of an agent that runs in `folder` has done.
     ReadSubagent {
         name: SessionName,
         id: AgentId,
-        workdir: PathBuf,
+        folder: AgentFolder,
     },
-    /// Read the current activity of an agent working in `workdir`.
+    /// Read the current activity of an agent that runs in `folder`.
     ReadActivity {
         name: SessionName,
-        workdir: PathBuf,
+        folder: AgentFolder,
     },
-    /// Read what the background command `id` of an agent working in `workdir`
+    /// Read what the background command `id` of an agent that runs in `folder`
     /// has printed. The answer carries `ticket`.
     ReadCommandOutput(OutputRequest),
     /// Read the transcript at `at` for what it says of the activity
@@ -230,9 +231,14 @@ fn ctrl(key: &KeyEvent, c: char) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char(c)
 }
 
-/// The selected agent's checkout.
+/// The selected agent's checkout, for git and the editor.
 fn selected_root(m: &Model) -> Option<PathBuf> {
     m.selected_entry()?.path().map(Path::to_path_buf)
+}
+
+/// Where the selected agent's harness keeps its files.
+fn selected_folder(m: &Model) -> Option<AgentFolder> {
+    m.selected_entry()?.folder().known()
 }
 
 fn own_client(m: &Model) -> Option<ClientId> {
@@ -261,6 +267,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         Msg::Mouse(mouse) => on_mouse(m, mouse),
         Msg::Paste(text) => on_paste(m, &text),
         Msg::Resize => Vec::new(),
+        Msg::StartDir(dir) => on_start_dir(m, dir),
         Msg::Snapshot(Ok((snapshot, warnings))) => {
             on_snapshot(m, snapshot, warnings);
             Vec::new()
@@ -346,6 +353,11 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
     }
+}
+
+fn on_start_dir(m: &mut Model, dir: StartDir) -> Vec<Effect> {
+    m.start_dir = Start::Answered(dir);
+    Vec::new()
 }
 
 /// Git facts about an agent's worktree were read, unless it is no longer
@@ -1544,7 +1556,7 @@ fn read_document(m: &mut Model) -> Option<Effect> {
 /// while it runs.
 fn read_subagent(m: &mut Model) -> Option<Effect> {
     let (name, id) = m.subagent_selected()?;
-    let workdir = selected_root(m)?;
+    let folder = selected_folder(m)?;
     let events = m.activity(&name)?.events;
     let now = m.clock.mono();
     let watched = m.watched(&(name.clone(), id.clone()));
@@ -1561,7 +1573,7 @@ fn read_subagent(m: &mut Model) -> Option<Effect> {
         .or_default()
         .watch
         .asked(events, now);
-    Some(Effect::ReadSubagent { name, id, workdir })
+    Some(Effect::ReadSubagent { name, id, folder })
 }
 
 /// Asks for what the background command [0] shows has printed: when it is
@@ -1570,7 +1582,7 @@ fn read_command_output(m: &mut Model) -> Option<Effect> {
     let Some(crate::document::Hover::Command(name, id)) = m.hover() else {
         return None;
     };
-    let workdir = selected_root(m)?;
+    let folder = selected_folder(m)?;
     let presence = m.activity_list().command(&id)?.presence;
     let now = m.clock.mono();
     if !m
@@ -1590,7 +1602,7 @@ fn read_command_output(m: &mut Model) -> Option<Effect> {
         name,
         id,
         ticket,
-        workdir,
+        folder,
     }))
 }
 
@@ -1601,7 +1613,7 @@ fn read_activity(m: &mut Model) -> Option<Effect> {
     let Some(crate::document::Hover::Activity(name)) = m.hover() else {
         return None;
     };
-    let workdir = selected_root(m)?;
+    let folder = selected_folder(m)?;
     let activity = m.activity(&name)?;
     let events = activity.events;
     let now = m.clock.mono();
@@ -1613,7 +1625,7 @@ fn read_activity(m: &mut Model) -> Option<Effect> {
         return None;
     }
     m.track(&name).activity_view.watch.asked(events, now);
-    Some(Effect::ReadActivity { name, workdir })
+    Some(Effect::ReadActivity { name, folder })
 }
 
 /// Notes the agent in front of the user as seen once it has been there for
@@ -2057,7 +2069,7 @@ fn open(m: &mut Model, name: &SessionName, enter: Enter, then: Checked) -> Vec<E
         }
         Enter::Refused(why) => {
             m.set_pane(Pane::Empty);
-            m.error(why);
+            m.error(cannot_start(name, &why));
             Vec::new()
         }
         Enter::Restart(at) => {
@@ -3278,7 +3290,8 @@ fn open_form(m: &mut Model, kind: FormKind) {
         .and_then(|(repo, _)| repo.key().root().cloned())
         .or_else(|| {
             m.snapshot()
-                .and_then(|s| s.containing(&m.start_dir))
+                .zip(m.start_dir.dir())
+                .and_then(|(s, dir)| s.containing(dir))
                 .and_then(|(r, _)| r.key().root().cloned())
         });
     m.overlay = Overlay::New(Box::new(NewAgent::new(kind, default_repo)));
@@ -3596,7 +3609,7 @@ impl Picks {
 /// `query`, then the catalogue's, each group with exact matches first,
 /// then prefixes.
 pub fn picker_matches(m: &Model, query: &str) -> Picks {
-    match typed_path(query, &m.start_dir, m.home.as_deref()) {
+    match typed_path(query, m.start_dir.path(), m.home.as_deref()) {
         Some(Typed::Path(path)) => return Picks::Rows(vec![Pick::Path(path)]),
         Some(Typed::Unsupported) => return Picks::Unusable(Unusable::UserHome),
         Some(Typed::NoHome) => return Picks::Unusable(Unusable::NoHome),
@@ -4815,6 +4828,50 @@ mod tests {
         m.cursor()
             .and_then(Cursor::entry_name)
             .map(ToString::to_string)
+    }
+
+    #[test]
+    fn a_quick_agent_around_a_repo_is_not_where_the_tui_starts() {
+        let sessions = || {
+            let at = |session: &str, folder: &str| SessionInfo {
+                name: name(session),
+                status: SessionStatus::Live {
+                    cwd: Some(folder.into()),
+                },
+                identity: Identity::Unidentified,
+            };
+            vec![at("around", "/src"), at("api", "/src/api")]
+        };
+        let started_in = |path: &str, repo: &str, last: &str| {
+            let mut m = Model::new(
+                path.into(),
+                None,
+                "claude".parse().expect("parses"),
+                "claude".into(),
+                agent_core::testing::NAME_LIMIT,
+                None,
+                crate::fixtures::moment(),
+            );
+            m.follow = Some(Follow::Restored(name(last)));
+            let dir = StartDir {
+                path: path.into(),
+                repo: Some(RepoRoot::new(repo.into()).expect("absolute")),
+            };
+            update(&mut m, Msg::StartDir(dir));
+            update(
+                &mut m,
+                Msg::Snapshot(Ok((snapshot(sessions(), &[]), Vec::new()))),
+            );
+            selected(&m)
+        };
+        assert_eq!(
+            started_in("/src/api", "/src/api", "around").as_deref(),
+            Some("api")
+        );
+        assert_eq!(
+            started_in("/src/unlisted", "/src/unlisted", "web").as_deref(),
+            Some("web")
+        );
     }
 
     #[test]
@@ -6865,6 +6922,72 @@ mod tests {
     }
 
     #[test]
+    fn an_exited_quick_agent_is_started_again_unless_its_folder_isnt_known() {
+        use crate::model::{AgentStatus, Unrestartable};
+        use agent_core::model::Unstartable;
+        use agent_core::ports::{Identity, SessionInfo, SessionStatus};
+        let exited = |agent: &str, cwd: Option<&str>| SessionInfo {
+            name: name(agent),
+            status: SessionStatus::Exited {
+                cwd: cwd.map(Into::into),
+            },
+            identity: Identity::Unidentified,
+        };
+        let obs = Observation {
+            sessions: agent_core::testing::standing_recorded(
+                vec![exited("notes-2", Some("/notes")), exited("lost-2", None)],
+                &[name("notes-2"), name("lost-2")],
+            ),
+            repos: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let layout = Layout::new("/w".into()).expect("absolute");
+        let limit = agent_core::testing::NAME_LIMIT;
+        let snapshot = assemble(&obs, &layout, &[], limit).0;
+        let mut m = crate::fixtures::model("/elsewhere");
+        update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+        let shown = |m: &Model, agent: &str| {
+            let snapshot = m.snapshot().expect("discovered");
+            let (_, entry) = snapshot.entry(&name(agent)).expect("listed");
+            assert_eq!(m.status(entry), AgentStatus::Exited);
+            m.reach(entry)
+        };
+        assert!(matches!(
+            shown(&m, "notes-2"),
+            Reach::Other {
+                enter: Enter::Restart(_),
+                remove: Some(_),
+                restart: Ok(_),
+                ..
+            }
+        ));
+        let refused = "can't start lost-2: the folder it was started in isn't known. \
+                       Start another where you want it";
+        m.set_cursor(Cursor::Entry(name("lost-2")));
+        let backend = ratatui::backend::TestBackend::new(200, 40);
+        let mut screen = ratatui::Terminal::new(backend).expect("a terminal");
+        screen
+            .draw(|frame| drop(crate::view::draw(frame, &m)))
+            .expect("draws");
+        assert!(screen.backend().to_string().contains(refused));
+        update(&mut m, key(KeyCode::Enter));
+        assert_eq!(m.status.as_ref().expect("says why").text, refused);
+        assert!(matches!(
+            shown(&m, "lost-2"),
+            Reach::Other {
+                enter: Enter::Refused(_),
+                remove: Some(_),
+                restart: Err(Unrestartable::Nowhere(Unstartable::Stuck(_))),
+                ..
+            }
+        ));
+        open_form(&mut m);
+        update(&mut m, key(KeyCode::Tab));
+        type_text(&mut m, "notes-2");
+        assert!(matches!(derived(&m).check, NameCheck::Idle { .. }));
+    }
+
+    #[test]
     fn a_main_checkout_is_started_from_the_list_not_the_form() {
         let mut m = model(&[]);
         open_form(&mut m);
@@ -8058,12 +8181,52 @@ mod tests {
         effects
             .into_iter()
             .filter_map(|e| match e {
-                Effect::ReadSubagent { id, workdir, .. } => {
-                    Some(format!("{id:?} {}", workdir.display()))
+                Effect::ReadSubagent { id, folder, .. } => {
+                    Some(format!("{id:?} {}", folder.path().display()))
                 }
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_quick_agents_files_are_read_by_the_folder_it_runs_in_and_not_the_repos_root() {
+        use agent_core::paths::RepoRoot;
+        use agent_core::ports::RepoWorktrees;
+        let agent = name("api-2");
+        let delegating = delegating();
+        let activity = delegating.activity(&name("obs-layout-4")).expect("busy");
+        let obs = Observation {
+            sessions: agent_core::testing::standing_recorded(
+                vec![crate::fixtures::live("api-2", "/src/api/docs")],
+                std::slice::from_ref(&agent),
+            ),
+            repos: vec![(
+                RepoRoot::new("/src/api".into()).expect("absolute"),
+                RepoWorktrees {
+                    main: crate::fixtures::wt("/src/api"),
+                    linked: Vec::new(),
+                },
+            )],
+            warnings: Vec::new(),
+        };
+        let layout = Layout::new("/w".into()).expect("absolute");
+        let limit = agent_core::testing::NAME_LIMIT;
+        let snapshot = assemble(&obs, &layout, &[], limit).0;
+        let mut m = crate::fixtures::model("/elsewhere");
+        m.view = crate::model::View::Focus;
+        update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+        m.activities = Some([(agent.clone(), activity.clone())].into());
+        m.set_cursor(Cursor::Entry(agent));
+        assert_eq!(selected_root(&m), Some("/src/api".into()));
+        update(&mut m, key(KeyCode::Char('2')));
+        assert_eq!(activity_reads(tick(&mut m)), ["api-2 /src/api/docs"]);
+        update(&mut m, key(KeyCode::Char('j')));
+        assert_eq!(
+            reads(tick(&mut m)),
+            ["AgentId(\"s2\") /src/api/docs"],
+            "its transcripts are under that folder"
+        );
     }
 
     #[test]
@@ -9905,8 +10068,8 @@ mod tests {
         effects
             .into_iter()
             .filter_map(|e| match e {
-                Effect::ReadActivity { name, workdir } => {
-                    Some(format!("{name} {}", workdir.display()))
+                Effect::ReadActivity { name, folder } => {
+                    Some(format!("{name} {}", folder.path().display()))
                 }
                 _ => None,
             })

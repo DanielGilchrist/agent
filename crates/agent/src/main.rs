@@ -11,7 +11,7 @@ use agent_core::brand::{self, says};
 use agent_core::command;
 use agent_core::config::Config;
 use agent_core::editor::{Editor, EditorError, Target};
-use agent_core::model::{Entry, ListedSession, Presence, Removable};
+use agent_core::model::{ListedSession, Presence, Removable};
 use agent_core::names::{AgentName, BranchName, Checkout, Prompt, SessionName};
 use agent_core::ops::{
     self, Backend, BackgroundFate, Consent, Deletes, Delivery, DoomedBranch, Hazard, Launch,
@@ -122,6 +122,22 @@ enum Cmd {
         #[arg(long)]
         headless: bool,
     },
+    /// Start an agent in the current folder, with no worktree, and attach it.
+    ///
+    /// It gets a name like `api-2`. It waits up to 30 seconds for the harness, and says why if
+    /// that can't run. With no terminal to attach, it then returns
+    Quick {
+        /// Its first prompt, which may start with a hyphen
+        #[arg(allow_hyphen_values = true, value_parser = quick_prompt)]
+        prompt: Option<Prompt>,
+        /// The folder (defaults to the cwd)
+        #[arg(long = "in", value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+        folder: Option<PathBuf>,
+        /// Print `headless_session:`, `headless_cwd:` and a `headless_arg:` line per argument of
+        /// the command that attaches, instead of attaching
+        #[arg(long)]
+        headless: bool,
+    },
     /// Attach the worktree for <branch> or a GitHub PR link, creating it from a local or origin branch.
     ///
     /// It waits up to 30 seconds for a harness it starts, and says why if that can't run. With no
@@ -138,8 +154,11 @@ enum Cmd {
         headless: bool,
     },
     /// Remove an agent's worktree and the branches it created, with its session and scratch
-    /// directory unless they may belong to another agent (inferred from the cwd).
+    /// directory unless they may belong to another agent.
     ///
+    /// One with no worktree only loses its session and scratch directory. With no name, it is the
+    /// agent running this, refused in another agent's folder, or else the one the cwd is in,
+    /// refused when several are there.
     /// A background session known to be its own is stopped too, and nothing is removed if that fails
     Rm {
         name: Option<SessionName>,
@@ -153,10 +172,12 @@ enum Cmd {
         handed_over: HandedOver,
     },
     /// Restart an agent's harness so it runs the installed version, then resume its
-    /// conversation (inferred from the cwd).
+    /// conversation.
     ///
-    /// It waits up to 30 seconds for the harness to start, and says why if it can't. The session
-    /// it is run in restarts in the background, and for that one it returns at once
+    /// With no name, it is the agent running this, refused in another agent's folder, or else the
+    /// one the cwd is in. It waits up to 30 seconds for the harness to start, and says why if it
+    /// can't. The session it is run in restarts in the background, and for that one it returns at
+    /// once
     Restart {
         name: Option<SessionName>,
         /// Interrupt an agent that is working
@@ -199,9 +220,15 @@ enum Cmd {
         #[arg(long)]
         file: Option<PathBuf>,
     },
-    /// Pin an agent to the top of the TUI (inferred from the cwd)
+    /// Pin an agent to the top of the TUI.
+    ///
+    /// With no name, it is the agent running this, refused in another agent's folder, or else the
+    /// one the cwd is in
     Pin { name: Option<SessionName> },
-    /// Unpin an agent
+    /// Unpin an agent.
+    ///
+    /// With no name, it is the agent running this, refused in another agent's folder, or else the
+    /// one the cwd is in
     Unpin { name: Option<SessionName> },
     /// Run the harness for a session's pane (used in session records)
     #[command(hide = true)]
@@ -223,6 +250,18 @@ enum Cmd {
     /// Finish deleting removed worktrees
     #[command(hide = true)]
     Sweep { worktrees: Vec<PathBuf> },
+}
+
+/// A first prompt, unless it reads as a mistyped flag: a lone word such as
+/// `--hedless`, or one with a value such as `--dir=my docs`.
+fn quick_prompt(text: &str) -> Result<Prompt, String> {
+    let mut words = text.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    let has_value = first.starts_with("--") && first.contains('=');
+    if first.starts_with('-') && (words.next().is_none() || has_value) {
+        return Err("there is no such flag. To send it as a prompt, put a word before it".into());
+    }
+    text.parse().map_err(|why| format!("{why}"))
 }
 
 /// What an `rm` that runs in the background removes, as the one that started
@@ -564,42 +603,11 @@ fn repo_arg(svc: Services<'_>, repo: Option<PathBuf>) -> Result<Option<RepoRoot>
     Ok(ops::repo_for(svc, &dir)?)
 }
 
-/// The session for the agent worktree or repo checkout containing the cwd.
 fn infer_name(svc: Services<'_>, name: Option<SessionName>) -> Result<SessionName> {
-    if let Some(name) = name {
-        return Ok(name);
+    match name {
+        Some(name) => Ok(name),
+        None => Ok(ops::here(svc, &cwd()?)?.name()),
     }
-    let cwd = cwd()?;
-    if let Some(wt) = svc.layout.enclosing(&cwd) {
-        return Ok(wt.name().session());
-    }
-    Ok(entry_around(svc, &cwd)?.name().clone())
-}
-
-fn entry_around(svc: Services<'_>, cwd: &Path) -> Result<Entry> {
-    let (snapshot, _) = ops::snapshot(svc)?;
-    snapshot
-        .containing(cwd)
-        .map(|(_, entry)| entry.clone())
-        .context(says("not inside an agent's checkout (pass a name)"))
-}
-
-/// What removing the agent worktree or repo checkout containing the cwd acts
-/// on. A name wouldn't do, since a worktree of another repo can share it.
-fn infer_removable(svc: Services<'_>) -> Result<Removable> {
-    let cwd = cwd()?;
-    match svc.layout.enclosing_state(&cwd) {
-        Some((worktree, WorktreeState::Ready | WorktreeState::Unlinked(_))) => {
-            return Ok(Removable::Worktree(worktree));
-        }
-        Some((worktree, WorktreeState::Initialising)) => {
-            return Err(ops::Error::Creating(worktree.name().clone()).into());
-        }
-        Some((_, WorktreeState::Gone)) | None => {}
-    }
-    let entry = entry_around(svc, &cwd)?;
-    let target = entry.removable();
-    Ok(target.ok_or_else(|| ops::Error::NotFound(entry.name().clone()))?)
 }
 
 fn read_prompt(file: &Path) -> Result<Prompt> {
@@ -609,7 +617,23 @@ fn read_prompt(file: &Path) -> Result<Prompt> {
         .with_context(|| format!("{} is empty", file.display()))
 }
 
-fn edit_prompt(name: &AgentName, editor: &Editor) -> Result<Option<Prompt>> {
+/// A prompt written in the editor, in a file that goes unless it is kept.
+struct Written {
+    prompt: Prompt,
+    file: tempfile::TempPath,
+}
+
+impl Written {
+    /// `why` it couldn't be sent, with where to find it.
+    fn kept(self, why: &ops::Error) -> anyhow::Error {
+        match self.file.keep() {
+            Ok(path) => anyhow::anyhow!("{why}. The prompt is kept in {}", path.display()),
+            Err(lost) => anyhow::anyhow!("{why}. The prompt couldn't be kept: {lost}"),
+        }
+    }
+}
+
+fn edit_prompt(name: &AgentName, editor: &Editor) -> Result<Option<Written>> {
     let file = tempfile::Builder::new()
         .prefix(&format!("{}-{name}-", command::APP))
         .suffix(".md")
@@ -619,7 +643,9 @@ fn edit_prompt(name: &AgentName, editor: &Editor) -> Result<Option<Prompt>> {
     if !ended.success() {
         return Ok(None);
     }
-    Ok(std::fs::read_to_string(file.path())?.parse().ok())
+    let file = file.into_temp_path();
+    let prompt = std::fs::read_to_string(&file)?.parse().ok();
+    Ok(prompt.map(|prompt| Written { prompt, file }))
 }
 
 /// Where a launched session ends up.
@@ -752,12 +778,14 @@ fn attach(
         (Seed::Text(prompt), ..) => Some(prompt),
         (Seed::File(file), ..) => Some(read_prompt(&file)?),
         (Seed::Editor(editor), Frontend::Foreground, Some(worktree)) => {
-            ops::check_installed(svc, &plan, harness)?;
-            let Some(prompt) = edit_prompt(worktree.name(), &editor?)? else {
+            ops::check_startable(svc, &plan, harness)?;
+            let Some(written) = edit_prompt(worktree.name(), &editor?)? else {
                 println!("{me}: cancelled (empty prompt)", me = command::name());
                 return Ok(());
             };
-            Some(prompt)
+            let launch = ops::execute(svc, plan, Some(&written.prompt), harness)
+                .map_err(|why| written.kept(&why))?;
+            return finish(launch, frontend);
         }
         (Seed::Editor(_) | Seed::None, ..) => None,
     };
@@ -1040,7 +1068,7 @@ fn rm_one(
             });
         }
         (Some(name), None) => ops::removable(svc, &name)?,
-        (None, None) => infer_removable(svc)?,
+        (None, None) => ops::here(svc, &cwd()?)?.removable()?,
     };
     println!(
         "{me} rm: {}",
@@ -1097,8 +1125,9 @@ fn ls(svc: Services<'_>) -> Result<()> {
                 None => String::new(),
             };
             let path = e
-                .path()
-                .map_or_else(|| "-".into(), |p| p.display().to_string());
+                .folder()
+                .known()
+                .map_or_else(|| "-".into(), |at| at.path().display().to_string());
             [
                 repo.name().into_owned(),
                 e.name().to_string(),
@@ -1328,14 +1357,9 @@ fn checkout_command(
     harness: &dyn Harness,
 ) -> Result<()> {
     let repo = repo_arg(svc, repo)?.ok_or(ops::Error::NoRepo)?;
-    let name = ops::checkout(svc, &repo, branch, name, harness)?;
-    attach(
-        svc,
-        &Attachable::Agent(name),
-        Seed::None,
-        Some(&repo),
+    finish(
+        ops::checkout_launch(svc, &repo, branch, name, harness)?,
         frontend,
-        harness,
     )
 }
 
@@ -1424,8 +1448,17 @@ fn main() -> Result<()> {
     let editor = Editor::from_env();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let backend = backend(attachment_for(&argv))?;
+    run(command, cli.harness.as_ref(), editor, backend)
+}
+
+fn run(
+    command: Cmd,
+    harness: Option<&HarnessId>,
+    editor: Result<Editor, EditorError>,
+    backend: Backend,
+) -> Result<()> {
     let svc = backend.services();
-    let harness = chosen_harness(svc, cli.harness.as_ref())?;
+    let harness = chosen_harness(svc, harness)?;
     match command {
         Cmd::Tui => agent_tui::run(agent_tui::Options {
             config: config()?,
@@ -1463,6 +1496,14 @@ fn main() -> Result<()> {
                 harness,
             )
         }
+        Cmd::Quick {
+            prompt,
+            folder,
+            headless,
+        } => finish(
+            ops::quick(svc, &dir_arg(folder)?, prompt, harness)?,
+            Frontend::from_flag(headless),
+        ),
         Cmd::Checkout {
             branch,
             name,
@@ -1599,6 +1640,40 @@ mod tests {
         assert!(parse(&["--seed", "f"]).is_ok());
         assert!(parse(&["--prompt", "hi"]).is_ok());
         assert!(parse(&["--prompt", "hi", "--seed", "f"]).is_err());
+    }
+
+    fn quick(args: &[&str]) -> Result<(Option<String>, Option<PathBuf>, bool), String> {
+        let argv = ["agent", "quick"].iter().chain(args);
+        match Cli::try_parse_from(argv).map(|cli| cli.command) {
+            Ok(Some(Cmd::Quick {
+                prompt,
+                folder,
+                headless,
+            })) => Ok((prompt.map(|p| p.to_string()), folder, headless)),
+            Ok(_) => panic!("quick is its own command"),
+            Err(refused) => Err(refused.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_quick_prompt_may_start_with_a_hyphen() {
+        for text in ["-v fails, why?", "--headless is broken", "-h says nothing"] {
+            let wanted = |headless| Ok((Some(text.to_string()), Some("docs".into()), headless));
+            assert_eq!(quick(&[text, "--in", "docs"]), wanted(false));
+            assert_eq!(quick(&["--in=docs", "--headless", text]), wanted(true));
+            assert_eq!(quick(&["--in", "docs", text, "--headless"]), wanted(true));
+        }
+    }
+
+    #[test]
+    fn a_mistyped_flag_of_quick_is_refused_and_not_sent_as_its_prompt() {
+        for typo in ["--hedless", "-x", "--dir=docs", "--dir=my docs"] {
+            for args in [&[typo][..], &[typo, "fix it"], &["fix it", typo]] {
+                assert!(quick(args).is_err(), "{args:?}");
+            }
+        }
+        let refused = quick(&["--hedless"]).expect_err("a typo");
+        assert!(refused.contains("there is no such flag"), "{refused}");
     }
 
     #[test]

@@ -1,12 +1,13 @@
 use std::time::{Duration, SystemTime};
 
+use super::recorded::on_disk;
 use super::{
     Error, Installed, Own, Planned, Reached, Result, Services, find_session, is_live, snapshot,
     start_found,
 };
 use crate::activity::{Activity, BackgroundCommands, Busy, counted_commands};
 use crate::conversation::OwnConversation;
-use crate::model::{Entry, Presence, Running, Startable, ToStop};
+use crate::model::{Entry, OnDisk, Presence, Running, Startable, ToStop};
 use crate::names::SessionName;
 use crate::ports::{HarnessId, Lookup, SessionInfo, SurvivorState};
 use crate::tenancy::ShownSessions;
@@ -495,6 +496,32 @@ pub fn plan_restart(
     plan_for(svc, at, asked, OnExited::Start)
 }
 
+/// All that starting an agent again takes.
+struct Relaunch<'a> {
+    on_disk: OnDisk<'a>,
+    installed: Installed<'a>,
+}
+
+impl Relaunch<'_> {
+    /// Kills `running`, which only something that can take its place may.
+    fn replacing(self, svc: Services<'_>, running: &Running, patience: Patience) -> Result<Self> {
+        let name = running.name();
+        if is_live(svc, name)? {
+            svc.host.kill(running)?;
+            if !patience.wait(|| Ok(!is_live(svc, name)?))? {
+                return Err(Error::Lingers(name.clone()));
+            }
+        }
+        Ok(self)
+    }
+}
+
+enum Steps<'a> {
+    Replace(&'a Running, Relaunch<'a>),
+    Start(Relaunch<'a>),
+    OnlyStop,
+}
+
 /// Stops the harness process a killed session left behind, then starts the
 /// agent again. The order is fixed here: what would be interrupted is checked
 /// before anything is touched, the session goes first so no client sees its
@@ -512,10 +539,22 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
     };
     let name = plan.at.name();
     let harness = svc.harness(&plan.harness)?;
-    let end = plan.end();
-    let installed = match end {
-        End::Started => Some(Installed::find(harness)?),
-        End::LeftExited => None,
+    let relaunch = || {
+        Ok::<_, Error>(Relaunch {
+            on_disk: on_disk(&plan.at)?,
+            installed: Installed::find(harness)?,
+        })
+    };
+    let steps = match &plan.was {
+        Was::Live { running } => Steps::Replace(running, relaunch()?),
+        Was::Down {
+            then: OnExited::Start,
+            ..
+        } => Steps::Start(relaunch()?),
+        Was::Down {
+            then: OnExited::Leave,
+            ..
+        } => Steps::OnlyStop,
     };
     if !plan.saw.cover(&find_session(svc, &name)?.into()) {
         return Err(Error::Changed(name));
@@ -538,17 +577,14 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
             stops: Box::new(stops),
         });
     }
-    if let Was::Live { running } = &plan.was
-        && is_live(svc, &name)?
-    {
-        svc.host.kill(running)?;
-        if !patience.wait(|| Ok(!is_live(svc, &name)?))? {
-            return Err(Error::Lingers(name));
-        }
-    }
+    let relaunch = match steps {
+        Steps::Replace(running, relaunch) => Some(relaunch.replacing(svc, running, patience)?),
+        Steps::Start(relaunch) => Some(relaunch),
+        Steps::OnlyStop => None,
+    };
     clear(&name, plan.label, looked, patience)?;
-    if let Some(installed) = installed {
-        match start_found(svc, &plan.at, installed, None)?.wait()? {
+    if let Some(Relaunch { on_disk, installed }) = relaunch {
+        match start_found(svc, on_disk, installed, None)?.wait()? {
             Reached::Running => {}
             Reached::Late => return Err(Error::NotStartedYet(name)),
         }
@@ -557,7 +593,7 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
         }
     }
     Ok(Restarted {
-        end,
+        end: plan.end(),
         label: plan.label,
     })
 }

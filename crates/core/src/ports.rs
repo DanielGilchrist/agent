@@ -14,7 +14,7 @@ use crate::activity::{
     TranscriptRef,
 };
 use crate::conversation::OwnConversation;
-use crate::model::{Head, Presence, Running, Worktree};
+use crate::model::{AgentFolder, Head, Presence, Running, Worktree};
 use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName};
 use crate::paths::{AgentWorktree, RepoRoot};
 use crate::process::{CommandError, LaunchSpec};
@@ -1037,6 +1037,11 @@ pub enum WhenDown {
     Start,
 }
 
+/// A name no other process, and nothing else in this one, can hold until this
+/// is dropped. The kernel lets go of it if the process dies, whatever that
+/// started.
+pub trait HeldName {}
+
 /// A session no host can start while this is held.
 pub trait Reserved {
     fn delete(self: Box<Self>) -> Result<(), HostError>;
@@ -1374,35 +1379,35 @@ pub trait Harness: Send + Sync {
         let _ = (workdir, own);
         Ok(Lookup::Gone)
     }
-    /// What subagent `id` of the agent working in `workdir` was told and has
+    /// What subagent `id` of the agent that runs in `folder` was told and has
     /// done, or `None` when the harness keeps no record of it (yet). Reads
     /// files: call it off the UI thread.
-    fn subagent(&self, workdir: &Path, id: &AgentId) -> Result<Option<Log>, HarnessError> {
-        let _ = (workdir, id);
+    fn subagent(&self, folder: &AgentFolder, id: &AgentId) -> Result<Option<Log>, HarnessError> {
+        let _ = (folder, id);
         Ok(None)
     }
     /// The agent's current activity, cut at its last prompt, or `None` when the
     /// harness keeps no record of one. Reads files: call it off the UI thread.
     fn activity_detail(
         &self,
-        workdir: &Path,
+        folder: &AgentFolder,
         own: &OwnConversation,
     ) -> Result<Option<ActivityDetail>, HarnessError> {
-        let _ = (workdir, own);
+        let _ = (folder, own);
         Ok(None)
     }
-    /// The end of what the background command `task` of the agent working in
-    /// `workdir` has printed. `scratch` is the agent's scratch directory, as
+    /// The end of what the background command `task` of the agent that runs in
+    /// `folder` has printed. `scratch` is the agent's scratch directory, as
     /// [`LaunchCtx::scratch`] gave it. The default says the harness doesn't
     /// know where its commands write. Reads files: call it off the UI thread.
     fn command_output(
         &self,
-        workdir: &Path,
+        folder: &AgentFolder,
         scratch: Option<&Path>,
         own: &OwnConversation,
         task: &TaskId,
     ) -> Result<CommandOutput, HarnessError> {
-        let _ = (workdir, scratch, own, task);
+        let _ = (folder, scratch, own, task);
         Ok(CommandOutput::Unlocated)
     }
     /// What the end of the transcript at `at` shows of what `standing` asks,
@@ -2048,6 +2053,12 @@ pub trait Store: Send + Sync {
         before: Option<&AgentRecord>,
         record: &AgentRecord,
     ) -> Result<Replaced, StoreError>;
+    /// Holds `name` in any letter case, without waiting. `None` while it is
+    /// held.
+    fn hold(&self, name: &SessionName) -> Result<Option<Box<dyn HeldName + '_>>, StoreError>;
+    /// The names that have a record, activity or scratch directory, some more
+    /// than once.
+    fn kept(&self) -> Result<Vec<SessionName>, StoreError>;
     /// Drops the session's pin, record and activity if its record is still
     /// the one `session` was made with. Otherwise nothing is dropped.
     fn forget(&self, session: &Deletable) -> Result<Replaced, StoreError>;

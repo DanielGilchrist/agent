@@ -10,8 +10,8 @@ use agent_core::activity::{
     Running as RunningCommand, State, Subagent, TaskId, ToolId,
 };
 use agent_core::model::{
-    Entry, EntryKind, EntryState, Removable, Repo, RepoKey, Revival, Running, Snapshot, Startable,
-    Unstartable,
+    Entry, EntryKind, EntryState, Removable, Repo, RepoKey, Revival, Running, Snapshot, StartDir,
+    Startable, Stuck, Unstartable,
 };
 use agent_core::names::{
     AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName,
@@ -1456,11 +1456,14 @@ pub enum Enter {
     /// Start an exited agent again through `agent`, resuming its
     /// conversation.
     Restart(Startable),
-    /// Let the session host replay a session we don't own the checkout of.
+    /// Let the session host replay a session we never launched.
     Resurrect,
     Start(Startable),
-    /// The session host can't take the agent's name.
-    Refused(NameError),
+    Refused(Stuck),
+}
+
+pub(crate) fn cannot_start(name: &SessionName, why: &Stuck) -> String {
+    format!("can't start {name}: {why}")
 }
 
 impl Enter {
@@ -2217,7 +2220,7 @@ pub struct Model {
     pub status: Option<Status>,
     pub preview_at: Option<Instant>,
     pub areas: Areas,
-    pub start_dir: PathBuf,
+    pub start_dir: Start,
     pub own_session: Option<SessionName>,
     pub harness: HarnessId,
     pub harness_label: String,
@@ -2300,6 +2303,29 @@ pub struct Model {
     pub pulls: crate::switcher::PullIndex,
 }
 
+/// The directory the TUI was started in, whose repo a worker is asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    Asking(PathBuf),
+    Answered(StartDir),
+}
+
+impl Start {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Asking(path) => path,
+            Self::Answered(dir) => &dir.path,
+        }
+    }
+
+    pub fn dir(&self) -> Option<&StartDir> {
+        match self {
+            Self::Asking(_) => None,
+            Self::Answered(dir) => Some(dir),
+        }
+    }
+}
+
 impl Model {
     pub fn new(
         start_dir: PathBuf,
@@ -2321,7 +2347,7 @@ impl Model {
             status: None,
             preview_at: None,
             areas: Areas::default(),
-            start_dir,
+            start_dir: Start::Asking(start_dir),
             own_session,
             harness,
             harness_label,
@@ -3613,7 +3639,7 @@ impl Model {
             return AgentStatus::Restarting;
         }
         match entry.state() {
-            EntryState::Idle(_) | EntryState::Unhostable(_) => return AgentStatus::NoSession,
+            EntryState::Idle(_) => return AgentStatus::NoSession,
             EntryState::Exited(_) => return AgentStatus::Exited,
             EntryState::Live => {}
         }
@@ -4033,10 +4059,12 @@ impl Model {
             }
             _ if connected => Enter::Attach,
             (_, Some(Starting::Asked(ticket))) => Enter::Await(ticket),
-            (EntryState::Exited(Revival::Restart(at)), None) => Enter::Restart(at),
-            (EntryState::Exited(Revival::Resurrect), None) => Enter::Resurrect,
-            (EntryState::Idle(at), None) => Enter::Start(at),
-            (EntryState::Unhostable(why), None) => Enter::Refused(why),
+            (EntryState::Exited(Ok(Revival::Restart(at))), None) => Enter::Restart(at),
+            (EntryState::Exited(Ok(Revival::Resurrect)), None) => Enter::Resurrect,
+            (EntryState::Idle(Ok(at)), None) => Enter::Start(at),
+            (EntryState::Exited(Err(why)) | EntryState::Idle(Err(why)), None) => {
+                Enter::Refused(why)
+            }
         };
         Reach::Other {
             enter,
@@ -4274,7 +4302,8 @@ impl Model {
             Some(Follow::Restored(name)) if first => {
                 let here = self
                     .snapshot()
-                    .and_then(|s| s.containing(&self.start_dir))
+                    .zip(self.start_dir.dir())
+                    .and_then(|(s, dir)| s.containing(dir))
                     .map(|(_, e)| e.name().clone());
                 let cursor = match here {
                     Some(here) => self.entry_cursor(&here),
@@ -4364,8 +4393,9 @@ impl Model {
                 .and_then(|k| snapshot.repo(k))
                 .and_then(|r| entry_of(lead(visibility, r)))
                 .or_else(|| {
-                    snapshot
-                        .containing(start_dir)
+                    start_dir
+                        .dir()
+                        .and_then(|dir| snapshot.containing(dir))
                         .or_else(|| snapshot.entries().next())
                         .and_then(|(_, e)| entry_of(e))
                 }),
@@ -4395,7 +4425,7 @@ impl Model {
             self.snapshot(),
             &self.catalogue,
             self.own_session.as_ref(),
-            &self.start_dir,
+            self.start_dir.path(),
             self.home.as_deref(),
             self.name_limit,
         )
@@ -4801,7 +4831,7 @@ pub enum NameCheck {
         name: AgentName,
         repo: String,
     },
-    /// An agent worktree with no session: ⏎ starts it with the task.
+    /// An agent that isn't running: ⏎ starts it with the task.
     Idle {
         name: AgentName,
         repo: String,
@@ -4845,15 +4875,18 @@ impl NameCheck {
         let repo = repo.name().into_owned();
         match (entry.kind(), entry.state()) {
             (_, EntryState::Live) => Self::Live { name, repo },
-            (_, EntryState::Exited(Revival::Resurrect)) => Self::Exited { name, repo },
+            (_, EntryState::Exited(Ok(Revival::Resurrect))) => Self::Exited { name, repo },
             (
-                EntryKind::Agent { .. },
-                EntryState::Idle(at) | EntryState::Exited(Revival::Restart(at)),
+                EntryKind::Agent { .. } | EntryKind::Adopted { .. } | EntryKind::Orphan { .. },
+                EntryState::Idle(Ok(at)) | EntryState::Exited(Ok(Revival::Restart(at))),
             ) => Self::Idle { name, repo, at },
-            (_, EntryState::Exited(Revival::Restart(_)) | EntryState::Idle(_)) => {
-                Self::MainCheckout { repo }
+            (
+                EntryKind::Main { .. },
+                EntryState::Exited(Ok(Revival::Restart(_))) | EntryState::Idle(Ok(_)),
+            ) => Self::MainCheckout { repo },
+            (_, EntryState::Exited(Err(why)) | EntryState::Idle(Err(why))) => {
+                Self::Invalid(why.to_string())
             }
-            (_, EntryState::Unhostable(why)) => Self::Invalid(why.to_string()),
         }
     }
 }

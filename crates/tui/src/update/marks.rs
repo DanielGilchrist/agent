@@ -336,7 +336,7 @@ fn unrestartable(why: Unrestartable) -> String {
         Unrestartable::Nowhere(Unstartable::NotOurs) => {
             format!("{} didn't start it", agent_core::command::name())
         }
-        Unrestartable::Nowhere(Unstartable::Unhosted(why)) => why.to_string(),
+        Unrestartable::Nowhere(Unstartable::Stuck(why)) => why.to_string(),
     }
 }
 

@@ -141,7 +141,8 @@ fn a_start_overtaken_after_it_stored_its_record_doesnt_end_the_winners_agent() {
     let w = World::new();
     let at = w.agent("fix", Doing::Idle);
     let live = std::mem::take(&mut *w.host.sessions.lock().expect("lock"));
-    let overtaken = Recorded::store(w.svc(), &at, w.harness(), None).expect("stores");
+    let overtaken =
+        Recorded::store(w.svc(), on_disk(&at).expect("there"), w.harness(), None).expect("stores");
     *w.host.sessions.lock().expect("lock") = live;
     works(&w);
     assert!(matches!(

@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agent_core::activity::Pid;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -28,6 +28,17 @@ pub(crate) fn pty_size(size: TermSize) -> PtySize {
 
 pub(crate) fn to_io(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
+}
+
+/// Has `builder` start its program in `folder`, or fails when that isn't there.
+/// Without the check `portable-pty` starts it in the home directory.
+pub(crate) fn start_in(builder: &mut CommandBuilder, folder: &Path) -> io::Result<()> {
+    if !folder.is_dir() {
+        let why = format!("{} is not a folder", folder.display());
+        return Err(io::Error::new(io::ErrorKind::NotADirectory, why));
+    }
+    builder.cwd(folder);
+    Ok(())
 }
 
 pub struct HostedPty(Box<dyn MasterPty + Send>);
@@ -79,7 +90,7 @@ pub fn spawn_hosted(command: &HostedCommand, size: TermSize) -> io::Result<Hoste
     let pair = native_pty_system().openpty(pty_size(size)).map_err(to_io)?;
     let mut builder = CommandBuilder::new(&command.program);
     builder.args(&command.args);
-    builder.cwd(&command.cwd);
+    start_in(&mut builder, &command.cwd)?;
     builder.env_clear();
     for (key, value) in &command.environment {
         builder.env(key, value);
@@ -98,4 +109,42 @@ pub fn spawn_hosted(command: &HostedCommand, size: TermSize) -> io::Result<Hoste
         writer,
         child: HostedChild { child, pid },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use agent_core::process::LaunchSpec;
+    use ratatui::layout::Rect;
+
+    use super::{HostedCommand, spawn_hosted};
+    use crate::{Terminal, Vt100, area_size};
+
+    #[test]
+    fn a_program_whose_folder_is_not_there_is_not_started_in_another() {
+        let base = tempfile::tempdir().expect("a temp dir");
+        let file = base.path().join("file");
+        std::fs::write(&file, "").expect("writes");
+        let size = area_size(Rect::new(0, 0, 80, 24)).expect("a size");
+        for folder in [base.path().join("gone"), file] {
+            let hosted = HostedCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "exit".into()],
+                cwd: folder.clone(),
+                environment: Vec::new(),
+            };
+            let shown = LaunchSpec::new("/bin/sh").arg("-c").arg("exit");
+            let refused = [
+                spawn_hosted(&hosted, size).map(drop),
+                Terminal::spawn(&shown.cwd(&folder), size, Vt100::new(size)).map(drop),
+            ];
+            for refused in refused {
+                let why = refused.expect_err("isn't a folder");
+                assert_eq!(why.kind(), io::ErrorKind::NotADirectory);
+                let said = format!("{} is not a folder", folder.display());
+                assert_eq!(why.to_string(), said);
+            }
+        }
+    }
 }

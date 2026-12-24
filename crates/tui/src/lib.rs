@@ -335,12 +335,13 @@ impl Runtime {
         emulator: EmulatorFactory,
         editor: Result<Editor, EditorError>,
         sources: Sources,
+        start_dir: PathBuf,
         keys: Keyboard,
     ) -> (Self, Receiver<Msg>) {
         let (msgs, inbox) = mpsc::channel();
         let (input, input_ctl) = mpsc::channel();
         spawn_input(msgs.clone(), input_ctl);
-        let workers = worker::spawn(Arc::clone(&backend), sources, msgs);
+        let workers = worker::spawn(Arc::clone(&backend), sources, start_dir, msgs);
         let _ = workers.refresh.send(());
         let rt = Self {
             backend,
@@ -539,11 +540,11 @@ impl Runtime {
                     worktree,
                     reuse,
                 } => self.workers.read_document(key, worktree, reuse),
-                Effect::ReadSubagent { name, id, workdir } => {
-                    self.workers.read_subagent(name, id, workdir);
+                Effect::ReadSubagent { name, id, folder } => {
+                    self.workers.read_subagent(name, id, folder);
                 }
-                Effect::ReadActivity { name, workdir } => {
-                    self.workers.read_activity(name, workdir);
+                Effect::ReadActivity { name, folder } => {
+                    self.workers.read_activity(name, folder);
                 }
                 Effect::ReadCommandOutput(request) => self.workers.read_command_output(request),
                 Effect::ProbeTranscript {
@@ -784,6 +785,7 @@ fn event_loop(
         options.emulator,
         options.editor,
         options.config.sources.clone(),
+        options.start_dir.clone(),
         keys,
     );
 

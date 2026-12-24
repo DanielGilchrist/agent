@@ -8,7 +8,7 @@ use agent_core::activity::{
     Session, State, Subagent, Tool, ToolId, TranscriptRef,
 };
 use agent_core::discover::{Observation, assemble};
-use agent_core::model::{Head, Worktree};
+use agent_core::model::{Head, StartDir, Worktree};
 use agent_core::names::SessionName;
 use agent_core::paths::{Layout, RepoRoot};
 use agent_core::ports::{
@@ -520,7 +520,7 @@ fn fleet_facts(k: usize) -> WorktreeFacts {
 }
 
 pub fn model(start_dir: &str) -> Model {
-    Model::new(
+    let mut m = Model::new(
         start_dir.into(),
         None,
         "claude".parse().expect("parses"),
@@ -528,7 +528,13 @@ pub fn model(start_dir: &str) -> Model {
         agent_core::testing::NAME_LIMIT,
         None,
         moment(),
-    )
+    );
+    let dir = StartDir {
+        path: start_dir.into(),
+        repo: None,
+    };
+    update(&mut m, Msg::StartDir(dir));
+    m
 }
 
 /// A tick with no time passed since the model's clock.

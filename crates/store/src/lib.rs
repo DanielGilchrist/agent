@@ -1,15 +1,18 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use agent_core::activity::{Activity, Move, Reported};
 use agent_core::names::SessionName;
 use agent_core::paths::{PathError, RepoRoot, home};
-use agent_core::ports::{AgentRecord, Hint, Listing, Replaced, Store, StoreError, Unlisting};
+use agent_core::ports::{
+    AgentRecord, HeldName, Hint, Listing, Replaced, Store, StoreError, Unlisting,
+};
 use agent_core::tenancy::{Deletable, OwnName};
+use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 
 /// Pins and agent records under `$XDG_STATE_HOME/<name>`, by the
@@ -231,6 +234,39 @@ fn read_optional(path: &Path) -> Result<Option<String>, StoreError> {
     }
 }
 
+/// A name's lock file, which goes with it. The file is opened close on exec,
+/// so nothing started while it is held keeps the lock.
+struct NameLock {
+    _file: Flock<File>,
+    path: PathBuf,
+}
+
+impl HeldName for NameLock {}
+
+impl Drop for NameLock {
+    /// Runs before the lock is let go. One left behind is locked again by the
+    /// next to hold the name.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The sessions `dir` has something for, called their name then `suffix`.
+fn names_in(dir: &Path, suffix: &str) -> Result<Vec<SessionName>, StoreError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_err(dir)(e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let file = entry.map_err(io_err(dir))?.file_name();
+        let stem = file.to_str().and_then(|file| file.strip_suffix(suffix));
+        names.extend(stem.and_then(|stem| stem.parse().ok()));
+    }
+    Ok(names)
+}
+
 /// Write via a temp file in the same directory and rename into place, so a
 /// crash never leaves a truncated file.
 fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), StoreError> {
@@ -342,23 +378,37 @@ impl Store for FsStore {
         Ok(Replaced::Done)
     }
 
-    fn recorded(&self) -> Result<Vec<SessionName>, StoreError> {
-        let dir = self.dir.join("records");
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(io_err(&dir)(e)),
-        };
-        let mut names = Vec::new();
-        for entry in entries {
-            let path = entry.map_err(io_err(&dir))?.path();
-            let named = path
-                .file_name()
-                .and_then(|file| file.to_str())
-                .and_then(|file| file.strip_suffix(".json"))
-                .and_then(|stem| stem.parse().ok());
-            names.extend(named);
+    fn hold(&self, name: &SessionName) -> Result<Option<Box<dyn HeldName + '_>>, StoreError> {
+        let dir = self.dir.join("starting");
+        std::fs::create_dir_all(&dir).map_err(io_err(&dir))?;
+        let path = dir.join(format!("{}.lock", name.as_str().to_ascii_lowercase()));
+        loop {
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .map_err(io_err(&path))?;
+            match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+                // Its last holder deleted it, and a lock on that keeps nobody
+                // out.
+                Ok(file) if file.metadata().map_err(io_err(&path))?.nlink() == 0 => {}
+                Ok(file) => return Ok(Some(Box::new(NameLock { _file: file, path }))),
+                Err((_, Errno::EWOULDBLOCK)) => return Ok(None),
+                Err((_, errno)) => return Err(io_err(&path)(errno.into())),
+            }
         }
+    }
+
+    fn kept(&self) -> Result<Vec<SessionName>, StoreError> {
+        let mut names = names_in(&self.dir.join("records"), ".json")?;
+        names.extend(names_in(&self.activity_dir(), ".json")?);
+        names.extend(names_in(&self.dir.join("scratch"), "")?);
+        Ok(names)
+    }
+
+    fn recorded(&self) -> Result<Vec<SessionName>, StoreError> {
+        let mut names = names_in(&self.dir.join("records"), ".json")?;
         names.sort();
         Ok(names)
     }
@@ -481,6 +531,8 @@ impl Store for FsStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering::SeqCst;
+
     use super::*;
     use agent_core::activity::{MainEvent, TranscriptRef};
     use agent_core::ports::{Probe, TranscriptStamp};
@@ -626,6 +678,62 @@ mod tests {
         a_record_is_replaced_only_while_it_is_the_one_that_was_read(
             &agent_core::testing::MemStore::default(),
         );
+    }
+
+    fn a_name_is_held_once_in_any_letter_case(store: &dyn Store) {
+        let held = store.hold(&name("fix")).expect("looks").expect("free");
+        assert!(store.hold(&name("fix")).expect("looks").is_none());
+        assert!(store.hold(&name("Fix")).expect("looks").is_none());
+        assert!(store.hold(&name("other")).expect("looks").is_some());
+        drop(held);
+        assert!(store.hold(&name("Fix")).expect("looks").is_some());
+    }
+
+    fn a_name_is_kept_by_a_record_an_activity_or_a_scratch_directory(store: &dyn Store) {
+        put(store, "Record", &asking("first"));
+        store
+            .report(&name("Activity"), from_transcripts(MainEvent::Ended))
+            .expect("reports");
+        store.scratch(&name("Scratch")).expect("makes");
+        let mut kept = store.kept().expect("lists");
+        kept.sort();
+        assert_eq!(kept, ["Activity", "Record", "Scratch"].map(name));
+    }
+
+    #[test]
+    fn both_stores_hold_a_name_once_and_say_what_is_kept() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let on_disk = FsStore::new(dir.path().to_path_buf());
+        let in_memory = agent_core::testing::MemStore::default();
+        for store in [&on_disk as &dyn Store, &in_memory] {
+            a_name_is_held_once_in_any_letter_case(store);
+            a_name_is_kept_by_a_record_an_activity_or_a_scratch_directory(store);
+        }
+        let locks = std::fs::read_dir(dir.path().join("starting")).expect("lists");
+        assert_eq!(locks.count(), 0, "a name let go leaves nothing");
+    }
+
+    #[test]
+    fn a_name_is_never_held_twice_while_its_lock_file_comes_and_goes() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = FsStore::new(dir.path().to_path_buf());
+        let holders = std::sync::atomic::AtomicUsize::new(0);
+        let held = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..4000 {
+                        if let Some(_held) = store.hold(&name("a")).expect("looks") {
+                            assert_eq!(holders.fetch_add(1, SeqCst), 0);
+                            held.fetch_add(1, SeqCst);
+                            std::thread::yield_now();
+                            assert_eq!(holders.fetch_sub(1, SeqCst), 1);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(held.load(SeqCst) > 1);
     }
 
     #[test]

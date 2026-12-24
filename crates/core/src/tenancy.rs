@@ -2,16 +2,18 @@
 //! checkouts can want the same one, and the directory a session was launched
 //! in says whose it is.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::conversation::OwnConversation;
-use crate::discover;
+use crate::discover::{self, Warning};
 use crate::model::{
-    Checkout, EntryKind, Head, HostedRepo, ListedSession, Presence, Running, ToStop,
+    AgentFolder, Folder, HostedRepo, Hosting, ListedSession, Presence, Running, ToStop, Unclaimed,
+    Whose,
 };
-use crate::names::SessionName;
+use crate::names::{NameLimit, SessionName};
 use crate::ops;
 use crate::paths::{AgentWorktree, Layout, RepoRoot, WorktreeState, resolved};
 use crate::ports::{
@@ -19,12 +21,16 @@ use crate::ports::{
 };
 use crate::process::parallel_map;
 
+mod claimed;
+pub use claimed::TakenBy;
+pub(crate) use claimed::{ClaimedName, ClaimedWorktree};
+
 /// What is at the directory a session was launched in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Now {
     Standing,
-    /// Gone from where agent worktrees live. A main checkout never lived
-    /// there, so none can have moved from it.
+    /// Gone from where agent worktrees live, or left there with no checkout in
+    /// it. A main checkout never lived there, so none can have moved from it.
     RemovedWorktree,
     /// Gone from anywhere else, as when a repo is moved or renamed.
     Gone,
@@ -33,7 +39,7 @@ pub(crate) enum Now {
 impl Now {
     /// A directory that can't be read, as when permission is denied, is
     /// taken to stand, so its session isn't given to another checkout.
-    fn look(launched: &Path, real: &Path, layout: &Layout) -> Self {
+    fn look(name: &SessionName, launched: &Path, real: &Path, layout: &Layout) -> Self {
         let stands = match std::fs::metadata(launched) {
             Ok(found) => found.is_dir(),
             Err(error) => !matches!(
@@ -41,7 +47,11 @@ impl Now {
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ),
         };
-        if stands {
+        let emptied = || {
+            own_worktree(name, launched, real, layout)
+                .is_some_and(|own| own.state() == WorktreeState::Gone)
+        };
+        if stands && !emptied() {
             Self::Standing
         } else if [launched, real]
             .iter()
@@ -52,6 +62,19 @@ impl Now {
             Self::Gone
         }
     }
+}
+
+/// The agent worktree called `name` that a session of that name was launched
+/// in, going by the path alone.
+fn own_worktree(
+    name: &SessionName,
+    launched: &Path,
+    real: &Path,
+    layout: &Layout,
+) -> Option<AgentWorktree> {
+    let mut at = [launched, real].into_iter();
+    at.find_map(|path| layout.worktree_at(path))
+        .filter(|own| own.name().session() == *name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,10 +90,10 @@ enum LaunchDir {
 }
 
 impl LaunchDir {
-    fn look(launched: PathBuf, layout: &Layout) -> Self {
+    fn look(name: &SessionName, launched: PathBuf, layout: &Layout) -> Self {
         let real = resolved(&launched);
         Self::Known {
-            now: Now::look(&launched, &real, layout),
+            now: Now::look(name, &launched, &real, layout),
             launched,
             real,
         }
@@ -84,6 +107,12 @@ struct SeenSession {
 }
 
 impl SeenSession {
+    /// Reads the disk.
+    fn look(session: SessionInfo, layout: &Layout) -> Self {
+        let name = session.name.clone();
+        Self::placed(session, |cwd| LaunchDir::look(&name, cwd, layout))
+    }
+
     fn placed(session: SessionInfo, place: impl FnOnce(PathBuf) -> LaunchDir) -> Self {
         Self {
             dir: session
@@ -94,65 +123,75 @@ impl SeenSession {
     }
 }
 
-/// The sessions the host listed, with what was at their directories then.
-/// It can't be searched for a checkout's session by name, only asked for the
-/// [`Tenancy`] of a site.
+/// Whether this app launched a session, which its record says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Launcher {
+    ThisApp,
+    Another,
+}
+
+impl Launcher {
+    fn of(name: &SessionName, recorded: &HashSet<SessionName>) -> Self {
+        if recorded.contains(name) {
+            Self::ThisApp
+        } else {
+            Self::Another
+        }
+    }
+}
+
+/// The sessions the host listed, with what was at their directories then and
+/// who launched each. It can't be searched for a checkout's session by name,
+/// only asked for the [`Tenancy`] of a site.
 #[derive(Debug)]
 #[cfg_attr(any(test, feature = "testing"), derive(Default))]
-pub struct SessionListing(Vec<SeenSession>);
+pub struct SessionListing(Vec<(SeenSession, Launcher)>);
 
 impl SessionListing {
-    /// Reads the disk, so never on the UI thread.
-    pub(crate) fn look(host: &dyn SessionHost, layout: &Layout) -> Result<Self, HostError> {
-        Ok(Self::seen(&host.sessions()?, layout))
+    /// Reads the disk, so never on the UI thread. The records are listed after
+    /// the sessions, since each is stored before its session is made.
+    pub(crate) fn look(
+        host: &dyn SessionHost,
+        store: &dyn Store,
+        layout: &Layout,
+    ) -> Result<Self, ops::Error> {
+        let sessions = host.sessions()?;
+        let recorded = store.recorded()?.into_iter().collect();
+        Ok(Self(parallel_map(&sessions, |session| {
+            let launcher = Launcher::of(&session.name, &recorded);
+            (SeenSession::look(session.clone(), layout), launcher)
+        })))
     }
 
-    fn seen(sessions: &[SessionInfo], layout: &Layout) -> Self {
-        Self(parallel_map(sessions, |session| {
-            SeenSession::placed(session.clone(), |cwd| LaunchDir::look(cwd, layout))
-        }))
-    }
-
-    /// Made-up sessions whose directories have no links in them.
+    /// Made-up sessions whose directories have no links in them. This app
+    /// launched those that are `recorded`.
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn made_up(sessions: impl IntoIterator<Item = (SessionInfo, Now)>) -> Self {
-        let place = |(session, now)| {
-            SeenSession::placed(session, |launched| LaunchDir::Known {
+    pub(crate) fn made_up(
+        sessions: impl IntoIterator<Item = (SessionInfo, Now)>,
+        recorded: &[SessionName],
+    ) -> Self {
+        let recorded = recorded.iter().cloned().collect();
+        let place = |(session, now): (SessionInfo, Now)| {
+            let launcher = Launcher::of(&session.name, &recorded);
+            let seen = SeenSession::placed(session, |launched| LaunchDir::Known {
                 real: launched.clone(),
                 launched,
                 now,
-            })
+            });
+            (seen, launcher)
         };
         Self(sessions.into_iter().map(place).collect())
     }
 
     pub(crate) fn tenancy(&self, site: &Site) -> Tenancy {
         let name = site.name();
-        let Some(session) = self.0.iter().find(|s| s.info.name == name) else {
-            return Tenancy::Vacant(Vacancy(()));
-        };
-        match &session.dir {
-            LaunchDir::Known { launched, real, .. }
-                if launched == site.path() || real == site.path() =>
-            {
-                Tenancy::Ours(OurSession(session.clone()))
-            }
-            LaunchDir::Known {
-                launched,
-                now: Now::Standing | Now::RemovedWorktree,
-                ..
-            } => Tenancy::Theirs {
-                at: launched.clone(),
-            },
-            LaunchDir::Known { now: Now::Gone, .. } | LaunchDir::Unknown => {
-                Tenancy::Unplaced(UnplacedSession(session.clone()))
-            }
-        }
+        let mut sessions = self.0.iter().map(|(session, _)| session);
+        Tenancy::of(sessions.find(|session| session.info.name == name), site)
     }
 
     /// The real paths of the directories sessions were launched in.
     pub(crate) fn dirs(&self) -> impl Iterator<Item = &Path> {
-        self.0.iter().filter_map(|session| match &session.dir {
+        self.0.iter().filter_map(|(session, _)| match &session.dir {
             LaunchDir::Unknown => None,
             LaunchDir::Known { real, .. } => Some(real.as_path()),
         })
@@ -165,15 +204,15 @@ impl SessionListing {
     ) -> impl Iterator<Item = Stray<'_>> {
         self.0
             .iter()
-            .filter(move |session| !claimed(&session.info.name))
-            .map(Stray)
+            .filter(move |(session, _)| !claimed(&session.info.name))
+            .map(|(session, launcher)| Stray(session, *launcher))
     }
 }
 
 /// A session that is no checkout's own. Its presence is only given out as
 /// an entry that says so.
 #[derive(Debug)]
-pub(crate) struct Stray<'a>(&'a SeenSession);
+pub(crate) struct Stray<'a>(&'a SeenSession, Launcher);
 
 impl Stray<'_> {
     pub(crate) fn name(&self) -> &SessionName {
@@ -189,18 +228,30 @@ impl Stray<'_> {
         }
     }
 
-    pub(crate) fn adopted(&self, checkout: Checkout, head: Head) -> EntryKind {
-        EntryKind::Adopted {
-            checkout,
-            head,
-            session: self.0.info.clone(),
-        }
-    }
-
-    pub(crate) fn orphan(&self) -> EntryKind {
-        EntryKind::Orphan {
-            session: self.0.info.clone(),
-        }
+    /// One launched in the place of the agent worktree of its name is that
+    /// worktree's, whoever launched it.
+    pub(crate) fn unclaimed(&self, layout: &Layout, limit: NameLimit) -> Unclaimed {
+        let (folder, own) = match &self.0.dir {
+            LaunchDir::Unknown => (Folder::Unknown, None),
+            LaunchDir::Known {
+                launched,
+                real,
+                now,
+            } => {
+                let folder = AgentFolder::new(launched.clone());
+                let folder = match now {
+                    Now::Standing => Folder::There(folder),
+                    Now::RemovedWorktree | Now::Gone => Folder::Gone(folder),
+                };
+                (folder, own_worktree(self.name(), launched, real, layout))
+            }
+        };
+        let whose = match (own, self.1) {
+            (Some(own), _) => Whose::Worktree(Hosting::admit(limit, own)),
+            (None, Launcher::ThisApp) => Whose::Quick(limit.admit(self.name().clone())),
+            (None, Launcher::Another) => Whose::Foreign,
+        };
+        Unclaimed::new(self.0.info.clone(), folder, whose)
     }
 }
 
@@ -212,6 +263,12 @@ pub(crate) enum Site {
 }
 
 impl Site {
+    /// `None` when the repo's name can't be a session's.
+    fn main(svc: ops::Services<'_>, root: &RepoRoot) -> Option<Self> {
+        let repo = HostedRepo::admit(svc.host.name_limit(), root.clone());
+        repo.ok().map(Self::Main)
+    }
+
     pub(crate) fn name(&self) -> SessionName {
         match self {
             Self::Main(repo) => repo.host().session().clone(),
@@ -264,9 +321,33 @@ impl Tenancy {
         site: &Site,
     ) -> Result<Self, HostError> {
         let name = site.name();
-        let mut sessions = host.sessions()?;
-        sessions.retain(|session| session.name == name);
-        Ok(SessionListing::seen(&sessions, layout).tenancy(site))
+        let sessions = host.sessions()?;
+        let session = sessions.into_iter().find(|session| session.name == name);
+        let session = session.map(|session| SeenSession::look(session, layout));
+        Ok(Self::of(session.as_ref(), site))
+    }
+
+    fn of(session: Option<&SeenSession>, site: &Site) -> Self {
+        let Some(session) = session.filter(|session| session.info.name == site.name()) else {
+            return Self::Vacant(Vacancy(()));
+        };
+        match &session.dir {
+            LaunchDir::Known { launched, real, .. }
+                if launched == site.path() || real == site.path() =>
+            {
+                Self::Ours(OurSession(session.clone()))
+            }
+            LaunchDir::Known {
+                launched,
+                now: Now::Standing | Now::RemovedWorktree,
+                ..
+            } => Self::Theirs {
+                at: launched.clone(),
+            },
+            LaunchDir::Known { now: Now::Gone, .. } | LaunchDir::Unknown => {
+                Self::Unplaced(UnplacedSession(session.clone()))
+            }
+        }
     }
 }
 
@@ -477,9 +558,9 @@ impl Picked {
 
     fn kept(&self, svc: ops::Services<'_>) -> Result<(Kept, ScratchFate), ops::Error> {
         let name = self.name();
-        let listing = SessionListing::seen(std::slice::from_ref(&self.0), svc.layout);
+        let seen = SeenSession::look(self.0.clone(), svc.layout);
         let kept = Kept::of(svc, name, |site, named| match site {
-            Site::Main(_) => match listing.tenancy(site) {
+            Site::Main(_) => match Tenancy::of(Some(&seen), site) {
                 Tenancy::Ours(_) => true,
                 Tenancy::Unplaced(_) => named == 1,
                 Tenancy::Vacant(_) | Tenancy::Theirs { .. } => false,
@@ -668,6 +749,61 @@ pub enum SessionFate {
     Stays(Bystander),
 }
 
+/// Every session, agent worktree and main checkout there is. Taking one reads
+/// the disk and asks git about every repo.
+struct Census {
+    sessions: SessionListing,
+    sites: Vec<Site>,
+    listed: Vec<RepoRoot>,
+    warnings: Vec<Warning>,
+}
+
+impl Census {
+    fn take(svc: ops::Services<'_>) -> Result<Self, ops::Error> {
+        let worktrees = svc.layout.scan_states().map_err(|source| ops::Error::Io {
+            context: format!("scanning {}", svc.layout.root().display()),
+            source,
+        })?;
+        let worktrees = worktrees.into_iter().filter_map(|(at, state)| match state {
+            WorktreeState::Ready | WorktreeState::Initialising | WorktreeState::Unlinked(_) => {
+                Some(Site::Agent(at))
+            }
+            WorktreeState::Gone => None,
+        });
+        let listed = svc.store.repos()?;
+        let sessions = SessionListing::look(svc.host, svc.store, svc.layout)?;
+        let (roots, warnings) = discover::roots(svc.vcs, &sessions, svc.layout, &listed);
+        let main = roots.iter().filter_map(|root| Site::main(svc, root));
+        Ok(Self {
+            sites: worktrees.chain(main).collect(),
+            sessions,
+            listed,
+            warnings,
+        })
+    }
+
+    /// The agent worktree or main checkout called `name`, however it is
+    /// spelt. A listed repo counts even when it can't be read.
+    fn checkout(&self, svc: ops::Services<'_>, name: &SessionName) -> Option<Site> {
+        let listed = self.listed.iter().filter_map(|root| Site::main(svc, root));
+        let mut sites = self.sites.iter().cloned().chain(listed);
+        sites.find(|site| is_same(&site.name(), name))
+    }
+
+    fn sessions_called<'a>(
+        &'a self,
+        name: &'a SessionName,
+    ) -> impl Iterator<Item = &'a SeenSession> {
+        let sessions = self.sessions.0.iter().map(|(session, _)| session);
+        sessions.filter(move |session| is_same(&session.info.name, name))
+    }
+}
+
+/// Whether two names are one on a disk that ignores case, as the store's can.
+fn is_same(one: &SessionName, other: &SessionName) -> bool {
+    one.as_str().eq_ignore_ascii_case(other.as_str())
+}
+
 /// Whose what is kept under a name is: the record, activity, pin and scratch
 /// directory.
 #[derive(Debug)]
@@ -686,33 +822,19 @@ impl Kept {
         name: &SessionName,
         is_it: impl Fn(&Site, usize) -> bool,
     ) -> Result<Self, ops::Error> {
-        let has_name = |site: &Site| site.name().as_str().eq_ignore_ascii_case(name.as_str());
-        let worktrees = svc.layout.scan_states().map_err(|source| ops::Error::Io {
-            context: format!("scanning {}", svc.layout.root().display()),
-            source,
-        })?;
-        let worktrees = worktrees.into_iter().filter_map(|(at, state)| match state {
-            WorktreeState::Ready | WorktreeState::Initialising | WorktreeState::Unlinked(_) => {
-                Some(Site::Agent(at))
-            }
-            WorktreeState::Gone => None,
-        });
-        let main = |root: &RepoRoot| {
-            let repo = HostedRepo::admit(svc.host.name_limit(), root.clone());
-            repo.ok().map(Site::Main)
-        };
-        let listed = svc.store.repos()?;
-        let sessions = SessionListing::look(svc.host, svc.layout)?;
-        let (roots, warnings) = discover::roots(svc.vcs, &sessions, svc.layout, &listed);
-        let named: Vec<Site> = worktrees
-            .chain(roots.iter().filter_map(main))
-            .filter(&has_name)
-            .collect();
+        let has_name = |site: &Site| is_same(&site.name(), name);
+        let Census {
+            sites,
+            listed,
+            warnings,
+            ..
+        } = Census::take(svc)?;
+        let named: Vec<Site> = sites.into_iter().filter(&has_name).collect();
         let other = |site: &Site| has_name(site) && !is_it(site, named.len());
         if let Some(site) = named.iter().find(|site| other(site)) {
             return Ok(Self::Shared(Keeper::Namesake(site.path().to_path_buf())));
         }
-        let wanted = |root: &RepoRoot| main(root).is_some_and(|site| other(&site));
+        let wanted = |root: &RepoRoot| Site::main(svc, root).is_some_and(|site| other(&site));
         Ok(warnings
             .iter()
             .find(|warning| warning.may_hide(&listed, wanted))
@@ -982,7 +1104,12 @@ mod tests {
     use super::*;
 
     fn now(launched: &Path, layout: &Layout) -> Now {
-        match LaunchDir::look(launched.to_path_buf(), layout) {
+        now_of("other", launched, layout)
+    }
+
+    fn now_of(name: &str, launched: &Path, layout: &Layout) -> Now {
+        let name = name.parse().expect("parses");
+        match LaunchDir::look(&name, launched.to_path_buf(), layout) {
             LaunchDir::Known { now, .. } => now,
             LaunchDir::Unknown => panic!("a path was given"),
         }
@@ -1007,6 +1134,8 @@ mod tests {
             assert_eq!(now(&removed, &layout), Now::RemovedWorktree);
             std::fs::create_dir_all(&removed).expect("creates");
             assert_eq!(now(&removed, &layout), Now::Standing);
+            let own = now_of("api", &base.path().join("w/web/api"), &layout);
+            assert_eq!(own, Now::RemovedWorktree, "it has no checkout");
             std::fs::remove_dir_all(base.path().join("w")).expect("removes");
         }
     }
