@@ -3,8 +3,12 @@
 
 use std::time::SystemTime;
 
-use super::{Activity, Answer, InterruptSignal, Origin, State, ToolId, TranscriptRef};
-use crate::ports::Probe;
+use super::{
+    Activity, Answer, Common, Event, InterruptSignal, MainEvent, Origin, State, ToolId,
+    TranscriptRef,
+};
+use crate::ports::{CallSeen, Probe};
+use crate::several::Several;
 
 /// How many reports an activity had taken when a proof was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,34 +36,23 @@ pub struct Stopped {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asking {
     going: Going,
-    calls: OpenCalls,
+    calls: Several<OpenCall>,
 }
 
-/// A running call with a question known to be about it, asked at `since`.
+/// A call running since `began` with a question known to be about it, asked at
+/// `since`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenCall {
     id: ToolId,
     since: SystemTime,
+    began: SystemTime,
 }
 
+/// What became of `call` later than its question.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct OpenCalls {
-    first: OpenCall,
-    rest: Vec<OpenCall>,
-}
-
-impl OpenCalls {
-    fn of(calls: impl IntoIterator<Item = OpenCall>) -> Option<Self> {
-        let mut calls = calls.into_iter();
-        Some(Self {
-            first: calls.next()?,
-            rest: calls.collect(),
-        })
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &OpenCall> {
-        std::iter::once(&self.first).chain(&self.rest)
-    }
+struct Answered {
+    call: OpenCall,
+    by: CallSeen,
 }
 
 /// What a transcript is read to find out about an activity, with the proof
@@ -68,7 +61,8 @@ impl OpenCalls {
 pub enum Standing {
     /// Whether the user has interrupted it.
     Going(Going),
-    /// The same, and which of the calls its questions are about were let run.
+    /// The same, and which of the calls its questions are about were let
+    /// run or are over.
     Asking(Asking),
     /// Whether it has carried on after all.
     Stopped(Stopped),
@@ -86,8 +80,8 @@ pub struct Move {
 enum Turn {
     /// The user interrupted it, by the record written at the time given.
     Interrupted(SystemTime),
-    /// The user let these calls run.
-    Allowed(OpenCalls),
+    /// These calls were let run or are over.
+    Answered(Several<Answered>),
     Resumed,
 }
 
@@ -104,17 +98,18 @@ impl Standing {
         }
     }
 
-    /// The calls whose starts would show their questions were answered.
+    /// The calls whose starts or ends would show their questions were answered.
     pub fn calls(&self) -> impl Iterator<Item = &ToolId> {
         let calls = match self {
             Self::Asking(asking) => Some(&asking.calls),
             Self::Going(_) | Self::Stopped(_) => None,
         };
-        calls.into_iter().flat_map(OpenCalls::iter).map(|c| &c.id)
+        calls.into_iter().flat_map(Several::iter).map(|c| &c.id)
     }
 
     /// How `probe` moves the activity this proves, if it does rather than
-    /// confirms it. A start no later than its question doesn't answer it.
+    /// confirms it. A start or an end no later than its question doesn't
+    /// answer it, and nor does one of an earlier run of the same call.
     pub fn moved_by(&self, probe: &Probe) -> Option<Move> {
         match (self, probe) {
             (
@@ -128,23 +123,26 @@ impl Standing {
                 revision: *revision,
                 turn: Turn::Interrupted(*at),
             }),
-            (Self::Asking(Asking { going, calls }), Probe::Started(_, starts)) => {
-                let let_run = calls
-                    .iter()
-                    .filter(|call| starts.of_call(&call.id).is_some_and(|at| at > call.since))
-                    .cloned();
+            (Self::Asking(Asking { going, calls }), Probe::Calls(_, seen)) => {
+                let answered = calls.iter().filter_map(|call| {
+                    let by = seen.of_call(&call.id)?;
+                    (by.at() > call.since.max(call.began)).then(|| Answered {
+                        call: call.clone(),
+                        by,
+                    })
+                });
                 Some(Move {
                     revision: going.revision,
-                    turn: Turn::Allowed(OpenCalls::of(let_run)?),
+                    turn: Turn::Answered(Several::of(answered)?),
                 })
             }
             (Self::Stopped(proof), Probe::Going(_)) => Some(Move {
                 revision: proof.revision,
                 turn: Turn::Resumed,
             }),
-            (Self::Going(_), Probe::Going(_) | Probe::Started(..))
+            (Self::Going(_), Probe::Going(_) | Probe::Calls(..))
             | (Self::Asking(_), Probe::Going(_))
-            | (Self::Stopped(_), Probe::Interrupted(..) | Probe::Started(..))
+            | (Self::Stopped(_), Probe::Interrupted(..) | Probe::Calls(..))
             | (
                 Self::Going(_) | Self::Asking(_) | Self::Stopped(_),
                 Probe::Unchanged | Probe::Older(_) | Probe::NoTranscript,
@@ -169,15 +167,16 @@ impl Activity {
             .iter()
             .filter(|ask| ask.asker == Origin::Main)
             .filter_map(|ask| match &ask.answered_by {
-                Answer::ToolEnding(id) => running.iter().any(|t| t.id == *id).then(|| OpenCall {
+                Answer::ToolEnding(id) => running.iter().find(|t| t.id == *id).map(|t| OpenCall {
                     id: id.clone(),
                     since: ask.since,
+                    began: t.since,
                 }),
                 Answer::PerhapsEnding(_) | Answer::AnyTool => None,
             });
         Some(Asking {
             going,
-            calls: OpenCalls::of(calls)?,
+            calls: Several::of(calls)?,
         })
     }
 
@@ -219,15 +218,14 @@ impl Activity {
                 self.state = State::Interrupted;
                 self.since = *at;
             }
-            Turn::Allowed(calls) => self
-                .asks
-                .retain(|ask| match (&ask.asker, &ask.answered_by) {
-                    (Origin::Main, Answer::ToolEnding(id)) => !calls
-                        .iter()
-                        .any(|call| call.id == *id && call.since == ask.since),
-                    (Origin::Main, Answer::PerhapsEnding(_) | Answer::AnyTool)
-                    | (Origin::Subagent(_), _) => true,
-                }),
+            Turn::Answered(calls) => {
+                for Answered { call, by } in calls.iter() {
+                    match by {
+                        CallSeen::Started(_) => self.let_run(call),
+                        CallSeen::Over(at) => self.end(&call.id, *at),
+                    }
+                }
+            }
             Turn::Resumed => {
                 self.state = State::Working { tools: Vec::new() };
                 self.since = now;
@@ -235,5 +233,25 @@ impl Activity {
         }
         self.events += 1;
         self
+    }
+
+    fn let_run(&mut self, call: &OpenCall) {
+        self.asks
+            .retain(|ask| match (&ask.asker, &ask.answered_by) {
+                (Origin::Main, Answer::ToolEnding(id)) => *id != call.id || ask.since != call.since,
+                (Origin::Main, Answer::PerhapsEnding(_) | Answer::AnyTool)
+                | (Origin::Subagent(_), _) => true,
+            });
+    }
+
+    /// What the call's end does when a hook reports it, except to a question
+    /// asked since. That one was tied to the call only because nothing had
+    /// said it was over, so its menu may still be open.
+    fn end(&mut self, call: &ToolId, at: SystemTime) {
+        let ended = Event::Main(MainEvent::Common(Common::ToolFinished { id: call.clone() }));
+        self.asks
+            .retain(|ask| ask.since >= at || !ended.answers(ask));
+        self.apply(ended, None, at);
+        self.heard = self.heard.max(at);
     }
 }

@@ -9,7 +9,8 @@ use crate::activity::{
 use crate::model::{Head, Removable};
 use crate::names::PullRequest;
 use crate::ports::{
-    BranchState, LocalBranch, Probe, PullRequestHead, RemoteRef, SessionStatus, TranscriptStamp,
+    BranchState, CallSeen, LocalBranch, Probe, PullRequestHead, RemoteRef, SessionStatus,
+    TranscriptStamp,
 };
 use crate::several::Several;
 use crate::testing::{Doing, World};
@@ -2009,11 +2010,15 @@ fn asking_to_run(w: &World, who: &str) -> Activity {
     asking
 }
 
-/// The transcripts show `call` started `secs` after [`asked_at`].
-fn starting(w: &World, call: &str, secs: u64) {
+/// The transcripts show `call` got as far as `seen` `secs` after [`asked_at`].
+fn showing(w: &World, call: &str, seen: fn(SystemTime) -> CallSeen, secs: u64) {
     let at = asked_at() + std::time::Duration::from_secs(secs);
-    let mut started = w.harnesses.0.started.lock().expect("lock");
-    started.insert(ToolId::new(call), at);
+    let mut calls = w.harnesses.0.calls.lock().expect("lock");
+    calls.insert(ToolId::new(call), seen(at));
+}
+
+fn starting(w: &World, call: &str, secs: u64) {
+    showing(w, call, CallSeen::Started, secs);
 }
 
 fn send_hi(w: &World, who: &str) -> Result<()> {
@@ -2030,6 +2035,20 @@ fn a_message_reaches_an_agent_whose_approved_command_no_tui_saw_start() {
     let stored = w.store.activities.lock().expect("lock")[&session("fix")].clone();
     assert_eq!(stored.asks(), [], "and everyone else sees it too");
     assert_eq!(stored.current_tool().map(|t| t.name.as_str()), Some("Bash"));
+}
+
+#[test]
+fn a_message_reaches_an_agent_that_carried_on_after_a_refusal_no_tui_saw() {
+    let w = World::new();
+    asking_to_run(&w, "fix");
+    showing(&w, "t1", CallSeen::Over, 0);
+    send_hi(&w, "fix").expect_err("the result is no later than the question");
+    assert!(nothing_typed(&w));
+    showing(&w, "t1", CallSeen::Over, 1);
+    send_hi(&w, "fix").expect("nothing is open");
+    assert_eq!(w.host.written.lock().expect("lock")[0].1, b"hi\r");
+    let stored = w.store.activities.lock().expect("lock")[&session("fix")].clone();
+    assert_eq!((stored.asks(), stored.current_tool()), (&[][..], None));
 }
 
 #[test]

@@ -828,6 +828,7 @@ mod tests {
     #[test]
     fn an_allowed_call_is_written_for_every_reader_only_for_the_question_it_was_proved_for() {
         use agent_core::activity::{About, Common, ToolId};
+        use agent_core::ports::{CallSeen, CallsSeen};
         let dir = tempfile::tempdir().expect("a temp dir");
         let store = FsStore::new(dir.path().to_path_buf());
         let report = |event| {
@@ -849,9 +850,9 @@ mod tests {
                 .expect("recorded")
         };
         let started = || {
-            let starts = [(ToolId::new("t1"), SystemTime::now())].into();
-            let starts = agent_core::ports::Starts::of(starts).expect("one started");
-            proved(&read(), &Probe::Started(stamp(), starts))
+            let started = CallSeen::Started(SystemTime::now());
+            let seen = CallsSeen::of([(ToolId::new("t1"), started)]).expect("one started");
+            proved(&read(), &Probe::Calls(stamp(), seen))
         };
         report(Common::ToolStarted {
             id: ToolId::new("t1"),

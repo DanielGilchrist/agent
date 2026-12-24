@@ -1296,10 +1296,10 @@ pub trait Harness: Send + Sync {
     }
     /// What the end of the transcript at `at` shows of what `standing` asks,
     /// for a harness that sends no event for it. A record written before
-    /// [`Standing::after`] counts only as a start of [`Standing::calls`]. A
-    /// start that can't be read, or lies further back than the harness reads,
-    /// is not reported. It reads nothing when `seen` still describes the file.
-    /// Reads files: call it off the UI thread.
+    /// [`Standing::after`] counts only as a start or an end of
+    /// [`Standing::calls`]. One that can't be read, or lies further back than
+    /// the harness reads, is not reported. It reads nothing when `seen` still
+    /// describes the file. Reads files: call it off the UI thread.
     fn probe(
         &self,
         at: &TranscriptRef,
@@ -1448,7 +1448,8 @@ impl TranscriptStamp {
 }
 
 /// What reading the end of an agent's transcript found about the activity a
-/// [`Standing`] proves. Only a start can be older than [`Standing::after`].
+/// [`Standing`] proves. Only what it shows of the calls can be older than
+/// [`Standing::after`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probe {
     /// There was nothing to conclude: the file is as `seen` says, or what
@@ -1459,27 +1460,52 @@ pub enum Probe {
     /// The last record is the user stopping the activity, written at the time
     /// given.
     Interrupted(TranscriptStamp, SystemTime),
-    /// Some of the calls asked about have started, and the user hasn't stopped
-    /// the activity.
-    Started(TranscriptStamp, Starts),
+    /// Some of the calls asked about have started or are over, and the user
+    /// hasn't stopped the activity.
+    Calls(TranscriptStamp, CallsSeen),
     /// The last record is older than [`Standing::after`].
     Older(TranscriptStamp),
     /// There is no transcript to read.
     NoTranscript,
 }
 
-/// When each of at least one call last started, which can be before its
-/// question.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Starts(BTreeMap<ToolId, SystemTime>);
+/// How far a transcript shows a call got, and when, which can be before its
+/// question. The order of the variants makes any end outrank every start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CallSeen {
+    Started(SystemTime),
+    /// It has a result: it ran, failed or was turned down.
+    Over(SystemTime),
+}
 
-impl Starts {
-    pub fn of(starts: BTreeMap<ToolId, SystemTime>) -> Option<Self> {
-        (!starts.is_empty()).then_some(Self(starts))
+impl CallSeen {
+    pub fn at(self) -> SystemTime {
+        match self {
+            Self::Started(at) | Self::Over(at) => at,
+        }
+    }
+}
+
+/// The furthest each of at least one call was seen to get.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallsSeen(BTreeMap<ToolId, CallSeen>);
+
+impl CallsSeen {
+    pub fn of(seen: impl IntoIterator<Item = (ToolId, CallSeen)>) -> Option<Self> {
+        let mut furthest = BTreeMap::new();
+        for (id, seen) in seen {
+            let known = furthest.entry(id).or_insert(seen);
+            *known = seen.max(*known);
+        }
+        (!furthest.is_empty()).then_some(Self(furthest))
     }
 
-    pub fn of_call(&self, id: &ToolId) -> Option<SystemTime> {
+    pub fn of_call(&self, id: &ToolId) -> Option<CallSeen> {
         self.0.get(id).copied()
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.len()
     }
 }
 

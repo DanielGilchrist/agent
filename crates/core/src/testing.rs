@@ -18,13 +18,13 @@ use crate::ops::Services;
 use crate::paths::{AgentWorktree, Layout, RepoRoot};
 use crate::ports::{
     AgentRecord, Attachment, Began, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches,
-    Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase, Extent, Fetch, FileDiff,
-    Forge, Handover, Harness, HarnessError, HarnessId, Harnesses, Hint, HostError, LaunchCtx,
-    ListError, Listing, Liveness, LocalBranch, Lookup, Observation, PaneCommand, PendingPrompt,
-    Probe, PullRequestHead, RemoteBranch, RemoteRef, Rendering, Replaced, RepoWorktrees, Seen,
-    SessionHost, SessionInfo, SessionStatus, Starts, Stop, Store, StoreError, Survivor,
-    SurvivorState, TranscriptStamp, Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts,
-    WorktreeStart,
+    CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase,
+    Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError, HarnessId, Harnesses, Hint,
+    HostError, LaunchCtx, ListError, Listing, Liveness, LocalBranch, Lookup, Observation,
+    PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch, RemoteRef, Rendering,
+    Replaced, RepoWorktrees, Seen, SessionHost, SessionInfo, SessionStatus, Stop, Store,
+    StoreError, Survivor, SurvivorState, TranscriptStamp, Unlisted, Unlisting, Vcs, WhenDown, Word,
+    WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 
@@ -934,10 +934,10 @@ pub struct FakeHarness {
     id: HarnessId,
     pub active: AtomicBool,
     /// What a probe of a transcript finds, unless it asks about any of the
-    /// calls in `started`.
+    /// calls in `calls`.
     pub probe: Mutex<Probe>,
-    /// The calls its transcript shows started, and when.
-    pub started: Mutex<BTreeMap<ToolId, SystemTime>>,
+    /// The calls its transcript shows, and how far they got.
+    pub calls: Mutex<BTreeMap<ToolId, CallSeen>>,
     /// Processes left running after their session was killed, by workdir.
     pub survivors: Lurkers,
     pub stop: Arc<Mutex<Stopping>>,
@@ -964,7 +964,7 @@ impl FakeHarness {
             id: "fake".parse().expect("parses"),
             active: AtomicBool::new(false),
             probe: Mutex::new(Probe::NoTranscript),
-            started: Mutex::default(),
+            calls: Mutex::default(),
             survivors: Lurkers::default(),
             stop: Arc::new(Mutex::new(Stopping::Works)),
             lookup_fails: AtomicBool::new(false),
@@ -1095,13 +1095,12 @@ impl Harness for FakeHarness {
         standing: &Standing,
         _: Option<&TranscriptStamp>,
     ) -> Result<Probe, HarnessError> {
-        let all = self.started.lock().expect("lock");
+        let all = self.calls.lock().expect("lock");
         let asked = standing
             .calls()
-            .filter_map(|call| Some((call.clone(), *all.get(call)?)))
-            .collect();
-        Ok(match Starts::of(asked) {
-            Some(starts) => Probe::Started(TranscriptStamp::new(10, None), starts),
+            .filter_map(|call| Some((call.clone(), *all.get(call)?)));
+        Ok(match CallsSeen::of(asked) {
+            Some(seen) => Probe::Calls(TranscriptStamp::new(10, None), seen),
             None => self.probe.lock().expect("lock").clone(),
         })
     }

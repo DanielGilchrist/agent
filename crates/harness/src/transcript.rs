@@ -1,13 +1,14 @@
 //! A subagent's transcript read as a log: what it said, each tool call with
 //! how it went, and what it handed back.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::time::{Duration, SystemTime};
 
 use agent_core::activity::{AgentId, ToolId};
 use agent_core::ports::{
-    Call, CallKind, CallState, Choice, Excerpt, LogEntry, Question, Summary, Target,
+    Call, CallKind, CallSeen, CallState, CallsSeen, Choice, Excerpt, LogEntry, Question, Summary,
+    Target,
 };
 use serde_json::Value;
 
@@ -84,33 +85,43 @@ pub(crate) fn written_at(record: &Value) -> Option<SystemTime> {
     parse_time(record.get("timestamp")?.as_str()?)
 }
 
-/// When each of `calls` last began to run, by the `call-started` records in
-/// `text`. Claude Code (seen in 2.1.354 to 2.1.357, undocumented) writes one
-/// once a call is let run, for some calls only, so having none says nothing.
-pub(crate) fn last_starts(text: &str, calls: &BTreeSet<&ToolId>) -> BTreeMap<ToolId, SystemTime> {
-    let mut starts = BTreeMap::new();
+/// How far `text` shows each of `calls` got.
+pub(crate) fn calls_seen(text: &str, calls: &BTreeSet<&ToolId>) -> Option<CallsSeen> {
     if calls.is_empty() {
-        return starts;
+        return None;
     }
-    for record in text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-    {
-        let field = |key: &str| record.get(key).and_then(Value::as_str);
-        if field("type") != Some("call-started") || is_sidechain(&record) {
-            continue;
-        }
-        let call = field("toolUseId").map(ToolId::new);
-        if let (Some(call), Some(at)) = (call, written_at(&record))
-            && calls.contains(&call)
-        {
-            starts
-                .entry(call)
-                .and_modify(|last: &mut SystemTime| *last = at.max(*last))
-                .or_insert(at);
-        }
+    CallsSeen::of(
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .flat_map(|record| calls_in(&record))
+            .filter(|(id, _)| calls.contains(id)),
+    )
+}
+
+/// The calls `record` says started or are over. Claude Code (seen in 2.1.354
+/// to 2.1.357, undocumented) writes `call-started` once a call is let run, for
+/// some calls only, so having none says nothing. Every call that is over has a
+/// `tool_result`, whether it ran or the user turned it down.
+fn calls_in(record: &Value) -> Vec<(ToolId, CallSeen)> {
+    let Some(at) = written_at(record).filter(|_| !is_sidechain(record)) else {
+        return Vec::new();
+    };
+    let id = |of: &Value, key: &str| of.get(key).and_then(Value::as_str).map(ToolId::new);
+    match record.get("type").and_then(Value::as_str) {
+        Some("call-started") => id(record, "toolUseId")
+            .map(|id| (id, CallSeen::Started(at)))
+            .into_iter()
+            .collect(),
+        Some("user") => record
+            .pointer("/message/content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("tool_result"))
+            .filter_map(|part| Some((id(part, "tool_use_id")?, CallSeen::Over(at))))
+            .collect(),
+        _ => Vec::new(),
     }
-    starts
 }
 
 /// Whether a user `record` is the one written when the user stops a turn:

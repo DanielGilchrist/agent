@@ -249,7 +249,13 @@ fn a_bulk_send_reaches_an_agent_running_a_command_the_user_already_approved() {
     let mut m = fleet(10);
     crate::fixtures::ask_to_run(&mut m, "auth-refresh-2", "make");
     let effects = tick(&mut m);
-    crate::fixtures::found_started(&mut m, &effects, "auth-refresh-2", 30);
+    crate::fixtures::found_call(
+        &mut m,
+        &effects,
+        "auth-refresh-2",
+        agent_core::ports::CallSeen::Started,
+        30,
+    );
     mark(&mut m, &["rate-limit-1", "auth-refresh-2", "payroll-fix-3"]);
     update(&mut m, key(KeyCode::Char('s')));
     type_text(&mut m, "hi");

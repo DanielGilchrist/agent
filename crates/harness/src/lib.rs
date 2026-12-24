@@ -13,7 +13,7 @@ use agent_core::config::HarnessTables;
 use agent_core::names::Prompt;
 use agent_core::ports::{
     ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, Harnesses, LaunchCtx, Log,
-    Lookup, Outcome, PendingPrompt, Probe, Seen, Starts, TranscriptStamp, ends_with_report,
+    Lookup, Outcome, PendingPrompt, Probe, Seen, TranscriptStamp, ends_with_report,
 };
 use agent_core::process::{LaunchSpec, quiet};
 use serde::Deserialize;
@@ -783,12 +783,12 @@ impl Harness for Claude {
             let exhausted = tail.reaches_start() || window >= TAIL_BYTES;
             let last = transcript::last_conversational(tail.text())
                 .map(|last| verdict(last, standing.after(), stamp.clone()));
-            let started = transcript::last_starts(tail.text(), &calls);
-            let found_all = started.len() == calls.len();
-            match (last, Starts::of(started)) {
+            let seen = transcript::calls_seen(tail.text(), &calls);
+            let found_all = seen.as_ref().is_some_and(|s| s.count() == calls.len());
+            match (last, seen) {
                 (Some(interrupted @ Probe::Interrupted(..)), _) => return Ok(interrupted),
-                (_, Some(starts)) if found_all || exhausted => {
-                    return Ok(Probe::Started(stamp, starts));
+                (_, Some(seen)) if found_all || exhausted => {
+                    return Ok(Probe::Calls(stamp, seen));
                 }
                 (Some(last), None) if calls.is_empty() || exhausted => return Ok(last),
                 (None, None) if tail.reaches_start() => return Ok(Probe::Older(stamp)),
@@ -3660,7 +3660,8 @@ mod tests {
 
     mod probing {
         use super::*;
-        use crate::fixtures::{call_started, said, stopped, typed, user, write};
+        use crate::fixtures::{call_started, result_of, said, stopped, typed, user, write};
+        use agent_core::ports::CallSeen;
 
         const BEFORE: &str = "2026-11-08T10:00:00.000Z";
         const MARKER: &str = "2026-11-08T10:00:05.000Z";
@@ -3856,12 +3857,12 @@ mod tests {
                     .map(|(id, at)| call_started(id, at))
                     .collect();
                 let probe = probe(&setup(&started), &standing, None);
-                let Probe::Started(_, starts) = &probe else {
+                let Probe::Calls(_, seen) = &probe else {
                     panic!("{records:?}: {probe:?}");
                 };
                 assert_eq!(
-                    ["x", "y"].map(|id| starts.of_call(&ToolId::new(id))),
-                    expected.map(|at| at.map(since)),
+                    ["x", "y"].map(|id| seen.of_call(&ToolId::new(id))),
+                    expected.map(|at| at.map(|at| CallSeen::Started(since(at)))),
                     "{records:?}"
                 );
             }
@@ -3875,17 +3876,26 @@ mod tests {
             lines.extend(filler(PROBE_BYTES * 2));
             lines.push(call_started("y", AFTER));
             let probe = probe(&setup(&lines), &asking_about(&["x", "y"]), None);
-            let Probe::Started(_, starts) = &probe else {
+            let Probe::Calls(_, seen) = &probe else {
                 panic!("{probe:?}");
             };
-            assert_eq!(starts.of_call(&ToolId::new("x")), Some(since(RAN)));
-            assert_eq!(starts.of_call(&ToolId::new("y")), Some(since(AFTER)));
+            for (id, at) in [("x", RAN), ("y", AFTER)] {
+                let started = Some(CallSeen::Started(since(at)));
+                assert_eq!(seen.of_call(&ToolId::new(id)), started);
+            }
+        }
+
+        fn seen_of(probe: &Probe) -> Option<CallSeen> {
+            match probe {
+                Probe::Calls(_, seen) => seen.of_call(&ToolId::new("toolu_1")),
+                _ => None,
+            }
         }
 
         fn start_of(probe: &Probe) -> Option<SystemTime> {
-            match probe {
-                Probe::Started(_, starts) => starts.of_call(&ToolId::new("toolu_1")),
-                _ => None,
+            match seen_of(probe)? {
+                CallSeen::Started(at) => Some(at),
+                CallSeen::Over(_) => None,
             }
         }
 
@@ -3916,10 +3926,58 @@ mod tests {
             }
         }
 
+        /// What Claude Code writes when the user turns `id` down.
+        fn refused(id: &str, at: &str) -> String {
+            let text = "The user doesn't want to proceed with this tool use.";
+            result_of(id, text, true, at, "")
+        }
+
         #[test]
-        fn only_a_whole_record_naming_the_call_and_a_time_says_it_started() {
+        fn a_call_with_a_result_is_over_whatever_the_result_says_and_whatever_follows() {
+            for result in [
+                refused("toolu_1", RAN),
+                result_of("toolu_1", "ok", false, RAN, ""),
+            ] {
+                let s = setup(&[
+                    call("toolu_1"),
+                    call_started("toolu_1", RAN),
+                    result,
+                    said(AFTER, "Another way, then."),
+                ]);
+                let over = Some(CallSeen::Over(since(RAN)));
+                assert_eq!(seen_of(&started(&s, None)), over);
+            }
+        }
+
+        #[test]
+        fn a_refusal_that_stopped_the_turn_is_an_interrupt() {
+            let s = setup(&[
+                call("toolu_1"),
+                refused("toolu_1", RAN),
+                stopped("p", AFTER, "[Request interrupted by user for tool use]"),
+            ]);
+            assert!(matches!(started(&s, None), Probe::Interrupted(..)));
+        }
+
+        #[test]
+        fn every_result_in_a_record_is_read() {
+            let part = |id| format!(r#"{{"type":"tool_result","tool_use_id":"{id}"}}"#);
+            let both = user("p", RAN, &format!("[{},{}]", part("x"), part("y")), "");
+            let probe = probe(&setup(&[both]), &asking_about(&["x", "y"]), None);
+            let Probe::Calls(_, seen) = &probe else {
+                panic!("{probe:?}");
+            };
+            for id in ["x", "y"] {
+                let over = Some(CallSeen::Over(since(RAN)));
+                assert_eq!(seen.of_call(&ToolId::new(id)), over);
+            }
+        }
+
+        #[test]
+        fn only_a_whole_record_naming_the_call_and_a_time_says_it_started_or_is_over() {
             let ran = call_started("toolu_1", RAN);
-            let sidechain = ran.replacen('{', r#"{"isSidechain":true,"#, 1);
+            let over = refused("toolu_1", RAN);
+            let aside = |record: &str| record.replacen('{', r#"{"isSidechain":true,"#, 1);
             for record in [
                 call("toolu_1"),
                 call_started("toolu_2", RAN),
@@ -3927,9 +3985,14 @@ mod tests {
                 ran.replace(r#""timestamp""#, r#""when""#),
                 ran.replace("call-started", "call-queued"),
                 ran[..ran.len() - 1].to_string(),
-                sidechain,
+                aside(&ran),
+                refused("toolu_2", RAN),
+                refused("toolu_1", "yesterday"),
+                over.replace("tool_result", "tool_reference"),
+                over[..over.len() - 1].to_string(),
+                aside(&over),
             ] {
-                let s = setup(&[typed("p", MARKER, "go"), record]);
+                let s = setup(&[typed("p", MARKER, "go"), record, said(AFTER, "Hm.")]);
                 let probe = started(&s, None);
                 assert!(matches!(probe, Probe::Going(_)), "{probe:?}");
             }

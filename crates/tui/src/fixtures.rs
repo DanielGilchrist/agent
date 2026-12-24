@@ -12,8 +12,8 @@ use agent_core::model::{Head, Worktree};
 use agent_core::names::SessionName;
 use agent_core::paths::{Layout, RepoRoot};
 use agent_core::ports::{
-    Added, Change, Checkout, Compared, Lines, Place, Probe, RepoWorktrees, SessionInfo,
-    SessionStatus, Starts, TrackedState, TranscriptStamp, WorktreeFacts,
+    Added, CallSeen, CallsSeen, Change, Checkout, Compared, Lines, Place, Probe, RepoWorktrees,
+    SessionInfo, SessionStatus, TrackedState, TranscriptStamp, WorktreeFacts,
 };
 
 use crate::model::{Company, Connection, Cursor, Mode, Model, Moment, Pane};
@@ -335,9 +335,15 @@ pub fn ask_to_run(m: &mut Model, agent: &str, command: &str) {
 }
 
 /// Answers the read of `agent`'s transcript in `effects` as finding the call
-/// it asks about started `secs_ago`, the way the worker does: what that moves
+/// it asks about got as far as `seen` `secs_ago`, the way the worker does: what that moves
 /// is stored, and every agent's activity follows the answer.
-pub fn found_started(m: &mut Model, effects: &[Effect], agent: &str, secs_ago: u64) {
+pub fn found_call(
+    m: &mut Model,
+    effects: &[Effect],
+    agent: &str,
+    seen: fn(std::time::SystemTime) -> CallSeen,
+    secs_ago: u64,
+) {
     let standing = effects
         .iter()
         .find_map(|e| match e {
@@ -350,10 +356,10 @@ pub fn found_started(m: &mut Model, effects: &[Effect], agent: &str, secs_ago: u
         })
         .expect("its transcript is read");
     let at = m.clock.wall() - Duration::from_secs(secs_ago);
-    let starts = standing.calls().map(|call| (call.clone(), at)).collect();
-    let probe = Probe::Started(
+    let calls = standing.calls().map(|call| (call.clone(), seen(at)));
+    let probe = Probe::Calls(
         TranscriptStamp::new(10, None),
-        Starts::of(starts).expect("it asks about a call"),
+        CallsSeen::of(calls).expect("it asks about a call"),
     );
     let moved = standing.moved_by(&probe);
     update(

@@ -181,7 +181,7 @@ pub struct Conversing {
 }
 
 /// How a harness shows what its user did to an activity without a prompt:
-/// stopped it, let the call it asked about run, or had it carry on after all.
+/// stopped it, let the call it asked about run, turned it down, or had it carry on after all.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterruptSignal {
@@ -756,8 +756,8 @@ struct Denied(ToolId);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     /// The end of the call it named, by id or as one that looks like this, or
-    /// that call's start when the transcript shows one later than the
-    /// question.
+    /// that call's start or result when the transcript shows one later than
+    /// the question.
     ToolEnding(ToolId),
     /// The end of a call the asker had running when it asked something that
     /// matched none of them. The question may have nothing to do with it, so
@@ -1029,7 +1029,8 @@ pub struct Activity {
     /// The count of events that included the last prompt of the user's, so
     /// what was reported after it can be told from what came with it.
     pub prompt_event: u64,
-    /// When the harness last reported anything.
+    /// When the harness last reported anything, or a call ended by the record
+    /// in its transcript.
     pub heard: SystemTime,
     /// Counts the harness's reports and the conclusions applied under a proof,
     /// so a view can show progress as it happens and a proof can tell
@@ -2118,7 +2119,7 @@ fn same_kind(a: &State, b: &State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::{Probe, Starts};
+    use crate::ports::{CallSeen, CallsSeen, Probe};
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
@@ -3022,25 +3023,34 @@ mod tests {
         crate::ports::TranscriptStamp::new(1, None)
     }
 
-    fn started_at(calls: &[(&str, u64)]) -> Probe {
-        let starts = calls
-            .iter()
-            .map(|(id, secs)| (ToolId::new(*id), at(*secs)))
-            .collect();
-        Probe::Started(stamp(), Starts::of(starts).expect("one started"))
+    fn showing(calls: &[(&str, CallSeen)]) -> Probe {
+        let calls = calls.iter().map(|(id, seen)| (ToolId::new(*id), *seen));
+        Probe::Calls(stamp(), CallsSeen::of(calls).expect("one seen"))
+    }
+
+    fn started_at(secs: u64) -> CallSeen {
+        CallSeen::Started(at(secs))
+    }
+
+    fn over_at(secs: u64) -> CallSeen {
+        CallSeen::Over(at(secs))
     }
 
     fn proved(activity: &Activity, found: &Probe) -> Option<Move> {
         activity.standing()?.moved_by(found)
     }
 
-    /// `activity` once a read of its transcript found `calls` last started
-    /// when given.
-    fn seen(activity: Activity, calls: &[(&str, u64)]) -> Activity {
-        match proved(&activity, &started_at(calls)) {
+    /// `activity` once a read of its transcript found `calls` as given.
+    fn shown(activity: Activity, calls: &[(&str, CallSeen)]) -> Activity {
+        match proved(&activity, &showing(calls)) {
             Some(to) => activity.moved(&to, at(100)),
             None => activity,
         }
+    }
+
+    fn seen(activity: Activity, starts: &[(&str, u64)]) -> Activity {
+        let calls: Vec<_> = starts.iter().map(|(id, s)| (*id, started_at(*s))).collect();
+        shown(activity, &calls)
     }
 
     fn seen_starting(activity: Activity, secs: u64) -> Activity {
@@ -3105,9 +3115,64 @@ mod tests {
     #[test]
     fn a_start_proved_before_the_call_asked_again_cannot_answer_the_newer_question() {
         let asking = asking_to_run_t1();
-        let allowed = proved(&asking, &started_at(&[("t1", 13)])).expect("allowed");
+        let allowed = proved(&asking, &showing(&[("t1", started_at(13))])).expect("allowed");
         let again = Activity::next(Some(asking), main(asks_to_run("Bash", None)), at(14));
         assert_eq!(again.clone().moved(&allowed, at(15)), again);
+    }
+
+    #[test]
+    fn a_call_turned_down_is_over_and_the_agent_works_on() {
+        let asking = asking_to_run_t1();
+        let refused = shown(asking.clone(), &[("t1", over_at(900))]);
+        assert_eq!(questions(&refused), [""; 0]);
+        assert_eq!(refused.hold(at(901)), None);
+        assert_eq!(refused.state, State::Working { tools: Vec::new() });
+        assert_eq!(refused.since, asking.since);
+        assert!(
+            !refused.stale(at(901)),
+            "however long the question was open"
+        );
+    }
+
+    #[test]
+    fn a_result_no_later_than_the_question_changes_nothing() {
+        for secs in [11, 12] {
+            let asking = asking_to_run_t1();
+            assert_eq!(shown(asking.clone(), &[("t1", over_at(secs))]), asking);
+        }
+    }
+
+    #[test]
+    fn a_call_with_both_a_start_and_a_result_is_over_whichever_is_read_first() {
+        let (start, end) = (("t1", started_at(14)), ("t1", over_at(14)));
+        for calls in [[start, end], [end, start]] {
+            let over = shown(asking_to_run_t1(), &calls);
+            assert_eq!((questions(&over), over.current_tool()), (vec![], None));
+        }
+    }
+
+    #[test]
+    fn an_approved_call_already_seen_starting_runs_until_its_end_is_reported() {
+        let ran = seen_starting(asking_to_run_t1(), 13);
+        assert_eq!(shown(ran.clone(), &[("t1", over_at(14))]), ran);
+        let over = Activity::next(Some(ran), main(end("t1")), at(15));
+        assert_eq!((over.hold(at(15)), over.current_tool()), (None, None));
+    }
+
+    #[test]
+    fn a_result_and_the_hook_for_the_same_end_do_no_harm_in_either_order() {
+        let asking = Activity::next(Some(asking_to_run_t1()), main(start("t2", "Edit")), at(13));
+        let asking = Activity::next(Some(asking), main(asks_to_run("Edit", None)), at(14));
+        let result = proved(&asking, &showing(&[("t1", over_at(15))])).expect("over");
+        let hook = |activity| Activity::next(Some(activity), main(end("t1")), at(16));
+
+        let read_first = hook(asking.clone().moved(&result, at(16)));
+        let hook_first = hook(asking);
+        assert_eq!(hook_first.clone().moved(&result, at(17)), hook_first);
+        for activity in [read_first, hook_first] {
+            assert_eq!(questions(&activity), ["Edit"]);
+            assert_eq!(activity.current_tool().map(|t| t.id.as_str()), Some("t2"));
+        }
     }
 
     #[test]
@@ -3332,6 +3397,24 @@ mod tests {
             assert!(!holds(&seen(one, &[("b", 12)])));
         }
 
+        #[test]
+        fn a_call_turned_down_leaves_the_question_about_another_open() {
+            let asking = asking(&BOTH, &[wants("Bash"), wants("Edit")]);
+            let one = shown(asking, &[("a", over_at(20))]);
+            assert_eq!((open(&one), holds(&one)), (vec![("b", 11)], true));
+            assert_eq!(one.current_tool().map(|t| t.id.as_str()), Some("b"));
+            assert!(!holds(&shown(one, &[("b", over_at(21))])));
+        }
+
+        #[test]
+        fn a_result_ends_a_guess_tied_to_its_call_unless_that_was_asked_since() {
+            let asking = asking(&BOTH[..1], &[wants("Bash"), asked("Pick one")]);
+            assert_eq!(open(&asking), [("a", 10), ("a", 11)]);
+            assert_eq!(open(&shown(asking.clone(), &[("a", over_at(12))])), []);
+            let since = shown(asking, &[("a", over_at(11))]);
+            assert_eq!((open(&since), holds(&since)), (vec![("a", 11)], true));
+        }
+
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         enum Step {
             Begin(usize),
@@ -3341,6 +3424,10 @@ mod tests {
             Dialog(usize),
             /// The user lets the call run, which only the transcript shows.
             Start(usize),
+            /// The user turns the call down and the agent carries on, which
+            /// only the transcript shows.
+            Refuse(usize),
+            /// The call's end is reported, late when it was already over.
             End(usize),
             /// The call is denied, reported without its id.
             Deny(usize),
@@ -3352,7 +3439,7 @@ mod tests {
             running: [bool; 2],
             permission: [bool; 2],
             dialog: [bool; 2],
-            starts: BTreeMap<usize, u64>,
+            transcript: BTreeMap<usize, CallSeen>,
         }
 
         impl Screen {
@@ -3361,9 +3448,16 @@ mod tests {
                 | Step::Permission(call)
                 | Step::Dialog(call)
                 | Step::Start(call)
+                | Step::Refuse(call)
                 | Step::End(call)
                 | Step::Deny(call)) = step;
-                if self.running[call] == matches!(step, Step::Begin(_)) {
+                let is_over = matches!(self.transcript.get(&call), Some(CallSeen::Over(_)));
+                let can_happen = match step {
+                    Step::Begin(_) => !self.running[call],
+                    Step::End(_) => self.running[call] || is_over,
+                    _ => self.running[call],
+                };
+                if !can_happen {
                     return None;
                 }
                 match step {
@@ -3372,9 +3466,12 @@ mod tests {
                     Step::Dialog(_) => self.dialog[call] = true,
                     Step::Start(_) => {
                         self.permission[call] = false;
-                        self.starts.insert(call, secs);
+                        self.transcript.insert(call, started_at(secs));
                     }
-                    Step::End(_) | Step::Deny(_) => {
+                    Step::Refuse(_) | Step::End(_) | Step::Deny(_) => {
+                        if matches!(step, Step::Refuse(_)) {
+                            self.transcript.insert(call, over_at(secs));
+                        }
                         self.permission[call] = false;
                         self.dialog[call] = false;
                         self.running[call] = false;
@@ -3394,15 +3491,15 @@ mod tests {
             screen: &Screen,
             taken: &mut Vec<Step>,
         ) {
-            let starts: Vec<_> = screen
-                .starts
+            let transcript: Vec<_> = screen
+                .transcript
                 .iter()
-                .map(|(call, secs)| (calls[*call].0, *secs))
+                .map(|(call, seen)| (calls[*call].0, *seen))
                 .collect();
-            let read = if starts.is_empty() {
+            let read = if transcript.is_empty() {
                 activity.clone()
             } else {
-                seen(activity.clone(), &starts)
+                shown(activity.clone(), &transcript)
             };
             assert!(
                 holds(&read) || !screen.shows_a_menu(),
@@ -3417,6 +3514,7 @@ mod tests {
                 Step::Permission,
                 Step::Dialog,
                 Step::Start,
+                Step::Refuse,
                 Step::End,
                 Step::Deny,
             ];
@@ -3428,7 +3526,7 @@ mod tests {
                     Step::Begin(call) => Some(start(calls[call].0, calls[call].1)),
                     Step::Permission(call) => Some(wants(calls[call].1)),
                     Step::Dialog(_) => Some(asked("Pick one")),
-                    Step::Start(_) => None,
+                    Step::Start(_) | Step::Refuse(_) => None,
                     Step::End(call) => Some(end(calls[call].0)),
                     Step::Deny(_) => Some(Common::Declined),
                 };
@@ -3834,7 +3932,7 @@ mod tests {
     #[test]
     fn a_move_leaves_every_other_proof_made_before_it_out_of_date() {
         let asking = asking_to_run_t1();
-        let allowed = proved(&asking, &started_at(&[("t1", 13)])).expect("allowed");
+        let allowed = proved(&asking, &showing(&[("t1", started_at(13))])).expect("allowed");
         let interrupted = interrupts(&asking, 13);
         let stopped = self::interrupted(working_on_a_prompt());
         let on = resumes(&stopped);
