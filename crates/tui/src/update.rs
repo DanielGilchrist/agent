@@ -4401,7 +4401,7 @@ mod tests {
 
     fn snapshot(sessions: Vec<SessionInfo>, pins: &[&str]) -> agent_core::model::Snapshot {
         let obs = Observation {
-            sessions,
+            sessions: agent_core::testing::standing(sessions),
             repos: vec![
                 (
                     RepoRoot::new("/src/api".into()).expect("absolute"),
@@ -4437,7 +4437,7 @@ mod tests {
     /// A snapshot with `extra` repos (main checkout only) beyond `api` and `web`.
     fn snapshot_with(extra: &[&str]) -> agent_core::model::Snapshot {
         let mut obs = Observation {
-            sessions: Vec::new(),
+            sessions: agent_core::tenancy::SessionListing::default(),
             repos: vec![
                 (
                     root("/src/api"),
@@ -4717,7 +4717,7 @@ mod tests {
     fn a_worktree_over_the_hosts_limit_says_why_it_cant_start_and_can_still_be_removed() {
         let long = "an-over-the-limit-worktree";
         let obs = Observation {
-            sessions: Vec::new(),
+            sessions: agent_core::tenancy::SessionListing::default(),
             repos: vec![(
                 RepoRoot::new("/src/api".into()).expect("absolute"),
                 RepoWorktrees {
@@ -6020,12 +6020,12 @@ mod tests {
             head: agent_core::model::Head::Branch(branch.parse().expect("parses")),
         };
         let obs = Observation {
-            sessions: vec![SessionInfo {
+            sessions: agent_core::testing::standing(vec![SessionInfo {
                 name: name("fix"),
                 status: SessionStatus::Live {
                     cwd: Some("/w/api/fix".into()),
                 },
-            }],
+            }]),
             repos: vec![(
                 root("/src/api"),
                 RepoWorktrees {
@@ -7725,12 +7725,12 @@ mod tests {
             ));
         }
         let obs = Observation {
-            sessions: vec![SessionInfo {
+            sessions: agent_core::testing::standing(vec![SessionInfo {
                 name: name("fix"),
                 status: SessionStatus::Live {
                     cwd: Some("/w/api/fix".into()),
                 },
-            }],
+            }]),
             repos,
             warnings: Vec::new(),
         };
@@ -7901,10 +7901,10 @@ mod tests {
     /// `api`'s idle beside a live `fix`.
     fn beside_hidden_checkouts() -> Model {
         let observation = Observation {
-            sessions: vec![
+            sessions: agent_core::testing::standing(vec![
                 crate::fixtures::live("web", "/src/web"),
                 crate::fixtures::live("fix", "/w/api/fix"),
-            ],
+            ]),
             repos: [("/src/web", "/w/web/demo"), ("/src/api", "/w/api/fix")]
                 .map(|(main, linked)| {
                     (

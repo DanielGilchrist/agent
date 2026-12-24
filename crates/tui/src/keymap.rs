@@ -526,10 +526,17 @@ enum Label {
     },
 }
 
+/// A spare hint is dropped from the footer before any ranked one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    Spare,
+    Ranked(u8),
+}
+
 enum Rank {
     /// Only in the help.
     Hidden,
-    Fixed(u8),
+    Fixed(Priority),
     By(fn(&Situation) -> Option<u8>),
 }
 
@@ -585,11 +592,11 @@ impl Binding {
         }
     }
 
-    fn rank_in(&self, s: &Situation) -> Option<u8> {
+    fn rank_in(&self, s: &Situation) -> Option<Priority> {
         match &self.rank {
             Rank::Hidden => None,
-            Rank::Fixed(n) => Some(*n),
-            Rank::By(f) => f(s),
+            Rank::Fixed(priority) => Some(*priority),
+            Rank::By(f) => f(s).map(Priority::Ranked),
         }
     }
 
@@ -683,13 +690,19 @@ impl Spelling {
 }
 
 use Label::{By, Fixed as Say};
-use Rank::{By as RankBy, Fixed as At, Hidden};
+use Rank::{By as RankBy, Hidden};
+
+const SPARE: Rank = Rank::Fixed(Priority::Spare);
+
+const fn at(rank: u8) -> Rank {
+    Rank::Fixed(Priority::Ranked(rank))
+}
 
 pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["⏎"],
         AGENTS,
-        At(9),
+        at(9),
         By(|s| match &s.selected {
             Selected::Repo => Some("focus repo"),
             Selected::Agent(keys) => keys.enter,
@@ -720,7 +733,7 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["Esc"],
         AGENTS,
-        At(6),
+        at(6),
         By(|s| s.marked.map(|_| "clear marks")),
         "Clear every mark.",
     ),
@@ -739,7 +752,7 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["⏎"],
         Ctxs::of(&[Ctx::Peek]),
-        At(9),
+        at(9),
         By(|s| match s.window() {
             None => None,
             Some(Window::Here) => Some("enter"),
@@ -912,7 +925,7 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["Esc"],
         Ctxs::of(&[Ctx::Activity, Ctx::Changes, Ctx::Main]),
-        At(9),
+        at(9),
         Say("back"),
         "Go one level out: a focused document in [0] returns to its panel, or to the activity it was opened from. [2] and [3] return to [1].",
     ),
@@ -964,7 +977,7 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["Esc"],
         Ctxs::of(&[Ctx::Peek]),
-        At(9),
+        at(9),
         Say("close"),
         "Close the peek. v does too.",
     ),
@@ -1052,7 +1065,7 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["n"],
         PANELS,
-        At(4),
+        at(4),
         Say("new"),
         "New agent: a prompt, a name and a repo. In an idle worktree it starts an agent there.",
     ),
@@ -1140,7 +1153,7 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["p"],
         PANELS,
-        Hidden,
+        SPARE,
         Say("repo picker"),
         "Focus a listed repo, or add one from the catalogue or by path.",
     ),
@@ -1161,7 +1174,7 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["?"],
         PANELS,
-        At(9),
+        at(9),
         Say("keys"),
         "This list.",
     ),
@@ -1175,14 +1188,14 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["{focus_left}"],
         MAIN,
-        At(4),
+        at(4),
         Say("panels"),
         "From [0] on a document, back to the panel you were last in. From an agent's terminal, leave it for that panel without sending the chord to the agent. In [1], [2] and [3] it does nothing. Off unless [keys] focus_left is set.",
     ),
     Binding::new(
         &["{focus_right}"],
         LEFT_PANELS,
-        At(4),
+        at(4),
         Say("to [0]"),
         "Focus [0]. When [0] shows the agent's terminal it enters the agent exactly as ⏎ does, including moving here from another window. In [0] and in an agent's terminal it does nothing. Off unless [keys] focus_right is set.",
     ),
@@ -1208,7 +1221,7 @@ pub fn keys_in(ctx: Ctx) -> Vec<&'static str> {
 pub struct FooterHint {
     pub keys: String,
     pub label: Cow<'static, str>,
-    pub rank: u8,
+    pub rank: Priority,
 }
 
 /// The footer's candidates in table order, one per key and label. The

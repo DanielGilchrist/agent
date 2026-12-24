@@ -27,6 +27,7 @@ use crate::ports::{
     WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
+use crate::tenancy::{Now, SessionListing};
 
 /// What the fakes did to the world, in order, so a test can assert that one
 /// port was used before another.
@@ -533,6 +534,12 @@ impl FakeHost {
     fn named(&self, pick: impl Fn(Step) -> Option<SessionName>) -> Vec<SessionName> {
         self.journal.steps().into_iter().filter_map(pick).collect()
     }
+}
+
+/// The sessions as seen while every directory they were launched in is there,
+/// for an [`Observation`](crate::discover::Observation) of made-up paths.
+pub fn standing(sessions: Vec<SessionInfo>) -> SessionListing {
+    SessionListing::made_up(sessions.into_iter().map(|session| (session, Now::Standing)))
 }
 
 pub const NAME_LIMIT: NameLimit = NameLimit::new(NonZeroUsize::new(20).expect("nonzero"));
@@ -1145,9 +1152,11 @@ pub struct World {
 }
 
 impl World {
+    /// Its paths have no links in them, as git reports a repo's.
     pub fn new() -> Self {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let root = dir.path().join("src/api");
+        let base = dir.path().canonicalize().expect("exists");
+        let root = base.join("src/api");
         std::fs::create_dir_all(&root).expect("creates");
         let journal = Journal::default();
         let store = MemStore::with(journal.clone());
@@ -1160,7 +1169,7 @@ impl World {
             harnesses: FakeHarnesses(FakeHarness::with(journal)),
             vcs: FakeVcs::new(&root),
             forge: FakeForge::default(),
-            layout: Layout::new(dir.path().join("w")).expect("absolute"),
+            layout: Layout::new(base.join("w")).expect("absolute"),
             exe: "/bin/agent".into(),
             own: None,
             _dir: dir,

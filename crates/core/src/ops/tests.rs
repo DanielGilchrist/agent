@@ -1634,6 +1634,140 @@ fn opening_a_repo_or_creating_an_agent_in_it_lists_it() {
     );
 }
 
+const LAUNCHED: [fn(Option<PathBuf>) -> SessionStatus; 2] = [
+    |cwd| SessionStatus::Live { cwd },
+    |cwd| SessionStatus::Exited { cwd },
+];
+
+#[test]
+fn opening_a_repo_whose_name_is_another_repos_agent_is_refused_untouched() {
+    for status in LAUNCHED {
+        let world = World::new();
+        let web = RepoRoot::new("/src/web".into()).expect("absolute");
+        let holder = world.layout.worktree(&web, agent("api"));
+        std::fs::create_dir_all(holder.path()).expect("creates");
+        world.add_session("api", status(Some(holder.path().to_path_buf())));
+        let sessions = world.host.sessions.lock().expect("lock").clone();
+        let refused = open_repo(world.svc(), &world.vcs.root, world.harness());
+        assert!(
+            matches!(
+                &refused,
+                Err(Error::SessionElsewhere { name, path })
+                    if name.as_str() == "api" && path == holder.path()
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.expect_err("refused").to_string(),
+            format!("api is already the session for {}", holder.path().display())
+        );
+        assert_eq!(world.journal().steps(), []);
+        assert_eq!(*world.host.sessions.lock().expect("lock"), sessions);
+        assert!(world.store.records.lock().expect("lock").is_empty());
+        assert_eq!(world.store.repos().expect("store"), Vec::new());
+    }
+}
+
+#[test]
+fn opening_a_repo_takes_a_session_launched_there_somewhere_gone_or_nowhere_known() {
+    for (status, starts) in LAUNCHED.into_iter().zip([0, 1]) {
+        let here = |world: &World| Some(world.vcs.root.path().to_path_buf());
+        let gone = |world: &World| Some(world.vcs.root.path().with_file_name("old-api"));
+        for cwd in [here, gone, |_: &World| None] {
+            let world = World::new();
+            world.add_session("api", status(cwd(&world)));
+            let launch =
+                open_repo(world.svc(), &world.vcs.root, world.harness()).expect("succeeds");
+            assert_eq!(launch.session.as_str(), "api");
+            assert_eq!(world.host.created.lock().expect("lock").len(), starts);
+        }
+    }
+}
+
+#[test]
+fn a_session_launched_through_a_link_to_the_repo_is_the_repos() {
+    for (status, starts) in LAUNCHED.into_iter().zip([0, 1]) {
+        let world = World::new();
+        let old = world.vcs.root.path().with_file_name("old-api");
+        std::os::unix::fs::symlink(world.vcs.root.path(), &old).expect("links");
+        world.add_session("api", status(Some(old)));
+        let (snapshot, warnings) = snapshot(world.svc()).expect("succeeds");
+        let (_, entry) = snapshot.entry(&session("api")).expect("listed");
+        assert!(entry.is_main());
+        assert!(entry.presence().is_some());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let launch = open_repo(world.svc(), &world.vcs.root, world.harness()).expect("succeeds");
+        assert_eq!(launch.session.as_str(), "api");
+        assert_eq!(world.host.created.lock().expect("lock").len(), starts);
+    }
+}
+
+#[test]
+fn a_session_launched_below_a_link_to_a_repo_is_adopted_by_it() {
+    let world = World::new();
+    std::fs::create_dir(world.vcs.root.path().join("sub")).expect("creates");
+    let old = world.vcs.root.path().with_file_name("old-api");
+    std::os::unix::fs::symlink(world.vcs.root.path(), &old).expect("links");
+    let cwd = Some(old.join("sub"));
+    world.add_session("scratch", SessionStatus::Live { cwd });
+    let (snapshot, _) = snapshot(world.svc()).expect("succeeds");
+    let (_, entry) = snapshot.entry(&session("scratch")).expect("listed");
+    assert_eq!(entry.path(), Some(world.vcs.root.path()));
+}
+
+#[test]
+fn a_session_launched_in_a_deleted_agent_worktree_is_not_a_repos_of_the_same_name() {
+    for status in LAUNCHED {
+        let world = World::new();
+        let web = RepoRoot::new("/src/web".into()).expect("absolute");
+        let deleted = world.layout.worktree(&web, agent("api"));
+        let cwd = deleted.path().to_path_buf();
+        world.vcs.not_repos.lock().expect("lock").push(cwd.clone());
+        world.store.list_repo(&world.vcs.root).expect("store");
+        world.add_session("api", status(Some(cwd)));
+        let refused = open_repo(world.svc(), &world.vcs.root, world.harness());
+        assert!(
+            matches!(
+                &refused,
+                Err(Error::SessionElsewhere { path, .. }) if path == deleted.path()
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(world.journal().steps(), []);
+        let (snapshot, warnings) = snapshot(world.svc()).expect("succeeds");
+        let (_, entry) = snapshot.entry(&session("api")).expect("listed");
+        assert!(!entry.is_main());
+        assert!(
+            matches!(
+                warnings.as_slice(),
+                [Warning::NameClash { hidden, holder, .. }]
+                    if hidden == world.vcs.root.path() && holder == deleted.path()
+            ),
+            "{warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn discovery_shows_a_moved_repos_session_under_it_and_not_one_launched_in_another_directory() {
+    for status in LAUNCHED {
+        for (dir, is_main) in [("old-api", true), ("web", false)] {
+            let world = World::new();
+            let cwd = world.vcs.root.path().with_file_name(dir);
+            if !is_main {
+                std::fs::create_dir(&cwd).expect("creates");
+            }
+            world.vcs.not_repos.lock().expect("lock").push(cwd.clone());
+            world.store.list_repo(&world.vcs.root).expect("store");
+            world.add_session("api", status(Some(cwd)));
+            let (snapshot, _) = snapshot(world.svc()).expect("succeeds");
+            let (_, entry) = snapshot.entry(&session("api")).expect("listed");
+            assert_eq!(entry.is_main(), is_main, "{dir}");
+            assert!(entry.presence().is_some());
+        }
+    }
+}
+
 #[test]
 fn an_agent_name_over_the_hosts_limit_is_refused_before_any_worktree_is_made() {
     let world = World::new();

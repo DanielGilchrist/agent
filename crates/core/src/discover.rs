@@ -1,15 +1,17 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::hash_map::{self, HashMap};
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::model::{
-    Checkout, Entry, EntryKind, HostedRepo, Hosting, Presence, Repo, RepoKey, Snapshot, Worktree,
+    Checkout, Entry, EntryKind, Head, HostedRepo, Hosting, Repo, RepoKey, Snapshot, Worktree,
 };
 use crate::names::{NameError, NameLimit, SessionName};
 use crate::paths::{Layout, RepoRoot, Unlink, WorktreeState};
-use crate::ports::{HostError, RepoWorktrees, SessionHost, SessionInfo, Vcs};
+use crate::ports::{HostError, RepoWorktrees, SessionHost, Vcs};
 use crate::process::{CommandError, parallel_map};
+use crate::tenancy::{Occupant, SessionListing, Site, Stray, Tenancy};
 
 /// Something discovery skipped, without failing as a whole.
 #[derive(Debug)]
@@ -27,10 +29,13 @@ pub enum Warning {
         root: RepoRoot,
         error: NameError,
     },
-    /// Two checkouts want the same session name. The later one is hidden.
+    /// The checkout at `hidden` isn't shown because `name` belongs to
+    /// `holder`: another checkout, or the directory the session with that
+    /// name was launched in.
     NameClash {
         name: SessionName,
         hidden: PathBuf,
+        holder: PathBuf,
     },
     /// A listed repo that isn't a git repo any more.
     NotARepo {
@@ -70,8 +75,17 @@ impl fmt::Display for Warning {
             Self::Unnamed { root, error } => {
                 write!(f, "{} has no session: {error}", root.path().display())
             }
-            Self::NameClash { name, hidden } => {
-                write!(f, "{} is hidden: {name} is already taken", hidden.display())
+            Self::NameClash {
+                name,
+                hidden,
+                holder,
+            } => {
+                write!(
+                    f,
+                    "{} is hidden: {name} is taken by {}",
+                    hidden.display(),
+                    holder.display()
+                )
             }
             Self::NotARepo { path } => {
                 write!(
@@ -92,9 +106,10 @@ impl fmt::Display for Warning {
 }
 
 /// Everything discovery saw, before it's joined into a [`Snapshot`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
+#[cfg_attr(any(test, feature = "testing"), derive(Default))]
 pub struct Observation {
-    pub sessions: Vec<SessionInfo>,
+    pub sessions: SessionListing,
     pub repos: Vec<(RepoRoot, RepoWorktrees)>,
     pub warnings: Vec<Warning>,
 }
@@ -120,12 +135,12 @@ pub fn observe(
     layout: &Layout,
     listed: &[RepoRoot],
 ) -> Result<Observation, HostError> {
-    let sessions = host.sessions()?;
+    let sessions = SessionListing::look(host, layout)?;
     let mut warnings = Vec::new();
 
     let mut candidates: Vec<(PathBuf, Candidate)> = sessions
-        .iter()
-        .filter_map(|s| s.cwd().map(|cwd| (PathBuf::from(cwd), Candidate::Seen)))
+        .dirs()
+        .map(|dir| (dir.to_path_buf(), Candidate::Seen))
         .collect();
     match layout.scan() {
         Ok(worktrees) => candidates.extend(
@@ -250,52 +265,60 @@ fn has_git_dir(path: &Path) -> bool {
     path.join(".git").is_dir()
 }
 
-/// Joins sessions to checkouts. An entry's identity is its session name:
-/// the main checkout is named after the repo, agent worktrees after their
-/// directory, and any other session joins the repo whose checkout holds its
-/// cwd. Sessions inside no known repo become single-entry orphan repos.
+/// Joins sessions to checkouts. An entry's identity is its session name: the
+/// main checkout is named after the repo and agent worktrees after their
+/// directory. A checkout whose name is wanted elsewhere gets it when the
+/// session was launched there, then in the order the repos came. One that is
+/// [`Tenancy::Theirs`] never does, and is hidden with a warning. Any session
+/// left joins the innermost checkout holding its cwd, or becomes a
+/// single-entry orphan repo.
 pub fn assemble(
     obs: &Observation,
     layout: &Layout,
     pins: &[SessionName],
     limit: NameLimit,
 ) -> (Snapshot, Vec<Warning>) {
-    let sessions: HashMap<&SessionName, &SessionInfo> =
-        obs.sessions.iter().map(|s| (&s.name, s)).collect();
-    let session_of = |name: &SessionName| sessions.get(name).map(|s| s.status.presence());
-    let mut claims = Claims::default();
-    let mut grouped: Vec<(RepoKey, Vec<Entry>)> = obs
+    let mut warnings = Vec::new();
+    let found: Vec<Found<'_>> = obs
         .repos
         .iter()
-        .map(|(root, worktrees)| {
-            let entries = repo_entries(
-                obs,
-                layout,
-                root,
-                worktrees,
-                &mut claims,
-                &session_of,
-                limit,
-            );
-            (RepoKey::Root(root.clone()), entries)
-        })
+        .flat_map(|(root, worktrees)| sites(layout, limit, root, worktrees, &mut warnings))
         .collect();
+    let mut claims = Claims {
+        limit,
+        holders: HashMap::new(),
+        grouped: HashMap::new(),
+        warnings,
+    };
 
-    for session in obs
-        .sessions
-        .iter()
-        .filter(|s| !claims.names.contains(&s.name))
-    {
-        let kind = EntryKind::Orphan {
-            cwd: session.cwd().map(PathBuf::from),
-            presence: session.status.presence(),
-        };
-        grouped.push((
-            RepoKey::Orphan(session.name.clone()),
-            vec![Entry::new(session.name.clone(), kind)],
-        ));
+    let mut unproven = Vec::new();
+    for found in found {
+        match obs.sessions.tenancy(&found.site) {
+            Tenancy::Ours(session) => claims.claim(found, &session.into()),
+            Tenancy::Unplaced(session) => unproven.push((found, session.into())),
+            Tenancy::Vacant(vacancy) => unproven.push((found, vacancy.into())),
+            Tenancy::Theirs { at } => claims.hide(&found.site, at),
+        }
+    }
+    for (found, occupant) in unproven {
+        claims.claim(found, &occupant);
     }
 
+    let checkouts: Vec<(&RepoRoot, &Worktree, Checkout)> = obs
+        .repos
+        .iter()
+        .flat_map(|(root, worktrees)| checkouts(layout, root, worktrees))
+        .collect();
+    let strays: Vec<Stray<'_>> = obs
+        .sessions
+        .strays(|name| claims.holders.contains_key(name))
+        .collect();
+    for stray in strays {
+        let (key, kind) = placement(&stray, &checkouts);
+        claims.add(key, Entry::new(stray.name().clone(), kind));
+    }
+
+    let mut grouped: Vec<(RepoKey, Vec<Entry>)> = claims.grouped.into_iter().collect();
     pin_present(&mut grouped, pins);
     let repos = grouped
         .into_iter()
@@ -371,102 +394,131 @@ pub fn assemble_checked(
     }
 }
 
-/// The session names taken so far, and the clashes that hid a checkout.
-#[derive(Default)]
+struct Found<'a> {
+    root: &'a RepoRoot,
+    head: &'a Head,
+    site: Site,
+}
+
+/// One repo's main checkout, then its agent worktrees.
+fn sites<'a>(
+    layout: &Layout,
+    limit: NameLimit,
+    root: &'a RepoRoot,
+    worktrees: &'a RepoWorktrees,
+    warnings: &mut Vec<Warning>,
+) -> Vec<Found<'a>> {
+    let main = match HostedRepo::admit(limit, root.clone()) {
+        Ok(repo) => Some(Found {
+            root,
+            head: &worktrees.main.head,
+            site: Site::Main(repo),
+        }),
+        Err(error) => {
+            warnings.push(Warning::Unnamed {
+                root: root.clone(),
+                error,
+            });
+            None
+        }
+    };
+    let agents = worktrees.linked.iter().filter_map(|wt| {
+        Some(Found {
+            root,
+            head: &wt.head,
+            site: Site::Agent(layout.worktree_at(&wt.path)?),
+        })
+    });
+    main.into_iter().chain(agents).collect()
+}
+
+/// Every checkout of a repo, whether or not it can have its own session.
+fn checkouts<'a>(
+    layout: &Layout,
+    root: &'a RepoRoot,
+    worktrees: &'a RepoWorktrees,
+) -> Vec<(&'a RepoRoot, &'a Worktree, Checkout)> {
+    let linked = worktrees.linked.iter().map(|wt| {
+        let checkout = match layout.worktree_at(&wt.path) {
+            Some(agent) => Checkout::Agent(agent),
+            None => Checkout::External(wt.path.clone()),
+        };
+        (root, wt, checkout)
+    });
+    std::iter::once((root, &worktrees.main, Checkout::Main(root.clone())))
+        .chain(linked)
+        .collect()
+}
+
+/// Where a session that no checkout claimed is shown.
+fn placement(
+    stray: &Stray<'_>,
+    checkouts: &[(&RepoRoot, &Worktree, Checkout)],
+) -> (RepoKey, EntryKind) {
+    let innermost = checkouts
+        .iter()
+        .filter(|(_, wt, _)| stray.is_within(&wt.path))
+        .max_by_key(|(_, wt, _)| wt.path.as_os_str().len());
+    match innermost {
+        Some((root, wt, checkout)) => (
+            RepoKey::Root((*root).clone()),
+            stray.adopted(checkout.clone(), wt.head.clone()),
+        ),
+        None => (RepoKey::Orphan(stray.name().clone()), stray.orphan()),
+    }
+}
+
+/// The session names taken so far and by which path, the entries that took
+/// them, and the clashes that hid a checkout.
 struct Claims {
-    names: HashSet<SessionName>,
+    limit: NameLimit,
+    holders: HashMap<SessionName, PathBuf>,
+    grouped: HashMap<RepoKey, Vec<Entry>>,
     warnings: Vec<Warning>,
 }
 
 impl Claims {
-    /// `name` if nothing has it yet, else a warning that `path` is hidden.
-    fn claim(&mut self, name: SessionName, path: &Path) -> Option<SessionName> {
-        if self.names.insert(name.clone()) {
-            Some(name)
-        } else {
-            self.warnings.push(Warning::NameClash {
-                name,
-                hidden: path.to_path_buf(),
-            });
-            None
-        }
-    }
-}
-
-/// One repo's entries: its main checkout, its agent worktrees, then the
-/// unclaimed sessions whose cwd is inside one of its checkouts.
-fn repo_entries(
-    obs: &Observation,
-    layout: &Layout,
-    root: &RepoRoot,
-    worktrees: &RepoWorktrees,
-    claims: &mut Claims,
-    session_of: &impl Fn(&SessionName) -> Option<Presence>,
-    limit: NameLimit,
-) -> Vec<Entry> {
-    let mut entries = Vec::new();
-
-    match HostedRepo::admit(limit, root.clone()) {
-        Ok(repo) => {
-            if let Some(name) = claims.claim(repo.host().session().clone(), &worktrees.main.path) {
-                let kind = EntryKind::Main {
-                    repo,
-                    head: worktrees.main.head.clone(),
-                    session: session_of(&name),
+    /// Shows the site under its name, or hides it if the name is taken.
+    fn claim(&mut self, found: Found<'_>, occupant: &Occupant) {
+        let Found { root, head, site } = found;
+        let name = site.name();
+        match self.holders.entry(name.clone()) {
+            hash_map::Entry::Occupied(taken) => {
+                let holder = taken.get().clone();
+                self.hide(&site, holder);
+            }
+            hash_map::Entry::Vacant(free) => {
+                free.insert(site.path().to_path_buf());
+                let head = head.clone();
+                let session = occupant.presence();
+                let kind = match site {
+                    Site::Main(repo) => EntryKind::Main {
+                        repo,
+                        head,
+                        session,
+                    },
+                    Site::Agent(worktree) => EntryKind::Agent {
+                        worktree: Hosting::admit(self.limit, worktree),
+                        head,
+                        session,
+                    },
                 };
-                entries.push(Entry::new(name, kind));
+                self.add(RepoKey::Root(root.clone()), Entry::new(name, kind));
             }
         }
-        Err(error) => claims.warnings.push(Warning::Unnamed {
-            root: root.clone(),
-            error,
-        }),
     }
 
-    for wt in &worktrees.linked {
-        let Some(worktree) = layout.worktree_at(&wt.path) else {
-            continue;
-        };
-        let Some(name) = claims.claim(worktree.name().session(), &wt.path) else {
-            continue;
-        };
-        let kind = EntryKind::Agent {
-            session: session_of(&name),
-            head: wt.head.clone(),
-            worktree: Hosting::admit(limit, worktree),
-        };
-        entries.push(Entry::new(name, kind));
+    fn hide(&mut self, site: &Site, holder: PathBuf) {
+        self.warnings.push(Warning::NameClash {
+            name: site.name(),
+            hidden: site.path().to_path_buf(),
+            holder,
+        });
     }
 
-    let checkout_of = |wt: &Worktree| match layout.worktree_at(&wt.path) {
-        Some(agent) => Checkout::Agent(agent),
-        None => Checkout::External(wt.path.clone()),
-    };
-    let all: Vec<(&Worktree, Checkout)> =
-        std::iter::once((&worktrees.main, Checkout::Main(root.clone())))
-            .chain(worktrees.linked.iter().map(|w| (w, checkout_of(w))))
-            .collect();
-    for session in &obs.sessions {
-        if claims.names.contains(&session.name) {
-            continue;
-        }
-        let Some(cwd) = session.cwd() else { continue };
-        let Some((wt, checkout)) = all
-            .iter()
-            .filter(|(wt, _)| cwd.starts_with(&wt.path))
-            .max_by_key(|(wt, _)| wt.path.as_os_str().len())
-        else {
-            continue;
-        };
-        claims.names.insert(session.name.clone());
-        let kind = EntryKind::Adopted {
-            checkout: checkout.clone(),
-            head: wt.head.clone(),
-            presence: session.status.presence(),
-        };
-        entries.push(Entry::new(session.name.clone(), kind));
+    fn add(&mut self, key: RepoKey, entry: Entry) {
+        self.grouped.entry(key).or_default().push(entry);
     }
-    entries
 }
 
 /// Pins for agents that no longer exist are kept but don't take a slot.
@@ -488,8 +540,9 @@ fn pin_present(grouped: &mut [(RepoKey, Vec<Entry>)], pins: &[SessionName]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{EntryState, Head, Presence};
-    use crate::ports::SessionStatus;
+    use crate::model::{EntryState, Presence};
+    use crate::ports::{SessionInfo, SessionStatus};
+    use crate::tenancy::Now;
     use crate::testing::NAME_LIMIT;
 
     fn layout() -> Layout {
@@ -521,20 +574,250 @@ mod tests {
         )
     }
 
-    fn live(n: &str, cwd: &str) -> SessionInfo {
-        SessionInfo {
+    const PRESENCES: [Presence; 2] = [Presence::Live, Presence::Exited];
+
+    type Seen = (SessionInfo, Now);
+
+    fn listing(sessions: &[Seen]) -> SessionListing {
+        SessionListing::made_up(sessions.iter().cloned())
+    }
+
+    fn session(n: &str, presence: Presence, cwd: Option<&str>, now: Now) -> Seen {
+        let cwd = cwd.map(PathBuf::from);
+        let info = SessionInfo {
             name: name(n),
-            status: SessionStatus::Live {
-                cwd: Some(cwd.into()),
+            status: match presence {
+                Presence::Live => SessionStatus::Live { cwd },
+                Presence::Exited => SessionStatus::Exited { cwd },
             },
+        };
+        (info, now)
+    }
+
+    fn standing(n: &str, presence: Presence, cwd: &str) -> Seen {
+        session(n, presence, Some(cwd), Now::Standing)
+    }
+
+    fn moved(n: &str, presence: Presence, cwd: &str) -> Seen {
+        session(n, presence, Some(cwd), Now::Gone)
+    }
+
+    fn removed(n: &str, presence: Presence, cwd: &str) -> Seen {
+        session(n, presence, Some(cwd), Now::RemovedWorktree)
+    }
+
+    fn unknown(n: &str, presence: Presence) -> Seen {
+        session(n, presence, None, Now::Standing)
+    }
+
+    fn live(n: &str, cwd: &str) -> Seen {
+        standing(n, Presence::Live, cwd)
+    }
+
+    fn exited(n: &str) -> Seen {
+        unknown(n, Presence::Exited)
+    }
+
+    type Repos = Vec<(RepoRoot, RepoWorktrees)>;
+
+    fn both_orders(repos: Repos) -> [Repos; 2] {
+        let mut reversed = repos.clone();
+        reversed.reverse();
+        [repos, reversed]
+    }
+
+    /// What the snapshot shows, as `(kind, path, presence)` by path,
+    /// and the clashes, as `(hidden, holder)`. Fails if a session is missing.
+    fn shown(sessions: &[Seen], repos: Repos) -> (Vec<Shown>, Vec<(String, String)>) {
+        let obs = Observation {
+            sessions: listing(sessions),
+            repos,
+            warnings: Vec::new(),
+        };
+        let (snap, warnings) = assemble(&obs, &layout(), &[], NAME_LIMIT);
+        for (session, _) in sessions {
+            let (_, entry) = snap.entry(&session.name).expect("no session is missing");
+            assert_eq!(entry.presence(), Some(session.status.presence()));
+        }
+        let mut entries: Vec<Shown> = snap
+            .entries()
+            .map(|(_, entry)| {
+                let kind = match entry.kind() {
+                    EntryKind::Main { .. } => "main",
+                    EntryKind::Agent { .. } => "agent",
+                    EntryKind::Adopted { .. } => "adopted",
+                    EntryKind::Orphan { .. } => "orphan",
+                };
+                let path = entry.path().map(|p| p.display().to_string());
+                (kind, path.unwrap_or_default(), entry.presence())
+            })
+            .collect();
+        entries.sort_by(|a, b| a.1.cmp(&b.1));
+        let clashes = warnings
+            .iter()
+            .map(|warning| match warning {
+                Warning::NameClash { hidden, holder, .. } => {
+                    (hidden.display().to_string(), holder.display().to_string())
+                }
+                other => panic!("unexpected {other}"),
+            })
+            .collect();
+        (entries, clashes)
+    }
+
+    type Shown = (&'static str, String, Option<Presence>);
+
+    fn at(kind: &'static str, path: &str, presence: Option<Presence>) -> Shown {
+        (kind, path.into(), presence)
+    }
+
+    fn clash(hidden: &str, holder: &str) -> (String, String) {
+        (hidden.into(), holder.into())
+    }
+
+    #[test]
+    fn of_two_repos_with_one_name_the_one_its_session_was_launched_in_is_shown() {
+        for presence in PRESENCES {
+            for (own, other) in [("/a/api", "/b/api"), ("/b/api", "/a/api")] {
+                for repos in both_orders(vec![repo("/a/api", &[]), repo("/b/api", &[])]) {
+                    let (entries, clashes) = shown(&[standing("api", presence, own)], repos);
+                    assert_eq!(entries, [at("main", own, Some(presence))]);
+                    assert_eq!(clashes, [clash(other, own)]);
+                }
+            }
         }
     }
 
-    fn exited(n: &str) -> SessionInfo {
-        SessionInfo {
-            name: name(n),
-            status: SessionStatus::Exited { cwd: None },
+    #[test]
+    fn a_main_checkout_and_an_agent_with_one_name_show_the_one_its_session_was_launched_in() {
+        for presence in PRESENCES {
+            for (kind, own, other) in [
+                ("main", "/src/api", "/w/web/api"),
+                ("agent", "/w/web/api", "/src/api"),
+            ] {
+                for repos in both_orders(vec![
+                    repo("/src/api", &[]),
+                    repo("/src/web", &["/w/web/api"]),
+                ]) {
+                    let (entries, clashes) = shown(&[standing("api", presence, own)], repos);
+                    let expected = [at("main", "/src/web", None), at(kind, own, Some(presence))];
+                    for entry in &expected {
+                        assert!(entries.contains(entry), "{own}: {entries:?}");
+                    }
+                    assert_eq!(entries.len(), expected.len(), "{own}: {entries:?}");
+                    assert_eq!(clashes, [clash(other, own)]);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn a_repo_inside_another_keeps_its_own_session() {
+        for repos in both_orders(vec![repo("/src/mono", &[]), repo("/src/mono/api", &[])]) {
+            let (entries, clashes) = shown(&[live("api", "/src/mono/api")], repos);
+            assert_eq!(
+                entries,
+                [
+                    at("main", "/src/mono", None),
+                    at("main", "/src/mono/api", Some(Presence::Live)),
+                ]
+            );
+            assert_eq!(clashes, []);
+        }
+    }
+
+    #[test]
+    fn a_session_with_its_own_name_is_adopted_by_the_innermost_repo() {
+        for repos in both_orders(vec![repo("/src/mono", &[]), repo("/src/mono/api", &[])]) {
+            let (entries, _) = shown(&[live("scratch", "/src/mono/api/sub")], repos);
+            assert!(
+                entries.contains(&at("adopted", "/src/mono/api", Some(Presence::Live))),
+                "{entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_moved_repo_keeps_its_session() {
+        for presence in PRESENCES {
+            let (entries, clashes) = shown(
+                &[moved("api", presence, "/old/api")],
+                vec![repo("/src/api", &[])],
+            );
+            assert_eq!(entries, [at("main", "/src/api", Some(presence))]);
+            assert_eq!(clashes, []);
+        }
+    }
+
+    #[test]
+    fn a_session_from_a_removed_agent_worktree_is_no_other_checkouts() {
+        for presence in PRESENCES {
+            let (entries, clashes) = shown(
+                &[removed("api", presence, "/w/web/api")],
+                vec![repo("/src/api", &[])],
+            );
+            assert_eq!(entries, [at("orphan", "/w/web/api", Some(presence))]);
+            assert_eq!(clashes, [clash("/src/api", "/w/web/api")]);
+        }
+    }
+
+    #[test]
+    fn a_checkout_whose_own_path_is_gone_still_has_its_session_before_any_other() {
+        for repos in both_orders(vec![
+            repo("/src/api", &[]),
+            repo("/src/web", &["/w/web/api"]),
+        ]) {
+            let (entries, clashes) = shown(&[removed("api", Presence::Live, "/w/web/api")], repos);
+            assert!(
+                entries.contains(&at("agent", "/w/web/api", Some(Presence::Live))),
+                "{entries:?}"
+            );
+            assert_eq!(clashes, [clash("/src/api", "/w/web/api")]);
+        }
+    }
+
+    #[test]
+    fn a_session_that_hides_a_main_checkout_is_still_listed() {
+        for presence in PRESENCES {
+            for (cwd, kind, path) in [
+                ("/elsewhere/api", "orphan", "/elsewhere/api"),
+                ("/src/api/sub", "adopted", "/src/api"),
+            ] {
+                let (entries, clashes) = shown(
+                    &[standing("api", presence, cwd)],
+                    vec![repo("/src/api", &[])],
+                );
+                assert_eq!(entries, [at(kind, path, Some(presence))]);
+                assert_eq!(clashes, [clash("/src/api", cwd)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_with_no_known_cwd_goes_to_the_first_checkout_of_its_name() {
+        for presence in PRESENCES {
+            for (first, second) in [("/a/api", "/b/api"), ("/b/api", "/a/api")] {
+                let (entries, clashes) = shown(
+                    &[unknown("api", presence)],
+                    vec![repo(first, &[]), repo(second, &[])],
+                );
+                assert_eq!(entries, [at("main", first, Some(presence))]);
+                assert_eq!(clashes, [clash(second, first)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_clash_says_which_path_has_the_name() {
+        let warning = Warning::NameClash {
+            name: name("api"),
+            hidden: "/src/api".into(),
+            holder: "/w/web/api".into(),
+        };
+        assert_eq!(
+            warning.to_string(),
+            "/src/api is hidden: api is taken by /w/web/api"
+        );
     }
 
     fn snapshot(obs: &Observation, pins: &[SessionName]) -> Snapshot {
@@ -544,7 +827,7 @@ mod tests {
     #[test]
     fn worktrees_and_sessions_join_by_name() {
         let obs = Observation {
-            sessions: vec![live("fix", "/w/api/fix"), exited("api")],
+            sessions: listing(&[live("fix", "/w/api/fix"), exited("api")]),
             repos: vec![repo("/src/api", &["/w/api/fix", "/w/api/idle"])],
             warnings: Vec::new(),
         };
@@ -576,7 +859,7 @@ mod tests {
     #[test]
     fn a_worktree_over_the_hosts_limit_is_listed_and_removable_but_not_startable() {
         let obs = Observation {
-            sessions: Vec::new(),
+            sessions: SessionListing::default(),
             repos: vec![repo("/src/api", &["/w/api/a-worktree-name-over-the-limit"])],
             warnings: Vec::new(),
         };
@@ -633,7 +916,7 @@ mod tests {
     #[test]
     fn other_sessions_are_adopted_by_the_repo_holding_their_cwd() {
         let obs = Observation {
-            sessions: vec![live("scratch", "/src/api/sub/dir")],
+            sessions: listing(&[live("scratch", "/src/api/sub/dir")]),
             repos: vec![repo("/src/api", &[])],
             warnings: Vec::new(),
         };
@@ -652,7 +935,7 @@ mod tests {
     #[test]
     fn sessions_outside_known_repos_become_orphans() {
         let obs = Observation {
-            sessions: vec![exited("stray")],
+            sessions: listing(&[exited("stray")]),
             ..Observation::default()
         };
         let snap = snapshot(&obs, &[]);
@@ -662,7 +945,7 @@ mod tests {
     #[test]
     fn name_clashes_are_reported_not_merged() {
         let obs = Observation {
-            sessions: vec![exited("api")],
+            sessions: listing(&[exited("api")]),
             repos: vec![repo("/a/api", &[]), repo("/b/api", &[])],
             warnings: Vec::new(),
         };
@@ -759,7 +1042,7 @@ mod tests {
     #[test]
     fn pins_naming_a_repo_or_an_entry_never_vanish() {
         let mut obs = api_with(&["a"]);
-        obs.sessions = vec![exited("sess")];
+        obs.sessions = listing(&[exited("sess")]);
         let catalogue = Catalogue {
             repos: vec![root("/src/unlisted")],
             warnings: Vec::new(),

@@ -16,6 +16,7 @@ pub mod ports;
 pub mod process;
 pub mod several;
 pub mod size;
+pub mod tenancy;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod theme;

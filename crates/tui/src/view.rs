@@ -28,7 +28,7 @@ use agent_core::ops::{End, Fleet, Interrupts, Restart, Stops, WouldStop};
 use agent_term::{CommandsShown, Remainder, truncate_end};
 
 use crate::cause::Cause;
-use crate::keymap::{self, Situation, Spelling};
+use crate::keymap::{self, Priority, Situation, Spelling};
 use crate::marks::{Broadcast, Bulk, Marks};
 use crate::model::{
     AgentStatus, Areas, Blocked, Confirm, Derived, Drawn, Enter, Field, FleetAsk, Focus, FormKind,
@@ -767,13 +767,13 @@ fn nothing_listed(view: &View) -> Option<&'static str> {
 /// A status-bar hint. Lower `rank` is dropped first when space runs out.
 struct Hint<'a> {
     spans: [Span<'a>; 3],
-    rank: u8,
+    rank: Priority,
 }
 
 fn ranked<'a>(key: &'a str, desc: &'a str, rank: u8) -> Hint<'a> {
     Hint {
         spans: hint(key, desc),
-        rank,
+        rank: Priority::Ranked(rank),
     }
 }
 
@@ -898,7 +898,10 @@ fn draw_status_bar(frame: &mut Frame<'_>, m: &Model, area: Rect) {
         // compete with it.
         hints.push(ranked("?", "keys", 9));
     } else {
-        hints.extend(table.iter().map(|h| ranked(&h.keys, &h.label, h.rank)));
+        hints.extend(table.iter().map(|h| Hint {
+            spans: hint(&h.keys, &h.label),
+            rank: h.rank,
+        }));
     }
 
     hints.sort_by_key(|hint| hint.spans[0].content == "?");

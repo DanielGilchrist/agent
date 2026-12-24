@@ -622,7 +622,7 @@ pub fn fleet(n: usize) -> Model {
         ));
     }
     let observation = Observation {
-        sessions,
+        sessions: agent_core::testing::standing(sessions),
         repos,
         warnings: Vec::new(),
     };
@@ -706,12 +706,12 @@ pub fn on_branches() -> Model {
 /// [`on_branches`]'s fleet, with `auth` on `auth_branch`.
 pub fn branches_with_auth_on(auth_branch: &str) -> agent_core::model::Snapshot {
     let observation = Observation {
-        sessions: vec![
+        sessions: agent_core::testing::standing(vec![
             live("auth", "/w/api/auth"),
             live("billing", "/w/api/billing"),
             live("review", "/w/api/review"),
             live("login", "/w/web/login"),
-        ],
+        ]),
         repos: vec![
             (
                 RepoRoot::new("/src/api".into()).expect("absolute"),
@@ -746,7 +746,10 @@ pub fn branches_with_auth_on(auth_branch: &str) -> agent_core::model::Snapshot {
 /// `api`'s main checkout live on `chore/enums`, beside an agent `auth`.
 pub fn main_checkout_on_a_feature_branch() -> Model {
     let observation = Observation {
-        sessions: vec![live("api", "/src/api"), live("auth", "/w/api/auth")],
+        sessions: agent_core::testing::standing(vec![
+            live("api", "/src/api"),
+            live("auth", "/w/api/auth"),
+        ]),
         repos: vec![(
             RepoRoot::new("/src/api".into()).expect("absolute"),
             RepoWorktrees {
@@ -771,7 +774,10 @@ pub fn main_checkout_on_a_feature_branch() -> Model {
 /// `api` and `web` with their main checkouts live on `main`, both pinned.
 pub fn pinned_main_checkouts() -> Model {
     let observation = Observation {
-        sessions: vec![live("api", "/src/api"), live("web", "/src/web")],
+        sessions: agent_core::testing::standing(vec![
+            live("api", "/src/api"),
+            live("web", "/src/web"),
+        ]),
         repos: ["api", "web"]
             .into_iter()
             .map(|repo| {

@@ -75,7 +75,7 @@ pub fn normalise(path: &Path) -> PathBuf {
 }
 
 /// `path` with the links in the part of it that exists followed.
-fn resolved(path: &Path) -> PathBuf {
+pub(crate) fn resolved(path: &Path) -> PathBuf {
     path.ancestors()
         .find_map(|existing| {
             let real = existing.canonicalize().ok()?;

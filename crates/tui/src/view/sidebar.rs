@@ -5029,6 +5029,31 @@ mod tests {
     }
 
     #[test]
+    fn the_repos_hint_shows_only_where_it_pushes_no_other_hint_out() {
+        for panel in [
+            Focused::Agents,
+            Focused::activity(),
+            Focused::Changes { file: 0 },
+        ] {
+            let mut m = fleet(10);
+            m.set_cursor(Cursor::Entry(name("obs-layout-4")));
+            m.panel = panel;
+            let every = hint_words(&footer_of(&mut m, (400, 30)));
+            assert!(every.iter().any(|h| h == "p repo picker"), "{every:?}");
+            let mut dropped = 0;
+            for width in 80..400 {
+                let shown = hint_words(&footer_of(&mut m, (width, 30)));
+                if shown.iter().any(|h| h == "p repo picker") {
+                    assert_eq!(shown, every, "{width}");
+                } else {
+                    dropped += 1;
+                }
+            }
+            assert!(dropped > 0, "{every:?}");
+        }
+    }
+
+    #[test]
     fn the_footer_ranks_hints_fits_what_it_can_and_never_repeats() {
         for panel in [
             Focused::Agents,

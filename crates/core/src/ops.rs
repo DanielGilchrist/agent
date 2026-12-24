@@ -23,6 +23,7 @@ use crate::ports::{
     WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec, can_run};
+use crate::tenancy::{Occupant, Site, Tenancy};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -107,6 +108,8 @@ pub enum Error {
     StartFailed(#[from] StartFailed),
     #[error("{0} hasn't started yet. Attach to see what it's waiting for")]
     NotStartedYet(SessionName),
+    #[error("{name} is already the session for {}", .path.display())]
+    SessionElsewhere { name: SessionName, path: PathBuf },
     #[error("{0} appeared since it was checked. Try again")]
     Appeared(AgentName),
     #[error("{branch} is checked out at {}, {}", .path.display(), says("outside the agent worktrees"))]
@@ -345,6 +348,11 @@ pub struct Unlisted {
 
 pub(crate) fn find_session(svc: Services<'_>, name: &SessionName) -> Result<Option<SessionInfo>> {
     Ok(svc.host.sessions()?.into_iter().find(|s| &s.name == name))
+}
+
+/// What the session named after `site` is to it.
+fn tenancy(svc: Services<'_>, site: &Site) -> Result<Tenancy> {
+    Ok(Tenancy::look(svc.host, svc.layout, site)?)
 }
 
 fn is_live(svc: Services<'_>, name: &SessionName) -> Result<bool> {
@@ -943,14 +951,19 @@ fn start_found(
 /// Attach to the session for `repo`'s main checkout, starting it if there
 /// isn't one (named after the repo, running `harness`). Either way the
 /// repo joins the list, so it stays shown once the session is gone.
+/// Refused when the session of that name was launched in another directory.
 pub fn open_repo(svc: Services<'_>, repo: &RepoRoot, harness: &dyn Harness) -> Result<Launch> {
-    let at = Startable::main(listable(svc, repo)?);
-    let name = at.name();
-    let launch = match find_session(svc, &name)?.map(|s| s.status) {
-        Some(SessionStatus::Live { .. }) => {
-            join_in(svc, &name, None, Some(repo.path().to_path_buf()))?
-        }
-        Some(SessionStatus::Exited { .. }) | None => start(svc, &at, harness, None)?,
+    let hosted = listable(svc, repo)?;
+    let name = hosted.host().session().clone();
+    let occupant: Occupant = match tenancy(svc, &Site::Main(hosted.clone()))? {
+        Tenancy::Theirs { at } => return Err(Error::SessionElsewhere { name, path: at }),
+        Tenancy::Ours(session) => session.into(),
+        Tenancy::Unplaced(session) => session.into(),
+        Tenancy::Vacant(vacancy) => vacancy.into(),
+    };
+    let launch = match occupant.presence() {
+        Some(Presence::Live) => join_in(svc, &name, None, Some(repo.path().to_path_buf()))?,
+        Some(Presence::Exited) | None => start(svc, &Startable::main(hosted), harness, None)?,
     };
     svc.store.list_repo(repo)?;
     Ok(launch)
