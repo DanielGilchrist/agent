@@ -4,6 +4,7 @@ pub mod brand;
 pub mod command;
 pub mod complete;
 pub mod config;
+pub mod conversation;
 pub mod discover;
 pub mod editor;
 pub mod keyspec;

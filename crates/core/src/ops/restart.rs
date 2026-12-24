@@ -5,6 +5,7 @@ use super::{
     start_found,
 };
 use crate::activity::{Activity, BackgroundCommands, Busy, counted_commands};
+use crate::conversation::OwnConversation;
 use crate::model::{Presence, Running, Startable, ToStop};
 use crate::names::SessionName;
 use crate::ports::{HarnessId, Lookup, SurvivorState};
@@ -415,11 +416,9 @@ fn plan_for(
         .record(&name)?
         .ok_or_else(|| Error::NoRecord(name.clone()))?;
     let harness = svc.harness(record.harness())?;
+    let own = OwnConversation::of(svc.store, &name)?;
     let activity = svc.store.activities()?.remove(&name);
-    let lookup = harness.survivor(
-        at.cwd(),
-        activity.as_ref().and_then(|a| a.transcript.as_ref()),
-    )?;
+    let lookup = harness.survivor(at.cwd(), &own)?;
     if matches!(lookup, Lookup::Elsewhere) {
         return Err(Error::OpenElsewhere {
             name,
@@ -493,9 +492,9 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
         End::Started => Some(Installed::find(harness)?),
         End::LeftExited => None,
     };
+    let own = OwnConversation::of(svc.store, &name)?;
     let activity = svc.store.activities()?.remove(&name);
-    let transcript = activity.as_ref().and_then(|a| a.transcript.as_ref());
-    let looked = || match harness.survivor(plan.at.cwd(), transcript)? {
+    let looked = || match harness.survivor(plan.at.cwd(), &own)? {
         Lookup::Elsewhere => Err(Error::OpenElsewhere {
             name: name.clone(),
             label: plan.label,

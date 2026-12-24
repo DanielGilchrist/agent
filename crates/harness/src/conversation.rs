@@ -36,15 +36,22 @@ impl SessionId {
         (plain && !raw.is_empty() && !raw.starts_with('-')).then(|| Self(raw.to_string()))
     }
 
+    /// One for a new conversation. `--session-id` only takes a UUID.
+    pub(crate) fn unused() -> Self {
+        Self(uuid::Uuid::new_v4().to_string())
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 
-    fn transcript_in(&self, dir: &Path) -> PathBuf {
+    pub(crate) fn transcript_in(&self, dir: &Path) -> PathBuf {
         dir.join(format!("{}.jsonl", self.0))
     }
 
-    fn has_messages_in(&self, dir: &Path) -> io::Result<bool> {
+    /// Whether there is anything to `--resume`, which refuses a session with
+    /// no messages.
+    pub(crate) fn has_messages_in(&self, dir: &Path) -> io::Result<bool> {
         match has_user_prompt(&self.transcript_in(dir)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             other => other,
@@ -81,7 +88,7 @@ pub(crate) struct Conversation {
 }
 
 impl Conversation {
-    fn starting_at(id: SessionId) -> Self {
+    pub(crate) fn starting_at(id: SessionId) -> Self {
         Self {
             ids: vec![id],
             holder: 0,
@@ -112,6 +119,10 @@ impl Conversation {
 
     pub(crate) fn ids(&self) -> impl Iterator<Item = &SessionId> {
         self.ids.iter()
+    }
+
+    pub(crate) fn holds(&self, id: &SessionId) -> bool {
+        self.ids.contains(id)
     }
 
     /// The session to `--resume`: the newest that holds messages, or the one

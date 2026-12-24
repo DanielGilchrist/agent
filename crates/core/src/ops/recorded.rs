@@ -1,7 +1,8 @@
 use super::{Delivery, Error, Result, Services, drop_seen, is_live, mark_launch};
+use crate::conversation::OwnConversation;
 use crate::model::Startable;
 use crate::names::{Prompt, SessionName};
-use crate::ports::{AgentRecord, Harness, HostError, PaneCommand, Replaced, Word};
+use crate::ports::{AgentRecord, Harness, HostError, PaneCommand, Replaced, StoreError, Word};
 
 /// An agent whose record is stored for the session [`create`](Self::create)
 /// starts. It is the only source of the `agent exec` command, which reads the
@@ -33,7 +34,8 @@ impl<'a> Recorded<'a> {
         let mut without_this_start = before
             .clone()
             .unwrap_or_else(|| AgentRecord::new(harness.id().clone(), None));
-        drop_seen(&mut without_this_start, harness, at.cwd());
+        let own = OwnConversation::of(svc.store, &at.name())?;
+        drop_seen(&mut without_this_start, harness, at.cwd(), &own);
         let stored = without_this_start.clone().relaunched(prompt);
         replace(svc, &at.name(), before.as_ref(), &stored)?;
         Ok(Self {
@@ -76,15 +78,31 @@ impl<'a> Recorded<'a> {
     /// may still come up and its `agent exec` needs one.
     fn withdraw(&self) {
         let name = self.at.name();
-        match self
-            .svc
-            .store
-            .replace_record(&name, Some(&self.stored), &self.without_this_start)
-        {
-            Ok(Replaced::Done | Replaced::Changed) => {}
-            Err(e) => self.svc.store.note(&format!(
+        if let Err(e) = self.take_prompt_back(&name) {
+            self.svc.store.note(&format!(
                 "{name}: the prompt of a failed start is still pending: {e}"
-            )),
+            ));
+        }
+    }
+
+    /// Its `agent exec` may have rewritten the record since, keeping the
+    /// prompt. A record with another pending prompt is left alone.
+    fn take_prompt_back(&self, name: &SessionName) -> Result<(), StoreError> {
+        let mut read = self.stored.clone();
+        let mut record = self.without_this_start.clone();
+        loop {
+            match self.svc.store.replace_record(name, Some(&read), &record)? {
+                Replaced::Done => return Ok(()),
+                Replaced::Changed => {}
+            }
+            let Some(theirs) = self.svc.store.record(name)? else {
+                return Ok(());
+            };
+            if theirs.pending() != self.stored.pending() {
+                return Ok(());
+            }
+            record = theirs.clone().with_pending_of(&self.without_this_start);
+            read = theirs;
         }
     }
 }

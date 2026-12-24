@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::activity::{
-    Activity, Input, MainEvent, Move, Reported, Standing, TaskId, ToolId, TranscriptRef,
+    Activity, Current, Event, Input, Launched, MainEvent, Move, Reported, Standing, Talk, TaskId,
+    ToolId, TranscriptRef,
 };
+use crate::conversation::OwnConversation;
 use crate::model::{Head, HostedWorktree, Running, Startable, Worktree};
 use crate::names::{BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
 use crate::ops::Services;
@@ -20,9 +22,9 @@ use crate::ports::{
     AgentRecord, Attachment, Began, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches,
     CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase,
     Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError, HarnessId, Harnesses, Hint,
-    HostError, LaunchCtx, ListError, Listing, Liveness, LocalBranch, Lookup, Observation,
-    PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch, RemoteRef, Rendering,
-    Replaced, RepoWorktrees, Seen, SessionHost, SessionInfo, SessionStatus, Stop, Store,
+    HostError, LaunchCtx, Launching, ListError, Listing, Liveness, LocalBranch, Lookup,
+    Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch, RemoteRef,
+    Rendering, Replaced, RepoWorktrees, Seen, SessionHost, SessionInfo, SessionStatus, Stop, Store,
     StoreError, Survivor, SurvivorState, TranscriptStamp, Unlisted, Unlisting, Vcs, WhenDown, Word,
     WorktreeFacts, WorktreeStart,
 };
@@ -733,6 +735,8 @@ pub struct MemStore {
     pub hints_shown: Mutex<Vec<Hint>>,
     /// Applying a report fails, as when the state directory can't be written.
     pub report_fails: Mutex<bool>,
+    /// Applying only the report that a launch is about to happen fails.
+    pub mark_fails: Mutex<bool>,
     pub notes: Mutex<Vec<String>>,
     /// The sessions with a scratch directory.
     pub scratches: Mutex<Vec<SessionName>>,
@@ -849,7 +853,13 @@ impl Store for MemStore {
 
     fn report(&self, name: &SessionName, event: Reported) -> Result<(), StoreError> {
         self.journal.push(Step::Report(name.clone()));
-        if *self.report_fails.lock().expect("lock") {
+        let marking = matches!(
+            event.event,
+            Event::Main(MainEvent::Launched(Launched::Marked))
+        );
+        if *self.report_fails.lock().expect("lock")
+            || (marking && *self.mark_fails.lock().expect("lock"))
+        {
             return Err(StoreError::Io {
                 path: std::path::PathBuf::from("/state"),
                 source: std::io::Error::other("read-only"),
@@ -943,6 +953,28 @@ pub enum Lurking {
 
 type Lurkers = Arc<Mutex<HashMap<PathBuf, Lurking>>>;
 
+/// An agent never launched, for the tests of a harness.
+pub fn never_launched() -> OwnConversation {
+    OwnConversation::NotYet
+}
+
+pub fn last_in(
+    current: Current,
+    earlier: impl IntoIterator<Item = (TranscriptRef, SystemTime)>,
+) -> OwnConversation {
+    OwnConversation::Last {
+        current,
+        earlier: earlier.into_iter().collect(),
+    }
+}
+
+/// An agent only an older binary launched, beside agents in `others`.
+pub fn unrecorded(others: impl IntoIterator<Item = TranscriptRef>) -> OwnConversation {
+    OwnConversation::Unrecorded {
+        others: others.into_iter().collect(),
+    }
+}
+
 /// Launches `fake [bootstrap]`. Submits a prompt followed by a carriage
 /// return. Reports activity when told to.
 pub struct FakeHarness {
@@ -964,6 +996,9 @@ pub struct FakeHarness {
     pub missing: AtomicBool,
     /// The scratch directory each read of a command's output was given.
     pub outputs_read_in: Mutex<Vec<Option<PathBuf>>>,
+    /// What each launch was told is the agent's conversation. One it isn't
+    /// told of starts at `/t/<session>-<how many launches so far>`.
+    pub launched_in: Mutex<Vec<OwnConversation>>,
     pub journal: Journal,
 }
 
@@ -986,6 +1021,7 @@ impl FakeHarness {
             no_image_paste: AtomicBool::new(false),
             missing: AtomicBool::new(false),
             outputs_read_in: Mutex::new(Vec::new()),
+            launched_in: Mutex::new(Vec::new()),
             journal,
         }
     }
@@ -1028,7 +1064,12 @@ impl Harness for FakeHarness {
         &self.id
     }
 
-    fn acknowledged(&self, _: &Path, _: &PendingPrompt) -> Result<Option<Seen>, HarnessError> {
+    fn acknowledged(
+        &self,
+        _: &Path,
+        _: &OwnConversation,
+        _: &PendingPrompt,
+    ) -> Result<Option<Seen>, HarnessError> {
         Ok(self
             .active
             .load(Ordering::SeqCst)
@@ -1047,8 +1088,18 @@ impl Harness for FakeHarness {
         })
     }
 
-    fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<LaunchSpec, HarnessError> {
-        Ok(LaunchSpec::new("fake").args(ctx.bootstrap.map(Prompt::as_str)))
+    fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<Launching, HarnessError> {
+        let mut launched = self.launched_in.lock().expect("lock");
+        launched.push(ctx.conversation.clone());
+        let opens = match ctx.conversation {
+            OwnConversation::Last { current, .. } => current.clone(),
+            OwnConversation::NotYet | OwnConversation::Unrecorded { .. } => Current {
+                at: TranscriptRef::new(format!("/t/{}-{}", ctx.session, launched.len())),
+                talk: Talk::Unspoken,
+            },
+        };
+        let spec = LaunchSpec::new("fake").args(ctx.bootstrap.map(Prompt::as_str));
+        Ok(Launching::new(spec, opens))
     }
 
     fn submit(&self, prompt: &Prompt) -> Vec<u8> {
@@ -1063,7 +1114,7 @@ impl Harness for FakeHarness {
         &self,
         _: &Path,
         scratch: Option<&Path>,
-        _: Option<&TranscriptRef>,
+        _: &OwnConversation,
         _: &TaskId,
     ) -> Result<CommandOutput, HarnessError> {
         self.outputs_read_in
@@ -1073,7 +1124,7 @@ impl Harness for FakeHarness {
         Ok(CommandOutput::Unlocated)
     }
 
-    fn survivor(&self, workdir: &Path, _: Option<&TranscriptRef>) -> Result<Lookup, HarnessError> {
+    fn survivor(&self, workdir: &Path, _: &OwnConversation) -> Result<Lookup, HarnessError> {
         if self.lookup_fails.load(Ordering::SeqCst) {
             return Err(HarnessError {
                 context: "reading the registry".into(),

@@ -225,11 +225,8 @@ enum Place {
 }
 
 impl Registered {
-    fn in_chain(&self, conversations: &[Conversation]) -> bool {
-        matches!(self.spare, Role::Worker)
-            && conversations
-                .iter()
-                .any(|c| c.ids().any(|id| *id == self.session))
+    fn in_chain(&self, conversation: &Conversation) -> bool {
+        matches!(self.spare, Role::Worker) && conversation.holds(&self.session)
     }
 
     fn place(&self, workdir: &Path) -> Place {
@@ -249,13 +246,13 @@ pub(crate) struct Search {
     pub(crate) unreadable: Vec<PathBuf>,
 }
 
-/// The background session running any of `conversations`, preferring one with a job
+/// The background session running `conversation`, preferring one with a job
 /// id and then one in `workdir`. An entry whose process is gone, a spare, or
 /// another conversation's doesn't count. A file that vanishes or isn't text
 /// between listing and reading is skipped like any other junk.
 pub(crate) fn find(
     sessions: &Path,
-    conversations: &[Conversation],
+    conversation: &Conversation,
     workdir: &Path,
 ) -> Result<Search, HarnessError> {
     let read = |source| HarnessError {
@@ -283,7 +280,7 @@ pub(crate) fn find(
             continue;
         };
         match serde_json::from_str::<Registered>(&text) {
-            Ok(registered) if registered.in_chain(conversations) => {
+            Ok(registered) if registered.in_chain(conversation) => {
                 let place = registered.place(workdir);
                 candidates.extend(
                     match registered.kind {
@@ -296,11 +293,8 @@ pub(crate) fn find(
             }
             Ok(_) => {}
             Err(_) => {
-                let ours = serde_json::from_str::<Whose>(&text).is_ok_and(|whose| {
-                    conversations
-                        .iter()
-                        .any(|c| c.ids().any(|id| *id == whose.session))
-                });
+                let ours = serde_json::from_str::<Whose>(&text)
+                    .is_ok_and(|whose| conversation.holds(&whose.session));
                 if ours {
                     unreadable.push(path);
                 }

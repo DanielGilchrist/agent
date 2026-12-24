@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -6,14 +6,15 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use agent_core::activity::{
-    About, AgentId, Background, CommandLine, CommandListing, Common, Input, ListedCommand,
-    MainEvent, Reported, Standing, SubagentEvent, TaskId, ToolId, TranscriptRef,
+    About, AgentId, Background, CommandLine, CommandListing, Common, Current, Input, ListedCommand,
+    MainEvent, Reported, Standing, SubagentEvent, Talk, TaskId, ToolId, TranscriptRef,
 };
 use agent_core::config::HarnessTables;
+use agent_core::conversation::OwnConversation;
 use agent_core::names::Prompt;
 use agent_core::ports::{
-    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, Harnesses, LaunchCtx, Log,
-    Lookup, Outcome, PendingPrompt, Probe, Seen, TranscriptStamp, ends_with_report,
+    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, Harnesses, LaunchCtx,
+    Launching, Log, Lookup, Outcome, PendingPrompt, Probe, Seen, TranscriptStamp, ends_with_report,
 };
 use agent_core::process::{LaunchSpec, quiet};
 use serde::Deserialize;
@@ -152,7 +153,7 @@ impl Claude {
         workdir: &Path,
         notes: &mut Vec<String>,
     ) -> Result<Option<Joinable>, HarnessError> {
-        let search = background::find(&self.sessions, std::slice::from_ref(conversation), workdir)?;
+        let search = background::find(&self.sessions, conversation, workdir)?;
         if !search.unreadable.is_empty() {
             notes.push(unreadable_registry(&search.unreadable));
         }
@@ -194,10 +195,10 @@ impl Claude {
     fn output_named_by_transcripts(
         &self,
         workdir: &Path,
-        at: Option<&TranscriptRef>,
+        own: &OwnConversation,
         task: &TaskId,
     ) -> io::Result<Located> {
-        match self.activity_file(workdir, at)? {
+        match self.activity_file(workdir, own)? {
             Some(transcript) => self.outputs.of(&transcript, task),
             None => Ok(Located::Nowhere),
         }
@@ -231,7 +232,7 @@ impl Claude {
         let mut found = Vec::new();
         for entry in entries {
             let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "jsonl") {
+            if is_transcript(&path) {
                 let meta = std::fs::metadata(&path)?;
                 found.push((path, meta));
             }
@@ -270,103 +271,264 @@ impl Claude {
         Ok(newest.map(|(_, path)| path))
     }
 
-    /// The transcript of the conversation the transcript file `at` names
-    /// belongs to, if that is under the projects directory: the one holding
-    /// its messages, which is not `at`'s own when the conversation has moved
-    /// on from it.
-    fn named_transcript(&self, at: &TranscriptRef) -> io::Result<Option<PathBuf>> {
-        Ok(match self.named(at)? {
-            None => None,
-            Some(Named::File(path)) => Some(path),
-            Some(Named::Chain { dir, conversation }) => {
-                Some(conversation.transcript_in(&dir)).filter(|live| live.is_file())
-            }
-        })
-    }
-
-    /// The conversation the transcript file `at` names belongs to, followed
-    /// to where it has moved on to. Its session ids include the one a
-    /// running process is registered under, which a `/clear` not yet
-    /// followed by a message leaves out of what `launch` would resume.
-    fn conversation_at(&self, at: &TranscriptRef) -> io::Result<Option<Conversation>> {
-        Ok(match self.named(at)? {
-            Some(Named::Chain { conversation, .. }) => Some(conversation),
-            Some(Named::File(_)) | None => None,
-        })
-    }
-
-    fn named(&self, at: &TranscriptRef) -> io::Result<Option<Named>> {
-        let Some(path) = self.named_file(at) else {
+    /// The conversation the transcript `at` names belongs to, followed to
+    /// where it has moved on to, whether or not that transcript was ever
+    /// written. `None` when it isn't one under the projects directory. Its
+    /// directory stays spelled as `at` has it, so what a launch reports is
+    /// what the hooks will.
+    fn kept(&self, at: &TranscriptRef) -> io::Result<Option<Kept>> {
+        let path = at.path();
+        let Some(id) = session_of(path).filter(|_| is_transcript(path)) else {
             return Ok(None);
         };
-        let Some(start) = session_of(&path) else {
-            return Ok(Some(Named::File(path)));
+        let Some(dir) = path.parent().filter(|dir| self.is_project(dir)) else {
+            return Ok(None);
         };
-        let dir = path.parent().unwrap_or(&self.projects).to_path_buf();
-        let conversation = self.chains.of(&dir, start)?;
-        Ok(Some(Named::Chain { dir, conversation }))
+        Ok(Some(Kept {
+            dir: dir.to_path_buf(),
+            conversation: self.chains.of(dir, id)?,
+        }))
     }
 
-    /// The transcript file `at` names, if it is one under the projects
+    /// Whether `dir` is under the projects directory, or will be: Claude Code
+    /// makes a project's with the first transcript in it.
+    fn is_project(&self, dir: &Path) -> bool {
+        match resolved_inside(&self.projects, dir) {
+            Ok(found) => found.is_some(),
+            Err(_) => {
+                dir.parent() == Some(&self.projects) && dir.file_name().is_some() && !dir.exists()
+            }
+        }
+    }
+
+    /// `path` resolved, if it is a transcript file under the projects
     /// directory.
-    fn named_file(&self, at: &TranscriptRef) -> Option<PathBuf> {
-        let (path, _) = resolved_inside(&self.projects, at.path()).ok().flatten()?;
-        (path.extension().is_some_and(|e| e == "jsonl") && path.is_file()).then_some(path)
+    fn transcript_file(&self, path: &Path) -> Option<PathBuf> {
+        let (path, _) = resolved_inside(&self.projects, path).ok().flatten()?;
+        (is_transcript(&path) && path.is_file()).then_some(path)
     }
 
-    /// The transcript of the agent's current conversation: the one the hooks
-    /// named, if it is a transcript file under the projects directory, and
-    /// otherwise the one `launch` would resume.
-    fn activity_file(
+    /// The transcript of the agent's own conversation, if it has been written.
+    fn activity_file(&self, workdir: &Path, own: &OwnConversation) -> io::Result<Option<PathBuf>> {
+        let kept = self.own(workdir, own)?;
+        Ok(kept.and_then(|kept| self.transcript_file(&kept.transcript())))
+    }
+
+    /// The agent's own conversation.
+    fn own(&self, workdir: &Path, own: &OwnConversation) -> io::Result<Option<Kept>> {
+        match own {
+            OwnConversation::NotYet { .. } => Ok(None),
+            OwnConversation::Last {
+                current, earlier, ..
+            } => self.last(&current.at, earlier),
+            OwnConversation::Unrecorded { others, .. } => self.newest_unclaimed(workdir, others),
+        }
+    }
+
+    /// The conversation at `at`. A fork made to run in the background reports
+    /// its own transcript before it has any messages, and nothing in there
+    /// says where it came from. The transcript the agent was in before does.
+    fn last(
+        &self,
+        at: &TranscriptRef,
+        earlier: &BTreeMap<TranscriptRef, SystemTime>,
+    ) -> io::Result<Option<Kept>> {
+        let Some(kept) = self.kept(at)? else {
+            return Ok(None);
+        };
+        if kept.has_messages()? {
+            return Ok(Some(kept));
+        }
+        for before in earlier.keys() {
+            if let Some(origin) = self.kept(before)?
+                && kept
+                    .conversation
+                    .ids()
+                    .all(|id| origin.conversation.holds(id))
+                && origin.has_messages()?
+            {
+                return Ok(Some(origin));
+            }
+        }
+        Ok(Some(kept))
+    }
+
+    /// The newest conversation in `workdir`'s project that the user has
+    /// spoken in and that isn't one of `others`, followed to where it has
+    /// moved on to. A guess, for an agent launched before its conversation was
+    /// recorded.
+    fn newest_unclaimed(
         &self,
         workdir: &Path,
-        at: Option<&TranscriptRef>,
-    ) -> io::Result<Option<PathBuf>> {
-        if let Some(named) = at
-            .map(|at| self.named_transcript(at))
-            .transpose()?
-            .flatten()
-        {
-            return Ok(Some(named));
+        others: &BTreeSet<TranscriptRef>,
+    ) -> io::Result<Option<Kept>> {
+        for found in self.unclaimed(workdir, others)? {
+            let (_, path, kept) = found?;
+            if has_user_prompt(&path)? {
+                return Ok(Some(kept));
+            }
         }
-        let workdir = workdir.canonicalize()?;
-        let dir = self.project_dir(&workdir);
-        Ok(self
-            .resumable(&workdir)?
-            .map(|conversation| conversation.transcript_in(&dir)))
+        Ok(None)
     }
 
-    /// The conversation to resume: the newest transcript written since the
-    /// worktree was created that the user has spoken in, followed to where
-    /// the conversation has moved on to. Older ones belong to a previous
-    /// agent that used the same name. `/clear` starts a new transcript, so
-    /// the newest is the one the user means, and a launch that died before
-    /// any message leaves one with no user prompt, which is skipped.
-    fn resumable(&self, workdir: &Path) -> io::Result<Option<Conversation>> {
-        let born = std::fs::metadata(workdir)?
+    /// The transcripts in `workdir`'s project that aren't of one of `others`,
+    /// the last written first, and the conversation each belongs to. One last
+    /// written before the worktree was created belongs to a previous agent that
+    /// used the same name.
+    fn unclaimed(
+        &self,
+        workdir: &Path,
+        others: &BTreeSet<TranscriptRef>,
+    ) -> io::Result<impl Iterator<Item = io::Result<(SystemTime, PathBuf, Kept)>>> {
+        let workdir = workdir.canonicalize()?;
+        let born = std::fs::metadata(&workdir)?
             .created()
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let mut recent: Vec<(SystemTime, PathBuf)> = self
-            .transcripts(workdir)?
+            .transcripts(&workdir)?
             .into_iter()
             .map(|(path, meta)| Ok((meta.modified()?, path)))
             .collect::<io::Result<_>>()?;
         recent.retain(|(modified, _)| *modified >= born);
         recent.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-        for (_, path) in recent {
-            if !has_user_prompt(&path)? {
-                continue;
+        let claimed = self.kept_all(others)?;
+        let dir = self.project_dir(&workdir);
+        Ok(recent.into_iter().filter_map(move |(modified, path)| {
+            let conversation = match self.chains.of(&dir, session_of(&path)?) {
+                Ok(conversation) => conversation,
+                Err(e) => return Some(Err(e)),
+            };
+            let theirs = claimed.iter().any(|theirs| theirs.shares(&conversation));
+            let dir = dir.clone();
+            (!theirs).then_some(Ok((modified, path, Kept { dir, conversation })))
+        }))
+    }
+
+    fn kept_all<'a>(
+        &self,
+        transcripts: impl IntoIterator<Item = &'a TranscriptRef>,
+    ) -> io::Result<Vec<Kept>> {
+        transcripts
+            .into_iter()
+            .filter_map(|at| self.kept(at).transpose())
+            .collect()
+    }
+
+    /// When a conversation the agent has been in since `since` was last
+    /// written to. Another agent can have gone on in one it left before that.
+    fn last_written(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+        since: SystemTime,
+    ) -> io::Result<Option<SystemTime>> {
+        match own {
+            OwnConversation::NotYet { .. } => Ok(None),
+            OwnConversation::Last {
+                current, earlier, ..
+            } => {
+                let been_in = earlier
+                    .iter()
+                    .filter(|(_, left)| **left >= since)
+                    .map(|(at, _)| at);
+                Ok(self
+                    .kept_all(been_in.chain([&current.at]))?
+                    .iter()
+                    .flat_map(Kept::transcripts)
+                    .filter_map(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
+                    .max())
             }
-            if let Some(id) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(SessionId::parse)
-            {
-                return self.chains.of(&self.project_dir(workdir), id).map(Some);
+            OwnConversation::Unrecorded { others, .. } => {
+                let newest = self.unclaimed(workdir, others)?.next().transpose()?;
+                Ok(newest.map(|(modified, ..)| modified))
             }
         }
-        Ok(None)
     }
+
+    /// What a launch in `workdir` has to go on from. `kept` is where `own` was
+    /// found.
+    fn left_of(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+        kept: Option<Kept>,
+    ) -> io::Result<Left> {
+        let current = match own {
+            OwnConversation::NotYet { .. } | OwnConversation::Unrecorded { .. } => None,
+            OwnConversation::Last { current, .. } => Some(current),
+        };
+        Ok(match (kept, current) {
+            (Some(kept), _) if kept.has_messages()? => Left::Messages(kept),
+            (_, None) => Left::Nothing,
+            (Some(kept), Some(current)) if current.talk == Talk::Unspoken => {
+                let id = kept.conversation.resumable().clone();
+                if id.transcript_in(&self.project_dir(workdir)).exists() {
+                    Left::Nothing
+                } else {
+                    Left::Unused(id)
+                }
+            }
+            (_, Some(current)) => Left::Lost(current.at.clone()),
+        })
+    }
+}
+
+/// What is left of an agent's own conversation when it is launched again.
+enum Left {
+    Messages(Kept),
+    /// Nothing was ever said in it, so its id is still free to start with.
+    Unused(SessionId),
+    /// There was none, or nothing was said in it and its id is taken.
+    Nothing,
+    /// It was spoken in and its messages are gone, or its transcript isn't one
+    /// under the projects directory.
+    Lost(TranscriptRef),
+}
+
+/// A conversation and the project directory its transcripts are in.
+struct Kept {
+    dir: PathBuf,
+    conversation: Conversation,
+}
+
+impl Kept {
+    /// Where its messages are, or will be.
+    fn transcript(&self) -> PathBuf {
+        self.conversation.transcript_in(&self.dir)
+    }
+
+    fn transcripts(&self) -> impl Iterator<Item = PathBuf> {
+        self.conversation
+            .ids()
+            .map(|id| id.transcript_in(&self.dir))
+    }
+
+    fn has_messages(&self) -> io::Result<bool> {
+        self.conversation.resumable().has_messages_in(&self.dir)
+    }
+
+    fn current(&self) -> io::Result<Current> {
+        Ok(Current {
+            at: transcript_ref(&self.transcript()),
+            talk: if self.has_messages()? {
+                Talk::Spoken
+            } else {
+                Talk::Unspoken
+            },
+        })
+    }
+
+    fn shares(&self, other: &Conversation) -> bool {
+        self.conversation.ids().any(|id| other.holds(id))
+    }
+}
+
+fn is_transcript(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "jsonl")
+}
+
+fn transcript_ref(path: &Path) -> TranscriptRef {
+    TranscriptRef::new(path.to_string_lossy())
 }
 
 fn command(program: &OsStr) -> std::process::Command {
@@ -395,16 +557,6 @@ enum Joinable {
     Unaddressable {
         pid: agent_core::activity::Pid,
         why: background::Unaddressed,
-    },
-}
-
-/// What a transcript named by the hooks is.
-enum Named {
-    /// A transcript file whose name isn't a session id.
-    File(PathBuf),
-    Chain {
-        dir: PathBuf,
-        conversation: Conversation,
     },
 }
 
@@ -493,19 +645,20 @@ impl Harness for Claude {
         &self.program
     }
 
-    fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<LaunchSpec, HarnessError> {
+    fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<Launching, HarnessError> {
         let workdir = ctx.workdir.canonicalize().map_err(|source| HarnessError {
             context: format!("resolving {}", ctx.workdir.display()),
             source,
         })?;
-        let resume = self.resumable(&workdir).map_err(|source| HarnessError {
+        let looking = |source| HarnessError {
             context: "looking for a conversation to resume".into(),
             source,
-        })?;
+        };
+        let own = self.own(&workdir, ctx.conversation).map_err(looking)?;
 
         let mut notes = Vec::new();
-        if let Some(conversation) = &resume
-            && let Some(found) = self.in_background(conversation, &workdir, &mut notes)?
+        if let Some(own) = &own
+            && let Some(found) = self.in_background(&own.conversation, &workdir, &mut notes)?
         {
             let survivor = match found {
                 Joinable::Attach(survivor) => survivor,
@@ -528,7 +681,10 @@ impl Harness for Claude {
                         .env_remove(INHERITED_SESSION_ENV.iter().copied())
                         .args(["attach", survivor.job.as_str()])
                         .untraced();
-                    return Ok(notes.into_iter().fold(spec, LaunchSpec::noting));
+                    return Ok(Launching::new(
+                        notes.into_iter().fold(spec, LaunchSpec::noting),
+                        own.current().map_err(looking)?,
+                    ));
                 }
                 Some(_) => stopping::stop(
                     self.processes.as_ref(),
@@ -538,6 +694,27 @@ impl Harness for Claude {
                 )?,
             }
         }
+
+        let left = self
+            .left_of(&workdir, ctx.conversation, own)
+            .map_err(looking)?;
+        let new = |id| Kept {
+            dir: self.project_dir(&workdir),
+            conversation: Conversation::starting_at(id),
+        };
+        let (flag, opens) = match left {
+            Left::Messages(kept) => ("--resume", kept),
+            Left::Unused(id) => ("--session-id", new(id)),
+            Left::Nothing => ("--session-id", new(SessionId::unused())),
+            Left::Lost(at) => {
+                notes.push(format!(
+                    "{}: its conversation at {} can't be resumed, so it starts a new one",
+                    ctx.session,
+                    at.as_str()
+                ));
+                ("--session-id", new(SessionId::unused()))
+            }
+        };
 
         let mut spec = LaunchSpec::new(self.program.as_os_str())
             .cwd(&workdir)
@@ -558,18 +735,17 @@ impl Harness for Claude {
             .collect();
         spec = spec
             .arg("--settings")
-            .arg(launch_settings(ctx.report, ctx.session.as_str(), &dirs));
-        if let Some(conversation) = resume {
-            spec = spec.args(["--resume", conversation.resumable().as_str()]);
-        }
+            .arg(launch_settings(ctx.report, ctx.session.as_str(), &dirs))
+            .args([flag, opens.conversation.resumable().as_str()]);
         let spec = notes.into_iter().fold(spec, LaunchSpec::noting);
-        Ok(match ctx.bootstrap {
+        let spec = match ctx.bootstrap {
             Some(prompt) => spec.arg("--").arg(prompt.as_str()),
             None => spec,
-        })
+        };
+        Ok(Launching::new(spec, opens.current().map_err(looking)?))
     }
 
-    fn survivor(&self, workdir: &Path, at: Option<&TranscriptRef>) -> Result<Lookup, HarnessError> {
+    fn survivor(&self, workdir: &Path, own: &OwnConversation) -> Result<Lookup, HarnessError> {
         let read = |source| HarnessError {
             context: "looking for the conversation's background session".into(),
             source,
@@ -579,16 +755,10 @@ impl Harness for Claude {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Lookup::Gone),
             Err(e) => return Err(read(e)),
         };
-        let named = at
-            .map(|at| self.conversation_at(at))
-            .transpose()
-            .map_err(read)?
-            .flatten();
-        let conversations: Vec<Conversation> = named
-            .into_iter()
-            .chain(self.resumable(&workdir).map_err(read)?)
-            .collect();
-        let search = background::find(&self.sessions, &conversations, &workdir)?;
+        let Some(own) = self.own(&workdir, own).map_err(read)? else {
+            return Ok(Lookup::Gone);
+        };
+        let search = background::find(&self.sessions, &own.conversation, &workdir)?;
         match search.found {
             Some(Found::Attachable(survivor)) => {
                 Ok(Lookup::Survivor(agent_core::ports::Survivor::new(
@@ -624,13 +794,14 @@ impl Harness for Claude {
         let Some(to) = session_of(to.path()) else {
             return false;
         };
-        self.conversation_at(from)
-            .is_ok_and(|found| found.is_some_and(|c| c.ids().any(|id| *id == to)))
+        self.kept(from)
+            .is_ok_and(|found| found.is_some_and(|kept| kept.conversation.holds(&to)))
     }
 
     fn acknowledged(
         &self,
         workdir: &Path,
+        own: &OwnConversation,
         pending: &PendingPrompt,
     ) -> Result<Option<Seen>, HarnessError> {
         let context = || format!("reading transcripts for {}", workdir.display());
@@ -638,14 +809,12 @@ impl Harness for Claude {
             context: context(),
             source,
         })?;
-        let transcripts = self.transcripts(&workdir).map_err(|source| HarnessError {
-            context: context(),
-            source,
-        })?;
-        let latest = transcripts
-            .iter()
-            .filter_map(|(_, meta)| meta.modified().ok())
-            .max();
+        let latest = self
+            .last_written(&workdir, own, pending.since)
+            .map_err(|source| HarnessError {
+                context: context(),
+                source,
+            })?;
         Ok(latest.filter(|m| *m >= pending.since).map(Seen::at))
     }
 
@@ -691,18 +860,16 @@ impl Harness for Claude {
             })
     }
 
-    /// The activity in the transcript the hooks last named, or failing that the
-    /// worktree's newest conversation.
     fn activity_detail(
         &self,
         workdir: &Path,
-        at: Option<&TranscriptRef>,
+        own: &OwnConversation,
     ) -> Result<Option<ActivityDetail>, HarnessError> {
         let context = |source| HarnessError {
             context: "reading the transcript of the current activity".into(),
             source,
         };
-        let Some(file) = self.activity_file(workdir, at).map_err(context)? else {
+        let Some(file) = self.activity_file(workdir, own).map_err(context)? else {
             return Ok(None);
         };
         activity::read(&file).map_err(context)
@@ -712,7 +879,7 @@ impl Harness for Claude {
         &self,
         workdir: &Path,
         scratch: Option<&Path>,
-        at: Option<&TranscriptRef>,
+        own: &OwnConversation,
         task: &TaskId,
     ) -> Result<CommandOutput, HarnessError> {
         let context = |source| HarnessError {
@@ -735,7 +902,7 @@ impl Harness for Claude {
             }
             None => None,
         };
-        let claimed = match self.output_named_by_transcripts(workdir, at, task) {
+        let claimed = match self.output_named_by_transcripts(workdir, own, task) {
             Ok(Located::At(claimed)) => claimed,
             Ok(Located::Nowhere) => {
                 return match refused {
@@ -765,7 +932,8 @@ impl Harness for Claude {
             source,
         };
         let calls: BTreeSet<&ToolId> = standing.calls().collect();
-        let Some(path) = self.named_transcript(at).map_err(context)? else {
+        let kept = self.kept(at).map_err(context)?;
+        let Some(path) = kept.and_then(|kept| self.transcript_file(&kept.transcript())) else {
             return Ok(Probe::NoTranscript);
         };
         let meta = std::fs::metadata(&path).map_err(context)?;
@@ -1605,9 +1773,28 @@ fn background_commands(tasks: &[Lenient<BackgroundTask>]) -> Vec<ListedCommand> 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use agent_core::activity::Activity;
     use agent_core::ports::{CallState, LogEntry};
+    use agent_core::testing::{last_in, never_launched, unrecorded};
+
+    use super::*;
+
+    fn last<const N: usize>(at: &TranscriptRef, earlier: [&TranscriptRef; N]) -> OwnConversation {
+        let current = Current {
+            at: at.clone(),
+            talk: Talk::Spoken,
+        };
+        let left = SystemTime::now() + std::time::Duration::from_secs(60);
+        last_in(current, earlier.map(|at| (at.clone(), left)))
+    }
+
+    fn unspoken_in(at: &TranscriptRef, earlier: Option<&TranscriptRef>) -> OwnConversation {
+        let current = Current {
+            at: at.clone(),
+            talk: Talk::Unspoken,
+        };
+        last_in(current, earlier.map(|at| (at.clone(), SystemTime::now())))
+    }
 
     #[test]
     fn claude_pastes_an_image_with_ctrl_v_alone() {
@@ -1655,11 +1842,14 @@ mod tests {
                 .launch(&LaunchCtx {
                     session: &"fix".parse().expect("parses"),
                     workdir: home.path(),
+                    conversation: &never_launched(),
                     bootstrap: None,
                     report: Path::new("/bin/agent"),
                     scratch: None,
                 })
-                .expect("succeeds");
+                .expect("succeeds")
+                .spec()
+                .clone();
             spec.arguments()
                 .iter()
                 .skip_while(|arg| *arg != "--permission-mode")
@@ -1680,11 +1870,14 @@ mod tests {
             .launch(&LaunchCtx {
                 session: &session,
                 workdir: work.path(),
+                conversation: &never_launched(),
                 bootstrap: None,
                 report: Path::new("/bin/agent"),
                 scratch: Some(Path::new("/state/scratch/fix")),
             })
-            .expect("succeeds");
+            .expect("succeeds")
+            .spec()
+            .clone();
         let settings = spec
             .arguments()
             .iter()
@@ -1710,11 +1903,14 @@ mod tests {
                 .launch(&LaunchCtx {
                     session: &session,
                     workdir: work.path(),
+                    conversation: &never_launched(),
                     bootstrap: None,
                     report: Path::new("/bin/agent"),
                     scratch,
                 })
                 .expect("succeeds")
+                .spec()
+                .clone()
         };
         let temp_root = |spec: &LaunchSpec| {
             spec.environment()
@@ -1737,14 +1933,20 @@ mod tests {
 
         let go: Prompt = "--go".parse().expect("parses");
         let session = "fix".parse().expect("parses");
+        let old = unrecorded([]);
         let ctx = |bootstrap| LaunchCtx {
             session: &session,
             workdir: work.path(),
+            conversation: &old,
             bootstrap,
             report: Path::new("/bin/agent"),
             scratch: None,
         };
-        let fresh = claude.launch(&ctx(Some(&go))).expect("succeeds");
+        let fresh = claude
+            .launch(&ctx(Some(&go)))
+            .expect("succeeds")
+            .spec()
+            .clone();
         let tail: Vec<_> = fresh.arguments().iter().rev().take(2).collect();
         assert_eq!(
             tail,
@@ -1776,7 +1978,7 @@ mod tests {
         );
         at(2, "after-clear", &format!("{user}\n"));
         at(3, "died-at-launch", r#"{"type":"summary"}"#);
-        let resumed = claude.launch(&ctx(None)).expect("succeeds");
+        let resumed = claude.launch(&ctx(None)).expect("succeeds").spec().clone();
         let args = resumed.arguments();
         assert_eq!(
             args[args.len() - 2..],
@@ -1877,14 +2079,28 @@ mod tests {
             }
 
             fn launched(&self, bootstrap: Option<&Prompt>) -> Result<LaunchSpec, HarnessError> {
+                self.launched_in(&unrecorded([]), bootstrap)
+                    .map(|launching| launching.spec().clone())
+            }
+
+            fn launched_in(
+                &self,
+                conversation: &OwnConversation,
+                bootstrap: Option<&Prompt>,
+            ) -> Result<Launching, HarnessError> {
                 let session = "fix".parse().expect("parses");
                 self.claude.launch(&LaunchCtx {
                     session: &session,
                     workdir: self.work.path(),
+                    conversation,
                     bootstrap,
                     report: Path::new("/bin/agent"),
                     scratch: None,
                 })
+            }
+
+            fn at(&self, id: &str) -> TranscriptRef {
+                transcript_ref(&self.dir.join(format!("{id}.jsonl")))
             }
 
             fn tail(&self, bootstrap: Option<&Prompt>, n: usize) -> Vec<String> {
@@ -1904,7 +2120,7 @@ mod tests {
                     crate::conversation::Conversation::of(&self.dir, first).expect("reads");
                 crate::background::find(
                     &self.claude.sessions,
-                    std::slice::from_ref(&conversation),
+                    &conversation,
                     &self.work.path().canonicalize().expect("exists"),
                 )
                 .expect("reads")
@@ -2011,10 +2227,10 @@ mod tests {
             assert_eq!(spec.arguments(), ["attach", "470bb73a"]);
         }
 
-        fn survivor_state(project: &Project, at: Option<&TranscriptRef>) -> Option<SurvivorState> {
+        fn survivor_state(project: &Project, own: &OwnConversation) -> Option<SurvivorState> {
             match project
                 .claude
-                .survivor(project.work.path(), at)
+                .survivor(project.work.path(), own)
                 .expect("looks")
             {
                 Lookup::Survivor(survivor) => Some(survivor.state()),
@@ -2025,7 +2241,7 @@ mod tests {
         fn lookup(project: &Project) -> Lookup {
             project
                 .claude
-                .survivor(project.work.path(), None)
+                .survivor(project.work.path(), &unrecorded([]))
                 .expect("looks")
         }
 
@@ -2119,9 +2335,12 @@ mod tests {
         fn a_survivor_is_the_conversations_process_and_says_whether_it_is_mid_task() {
             let project = Project::new();
             project.transcript("mine", &[user_line()], 1);
-            assert_eq!(survivor_state(&project, None), None);
+            assert_eq!(survivor_state(&project, &unrecorded([])), None);
             project.register("alive.json", Entry::bg("mine", "470bb73a"));
-            assert_eq!(survivor_state(&project, None), Some(SurvivorState::Idle));
+            assert_eq!(
+                survivor_state(&project, &unrecorded([])),
+                Some(SurvivorState::Idle)
+            );
             project.register(
                 "alive.json",
                 Entry {
@@ -2129,7 +2348,10 @@ mod tests {
                     ..Entry::bg("mine", "470bb73a")
                 },
             );
-            assert_eq!(survivor_state(&project, None), Some(SurvivorState::Busy));
+            assert_eq!(
+                survivor_state(&project, &unrecorded([])),
+                Some(SurvivorState::Busy)
+            );
         }
 
         #[test]
@@ -2140,13 +2362,13 @@ mod tests {
             project.transcript("cleared", &[r#"{"type":"summary"}"#.to_string()], 2);
             project.register("alive.json", Entry::bg("cleared", "470bb73a"));
             assert_eq!(
-                survivor_state(&project, None),
+                survivor_state(&project, &unrecorded([])),
                 None,
                 "nothing in the resumable chain names it"
             );
             let hooked = TranscriptRef::new(project.dir.join("cleared.jsonl").to_string_lossy());
             assert_eq!(
-                survivor_state(&project, Some(&hooked)),
+                survivor_state(&project, &last(&hooked, [])),
                 Some(SurvivorState::Idle)
             );
         }
@@ -2170,7 +2392,12 @@ mod tests {
                 r#"{"pid":1,"sessionId":"mine","kind":"bg"}"#,
             )
             .expect("writes");
-            assert!(project.claude.survivor(project.work.path(), None).is_err());
+            assert!(
+                project
+                    .claude
+                    .survivor(project.work.path(), &unrecorded([]))
+                    .is_err()
+            );
         }
 
         #[test]
@@ -2392,6 +2619,117 @@ mod tests {
             assert!(!project.claude.continued(&at("b"), &at("a")));
         }
 
+        fn unspoken() -> String {
+            r#"{"type":"summary"}"#.to_string()
+        }
+
+        fn args_of(launching: &Launching) -> Vec<String> {
+            let args = launching.spec().arguments().iter();
+            let args: Vec<_> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+            args[args.len() - 2..].to_vec()
+        }
+
+        #[test]
+        fn a_fork_with_no_messages_resumes_the_conversation_the_agent_was_in_before_it() {
+            let project = Project::new();
+            project.transcript("old", &[user_line(), continued("old", "stub")], 1);
+            project.transcript("another", &[user_line()], 5);
+            for written in [false, true] {
+                if written {
+                    project.transcript("stub", &[unspoken()], 2);
+                }
+                let own = last(&project.at("stub"), [&project.at("old")]);
+                let launching = project.launched_in(&own, None).expect("launches");
+                assert_eq!(args_of(&launching), ["--resume", "old"]);
+                assert_eq!(launching.opens().at, project.at("old"));
+                assert_eq!(launching.spec().notes(), [""; 0]);
+            }
+        }
+
+        #[test]
+        fn a_clear_with_no_message_after_it_starts_a_new_conversation_and_not_the_one_cleared() {
+            let project = Project::new();
+            project.transcript("before", &[user_line()], 1);
+            project.transcript("cleared", &[unspoken()], 2);
+            let own = unspoken_in(&project.at("cleared"), Some(&project.at("before")));
+            let launching = project.launched_in(&own, None).expect("launches");
+            let args = args_of(&launching);
+            assert_eq!(args[0], "--session-id");
+            assert_eq!(launching.opens().at, project.at(&args[1]));
+            assert!(
+                launching.spec().notes().is_empty(),
+                "nothing said in it is gone"
+            );
+        }
+
+        #[test]
+        fn the_newest_conversation_is_not_taken_from_an_agent_known_by_either_end_of_its_chain() {
+            let project = Project::new();
+            project.transcript("mine", &[user_line()], 1);
+            project.transcript("a", &[user_line(), continued("a", "b")], 3);
+            project.transcript("b", &[user_line()], 2);
+            for theirs in ["a", "b"] {
+                let own = unrecorded([project.at(theirs)]);
+                let launching = project.launched_in(&own, None).expect("launches");
+                assert_eq!(args_of(&launching), ["--resume", "mine"], "{theirs}");
+            }
+        }
+
+        #[test]
+        fn a_survivor_is_looked_for_in_the_agents_own_conversation_and_not_a_newer_one() {
+            let project = Project::new();
+            project.transcript("mine", &[user_line()], 1);
+            project.transcript("another", &[user_line()], 2);
+            project.register("alive.json", Entry::bg("another", "470bb73a"));
+            let own = last(&project.at("mine"), []);
+            assert_eq!(survivor_state(&project, &own), None);
+            assert_eq!(survivor_state(&project, &never_launched()), None);
+            project.register("alive.json", Entry::bg("mine", "470bb73a"));
+            assert_eq!(survivor_state(&project, &own), Some(SurvivorState::Idle));
+        }
+
+        #[test]
+        fn a_prompt_is_seen_only_once_a_conversation_of_the_agents_own_is_written_to() {
+            let project = Project::new();
+            let pending = agent_core::ports::AgentRecord::new(
+                claude_id(),
+                Some("go".parse().expect("parses")),
+            );
+            let pending = pending.pending().expect("a prompt");
+            let seen = |own: &OwnConversation| {
+                project
+                    .claude
+                    .acknowledged(project.work.path(), own, pending)
+                    .expect("reads")
+                    .is_some()
+            };
+            project.transcript("another", &[user_line()], 5);
+            let own = last(&project.at("mine"), []);
+            assert!(!seen(&own));
+            assert!(!seen(&never_launched()));
+            assert!(!seen(&unrecorded([project.at("another")])));
+            assert!(seen(&unrecorded([])));
+
+            project.transcript("mine", &[user_line()], 1);
+            assert!(seen(&own));
+            let cleared_at = |left| {
+                let own = last(&project.at("cleared"), []);
+                let OwnConversation::Last { current, .. } = own else {
+                    panic!("in one");
+                };
+                last_in(current, [(project.at("mine"), left)])
+            };
+            let second = std::time::Duration::from_secs(1);
+            assert!(
+                seen(&cleared_at(pending.since + second)),
+                "it was seen before the user cleared it away"
+            );
+            assert!(
+                !seen(&cleared_at(pending.since - second)),
+                "another agent went on in one this one had left"
+            );
+        }
+
         fn prompted(text: &str) -> String {
             crate::fixtures::typed("p", "2026-11-08T10:00:00.000Z", text)
         }
@@ -2406,16 +2744,16 @@ mod tests {
             );
             project.transcript("new", &[prompted("from the fork")], 1);
 
-            let read = |at: Option<&TranscriptRef>| {
+            let read = |own: &OwnConversation| {
                 project
                     .claude
-                    .activity_detail(project.work.path(), at)
+                    .activity_detail(project.work.path(), own)
                     .expect("reads")
                     .and_then(|t| t.log.prompt)
             };
             let hooked = TranscriptRef::new(project.dir.join("old.jsonl").to_string_lossy());
-            assert_eq!(read(Some(&hooked)).as_deref(), Some("from the fork"));
-            assert_eq!(read(None).as_deref(), Some("from the fork"));
+            assert_eq!(read(&last(&hooked, [])).as_deref(), Some("from the fork"));
+            assert_eq!(read(&unrecorded([])).as_deref(), Some("from the fork"));
         }
 
         #[test]
@@ -3101,7 +3439,7 @@ mod tests {
     }
 
     #[test]
-    fn the_activity_is_read_from_the_named_transcript_or_else_the_newest_conversation() {
+    fn the_activity_is_read_from_the_agents_own_transcript_and_no_other() {
         let home = tempfile::tempdir().expect("a temp dir");
         let work = tempfile::tempdir().expect("a temp dir");
         let claude = Claude::with_program(home.path(), "/usr/bin/true".into());
@@ -3121,15 +3459,16 @@ mod tests {
         let sneaky = format!("{}/../../elsewhere.jsonl", claude.projects.display());
         std::fs::write(dir.join("found.jsonl"), prompt("from the newest")).expect("writes");
 
-        let detail = |at: Option<&TranscriptRef>| {
+        let detail = |own: &OwnConversation| {
             claude
-                .activity_detail(work.path(), at)
+                .activity_detail(work.path(), own)
                 .expect("reads")
                 .and_then(|t| t.log.prompt)
         };
         let at = TranscriptRef::new(named.to_string_lossy());
-        assert_eq!(detail(Some(&at)).as_deref(), Some("from the hooks"));
-        assert_eq!(detail(None).as_deref(), Some("from the newest"));
+        assert_eq!(detail(&last(&at, [])).as_deref(), Some("from the hooks"));
+        assert_eq!(detail(&unrecorded([])).as_deref(), Some("from the newest"));
+        assert_eq!(detail(&never_launched()), None);
         for refused in [
             "relative.jsonl",
             "/etc/passwd",
@@ -3138,8 +3477,8 @@ mod tests {
             sneaky.as_str(),
         ] {
             assert_eq!(
-                detail(Some(&TranscriptRef::new(refused))).as_deref(),
-                Some("from the newest"),
+                detail(&last(&TranscriptRef::new(refused), [])),
+                None,
                 "{refused} isn't a transcript to read"
             );
         }
@@ -3198,7 +3537,12 @@ mod tests {
 
         fn read(s: &Setup) -> CommandOutput {
             s.claude
-                .command_output(Path::new("/unused"), None, Some(&s.transcript), &task())
+                .command_output(
+                    Path::new("/unused"),
+                    None,
+                    &last(&s.transcript, []),
+                    &task(),
+                )
                 .expect("reads")
         }
 
@@ -3236,7 +3580,12 @@ mod tests {
             let s = setup(|_| announces(&secret));
             let failed = s
                 .claude
-                .command_output(Path::new("/unused"), None, Some(&s.transcript), &task())
+                .command_output(
+                    Path::new("/unused"),
+                    None,
+                    &last(&s.transcript, []),
+                    &task(),
+                )
                 .expect_err("refused");
             let said = failed.to_string();
             assert!(
@@ -3346,7 +3695,7 @@ mod tests {
                 self.claude.command_output(
                     self.work.path(),
                     Some(self.scratch.path()),
-                    Some(&self.main_in_b),
+                    &last(&self.main_in_b, []),
                     &task(),
                 )
             }

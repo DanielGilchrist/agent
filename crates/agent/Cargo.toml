@@ -30,6 +30,7 @@ agent-core = { workspace = true, features = ["testing"] }
 agent-session = { workspace = true, features = ["testing"] }
 nix = { workspace = true, features = ["fs", "process", "signal"] }
 portable-pty.workspace = true
+serde_json.workspace = true
 vt100.workspace = true
 
 [lints]

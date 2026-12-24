@@ -11,9 +11,11 @@ serde_json.workspace = true
 shell-words.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+uuid.workspace = true
 nix = { workspace = true, features = ["user"] }
 
 [dev-dependencies]
+agent-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 
 [lints]

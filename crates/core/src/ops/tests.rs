@@ -4,12 +4,12 @@ use std::time::SystemTime;
 
 use super::*;
 use crate::activity::{
-    Activity, Input, InterruptSignal, Standing, State, TaskId, ToolId, TranscriptRef,
+    Activity, Current, Input, InterruptSignal, Standing, State, Talk, TaskId, ToolId, TranscriptRef,
 };
 use crate::model::{Head, ListedSession, Removable};
 use crate::names::PullRequest;
 use crate::ports::{
-    BranchState, CallSeen, LocalBranch, Probe, PullRequestHead, RemoteRef, SessionStatus,
+    BranchState, CallSeen, Launches, LocalBranch, Probe, PullRequestHead, RemoteRef, SessionStatus,
     TranscriptStamp,
 };
 use crate::several::Several;
@@ -448,10 +448,154 @@ fn a_launch_leaves_a_record_replaced_before_it_could_acknowledge_the_prompt() {
         .expect("lock")
         .insert(session("fix"), pending);
     w.harnesses.0.active.store(true, Ordering::SeqCst);
-    let winners = overtaken_by(&w, "winner");
+    overtaken_by(&w, "winner");
     let spec = exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("launches");
     assert!(spec.arguments().is_empty(), "{spec:?}");
-    assert_eq!(stored(&w), winners);
+    assert_eq!(pending_text(&stored(&w)).as_deref(), Some("winner"));
+    assert_eq!(
+        *stored(&w).launches(),
+        Launches::Into(TranscriptRef::new("/t/fix-1"))
+    );
+}
+
+fn launched_in(w: &World) -> Vec<OwnConversation> {
+    w.harnesses.0.launched_in.lock().expect("lock").clone()
+}
+
+fn last_in(at: &str) -> OwnConversation {
+    let at = TranscriptRef::new(at);
+    let talk = Talk::Unspoken;
+    crate::testing::last_in(Current { at, talk }, [])
+}
+
+fn exec_fix(w: &World) {
+    exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("launches");
+}
+
+#[test]
+fn an_agent_is_launched_into_a_new_conversation_once_and_then_into_the_one_it_was_given() {
+    let w = World::new();
+    create_fix(&w, None).expect("starts");
+    exec_fix(&w);
+    exec_fix(&w);
+    assert_eq!(
+        launched_in(&w),
+        [OwnConversation::NotYet, last_in("/t/fix-1")]
+    );
+}
+
+#[test]
+fn an_agent_whose_activity_is_lost_is_launched_into_the_conversation_it_was_given() {
+    let w = World::new();
+    create_fix(&w, None).expect("starts");
+    exec_fix(&w);
+    w.store.activities.lock().expect("lock").clear();
+    exec_fix(&w);
+    assert_eq!(launched_in(&w)[1], last_in("/t/fix-1"));
+}
+
+#[test]
+fn an_agent_is_not_started_unless_the_conversation_it_opens_is_stored() {
+    let w = World::new();
+    create_fix(&w, None).expect("starts");
+    w.store.records.lock().expect("lock").clear();
+    let refused = exec_spec(w.svc(), &session("fix"), Path::new("/x"));
+    assert!(matches!(refused, Err(Error::NoRecord(_))), "{refused:?}");
+}
+
+/// An agent launched and removed, and then one of its name created.
+fn made_again(w: &World, before: impl FnOnce()) {
+    create_fix(w, None).expect("starts");
+    exec_fix(w);
+    remove(w.svc(), approved_removal(w, "fix")).expect("removes");
+    before();
+    create_fix(w, None).expect("starts");
+    exec_fix(w);
+}
+
+fn ends_late_in_another_conversation(w: &World) {
+    let ended = Reported::main(MainEvent::Ended).at_transcript(Some(transcript()));
+    w.store.report(&session("fix"), ended).expect("reports");
+}
+
+#[test]
+fn a_removed_agent_ending_before_the_next_of_its_name_reports_does_not_move_it() {
+    let w = World::new();
+    made_again(&w, || {});
+    ends_late_in_another_conversation(&w);
+    exec_fix(&w);
+    assert_eq!(launched_in(&w)[2], last_in("/t/fix-2"));
+}
+
+#[test]
+fn a_first_launch_drops_what_a_removed_agent_of_its_name_reported_late() {
+    let w = World::new();
+    made_again(&w, || ends_late_in_another_conversation(&w));
+    exec_fix(&w);
+    assert_eq!(
+        launched_in(&w)[1..],
+        [OwnConversation::NotYet, last_in("/t/fix-2")]
+    );
+}
+
+#[test]
+fn a_first_launch_that_cannot_report_its_conversation_fails_and_the_next_starts_new() {
+    let w = World::new();
+    create_fix(&w, None).expect("starts");
+    exec_fix(&w);
+    remove(w.svc(), approved_removal(&w, "fix")).expect("removes");
+    create_fix(&w, None).expect("starts");
+    ends_late_in_another_conversation(&w);
+    *w.store.report_fails.lock().expect("lock") = true;
+    let unreported = exec_spec(w.svc(), &session("fix"), Path::new("/x"));
+    *w.store.report_fails.lock().expect("lock") = false;
+    exec_fix(&w);
+    assert_eq!(launched_in(&w).last(), Some(&OwnConversation::NotYet));
+    assert!(
+        matches!(unreported, Err(Error::Store(StoreError::Io { .. }))),
+        "{unreported:?}"
+    );
+}
+
+#[test]
+fn a_failed_start_takes_its_prompt_back_from_a_record_its_launch_rewrote() {
+    let w = World::new();
+    let at = w.exited("fix");
+    let recorded = Recorded::store(w.svc(), &at, w.harness(), Some(prompt("go"))).expect("stores");
+    exec_fix(&w);
+    let rewritten = stored(&w);
+    create_fails(&w, true);
+    assert!(recorded.create().is_err());
+    assert_eq!(pending_text(&stored(&w)), None);
+    assert_eq!(stored(&w).launches(), rewritten.launches());
+    assert!(matches!(rewritten.launches(), Launches::Into(_)));
+}
+
+#[test]
+fn an_agent_whose_conversation_was_never_recorded_is_told_which_are_the_others() {
+    let w = World::new();
+    let old = r#"{"harness":"fake","pending":null}"#;
+    let old: AgentRecord = serde_json::from_str(old).expect("an older binary's record");
+    let stored_as = |name: &str| {
+        let mut records = w.store.records.lock().expect("lock");
+        records.insert(session(name), old.clone());
+    };
+    stored_as("fix");
+    for at in ["/t/first", "/t/second"] {
+        let started =
+            Reported::main(MainEvent::Started).at_transcript(Some(TranscriptRef::new(at)));
+        w.store.report(&session("other"), started).expect("reports");
+    }
+    stored_as("silent");
+    exec_spec(w.svc(), &session("silent"), Path::new("/x")).expect("launches");
+    w.store
+        .activities
+        .lock()
+        .expect("lock")
+        .remove(&session("silent"));
+    exec_fix(&w);
+    let others = ["/t/first", "/t/second", "/t/silent-1"].map(TranscriptRef::new);
+    assert_eq!(launched_in(&w)[1], crate::testing::unrecorded(others));
 }
 
 #[test]
@@ -742,7 +886,7 @@ fn an_image_paste_is_held_like_a_message() {
     live_fix(&w);
     let launched = Activity::next(
         None,
-        Reported::main(MainEvent::Launched(crate::activity::Join::Untraced)),
+        Reported::main(MainEvent::Launched(Launched::Marked)),
         SystemTime::now(),
     );
     w.store
@@ -761,7 +905,7 @@ fn a_launched_session_that_has_not_reported_is_booting() {
     live_fix(&w);
     let launched = Activity::next(
         None,
-        Reported::main(MainEvent::Launched(crate::activity::Join::Untraced)),
+        Reported::main(MainEvent::Launched(Launched::Marked)),
         SystemTime::now(),
     );
     w.store
@@ -1187,7 +1331,7 @@ fn command_output_is_read_in_the_scratch_directory_only_while_it_exists() {
     attach(w.svc(), &agent("fix"), None, Some(&repo), w.harness()).expect("succeeds");
     let task: TaskId = "b1".parse().expect("visible");
     let read = || {
-        command_output(w.svc(), &session("fix"), Path::new("/x"), None, &task).expect("succeeds");
+        command_output(w.svc(), &session("fix"), Path::new("/x"), &task).expect("succeeds");
     };
     read();
     exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("succeeds");
@@ -1934,7 +2078,7 @@ fn a_session_that_cannot_be_created_ends_instead_of_booting_for_good() {
 fn a_launch_mark_that_cannot_be_written_does_not_stop_the_launch() {
     let w = World::new();
     record_for_fix(&w);
-    *w.store.report_fails.lock().expect("lock") = true;
+    *w.store.mark_fails.lock().expect("lock") = true;
     let spec = exec_spec(w.svc(), &session("fix"), Path::new("/x"));
     assert!(spec.is_ok(), "{spec:?}");
 }

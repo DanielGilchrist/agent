@@ -37,6 +37,7 @@ toml = "1.1.8"
 tui-term = "0.3.4"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.3"
+uuid = { version = "1.29.0", features = ["v4"] }
 vt100 = "0.16.2"
 vte = "0.15.0"
 

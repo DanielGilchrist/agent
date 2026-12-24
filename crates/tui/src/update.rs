@@ -151,8 +151,6 @@ pub enum Effect {
     ReadActivity {
         name: SessionName,
         workdir: PathBuf,
-        /// Where its hooks last said the transcript is.
-        at: Option<TranscriptRef>,
     },
     /// Read what the background command `id` of an agent working in `workdir`
     /// has printed. The answer carries `ticket`.
@@ -1550,7 +1548,6 @@ fn read_command_output(m: &mut Model) -> Option<Effect> {
         return None;
     };
     let workdir = selected_root(m)?;
-    let at = m.activity(&name)?.transcript.clone();
     let presence = m.activity_list().command(&id)?.presence;
     let now = m.clock.mono();
     if !m
@@ -1571,7 +1568,6 @@ fn read_command_output(m: &mut Model) -> Option<Effect> {
         id,
         ticket,
         workdir,
-        at,
     }))
 }
 
@@ -1584,7 +1580,7 @@ fn read_activity(m: &mut Model) -> Option<Effect> {
     };
     let workdir = selected_root(m)?;
     let activity = m.activity(&name)?;
-    let (events, at) = (activity.events, activity.transcript.clone());
+    let events = activity.events;
     let now = m.clock.mono();
     let growing = m.activity_running(&name);
     if !m
@@ -1594,7 +1590,7 @@ fn read_activity(m: &mut Model) -> Option<Effect> {
         return None;
     }
     m.track(&name).activity_view.watch.asked(events, now);
-    Some(Effect::ReadActivity { name, workdir, at })
+    Some(Effect::ReadActivity { name, workdir })
 }
 
 /// Notes the agent in front of the user as seen once it has been there for
@@ -6268,13 +6264,16 @@ mod tests {
 
     mod interrupts {
         use super::*;
-        use agent_core::activity::InterruptSignal;
+        use agent_core::activity::{Current, InterruptSignal, Talk};
         use agent_core::ports::{Probe, TranscriptStamp};
 
         const WORKER: &str = "auth-refresh-2";
 
-        fn transcript() -> TranscriptRef {
-            TranscriptRef::new("/t/s.jsonl")
+        fn current() -> Current {
+            Current {
+                at: TranscriptRef::new("/t/s.jsonl"),
+                talk: Talk::Spoken,
+            }
         }
 
         fn watching(states: &[(&str, State)]) -> Model {
@@ -6282,7 +6281,7 @@ mod tests {
             let mut activities = HashMap::new();
             for (agent, state) in states {
                 let mut activity = reported(state.clone(), 5);
-                activity.transcript = Some(transcript());
+                activity.current = Some(current());
                 activity.interrupts = InterruptSignal::Transcript;
                 activities.insert(name(agent), activity);
             }
@@ -6330,7 +6329,7 @@ mod tests {
 
         fn newer(m: &mut Model) {
             let mut newer = reported(working(), 0);
-            newer.transcript = Some(transcript());
+            newer.current = Some(current());
             newer.interrupts = InterruptSignal::Transcript;
             newer.events = 2;
             update(m, Msg::Activities(HashMap::from([(name(WORKER), newer)])));
@@ -6364,7 +6363,7 @@ mod tests {
         fn an_agent_whose_hooks_named_no_transcript_has_none_to_read() {
             let mut m = watching(&[(WORKER, working())]);
             if let Some(activity) = m.activities.as_mut().and_then(|a| a.get_mut(&name(WORKER))) {
-                activity.transcript = None;
+                activity.current = None;
             }
             assert_eq!(probes(&tick(&mut m)), []);
         }
@@ -8876,7 +8875,7 @@ mod tests {
     #[test]
     fn a_launched_agent_shows_as_starting_until_it_reports_or_the_launch_is_given_up_on() {
         use crate::model::AgentStatus;
-        use agent_core::activity::{Join, MainEvent, Reported};
+        use agent_core::activity::{Launched, MainEvent, Reported};
         let status_of = |m: &Model| {
             let (_, entry) = m
                 .snapshot()
@@ -8887,7 +8886,7 @@ mod tests {
         let mut m = crate::fixtures::fleet(10);
         let mut launched = Activity::next(
             None,
-            Reported::main(MainEvent::Launched(Join::Untraced)),
+            Reported::main(MainEvent::Launched(Launched::Marked)),
             m.clock.wall() - Duration::from_secs(1),
         );
         launched.events = 1;
@@ -9869,14 +9868,13 @@ mod tests {
         m
     }
 
-    fn activity_reads(effects: Vec<Effect>) -> Vec<(String, Option<String>)> {
+    fn activity_reads(effects: Vec<Effect>) -> Vec<String> {
         effects
             .into_iter()
             .filter_map(|e| match e {
-                Effect::ReadActivity { name, at, workdir } => Some((
-                    format!("{name} {}", workdir.display()),
-                    at.map(|a| a.as_str().to_string()),
-                )),
+                Effect::ReadActivity { name, workdir } => {
+                    Some(format!("{name} {}", workdir.display()))
+                }
                 _ => None,
             })
             .collect()
@@ -9886,11 +9884,6 @@ mod tests {
     fn the_activity_is_asked_for_through_an_effect_only_while_it_is_shown_and_when_it_may_have_moved()
      {
         let mut m = at_work();
-        m.activities
-            .as_mut()
-            .and_then(|a| a.get_mut(&name("payroll-fix-3")))
-            .expect("reports")
-            .transcript = Some(TranscriptRef::new("/p/s.jsonl"));
         assert!(
             activity_reads(tick(&mut m)).is_empty(),
             "[0] shows the terminal, which needs no transcript"
@@ -9899,11 +9892,8 @@ mod tests {
         update(&mut m, key(KeyCode::Char('2')));
         assert_eq!(
             activity_reads(tick(&mut m)),
-            [(
-                "payroll-fix-3 /w/helpcentre0/payroll-fix-3".to_string(),
-                Some("/p/s.jsonl".to_string())
-            )],
-            "the checkout and the transcript the hooks named, for the worker"
+            ["payroll-fix-3 /w/helpcentre0/payroll-fix-3"],
+            "the agent and its checkout, for the worker"
         );
         assert!(activity_reads(tick(&mut m)).is_empty(), "once");
 

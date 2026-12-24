@@ -9,7 +9,11 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::activity::{Activity, AgentId, Move, Reported, Standing, TaskId, ToolId, TranscriptRef};
+use crate::activity::{
+    Activity, AgentId, Current, Launched, MainEvent, Move, Reported, Run, Standing, TaskId, ToolId,
+    TranscriptRef,
+};
+use crate::conversation::OwnConversation;
 use crate::model::{Head, Presence, Running, Worktree};
 use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName};
 use crate::paths::{AgentWorktree, RepoRoot};
@@ -1112,6 +1116,7 @@ impl fmt::Display for HarnessId {
 pub struct LaunchCtx<'a> {
     pub session: &'a SessionName,
     pub workdir: &'a Path,
+    pub conversation: &'a OwnConversation,
     pub bootstrap: Option<&'a Prompt>,
     /// The agent binary. Harnesses with hooks report through it with
     /// `<report> event <session>`, the hook's JSON payload on stdin.
@@ -1121,6 +1126,64 @@ pub struct LaunchCtx<'a> {
     /// harness keeps its own temporary files there too where it can be told
     /// to, so they go when the agent is removed.
     pub scratch: Option<&'a Path>,
+}
+
+/// How to start a harness, and the conversation it opens, which the harness
+/// settles before it starts. The command to run only comes out by storing that,
+/// so no agent runs in a conversation that isn't known to be its own.
+#[derive(Debug)]
+pub struct Launching {
+    spec: LaunchSpec,
+    opens: Current,
+}
+
+impl Launching {
+    pub fn new(spec: LaunchSpec, opens: Current) -> Self {
+        Self { spec, opens }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn spec(&self) -> &LaunchSpec {
+        &self.spec
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn opens(&self) -> &Current {
+        &self.opens
+    }
+
+    /// Reports the conversation, then stores `record` in place of `read` with
+    /// it, so a first launch that fails at either leaves the record never
+    /// launched. When another start replaced `read` meanwhile, only the
+    /// conversation is added to that start's record, whose prompt isn't this
+    /// launch's. `None` when `name` has no record any more.
+    pub(crate) fn recorded(
+        self,
+        store: &dyn Store,
+        name: &SessionName,
+        run: Run,
+        mut read: AgentRecord,
+        mut record: AgentRecord,
+    ) -> Result<Option<LaunchSpec>, StoreError> {
+        let launched = Launched::Into {
+            join: self.spec.join(),
+            opens: self.opens.clone(),
+            run,
+        };
+        store.report(name, Reported::main(MainEvent::Launched(launched)))?;
+        loop {
+            record.launches = Launches::Into(self.opens.at.clone());
+            match store.replace_record(name, Some(&read), &record)? {
+                Replaced::Done => return Ok(Some(self.spec)),
+                Replaced::Changed => {}
+            }
+            let Some(theirs) = store.record(name)? else {
+                return Ok(None);
+            };
+            record = theirs.clone();
+            read = theirs;
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1218,9 +1281,11 @@ pub trait Harness: Send + Sync {
     /// The program `launch` starts, as a path or a name to find on the
     /// `PATH`. Nothing is created or stopped for a launch it is missing for.
     fn program(&self) -> &OsStr;
-    /// Resume the worktree's conversation if there is one, otherwise start
-    /// fresh. Either way `bootstrap`, if any, is sent as the next prompt.
-    fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<LaunchSpec, HarnessError>;
+    /// Resume the agent's own conversation if there is one, otherwise start a
+    /// new one. One that was spoken in and whose transcript is gone is noted in
+    /// the spec, and never replaced by another found in the folder. Either way `bootstrap`, if
+    /// any, is sent as the next prompt.
+    fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<Launching, HarnessError>;
     /// What a hook payload reported through `agent event` means, if it's
     /// anything the TUI shows.
     fn event(&self, _payload: &str) -> Option<Reported> {
@@ -1237,6 +1302,7 @@ pub trait Harness: Send + Sync {
     fn acknowledged(
         &self,
         workdir: &Path,
+        own: &OwnConversation,
         pending: &PendingPrompt,
     ) -> Result<Option<Seen>, HarnessError>;
     /// The bytes that type `prompt` into a running agent and submit it.
@@ -1252,12 +1318,12 @@ pub trait Harness: Send + Sync {
         let _ = question;
         Ok(None)
     }
-    /// The process still running `workdir`'s conversation after its session
-    /// was killed, for a harness that keeps one. `at` is where the hooks last
-    /// said the transcript is. The default is right for a harness whose
-    /// process dies with its session. Reads files: call it off the UI thread.
-    fn survivor(&self, workdir: &Path, at: Option<&TranscriptRef>) -> Result<Lookup, HarnessError> {
-        let _ = (workdir, at);
+    /// The process still running the agent's conversation after its session
+    /// was killed, for a harness that keeps one. The default is right for a
+    /// harness whose process dies with its session. Reads files: call it off
+    /// the UI thread.
+    fn survivor(&self, workdir: &Path, own: &OwnConversation) -> Result<Lookup, HarnessError> {
+        let _ = (workdir, own);
         Ok(Lookup::Gone)
     }
     /// What subagent `id` of the agent working in `workdir` was told and has
@@ -1268,29 +1334,27 @@ pub trait Harness: Send + Sync {
         Ok(None)
     }
     /// The agent's current activity, cut at its last prompt, or `None` when the
-    /// harness keeps no record of one. `at` is where the hooks last said the
-    /// transcript is. Reads files: call it off the UI thread.
+    /// harness keeps no record of one. Reads files: call it off the UI thread.
     fn activity_detail(
         &self,
         workdir: &Path,
-        at: Option<&TranscriptRef>,
+        own: &OwnConversation,
     ) -> Result<Option<ActivityDetail>, HarnessError> {
-        let _ = (workdir, at);
+        let _ = (workdir, own);
         Ok(None)
     }
     /// The end of what the background command `task` of the agent working in
     /// `workdir` has printed. `scratch` is the agent's scratch directory, as
-    /// [`LaunchCtx::scratch`] gave it, and `at` is where the hooks last said
-    /// the transcript is. The default says the harness doesn't know where its
-    /// commands write. Reads files: call it off the UI thread.
+    /// [`LaunchCtx::scratch`] gave it. The default says the harness doesn't
+    /// know where its commands write. Reads files: call it off the UI thread.
     fn command_output(
         &self,
         workdir: &Path,
         scratch: Option<&Path>,
-        at: Option<&TranscriptRef>,
+        own: &OwnConversation,
         task: &TaskId,
     ) -> Result<CommandOutput, HarnessError> {
-        let _ = (workdir, scratch, at, task);
+        let _ = (workdir, scratch, own, task);
         Ok(CommandOutput::Unlocated)
     }
     /// What the end of the transcript at `at` shows of what `standing` asks,
@@ -1777,12 +1841,26 @@ impl PendingPrompt {
     }
 }
 
+/// The conversation the last launch of an agent opened.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Launches {
+    Never,
+    /// The record is from a binary that didn't say.
+    #[default]
+    Unrecorded,
+    Into(TranscriptRef),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecord {
     harness: HarnessId,
     /// Sent on launches until the agent shows activity after it was recorded.
     #[serde(default)]
     pending: Option<PendingPrompt>,
+    /// An older binary ignores it.
+    #[serde(default)]
+    launches: Launches,
 }
 
 impl AgentRecord {
@@ -1790,6 +1868,7 @@ impl AgentRecord {
         Self {
             harness,
             pending: prompt.map(PendingPrompt::now),
+            launches: Launches::Never,
         }
     }
 
@@ -1798,6 +1877,7 @@ impl AgentRecord {
         Self {
             harness,
             pending: Some(PendingPrompt::opening(None)),
+            launches: Launches::Never,
         }
     }
 
@@ -1817,7 +1897,12 @@ impl AgentRecord {
             } else {
                 PendingPrompt::now(prompt)
             }),
+            launches: self.launches,
         }
+    }
+
+    pub fn launches(&self) -> &Launches {
+        &self.launches
     }
 
     pub fn harness(&self) -> &HarnessId {
@@ -1826,6 +1911,13 @@ impl AgentRecord {
 
     pub fn pending(&self) -> Option<&PendingPrompt> {
         self.pending.as_ref()
+    }
+
+    /// This record with the pending prompt `other` has.
+    #[must_use]
+    pub(crate) fn with_pending_of(mut self, other: &Self) -> Self {
+        self.pending.clone_from(&other.pending);
+        self
     }
 
     /// The agent has seen its pending prompt, so it's no longer sent.

@@ -189,8 +189,6 @@ pub struct OutputRequest {
     pub id: TaskId,
     pub ticket: Ticket,
     pub workdir: PathBuf,
-    /// Where its agent's hooks last said the transcript is.
-    pub at: Option<TranscriptRef>,
 }
 
 /// The answer to the [`OutputRequest`] made under `ticket`.
@@ -418,10 +416,9 @@ impl Workers {
         self.subagents.request((name, id), workdir);
     }
 
-    /// Asks for what the agent working in `workdir` has done this activity, from
-    /// the transcript its hooks named.
-    pub fn read_activity(&self, name: SessionName, workdir: PathBuf, at: Option<TranscriptRef>) {
-        self.activities.request(name, (workdir, at));
+    /// Asks for what the agent working in `workdir` has done this activity.
+    pub fn read_activity(&self, name: SessionName, workdir: PathBuf) {
+        self.activities.request(name, workdir);
     }
 
     /// Asks what background command `id` of the agent working in `workdir` has
@@ -432,9 +429,8 @@ impl Workers {
             id,
             ticket,
             workdir,
-            at,
         } = request;
-        self.outputs.request((name, id), (workdir, at, ticket));
+        self.outputs.request((name, id), (workdir, ticket));
     }
 
     /// Asks what the transcript at `at` says of the activity `standing` proves,
@@ -649,7 +645,7 @@ fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Doc
 type SubagentReader = Queue<(SessionName, AgentId), PathBuf>;
 
 /// Reads agents' current activities.
-type ActivityReader = Queue<SessionName, (PathBuf, Option<TranscriptRef>)>;
+type ActivityReader = Queue<SessionName, PathBuf>;
 
 /// Serves a queue of reads on `threads` threads. `read` does one and says
 /// what came back. The answer goes out before the key is free again, so a
@@ -715,35 +711,29 @@ fn spawn_transcript_readers(
 }
 
 fn spawn_activity_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<ActivityReader> {
-    spawn_readers(
-        backend,
-        msgs,
-        SUBAGENT_READERS,
-        |backend, name, (workdir, at)| {
-            vec![Msg::Activity {
-                name: name.clone(),
-                detail: ops::harness_for(backend.services(), name)
-                    .and_then(|harness| Ok(harness.activity_detail(&workdir, at.as_ref())?))
-                    .map_err(|e| Cause::of(&e)),
-            }]
-        },
-    )
+    spawn_readers(backend, msgs, SUBAGENT_READERS, |backend, name, workdir| {
+        vec![Msg::Activity {
+            name: name.clone(),
+            detail: ops::activity_detail(backend.services(), name, &workdir)
+                .map_err(|e| Cause::of(&e)),
+        }]
+    })
 }
 
 /// Reads what background commands have printed.
-type OutputReader = Queue<(SessionName, TaskId), (PathBuf, Option<TranscriptRef>, Ticket)>;
+type OutputReader = Queue<(SessionName, TaskId), (PathBuf, Ticket)>;
 
 fn spawn_output_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<OutputReader> {
     spawn_readers(
         backend,
         msgs,
         SUBAGENT_READERS,
-        |backend, (name, id), (workdir, at, ticket)| {
+        |backend, (name, id), (workdir, ticket)| {
             vec![Msg::CommandOutput(OutputRead {
                 name: name.clone(),
                 id: id.clone(),
                 ticket,
-                result: ops::command_output(backend.services(), name, &workdir, at.as_ref(), id)
+                result: ops::command_output(backend.services(), name, &workdir, id)
                     .map_err(|e| Cause::of(&e)),
             })]
         },

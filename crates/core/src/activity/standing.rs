@@ -199,7 +199,7 @@ impl Activity {
     pub fn probeable(&self) -> Option<(&TranscriptRef, Standing)> {
         match self.interrupts {
             InterruptSignal::Reported => None,
-            InterruptSignal::Transcript => self.transcript.as_ref().zip(self.standing()),
+            InterruptSignal::Transcript => self.transcript().zip(self.standing()),
         }
     }
 

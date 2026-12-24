@@ -542,8 +542,8 @@ impl Runtime {
                 Effect::ReadSubagent { name, id, workdir } => {
                     self.workers.read_subagent(name, id, workdir);
                 }
-                Effect::ReadActivity { name, workdir, at } => {
-                    self.workers.read_activity(name, workdir, at);
+                Effect::ReadActivity { name, workdir } => {
+                    self.workers.read_activity(name, workdir);
                 }
                 Effect::ReadCommandOutput(request) => self.workers.read_command_output(request),
                 Effect::ProbeTranscript {

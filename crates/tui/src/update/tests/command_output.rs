@@ -16,26 +16,19 @@ fn on_command(commands: &[&str]) -> Model {
     let mut m = fleet(10);
     let listings: Vec<_> = commands.iter().map(|c| listed(c, "cargo test")).collect();
     run_commands(&mut m, AGENT, &listings, FOUR_MINUTES);
-    m.activities
-        .as_mut()
-        .and_then(|a| a.get_mut(&name(AGENT)))
-        .expect("reports")
-        .transcript = Some(TranscriptRef::new("/p/s.jsonl"));
     m.set_cursor(Cursor::Entry(name(AGENT)));
     update(&mut m, key(KeyCode::Char('2')));
     m.point_at_row(|_, last| last);
     m
 }
 
-fn reads(effects: Vec<Effect>) -> Vec<(String, Ticket, Option<String>)> {
+fn reads(effects: Vec<Effect>) -> Vec<(String, Ticket)> {
     effects
         .into_iter()
         .filter_map(|effect| match effect {
-            Effect::ReadCommandOutput(OutputRequest { id, ticket, at, .. }) => Some((
-                id.as_str().to_string(),
-                ticket,
-                at.map(|at| at.as_str().to_string()),
-            )),
+            Effect::ReadCommandOutput(OutputRequest { id, ticket, .. }) => {
+                Some((id.as_str().to_string(), ticket))
+            }
             _ => None,
         })
         .collect()
@@ -75,12 +68,11 @@ fn failure() -> Result<CommandOutput, Cause> {
 }
 
 #[test]
-fn the_output_is_asked_for_when_the_command_row_is_shown_with_the_transcript_the_hooks_named() {
+fn the_output_is_asked_for_when_the_command_row_is_shown() {
     let mut m = on_command(&["c1"]);
     let asked = reads(tick(&mut m));
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].0, "c1");
-    assert_eq!(asked[0].2.as_deref(), Some("/p/s.jsonl"));
 }
 
 #[test]
@@ -178,7 +170,7 @@ fn an_answered_request_is_repeated_with_a_new_ticket() {
 #[test]
 fn an_answer_is_kept_for_the_command_it_was_read_for() {
     let mut m = on_command(&["c1", "c2"]);
-    let (shown, ticket, _) = reads(tick(&mut m)).remove(0);
+    let (shown, ticket) = reads(tick(&mut m)).remove(0);
     answer(&mut m, AGENT, &shown, ticket, Ok(tail("one\n")));
     assert_eq!(heard(&m, &shown).as_deref(), Some("one\n"));
 }
@@ -197,7 +189,7 @@ fn an_answer_with_the_ticket_of_another_request_is_dropped() {
 #[test]
 fn an_answer_for_a_command_nothing_asked_about_is_dropped() {
     let mut m = on_command(&["c1", "c2"]);
-    let (shown, ticket, _) = reads(tick(&mut m)).remove(0);
+    let (shown, ticket) = reads(tick(&mut m)).remove(0);
     let other = if shown == "c1" { "c2" } else { "c1" };
     answer(&mut m, AGENT, other, ticket, Ok(tail("not asked\n")));
     assert!(m.command_output(&name(AGENT), &id(other)).is_none());
@@ -322,7 +314,7 @@ fn what_was_read_of_a_command_is_dropped_once_it_is_unlisted_and_the_cursor_has_
 #[test]
 fn switching_to_another_row_and_back_keeps_the_answer_and_does_not_ask_again_before_the_refresh() {
     let mut m = on_command(&["c1", "c2"]);
-    let (shown, ticket, _) = reads(tick(&mut m)).remove(0);
+    let (shown, ticket) = reads(tick(&mut m)).remove(0);
     answer(&mut m, AGENT, &shown, ticket, Ok(tail("kept\n")));
     m.point_at_row(|_, _| 0);
     let soon = m.clock.after(Duration::from_secs(1));

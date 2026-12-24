@@ -20,6 +20,7 @@ dependencies = [
  "clap_complete",
  "nix 0.31.3",
  "portable-pty",
+ "serde_json",
  "sha2",
  "sysinfo",
  "tempfile",
@@ -60,6 +61,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+ "uuid",
 ]
 
 [[package]]

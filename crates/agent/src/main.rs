@@ -1139,7 +1139,7 @@ fn continued_from(
     reported: &Reported,
 ) -> Option<TranscriptRef> {
     let to = &reported.conversation.as_ref()?.at;
-    let from = svc.store.activity(name).ok()??.transcript?;
+    let from = svc.store.activity(name).ok()??.current?.at;
     (from != *to && harness.continued(&from, to)).then_some(from)
 }
 

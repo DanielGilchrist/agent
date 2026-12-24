@@ -267,12 +267,57 @@ pub enum Common {
     Declined,
 }
 
+/// Whether anything has been said in a conversation, as far as the reports and
+/// the harness that launched it can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Talk {
+    Unspoken,
+    Spoken,
+}
+
+/// The conversation an agent is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Current {
+    pub at: TranscriptRef,
+    pub talk: Talk,
+}
+
+/// Which of an agent's launches this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Run {
+    /// Whatever was reported under its name before is another agent's.
+    First,
+    Again,
+}
+
+/// How far a launch has got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launched {
+    /// The session is about to be created, and what it opens isn't known yet.
+    Marked,
+    /// `agent exec` is about to start the harness.
+    Into {
+        join: Join,
+        opens: Current,
+        run: Run,
+    },
+}
+
+impl Launched {
+    fn join(&self) -> Join {
+        match self {
+            Self::Marked => Join::Untraced,
+            Self::Into { join, .. } => *join,
+        }
+    }
+}
+
 /// Something the agent itself reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainEvent {
-    /// `agent exec` is about to start the harness: a new session, not yet
-    /// reporting.
-    Launched(Join),
+    /// A new session, not yet reporting.
+    Launched(Launched),
     /// A session began (fresh, resumed or cleared).
     Started,
     /// The context was compacted.
@@ -337,6 +382,16 @@ impl Common {
 }
 
 impl Event {
+    fn is_first_launch(&self) -> bool {
+        matches!(
+            self,
+            Self::Main(MainEvent::Launched(Launched::Into {
+                run: Run::First,
+                ..
+            }))
+        )
+    }
+
     /// Whether only a session that is being used reports it.
     fn takes_the_session_up(&self) -> bool {
         matches!(
@@ -998,8 +1053,8 @@ impl Session {
 
     fn after(self, event: &Event, now: SystemTime) -> Self {
         match (event, self) {
-            (Event::Main(MainEvent::Launched(join)), _) => Self::Launched {
-                join: *join,
+            (Event::Main(MainEvent::Launched(launched)), _) => Self::Launched {
+                join: launched.join(),
                 at: now,
             },
             (Event::Main(MainEvent::Started), session) => Self::Booting {
@@ -1047,12 +1102,15 @@ pub struct Activity {
     /// stop from here.
     stopped_early: BTreeMap<AgentId, SystemTime>,
     pub session: Session,
-    /// The latest transcript the harness reported.
-    pub transcript: Option<TranscriptRef>,
+    /// The one the harness was launched into or last reported from.
+    pub current: Option<Current>,
     /// The transcripts the conversation left when it moved to processes that
     /// weren't launched for it, until the agent is seen back in one. What the
     /// processes it left still report no longer speaks for the agent.
     left_behind: BTreeSet<TranscriptRef>,
+    /// Every other transcript the agent has been in, across its launches, and
+    /// when it left.
+    earlier: BTreeMap<TranscriptRef, SystemTime>,
     pub interrupts: InterruptSignal,
 }
 
@@ -1176,6 +1234,16 @@ impl Activity {
         self.commands.as_ref()
     }
 
+    pub fn transcript(&self) -> Option<&TranscriptRef> {
+        self.current.as_ref().map(|current| &current.at)
+    }
+
+    /// The transcripts it was in before the one it is in now, and when it
+    /// left them.
+    pub fn earlier(&self) -> &BTreeMap<TranscriptRef, SystemTime> {
+        &self.earlier
+    }
+
     /// Whether the user has given the agent a prompt.
     pub fn has_taken_a_prompt(&self) -> bool {
         self.prompts > 0
@@ -1198,8 +1266,9 @@ impl Activity {
             session: Session::Live {
                 join: Join::Untraced,
             },
-            transcript: None,
+            current: None,
             left_behind: BTreeSet::new(),
+            earlier: BTreeMap::new(),
             interrupts: InterruptSignal::Reported,
         }
     }
@@ -1208,9 +1277,11 @@ impl Activity {
     /// only restarts when the state itself changes, not when a working agent
     /// moves to its next tool or answers a question.
     pub fn next(previous: Option<Self>, reported: Reported, now: SystemTime) -> Self {
+        let previous = previous.filter(|_| !reported.event.is_first_launch());
         let sender = previous
             .as_ref()
             .map_or(Sender::Current, |p| p.sender(&reported));
+        let was_in = previous.as_ref().and_then(|p| p.transcript().cloned());
         let mut activity = match (previous, sender) {
             (Some(previous), Sender::Replaced) => return previous,
             (Some(previous), Sender::Moved(to)) => Self {
@@ -1218,10 +1289,12 @@ impl Activity {
                 left_behind: previous
                     .left_behind
                     .into_iter()
-                    .chain(previous.transcript)
+                    .chain(was_in.clone())
                     .filter(|left| *left != to)
                     .collect(),
-                transcript: Some(to),
+                current: previous
+                    .current
+                    .map(|current| Current { at: to, ..current }),
                 ..previous
             },
             (Some(previous), Sender::Current) => previous,
@@ -1232,16 +1305,16 @@ impl Activity {
         } else if let Some(conversation) = &reported.conversation {
             activity.left_behind.remove(&conversation.at);
         }
-        if matches!(
-            (&activity.session, &reported.event),
-            (Session::Launched { .. }, Event::Subagent(..))
-        ) {
-            activity.transcript = None;
-        }
         activity.session = activity.session.after(&reported.event, now);
         let before = activity.state.clone();
-        if let (Event::Main(_), Some(conversation)) = (&reported.event, reported.conversation) {
-            activity.transcript = Some(conversation.at);
+        if let Event::Main(event) = &reported.event {
+            activity.converse(event, reported.conversation.map(|c| c.at));
+        }
+        if was_in.as_ref() != activity.transcript() {
+            activity.earlier.extend(was_in.map(|left| (left, now)));
+            if let Some(current) = &activity.current {
+                activity.earlier.remove(&current.at);
+            }
         }
         activity.interrupts = reported.interrupts;
         let denied = activity.answer(&reported.event);
@@ -1254,8 +1327,21 @@ impl Activity {
         activity
     }
 
+    /// Follows the agent to the conversation `event` came from.
+    fn converse(&mut self, event: &MainEvent, at: Option<TranscriptRef>) {
+        if let MainEvent::Launched(Launched::Into { opens, .. }) = event {
+            self.current = Some(opens.clone());
+        } else if let Some(at) = at.filter(|at| self.transcript() != Some(at)) {
+            let talk = Talk::Unspoken;
+            self.current = Some(Current { at, talk });
+        }
+        if let (MainEvent::Prompted(_), Some(current)) = (event, &mut self.current) {
+            current.talk = Talk::Spoken;
+        }
+    }
+
     /// Reports whose process couldn't be traced are given the benefit of
-    /// the doubt, unless they end a conversation the agent isn't in.
+    /// the doubt, unless they could be left over from another conversation.
     fn sender(&self, reported: &Reported) -> Sender {
         if matches!(reported.event, Event::Main(MainEvent::Launched(_))) {
             return Sender::Current;
@@ -1263,7 +1349,7 @@ impl Activity {
         if let Some(to) = self.moved_by(reported) {
             return Sender::Moved(to);
         }
-        if self.is_from_where_it_left(reported) || self.is_end_of_another_conversation(reported) {
+        if self.is_from_where_it_left(reported) || self.is_left_over_from_another(reported) {
             return Sender::Replaced;
         }
         match (self.session.join(), &reported.lineage) {
@@ -1275,11 +1361,15 @@ impl Activity {
     }
 
     /// The transcript the conversation went on in, when `reported` is from
-    /// there.
+    /// there. A session that has reported nothing since its launch can't have
+    /// moved, so then it is from one the launch replaced.
     fn moved_by(&self, reported: &Reported) -> Option<TranscriptRef> {
+        if matches!(self.session, Session::Launched { .. }) {
+            return None;
+        }
         let conversation = reported.conversation.as_ref()?;
         let from = conversation.continues.as_ref()?;
-        (self.own_transcript() == Some(from)).then(|| conversation.at.clone())
+        (self.transcript() == Some(from)).then(|| conversation.at.clone())
     }
 
     /// The process a conversation moved away from can still finish what it
@@ -1294,22 +1384,20 @@ impl Activity {
     }
 
     /// The process a conversation moved away from ends too, whether or not
-    /// it was ever seen to move.
-    fn is_end_of_another_conversation(&self, reported: &Reported) -> bool {
-        let ended = matches!(reported.event, Event::Main(MainEvent::Ended));
-        match (self.own_transcript(), &reported.conversation) {
-            (Some(own), Some(conversation)) => ended && *own != conversation.at,
-            _ => false,
-        }
-    }
-
-    /// The recorded transcript, once something was reported after the
-    /// launch. Until then it is the one of the session it replaced.
-    fn own_transcript(&self) -> Option<&TranscriptRef> {
-        match self.session {
-            Session::Launched { .. } => None,
-            _ => self.transcript.as_ref(),
-        }
+    /// it was ever seen to move. One that outlived its session can't be
+    /// traced, so all that is believed of it is the agent being used there.
+    fn is_left_over_from_another(&self, reported: &Reported) -> bool {
+        let (Some(own), Some(from)) = (self.transcript(), &reported.conversation) else {
+            return false;
+        };
+        *own != from.at
+            && match reported.lineage {
+                Lineage::Untraced => !reported.event.takes_the_session_up(),
+                Lineage::Traced(_) => {
+                    matches!(reported.event, Event::Main(MainEvent::Ended))
+                        && from.continues.as_ref() != Some(own)
+                }
+            }
     }
 
     /// Takes out the questions `event` shows were answered.
@@ -1871,7 +1959,11 @@ struct Stored {
     #[serde(default)]
     transcript: Option<TranscriptRef>,
     #[serde(default)]
+    talk: Option<Talk>,
+    #[serde(default)]
     left_behind: BTreeSet<TranscriptRef>,
+    #[serde(default)]
+    earlier: Option<BTreeMap<TranscriptRef, SystemTime>>,
     #[serde(default)]
     interrupts: InterruptSignal,
     #[serde(default)]
@@ -1900,7 +1992,9 @@ struct Written {
     stopped_early: BTreeMap<AgentId, SystemTime>,
     session: Session,
     transcript: Option<TranscriptRef>,
+    talk: Option<Talk>,
     left_behind: BTreeSet<TranscriptRef>,
+    earlier: BTreeMap<TranscriptRef, SystemTime>,
     interrupts: InterruptSignal,
     booting: bool,
     launcher: Option<u32>,
@@ -1913,6 +2007,7 @@ impl From<Activity> for Written {
             Join::Fresh(pid) => Some(pid.get()),
             Join::Untraced => None,
         };
+        let (transcript, talk) = activity.current.map(|c| (c.at, c.talk)).unzip();
         Self {
             state: activity.state,
             since: activity.since,
@@ -1926,8 +2021,10 @@ impl From<Activity> for Written {
             commands: activity.commands,
             stopped_early: activity.stopped_early,
             session: activity.session,
-            transcript: activity.transcript,
+            transcript,
+            talk,
             left_behind: activity.left_behind,
+            earlier: activity.earlier,
             interrupts: activity.interrupts,
             booting: activity.session.is_booting(),
             launcher,
@@ -2049,7 +2146,9 @@ impl From<Stored> for Activity {
             stopped_early,
             session,
             transcript,
+            talk,
             left_behind,
+            earlier,
             interrupts,
             booting,
             launcher,
@@ -2067,6 +2166,10 @@ impl From<Stored> for Activity {
                 State::Working { tools: Vec::new() }
             }
         };
+        let talk = talk.unwrap_or(match prompts {
+            0 => Talk::Unspoken,
+            _ => Talk::Spoken,
+        });
         Self {
             state,
             since,
@@ -2083,7 +2186,9 @@ impl From<Stored> for Activity {
             commands,
             stopped_early,
             session: session.unwrap_or_else(|| legacy_session(booting, launcher, launched)),
-            transcript,
+            current: transcript.map(|at| Current { at, talk }),
+            earlier: earlier
+                .unwrap_or_else(|| left_behind.iter().map(|at| (at.clone(), heard)).collect()),
             left_behind,
             interrupts,
         }
@@ -2146,11 +2251,26 @@ mod tests {
     }
 
     fn fresh(raw: u32) -> MainEvent {
-        MainEvent::Launched(Join::Fresh(pid(raw)))
+        launched_into("old", Join::Fresh(pid(raw)))
     }
 
     fn untraced() -> MainEvent {
-        MainEvent::Launched(Join::Untraced)
+        MainEvent::Launched(Launched::Marked)
+    }
+
+    fn unspoken(at: &str) -> Current {
+        Current {
+            at: TranscriptRef::new(at),
+            talk: Talk::Unspoken,
+        }
+    }
+
+    fn launched_into(at: &str, join: Join) -> MainEvent {
+        MainEvent::Launched(Launched::Into {
+            join,
+            opens: unspoken(at),
+            run: Run::Again,
+        })
     }
 
     fn start(id: &str, tool: &str) -> Common {
@@ -3200,7 +3320,7 @@ mod tests {
         ] {
             let with = |interrupts, transcript: Option<&TranscriptRef>| Activity {
                 interrupts,
-                transcript: transcript.cloned(),
+                current: transcript.map(|at| unspoken(at.as_str())),
                 ..activity.clone()
             };
             assert_eq!(
@@ -4006,7 +4126,7 @@ mod tests {
     fn a_conversation_that_moved_to_another_process_is_still_heard() {
         let a = run(moved_to_a_worker());
         assert!(matches!(a.state, State::Working { .. }));
-        assert_eq!(a.transcript, Some(TranscriptRef::new("new")));
+        assert_eq!(a.transcript(), Some(&TranscriptRef::new("new")));
     }
 
     #[test]
@@ -4026,7 +4146,7 @@ mod tests {
         reports.push((21, sent_by(99, "new", main(finished(&[])))));
         let a = run(reports);
         assert_eq!(a.heard, at(21));
-        assert_eq!(a.transcript, Some(TranscriptRef::new("new")));
+        assert_eq!(a.transcript(), Some(&TranscriptRef::new("new")));
     }
 
     #[test]
@@ -4035,7 +4155,7 @@ mod tests {
         reports.push((20, sent_by(7, "other", sub("a", started()))));
         let a = run(reports);
         assert_eq!(a.heard, at(20));
-        assert_eq!(a.transcript, Some(TranscriptRef::new("old")));
+        assert_eq!(a.transcript(), Some(&TranscriptRef::new("old")));
     }
 
     #[test]
@@ -4050,7 +4170,7 @@ mod tests {
             reports.push((21, sent_by(7, "old", main(MainEvent::Ended))));
             let a = run(reports);
             assert!(matches!(a.state, State::Working { .. }));
-            assert_eq!(a.transcript, Some(TranscriptRef::new("new")));
+            assert_eq!(a.transcript(), Some(&TranscriptRef::new("new")));
         }
     }
 
@@ -4080,7 +4200,7 @@ mod tests {
         reports.push((22, sent_by(7, "old", main(MainEvent::Ended))));
         let a = run(reports);
         assert!(matches!(a.state, State::Working { .. }));
-        assert_eq!(a.transcript, Some(TranscriptRef::new("new")));
+        assert_eq!(a.transcript(), Some(&TranscriptRef::new("new")));
     }
 
     #[test]
@@ -4098,13 +4218,13 @@ mod tests {
         reports.push((22, sent_by(7, "old", main(finished(&[])))));
         let a = run(reports);
         assert!(matches!(a.state, State::Done { .. }), "{:?}", a.state);
-        assert_eq!(a.transcript, Some(TranscriptRef::new("old")));
+        assert_eq!(a.transcript(), Some(&TranscriptRef::new("old")));
     }
 
     #[test]
     fn a_session_whose_subagent_reported_first_can_still_end() {
         let mut reports = talking_in_the_old_transcript();
-        reports.push((20, main(untraced())));
+        reports.push((20, main(launched_into("another", Join::Untraced))));
         reports.push((
             21,
             sent_by(
@@ -4115,6 +4235,44 @@ mod tests {
         ));
         reports.push((22, sent_by(8, "another", main(MainEvent::Ended))));
         assert!(matches!(run(reports).state, State::Exited));
+    }
+
+    #[test]
+    fn a_subagent_of_the_last_run_reporting_late_does_not_lose_the_conversation() {
+        let mut reports = talking_in_the_old_transcript();
+        reports.push((20, main(untraced())));
+        reports.push((21, sent_by(7, "old", sub("a", started()))));
+        assert_eq!(run(reports).transcript(), Some(&TranscriptRef::new("old")));
+    }
+
+    #[test]
+    fn every_transcript_the_agent_was_in_is_kept_across_launches_and_a_save() {
+        let left = |ids: &[(&str, u64)]| {
+            let left = ids
+                .iter()
+                .map(|(id, when)| (TranscriptRef::new(*id), at(*when)));
+            left.collect::<BTreeMap<_, _>>()
+        };
+        let mut reports = moved_to_a_worker();
+        reports.push((21, main(launched_into("next", Join::Untraced))));
+        let a = run(reports.clone());
+        assert_eq!(*a.earlier(), left(&[("old", 20), ("new", 21)]));
+        let json = serde_json::to_string(&a).expect("serializes");
+        assert_eq!(serde_json::from_str::<Activity>(&json).expect("reads"), a);
+
+        reports.push((22, sent_by(7, "old", main(user("back")))));
+        assert_eq!(*run(reports).earlier(), left(&[("new", 21), ("next", 22)]));
+    }
+
+    #[test]
+    fn a_file_from_before_earlier_transcripts_were_kept_has_the_ones_left_behind() {
+        let moved = run(moved_to_a_worker());
+        let mut json = serde_json::to_value(&moved).expect("serializes");
+        json.as_object_mut().expect("an object").remove("earlier");
+        assert_eq!(
+            serde_json::from_value::<Activity>(json).expect("reads"),
+            moved
+        );
     }
 
     #[test]
@@ -4155,15 +4313,62 @@ mod tests {
         reports.push((22, sent_by(99, "old", main(MainEvent::Ended))));
         let a = run(reports);
         assert!(matches!(a.state, State::Exited));
-        assert_eq!(a.transcript, Some(TranscriptRef::new("old")));
+        assert_eq!(a.transcript(), Some(&TranscriptRef::new("old")));
     }
 
     #[test]
     fn a_launched_session_that_ends_before_reporting_anything_else_has_ended() {
         let mut reports = talking_in_the_old_transcript();
         reports.push((20, main(fresh(8))));
-        reports.push((21, sent_by(8, "another", main(MainEvent::Ended))));
+        reports.push((21, sent_by(8, "old", main(MainEvent::Ended))));
         assert!(matches!(run(reports).state, State::Exited));
+    }
+
+    #[test]
+    fn a_background_session_attached_to_can_end_before_reporting_anything_else() {
+        let mut reports = talking_in_the_old_transcript();
+        reports.push((20, main(launched_into("old", Join::Untraced))));
+        let ended = sent_by(99, "stub", main(MainEvent::Ended));
+        reports.push((21, ended.continuing(TranscriptRef::new("old"))));
+        assert!(matches!(run(reports).state, State::Exited));
+    }
+
+    #[test]
+    fn an_untraced_process_of_another_conversation_cannot_move_or_end_a_launched_agent() {
+        for late in [MainEvent::Ended, finished(&[]), MainEvent::Compacted] {
+            for join in [Join::Fresh(pid(7)), Join::Untraced] {
+                let launched = run(vec![(20, main(launched_into("mine", join)))]);
+                let late = main(late.clone()).at_transcript(Some(TranscriptRef::new("theirs")));
+                let after = Activity::next(Some(launched.clone()), late, at(21));
+                assert_eq!(after, launched);
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_launch_has_nothing_of_what_was_reported_under_its_name() {
+        let mut reports = moved_to_a_worker();
+        let first = MainEvent::Launched(Launched::Into {
+            join: Join::Fresh(pid(8)),
+            opens: unspoken("mine"),
+            run: Run::First,
+        });
+        reports.push((21, main(first.clone())));
+        assert_eq!(run(reports), run(vec![(21, main(first))]));
+    }
+
+    #[test]
+    fn a_conversation_is_spoken_in_once_prompted_and_a_move_carries_that() {
+        let talk = |reports| run(reports).current.expect("in one").talk;
+        assert_eq!(talk(vec![(10, main(fresh(7)))]), Talk::Unspoken);
+        assert_eq!(talk(talking_in_the_old_transcript()), Talk::Spoken);
+        let mut moved = talking_in_the_old_transcript();
+        let on = sent_by(99, "new", main(finished(&[])));
+        moved.push((20, on.continuing(TranscriptRef::new("old"))));
+        assert_eq!(talk(moved), Talk::Spoken);
+        let mut cleared = talking_in_the_old_transcript();
+        cleared.push((20, sent_by(7, "cleared", main(MainEvent::Started))));
+        assert_eq!(talk(cleared), Talk::Unspoken);
     }
 
     #[test]
@@ -4399,25 +4604,21 @@ mod tests {
             (1, main(user("go")).at_transcript(Some(first.clone()))),
             (2, main(MainEvent::Common(start("t", "Bash")))),
         ]);
-        assert_eq!(a.transcript, Some(first));
+        assert_eq!(a.transcript(), Some(&first));
         let b = Activity::next(
             Some(a),
             main(user("again")).at_transcript(Some(second.clone())),
             at(3),
         );
-        assert_eq!(
-            b.transcript,
-            Some(second.clone()),
-            "a new session names its own"
-        );
+        assert_eq!(b.transcript(), Some(&second), "a new session names its own");
         let saved = serde_json::to_string(&b).expect("serialises");
         let loaded: Activity = serde_json::from_str(&saved).expect("reads");
-        assert_eq!(loaded.transcript, Some(second));
+        assert_eq!(loaded.transcript(), Some(&second));
         let old = saved.replace(r#""transcript":"/p/two.jsonl","#, "");
         assert_eq!(
             serde_json::from_str::<Activity>(&old)
                 .expect("a file from before it")
-                .transcript,
+                .current,
             None
         );
     }

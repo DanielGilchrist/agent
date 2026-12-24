@@ -1,8 +1,7 @@
-//! Starting an agent with no terminal attached, with a harness that runs, one
-//! that can't be run and one that can't be worked out.
+//! Starting an agent with no terminal attached, with a harness that runs and
+//! one that can't be run.
 
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -10,6 +9,8 @@ use agent_core::ports::Store;
 use agent_session::testing::{WAIT, eventually};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
+#[path = "support/claude.rs"]
+mod claude;
 #[path = "support/git.rs"]
 mod git;
 #[path = "support/hosts.rs"]
@@ -47,17 +48,12 @@ impl Scratch {
     }
 
     fn harness(&self, interpreter: &str) {
-        let written = self.path("claude.sh");
         let script = format!(
             "#!{interpreter}\nprintf '%s\\n' \"$@\" > '{started}.new'\nenv >> '{started}.new'\n\
              mv '{started}.new' '{started}'\nexec cat\n",
             started = self.started().display()
         );
-        std::fs::write(&written, script).expect("writes");
-        std::fs::set_permissions(&written, std::fs::Permissions::from_mode(0o755)).expect("chmods");
-        let copied = self.path("claude.new");
-        support::install(&written, &copied);
-        std::fs::rename(&copied, self.path("claude")).expect("renames");
+        claude::stand_in(self.0.path(), &script);
     }
 
     fn runs(&self) {
@@ -90,10 +86,6 @@ impl Scratch {
             .collect()
     }
 
-    fn projects(&self) -> PathBuf {
-        self.path("home/.claude/projects")
-    }
-
     fn agent(&self, args: &[&str]) -> Output {
         Command::new(AGENT)
             .args(args)
@@ -104,15 +96,8 @@ impl Scratch {
             .expect("runs")
     }
 
-    fn env(&self) -> [(&str, PathBuf); 6] {
-        [
-            ("HOME", self.path("home")),
-            ("XDG_STATE_HOME", self.path("state")),
-            ("XDG_CONFIG_HOME", self.path("config")),
-            ("AGENT_WORKTREES", self.path("wt")),
-            ("AGENT_RUNTIME_DIR", self.0.runtime()),
-            ("AGENT_CLAUDE", self.path("claude")),
-        ]
+    fn env(&self) -> [(&'static str, PathBuf); 6] {
+        claude::env(self.0.path(), self.0.runtime())
     }
 
     /// Runs it in a terminal until it ends, and gives what it showed.
@@ -244,16 +229,12 @@ fn headless_prints_how_to_attach_a_session_whose_harness_runs() {
 #[test]
 fn a_failed_first_start_keeps_the_intro_and_the_task_for_the_next_one() {
     let scratch = Scratch::new();
-    scratch.runs();
-    std::fs::write(scratch.projects(), "").expect("writes");
-    let why = "looking for a conversation to resume: Not a directory (os error 20)";
-    assert_fails(
-        &scratch.agent(&["attach", "fix", "-e", "do it"]),
-        &format!("fix didn't start: {why}{KEPT}"),
-    );
+    scratch.cant_be_run();
+    let failed = scratch.agent(&["attach", "fix", "-e", "do it"]);
+    assert_fails(&failed, &(not_run(&scratch, "fix") + KEPT));
     assert_eq!(scratch.state_of("fix"), "exited");
 
-    std::fs::remove_file(scratch.projects()).expect("removes");
+    scratch.runs();
     assert_runs(&scratch.agent(&["attach", "fix"]), "fix");
     let launched = scratch.launched_with();
     assert!(launched.contains("git checkout -b"), "{launched}");

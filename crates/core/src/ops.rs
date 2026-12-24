@@ -8,8 +8,9 @@ use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 use crate::activity::{
-    Activity, Hold, Join, MainEvent, Move, Reported, Standing, TaskId, TranscriptRef,
+    Activity, Hold, Launched, MainEvent, Move, Reported, Run, Standing, TaskId, TranscriptRef,
 };
+use crate::conversation::OwnConversation;
 use crate::discover::{self, Warning};
 use crate::model::{HostedRepo, HostedWorktree, Presence, Running, Snapshot, Startable};
 use crate::names::{
@@ -17,10 +18,10 @@ use crate::names::{
 };
 use crate::paths::{AgentWorktree, Layout, PathError, RepoRoot, WorktreeState};
 use crate::ports::{
-    AgentRecord, Attachment, BranchPullRequest, CommandOutput, Fetch, Forge, Harness, HarnessError,
-    HarnessId, Harnesses, HostError, LaunchCtx, ListError, Listing, Probe, Replaced, SessionHost,
-    SessionInfo, SessionStatus, Store, StoreError, TranscriptStamp, Unlisting, Vcs, WhenDown, Word,
-    WorktreeStart,
+    ActivityDetail, AgentRecord, Attachment, BranchPullRequest, CommandOutput, Fetch, Forge,
+    Harness, HarnessError, HarnessId, Harnesses, HostError, LaunchCtx, ListError, Listing, Probe,
+    SessionHost, SessionInfo, SessionStatus, Store, StoreError, TranscriptStamp, Unlisting, Vcs,
+    WhenDown, Word, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec, can_run};
 use crate::tenancy::{Occupant, Site, Tenancy};
@@ -691,17 +692,28 @@ pub fn check_installed(svc: Services<'_>, plan: &AttachPlan, harness: &dyn Harne
 
 /// What the background command `task` of `name`, working in `workdir`, has
 /// printed, as its harness can find it in the agent's own files and its
-/// scratch directory. `at` is where the hooks last said the transcript is.
+/// scratch directory.
 pub fn command_output(
     svc: Services<'_>,
     name: &SessionName,
     workdir: &Path,
-    at: Option<&TranscriptRef>,
     task: &TaskId,
 ) -> Result<CommandOutput> {
     let harness = harness_for(svc, name)?;
     let scratch = svc.store.existing_scratch(name)?;
-    Ok(harness.command_output(workdir, scratch.as_deref(), at, task)?)
+    let own = OwnConversation::of(svc.store, name)?;
+    Ok(harness.command_output(workdir, scratch.as_deref(), &own, task)?)
+}
+
+/// What `name`, working in `workdir`, has done this activity, as its harness
+/// recorded it in the agent's own conversation.
+pub fn activity_detail(
+    svc: Services<'_>,
+    name: &SessionName,
+    workdir: &Path,
+) -> Result<Option<ActivityDetail>> {
+    let own = OwnConversation::of(svc.store, name)?;
+    Ok(harness_for(svc, name)?.activity_detail(workdir, &own)?)
 }
 
 /// Reads `name`'s transcript for what `standing` asks, and records the move
@@ -760,7 +772,7 @@ impl LaunchMark<'_> {
 /// refines it once the harness is started.
 fn mark_launch<'a>(svc: Services<'a>, name: &SessionName) -> Result<LaunchMark<'a>> {
     svc.store
-        .report(name, Reported::main(MainEvent::Launched(Join::Untraced)))?;
+        .report(name, Reported::main(MainEvent::Launched(Launched::Marked)))?;
     Ok(LaunchMark {
         svc,
         name: name.clone(),
@@ -1022,32 +1034,31 @@ pub fn exec<T, E: From<Error>>(
     }
 }
 
-/// Drops the pending prompt of `record` once its agent has seen it, and says
-/// whether it did. If activity can't be read, the prompt is kept: resending
-/// beats losing it.
-fn drop_seen(record: &mut AgentRecord, harness: &dyn Harness, workdir: &Path) -> bool {
+/// Drops the pending prompt of `record` once its agent has seen it. If
+/// activity can't be read, the prompt is kept: resending beats losing it.
+fn drop_seen(
+    record: &mut AgentRecord,
+    harness: &dyn Harness,
+    workdir: &Path,
+    own: &OwnConversation,
+) {
     let seen = record
         .pending()
-        .and_then(|p| harness.acknowledged(workdir, p).ok().flatten());
+        .and_then(|p| harness.acknowledged(workdir, own, p).ok().flatten());
     if let Some(seen) = seen {
         record.acknowledge(seen);
     }
-    seen.is_some()
 }
 
 fn launch_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<LaunchSpec> {
-    let mut record = svc
+    let read = svc
         .store
         .record(name)?
         .ok_or_else(|| Error::NoRecord(name.clone()))?;
+    let mut record = read.clone();
     let Installed(harness) = Installed::find(svc.harness(record.harness())?)?;
-    let before = record.clone();
-    if drop_seen(&mut record, harness, workdir) {
-        match svc.store.replace_record(name, Some(&before), &record)? {
-            // Another start's record isn't this launch's to acknowledge.
-            Replaced::Done | Replaced::Changed => {}
-        }
-    }
+    let own = OwnConversation::of(svc.store, name)?;
+    drop_seen(&mut record, harness, workdir, &own);
     let bootstrap = record.pending().map(|p| &p.prompt);
     // A scratch directory that can't be made leaves the system's temporary
     // directory in place rather than stopping the agent.
@@ -1059,22 +1070,25 @@ fn launch_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<
                 .note(&format!("{name}: no scratch directory: {e}"));
         })
         .ok();
-    let spec = harness.launch(&LaunchCtx {
+    let launching = harness.launch(&LaunchCtx {
         session: name,
         workdir,
+        conversation: &own,
         bootstrap,
         report: svc.exe,
         scratch: scratch.as_deref(),
     })?;
+    let run = match own {
+        OwnConversation::NotYet => Run::First,
+        OwnConversation::Last { .. } | OwnConversation::Unrecorded { .. } => Run::Again,
+    };
+    let spec = launching
+        .recorded(svc.store, name, run, read, record)?
+        .ok_or_else(|| Error::NoRecord(name.clone()))?;
     let spec = match scratch {
         Some(scratch) => spec.env("TMPDIR", scratch),
         None => spec,
     };
-    // The harness replaces this process, keeping its pid. A failed write
-    // must not stop the launch.
-    let _ = svc
-        .store
-        .report(name, Reported::main(MainEvent::Launched(spec.join())));
     for note in spec.notes() {
         svc.store.note(note);
     }
