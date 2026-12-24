@@ -111,6 +111,8 @@ pub struct Tracked {
     /// Whether a snapshot has listed it, and when this TUI last started or
     /// resurrected its session.
     pub seen: Seen,
+    /// The start of its session that hasn't said how it got on.
+    pub starting: Option<Ticket>,
     /// The subagents being watched, dropped with the agent.
     pub subagents: HashMap<AgentId, Watched>,
     /// The command [2]'s cursor is on, as last listed.

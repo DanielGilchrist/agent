@@ -560,7 +560,7 @@ impl Runtime {
                 Effect::LookUpBranch { pr, ticket } => self.workers.look_up_branch(pr, ticket),
                 Effect::ListPullRequests(ask) => self.workers.list_pull_requests(ask),
                 Effect::Attach { name, ticket } => {
-                    let spec = self.backend.host.attach(&name, self.backend.attachment);
+                    let spec = self.backend.services().attach(&name);
                     let result = self.connect(m, &name, spec, ticket);
                     Self::connect_failed(m, ticket, result);
                 }
@@ -572,8 +572,8 @@ impl Runtime {
                         update::observe_failed(m, ticket, Cause::of(e.as_ref()));
                     }
                 }
-                Effect::Connect { launch, ticket } => {
-                    let result = self.connect(m, &launch.session, launch.spec, ticket);
+                Effect::Connect { shown, ticket } => {
+                    let result = self.connect(m, &shown.session, shown.spec, ticket);
                     Self::connect_failed(m, ticket, result);
                 }
                 Effect::Edit(open) => self.open(m, terminal, &open),

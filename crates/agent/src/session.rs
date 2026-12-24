@@ -248,6 +248,9 @@ fn attach(args: &AttachArgs) -> Result<()> {
             command: Vec::new(),
         })?;
     }
+    if !runs(&args.name)? {
+        bail!("{} isn't running", args.name);
+    }
     let runtime = RuntimeDir::from_env()?.open(Creation::Existing)?;
     let socket = runtime.socket(&args.name)?;
     let console = if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {

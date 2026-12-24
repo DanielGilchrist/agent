@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::ffi::OsStr;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -13,14 +14,15 @@ use agent_core::editor::{Editor, EditorError, Target};
 use agent_core::model::Presence;
 use agent_core::names::{AgentName, BranchName, Checkout, Prompt, SessionName};
 use agent_core::ops::{
-    self, Backend, Consent, Deletes, Delivery, DoomedBranch, Launch, Planned, RemovalPlan, Removed,
-    Services,
+    self, Backend, Consent, Deletes, Delivery, DoomedBranch, Launch, Planned, Reached, RemovalPlan,
+    Removed, Services,
 };
 use agent_core::paths::{self, Layout, RepoRoot, WorktreeState};
 use agent_core::ports::{
     Attachment, Extent, Harness, HarnessId, Listing, Liveness, Rendering, SessionHost,
-    SessionStatus, Unlisting,
+    SessionStatus, Unlisting, WhenDown, Word,
 };
+use agent_core::process::LaunchSpec;
 use agent_core::several::Several;
 use agent_git::{Git, GitHub};
 use agent_harness::Registry;
@@ -58,13 +60,16 @@ enum Cmd {
     /// Open the TUI (the default)
     Tui,
     /// Attach to the session for the repo's main checkout, starting it if needed.
-    /// Inside an agent worktree, attaches that agent instead, whatever --repo says
+    ///
+    /// Inside an agent worktree, attaches that agent instead, whatever --repo says. It waits up
+    /// to 30 seconds for a harness it starts, and says why if that can't run. With no terminal to
+    /// attach, it then returns
     Repo {
         /// The repo (defaults to the one containing the cwd)
         #[arg(long)]
         repo: Option<PathBuf>,
         /// Print `headless_session:`, `headless_cwd:` and a `headless_arg:` line per argument of
-        /// the command to run, instead of attaching
+        /// the command that attaches, instead of attaching
         #[arg(long)]
         headless: bool,
     },
@@ -92,7 +97,10 @@ enum Cmd {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Create or attach the agent <name>: its worktree, branch and session
+    /// Create or attach the agent <name>: its worktree and session.
+    ///
+    /// It waits up to 30 seconds for a harness it starts, and says why if that can't run. With no
+    /// terminal to attach, it then returns
     #[command(group = ArgGroup::new("initial_prompt").args(["prompt", "seed", "no_prompt"]))]
     Attach {
         name: Attachable,
@@ -109,11 +117,14 @@ enum Cmd {
         #[arg(long)]
         repo: Option<PathBuf>,
         /// Print `headless_session:`, `headless_cwd:` and a `headless_arg:` line per argument of
-        /// the command to run, instead of attaching
+        /// the command that attaches, instead of attaching
         #[arg(long)]
         headless: bool,
     },
-    /// Attach the worktree for <branch> or a GitHub PR link, creating it from a local or origin branch
+    /// Attach the worktree for <branch> or a GitHub PR link, creating it from a local or origin branch.
+    ///
+    /// It waits up to 30 seconds for a harness it starts, and says why if that can't run. With no
+    /// terminal to attach, it then returns
     #[command(visible_alias = "co")]
     Checkout {
         branch: Checkout,
@@ -136,7 +147,10 @@ enum Cmd {
         all: bool,
     },
     /// Restart an agent's harness so it runs the installed version, then resume its
-    /// conversation (inferred from the cwd)
+    /// conversation (inferred from the cwd).
+    ///
+    /// It waits up to 30 seconds for the harness to start, and says why if it can't. The session
+    /// it is run in restarts in the background, and for that one it returns at once
     Restart {
         name: Option<SessionName>,
         /// Interrupt an agent that is working
@@ -274,7 +288,11 @@ fn plugin_command(svc: Services<'_>, command: PluginCmd) -> Result<()> {
             }
         }
         PluginCmd::Argv { name } => {
-            for arg in svc.host.attach(&name, Attachment::Window).argv() {
+            for arg in svc
+                .host
+                .attach(&name, Attachment::Window, WhenDown::Start)
+                .argv()
+            {
                 println!("{}", arg.to_string_lossy());
             }
         }
@@ -412,10 +430,10 @@ fn repo_session(
                 me = command::name()
             );
         }
-        return finish(svc, &ops::attach_here(svc, &worktree, harness)?, frontend);
+        return finish(ops::attach_here(svc, &worktree, harness)?, frontend);
     }
     let repo = repo_arg(svc, repo)?.ok_or(ops::Error::NoRepo)?;
-    finish(svc, &ops::open_repo(svc, &repo, harness)?, frontend)
+    finish(ops::open_repo(svc, &repo, harness)?, frontend)
 }
 
 fn add(svc: Services<'_>, path: Option<PathBuf>) -> Result<()> {
@@ -497,7 +515,7 @@ fn edit_prompt(name: &AgentName, editor: &Editor) -> Result<Option<Prompt>> {
 /// Where a launched session ends up.
 #[derive(Clone, Copy)]
 enum Frontend {
-    /// Print how to start it (`--headless`) for the caller to run.
+    /// Print how to attach (`--headless`) for the caller to run.
     Headless,
     /// No terminal to attach (an LLM's shell, a script): start it detached.
     Detached,
@@ -515,26 +533,31 @@ impl Frontend {
     }
 }
 
-fn finish(svc: Services<'_>, launch: &Launch, frontend: Frontend) -> Result<()> {
+/// Waits for a session that was just started to run its harness. One that
+/// hasn't within the time can still be attached to, to see why.
+fn finish(launch: Launch, frontend: Frontend) -> Result<()> {
+    let (name, spec) = (launch.session.clone(), launch.spec.clone());
     if launch.delivery == Delivery::Injected {
-        println!(
-            "{me}: sent the prompt to {}",
-            launch.session,
-            me = command::name()
-        );
+        println!("{me}: sent the prompt to {name}", me = command::name());
     }
+    if let (Frontend::Foreground, Word::Awaited(_)) = (frontend, &launch.word) {
+        eprintln!("{me}: starting {name}", me = command::name());
+    }
+    let reached = launch.wait()?;
     match frontend {
-        Frontend::Headless => headless(launch),
-        Frontend::Detached => {
-            svc.host.start_detached(&launch.session)?;
-            println!("{}", detached_message(&launch.session));
-            Ok(())
-        }
+        Frontend::Headless => headless(&name, &spec),
+        Frontend::Detached => match reached {
+            Reached::Running => {
+                println!("{}", detached_message(&name));
+                Ok(())
+            }
+            Reached::Late => Err(ops::Error::NotStartedYet(name).into()),
+        },
         Frontend::Foreground => {
-            let ended = agent_term::hand_over(&mut launch.spec.command())
-                .with_context(|| format!("running {}", launch.spec.program().display()))?;
+            let ended = agent_term::hand_over(&mut spec.command())
+                .with_context(|| format!("running {}", spec.program().display()))?;
             if !ended.success() {
-                bail!("{} exited with {ended}", launch.spec.program().display());
+                bail!("{} exited with {ended}", spec.program().display());
             }
             Ok(())
         }
@@ -550,15 +573,12 @@ fn detached_message(session: &SessionName) -> String {
     )
 }
 
-fn headless(launch: &Launch) -> Result<()> {
-    let cwd = match launch.spec.working_dir() {
+fn headless(name: &SessionName, spec: &LaunchSpec) -> Result<()> {
+    let cwd = match spec.working_dir() {
         Some(dir) => dir.to_path_buf(),
         None => cwd()?,
     };
-    print!(
-        "{}",
-        headless_lines(&launch.session, &cwd, launch.spec.argv())?
-    );
+    print!("{}", headless_lines(name, &cwd, spec.argv())?);
     Ok(())
 }
 
@@ -632,7 +652,7 @@ fn attach(
         (Seed::Editor(_) | Seed::None, ..) => None,
     };
     let launch = ops::execute(svc, plan, task.as_ref(), harness)?;
-    finish(svc, &launch, frontend)
+    finish(launch, frontend)
 }
 
 fn consent(force: bool) -> Consent {
@@ -923,10 +943,35 @@ fn ls(svc: Services<'_>) -> Result<()> {
     Ok(())
 }
 
-fn exec(svc: Services<'_>, name: &SessionName) -> Result<()> {
-    let spec = ops::exec_spec(svc, name, &cwd()?)?;
-    let error = spec.command().exec();
-    Err(error).with_context(|| format!("running {}", spec.program().display()))
+/// Tells whoever started the session why, when the harness doesn't replace
+/// this process. Everything that can fail is inside, the config included.
+fn exec(name: &SessionName) -> Result<()> {
+    let mut started = agent_session::Started::from_env();
+    let Err(error) = exec_harness(name, &mut started);
+    started.failed(&in_one_line(&error));
+    Err(error)
+}
+
+/// `error` and its causes, less the ones the error above already quotes.
+fn in_one_line(error: &anyhow::Error) -> String {
+    let mut said = error.to_string();
+    for cause in error.chain().skip(1).map(ToString::to_string) {
+        if !said.ends_with(&cause) {
+            said = format!("{said}: {cause}");
+        }
+    }
+    said
+}
+
+fn exec_harness(name: &SessionName, started: &mut agent_session::Started) -> Result<Infallible> {
+    let backend = backend(Attachment::Window)?;
+    ops::exec(backend.services(), name, &cwd()?, |spec| {
+        let mut harness = spec.command();
+        harness.env_remove(agent_session::handover_variable());
+        started.handing_over();
+        let error = harness.exec();
+        Err(error).with_context(|| format!("running {}", spec.program().display()))
+    })
 }
 
 /// `agent event <session>`, run by an agent's harness hooks with the hook's
@@ -1180,22 +1225,21 @@ fn main() -> Result<()> {
         brand::use_brand(config.brand);
     }
     let cli = parsed();
-    if let Some(Cmd::Session { command }) = cli.command {
-        return session::run(command);
-    }
-    if let Some(Cmd::Update(wanted)) = &cli.command {
-        return update_command(wanted);
-    }
-    let home = paths::home().ok();
+    let command = match cli.command.unwrap_or(Cmd::Tui) {
+        Cmd::Session { command } => return session::run(command),
+        Cmd::Update(wanted) => return update_command(&wanted),
+        Cmd::Exec { name } => return exec(&name),
+        command => command,
+    };
     let editor = Editor::from_env();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let backend = backend(attachment_for(&argv))?;
     let svc = backend.services();
     let harness = chosen_harness(svc, cli.harness.as_ref())?;
-    match cli.command.unwrap_or(Cmd::Tui) {
+    match command {
         Cmd::Tui => agent_tui::run(agent_tui::Options {
             config: config()?,
-            home,
+            home: paths::home().ok(),
             start_dir: cwd()?,
             harness: harness.id().clone(),
             emulator: agent_term::vt100,
@@ -1267,8 +1311,9 @@ fn main() -> Result<()> {
         Cmd::Prompt { name, text, file } => prompt(svc, &name, text, file),
         Cmd::Pin { name } => Ok(ops::pin(svc, &infer_name(svc, name)?)?),
         Cmd::Unpin { name } => Ok(svc.store.unpin(&infer_name(svc, name)?)?),
-        Cmd::Exec { name } => exec(svc, &name),
-        Cmd::Session { .. } | Cmd::Update(_) => unreachable!("dispatched before the backend"),
+        Cmd::Session { .. } | Cmd::Update(_) | Cmd::Exec { .. } => {
+            unreachable!("dispatched before the backend")
+        }
         Cmd::Sweep { worktrees } => sweep(svc, &worktrees),
     }
 }

@@ -2,15 +2,18 @@
 //! worktrees root and runtime directory.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use agent_session::testing::{WAIT, eventually};
 
+#[path = "support/git.rs"]
+mod git;
 #[path = "support/hosts.rs"]
 mod hosts;
 mod support;
 
+use git::git_at;
 use hosts::HostDir;
 
 const AGENT: &str = env!("CARGO_BIN_EXE_agent");
@@ -18,26 +21,6 @@ const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 struct Scratch {
     dir: tempfile::TempDir,
     hosts: HostDir,
-}
-
-/// Runs git in `dir` as if at `secs` past the epoch, which is the time its
-/// reflog entries record.
-fn git_at(dir: &Path, secs: u64, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-        .args(args)
-        .env("GIT_COMMITTER_DATE", format!("@{secs} +0000"))
-        .env("GIT_AUTHOR_DATE", format!("@{secs} +0000"))
-        .output()
-        .expect("git runs");
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 impl Scratch {

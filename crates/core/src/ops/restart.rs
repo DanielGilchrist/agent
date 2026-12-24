@@ -1,10 +1,12 @@
 use std::time::{Duration, SystemTime};
 
-use super::{Error, Installed, Own, Planned, Result, Services, find_session, snapshot, start_then};
+use super::{
+    Error, Installed, Own, Planned, Reached, Result, Services, is_live, snapshot, start_found,
+};
 use crate::activity::{Activity, BackgroundCommands, Busy, counted_commands};
 use crate::model::{Presence, Running, Startable};
 use crate::names::SessionName;
-use crate::ports::{HarnessId, Lookup, SessionStatus, SurvivorState};
+use crate::ports::{HarnessId, Lookup, SurvivorState};
 
 /// How long to wait for something that settles on its own, as polls `every`.
 #[derive(Debug, Clone, Copy)]
@@ -527,26 +529,18 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
         }
     }
     if let Some(installed) = installed {
-        start_then(svc, &plan.at, installed, None, || {
-            svc.host.start_detached(&name)?;
-            if patience.wait(|| is_live(svc, &name))? {
-                Ok(())
-            } else {
-                Err(Error::NotStarted(name.clone()))
-            }
-        })?;
+        match start_found(svc, &plan.at, installed, None)?.wait()? {
+            Reached::Running => {}
+            Reached::Late => return Err(Error::NotStartedYet(name)),
+        }
+        if !patience.wait(|| is_live(svc, &name))? {
+            return Err(Error::NotStarted(name));
+        }
     }
     Ok(Restarted {
         end,
         label: plan.label,
     })
-}
-
-fn is_live(svc: Services<'_>, name: &SessionName) -> Result<bool> {
-    Ok(matches!(
-        find_session(svc, name)?.map(|s| s.status),
-        Some(SessionStatus::Live { .. })
-    ))
 }
 
 /// What was left of a process after waiting for it to be gone.

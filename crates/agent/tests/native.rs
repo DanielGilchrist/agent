@@ -1,6 +1,7 @@
 //! The `Native` adapter against real hosts started by the built `agent`.
 //! Every run has a scratch runtime and state directory under `/tmp`.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -8,14 +9,16 @@ use agent_core::config::Osc52;
 use agent_core::model::Running;
 use agent_core::names::SessionName;
 use agent_core::ports::{
-    ClientControl, ClientId, Liveness, PaneCommand, Place, SessionHost, SessionStatus, Window,
-    WindowHandle,
+    ClientControl, ClientId, HostError, Liveness, PaneCommand, Place, SessionHost, SessionStatus,
+    WhenDown, Window, WindowHandle, Word,
 };
 use agent_host::{HostFrame, Role, Take};
 use agent_native::Native;
 use agent_session::testing::{Conn, WAIT, eventually, size};
 use agent_session::{Creation, HostFiles, RuntimeDir};
 use nix::unistd::Uid;
+
+mod support;
 
 const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
@@ -40,20 +43,24 @@ impl Drop for Fixture {
     }
 }
 
+fn native_in(dir: &tempfile::TempDir, exe: PathBuf) -> Native {
+    Native::new(
+        dir.path().join("s/agent"),
+        RuntimeDir::locate(Some(dir.path().join("r")), None, Uid::current()),
+        exe,
+        Osc52::Off,
+        agent_core::config::Detach::default(),
+        |_| false,
+    )
+}
+
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::Builder::new()
             .prefix("n")
             .tempdir_in("/tmp")
             .expect("a temp dir");
-        let native = Native::new(
-            dir.path().join("s/agent"),
-            RuntimeDir::locate(Some(dir.path().join("r")), None, Uid::current()),
-            PathBuf::from(AGENT),
-            Osc52::Off,
-            agent_core::config::Detach::default(),
-            |_| false,
-        );
+        let native = native_in(&dir, PathBuf::from(AGENT));
         Self {
             dir,
             native,
@@ -77,7 +84,7 @@ impl Fixture {
         agent_core::testing::pane("sh", &["-c", script], self.dir.path())
     }
 
-    fn create(&self, session: &str, script: &str) -> agent_core::process::LaunchSpec {
+    fn create(&self, session: &str, script: &str) {
         let session = name(session);
         self.started.lock().expect("lock").push(session.clone());
         let admitted = self
@@ -85,13 +92,8 @@ impl Fixture {
             .name_limit()
             .admit(session)
             .expect("within the limit");
-        self.native
-            .create(
-                &admitted,
-                &self.pane(script),
-                agent_core::ports::Attachment::Window,
-            )
-            .expect("creates")
+        let created = self.native.create(&admitted, &self.pane(script));
+        assert!(matches!(created, Ok(Word::Never)), "{created:?}");
     }
 
     fn liveness(&self, session: &SessionName) -> Option<Liveness> {
@@ -149,8 +151,7 @@ impl Fixture {
 #[test]
 fn a_created_session_lists_live_where_it_runs_and_shows_what_it_printed() {
     let f = Fixture::new();
-    let spec = f.create("fresh", ECHO);
-    assert_eq!(spec.working_dir(), Some(f.dir.path()));
+    f.create("fresh", ECHO);
     let fresh = name("fresh");
     assert_eq!(f.liveness(&fresh), Some(Liveness::Live));
     let listed = f.native.sessions().expect("lists");
@@ -286,24 +287,50 @@ fn a_killed_session_lists_exited_and_resurrects_from_its_record() {
             cwd: Some(f.dir.path().to_path_buf())
         }
     );
-    f.native.start_detached(&again).expect("resurrects");
+    let started = f.native.start_detached(&again).expect("resurrects");
+    assert!(
+        matches!(started, Word::Never),
+        "a program of another kind says nothing"
+    );
     assert_eq!(f.liveness(&again), Some(Liveness::Live));
     assert!(f.screen_shows(&again, "READY"));
-    f.native
-        .start_detached(&again)
-        .expect("a live session is left alone");
+    let left_alone = f.native.start_detached(&again);
+    assert!(matches!(left_alone, Ok(Word::Never)), "{left_alone:?}");
 }
 
 #[test]
-fn attaching_asks_for_the_session_to_be_started_if_it_is_not_running() {
+fn a_start_that_another_one_beat_finds_the_session_live() {
     let f = Fixture::new();
-    let spec = f
-        .native
-        .attach(&name("any"), agent_core::ports::Attachment::Window);
-    let argv: Vec<String> = spec
-        .argv()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    f.create("fix", ECHO);
+    let fix = name("fix");
+    f.kill(&fix);
+    let beaten = f.dir.path().join("beaten");
+    let script = format!("#!/bin/sh\n'{AGENT}' \"$@\" && exec '{AGENT}' \"$@\"\n");
+    let written = f.dir.path().join("written");
+    std::fs::write(&written, script).expect("writes");
+    std::fs::set_permissions(&written, std::fs::Permissions::from_mode(0o755)).expect("chmods");
+    support::install(&written, &beaten);
+    let started = native_in(&f.dir, beaten).start_detached(&fix);
+    assert!(matches!(started, Ok(Word::Never)), "{started:?}");
+}
+
+#[test]
+fn attaching_starts_a_session_that_is_not_running_only_when_asked_to() {
+    let f = Fixture::new();
+    let argv = |when_down| -> Vec<String> {
+        f.native
+            .attach(
+                &name("any"),
+                agent_core::ports::Attachment::Window,
+                when_down,
+            )
+            .argv()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    };
+    let asked = argv(WhenDown::Fail);
+    assert!(!asked.contains(&"--start".to_owned()), "{asked:?}");
+    let argv = argv(WhenDown::Start);
     assert_eq!(&argv[1..4], ["session", "attach", "any"]);
     assert!(argv.contains(&"--start".to_owned()), "{argv:?}");
 }
@@ -313,7 +340,7 @@ fn a_window_attaches_with_the_detach_key_and_a_preview_without_one() {
     let f = Fixture::new();
     let argv = |how| -> Vec<String> {
         f.native
-            .attach(&name("any"), how)
+            .attach(&name("any"), how, WhenDown::Fail)
             .argv()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
@@ -425,23 +452,14 @@ fn creating_over_a_dead_session_replaces_its_command_and_over_a_live_one_fails()
     let swap = name("swap");
     assert!(f.screen_shows(&swap, "READY"));
     let admitted = f.native.name_limit().admit(swap.clone()).expect("admitted");
+    let over_live = f.native.create(&admitted, &f.pane(ECHO));
     assert!(
-        f.native
-            .create(
-                &admitted,
-                &f.pane(ECHO),
-                agent_core::ports::Attachment::Window
-            )
-            .is_err()
+        matches!(over_live, Err(HostError::Live(_))),
+        "{over_live:?}"
     );
     f.kill(&swap);
-    f.native
-        .create(
-            &admitted,
-            &f.pane("printf SECOND; read x"),
-            agent_core::ports::Attachment::Window,
-        )
-        .expect("replaces");
+    let replaced = f.native.create(&admitted, &f.pane("printf SECOND; read x"));
+    assert!(replaced.is_ok(), "{replaced:?}");
     assert!(f.screen_shows(&swap, "SECOND"));
 }
 
@@ -503,9 +521,11 @@ fn the_attach_command_starts_an_exited_session_from_its_record() {
     let revive = name("revive");
     f.kill(&revive);
     assert_eq!(f.liveness(&revive), Some(Liveness::Exited));
-    let spec = f
-        .native
-        .attach(&revive, agent_core::ports::Attachment::Preview);
+    let spec = f.native.attach(
+        &revive,
+        agent_core::ports::Attachment::Preview,
+        WhenDown::Start,
+    );
     let mut argv = spec.argv();
     let program = argv.next().expect("a program");
     let mut attach = std::process::Command::new(program);

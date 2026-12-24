@@ -158,6 +158,10 @@ impl RuntimeDir {
 pub struct Runtime(PathBuf);
 
 impl Runtime {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
     pub fn socket(&self, name: &SessionName) -> Result<SocketPath, SocketPathTooLong> {
         SocketPath::new(self.0.join(format!("{name}{SOCKET_SUFFIX}")))
     }

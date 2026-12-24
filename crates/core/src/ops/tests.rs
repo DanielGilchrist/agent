@@ -289,6 +289,11 @@ fn start_fix(w: &World, at: &Startable, task: Option<&str>) -> Result<Launch> {
     start(w.svc(), at, w.harness(), task.map(prompt))
 }
 
+/// What `agent exec` would replace itself with.
+fn exec_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<LaunchSpec> {
+    exec(svc, name, workdir, Ok)
+}
+
 fn create_fails(w: &World, fails: bool) {
     *w.host.create_fails.lock().expect("lock") = fails;
 }
@@ -313,6 +318,7 @@ fn an_exited_agent_started_again_with_a_prompt_launches_with_that_one() {
     let w = World::new();
     let at = w.exited("fix");
     start_fix(&w, &at, Some("first")).expect("starts");
+    w.host.kill(&Running::new(session("fix"))).expect("kills");
     start_fix(&w, &at, Some("second")).expect("starts");
     assert_eq!(launched_with(&w).as_deref(), Some("second"));
 }
@@ -331,6 +337,48 @@ fn a_failed_start_keeps_the_record_and_its_prompt_is_not_sent_by_a_later_one() {
     create_fails(&w, false);
     start_fix(&w, &at, None).expect("starts");
     assert_eq!(launched_with(&w), None);
+}
+
+fn create_fix(w: &World, task: Option<&str>) -> Result<Launch> {
+    let repo = w.vcs.root.clone();
+    attach(
+        w.svc(),
+        &agent("fix"),
+        task.map(prompt).as_ref(),
+        Some(&repo),
+        w.harness(),
+    )
+}
+
+#[test]
+fn a_new_worktrees_intro_goes_before_every_prompt_until_the_agent_has_seen_it() {
+    let w = World::new();
+    create_fix(&w, Some("first")).expect("creates");
+    w.host.kill(&Running::new(session("fix"))).expect("kills");
+    create_fix(&w, Some("second")).expect("starts");
+    let sent = launched_with(&w).expect("a prompt");
+    assert!(sent.contains("git checkout -b"), "{sent}");
+    assert!(sent.ends_with("second"), "{sent}");
+    assert!(!sent.contains("first"), "{sent}");
+
+    w.harnesses.0.active.store(true, Ordering::SeqCst);
+    w.host.kill(&Running::new(session("fix"))).expect("kills");
+    create_fix(&w, Some("third")).expect("starts");
+    assert_eq!(launched_with(&w).as_deref(), Some("third"));
+}
+
+#[test]
+fn a_first_start_whose_session_cant_be_created_leaves_only_the_intro_pending() {
+    let w = World::new();
+    create_fails(&w, true);
+    assert!(create_fix(&w, Some("withdrawn")).is_err());
+    let left = stored(&w).pending().cloned().expect("the intro");
+    assert!(left.prompt.as_str().contains("git checkout -b"));
+    assert!(!left.has_a_task(), "{left:?}");
+    create_fails(&w, false);
+    let launch = create_fix(&w, None).expect("starts");
+    assert_eq!(launched_with(&w).as_deref(), Some(left.prompt.as_str()));
+    assert_eq!(launch.delivery, Delivery::None);
 }
 
 #[test]
@@ -403,18 +451,12 @@ fn a_launch_leaves_a_record_replaced_before_it_could_acknowledge_the_prompt() {
 fn a_failed_start_leaves_a_record_that_changed_after_it_was_stored() {
     let w = World::new();
     let at = w.exited("fix");
-    let recorded = Recorded::store(
-        w.svc(),
-        &at,
-        Some(stored(&w)),
-        w.harness().id(),
-        Some(prompt("loser")),
-    )
-    .expect("stores");
+    let recorded =
+        Recorded::store(w.svc(), &at, w.harness(), Some(prompt("loser"))).expect("stores");
     start_fix(&w, &at, Some("winner")).expect("starts");
     let winners = stored(&w);
     create_fails(&w, true);
-    assert!(recorded.create(|| Ok(())).is_err());
+    assert!(recorded.create().is_err());
     assert_eq!(stored(&w), winners);
 }
 
@@ -494,7 +536,7 @@ fn restarting_with_a_prompt_replaces_the_pending_one() {
         w.harness(),
     )
     .expect("succeeds");
-    w.add_session("fix", SessionStatus::Exited { cwd: None });
+    w.host.kill(&Running::new(session("fix"))).expect("kills");
     attach(
         w.svc(),
         &agent("fix"),
@@ -1769,6 +1811,7 @@ fn resurrecting_an_exited_session_marks_its_record_booting_first() {
         .insert(session("fix"), finished_long_ago());
     attach(w.svc(), &agent("fix"), None, None, w.harness()).expect("succeeds");
     assert_eq!(hold_of_fix(&w), Some(Hold::Booting));
+    w.host.kill(&Running::new(session("fix"))).expect("kills");
     w.store
         .activities
         .lock()
@@ -2136,6 +2179,7 @@ fn a_start_found_after_the_command_asked_again_leaves_the_newer_question_open() 
     );
 }
 
+mod launch;
 mod restart;
 
 fn branches(names: &[&str]) -> BTreeSet<BranchName> {

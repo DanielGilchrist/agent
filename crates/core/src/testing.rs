@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -16,13 +17,14 @@ use crate::names::{AgentName, BranchName, HostName, NameLimit, Prompt, PullReque
 use crate::ops::Services;
 use crate::paths::{AgentWorktree, Layout, RepoRoot};
 use crate::ports::{
-    AgentRecord, Attachment, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches,
+    AgentRecord, Attachment, Began, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches,
     Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase, Extent, Fetch, FileDiff,
-    Forge, Harness, HarnessError, HarnessId, Harnesses, Hint, HostError, LaunchCtx, ListError,
-    Listing, Liveness, LocalBranch, Lookup, Observation, PaneCommand, PendingPrompt, Probe,
-    PullRequestHead, RemoteBranch, RemoteRef, Rendering, Replaced, RepoWorktrees, Seen,
+    Forge, Handover, Harness, HarnessError, HarnessId, Harnesses, Hint, HostError, LaunchCtx,
+    ListError, Listing, Liveness, LocalBranch, Lookup, Observation, PaneCommand, PendingPrompt,
+    Probe, PullRequestHead, RemoteBranch, RemoteRef, Rendering, Replaced, RepoWorktrees, Seen,
     SessionHost, SessionInfo, SessionStatus, Starts, Stop, Store, StoreError, Survivor,
-    SurvivorState, TranscriptStamp, Unlisted, Unlisting, Vcs, WorktreeFacts, WorktreeStart,
+    SurvivorState, TranscriptStamp, Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts,
+    WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 
@@ -413,6 +415,8 @@ pub struct FakeHost {
     pub kill_fails: Mutex<bool>,
     /// Starting a session detached fails.
     pub start_fails: Mutex<bool>,
+    /// What is heard of the program of the next session started.
+    word: Mutex<Option<Word>>,
     /// Listing the sessions fails.
     pub list_fails: Mutex<bool>,
     /// Asking which sessions are alive fails, as when the host can't be reached.
@@ -440,6 +444,21 @@ pub struct Created {
 /// A pane running any command, for tests of a session host.
 pub fn pane(program: &str, args: &[&str], cwd: &Path) -> PaneCommand {
     PaneCommand::new(program, args.iter().map(ToString::to_string).collect(), cwd)
+}
+
+/// A program whose test says how it got on, when it does. It never is
+/// [`Began::Unknown`] by itself, however long it has.
+#[derive(Debug)]
+struct Told(Mutex<Receiver<Began>>);
+
+impl Handover for Told {
+    fn wait(self: Box<Self>, _: Duration) -> Began {
+        self.0
+            .into_inner()
+            .expect("lock")
+            .recv()
+            .expect("the test says how the program got on")
+    }
 }
 
 /// A session the host lists as it was for a few more listings.
@@ -471,6 +490,44 @@ impl FakeHost {
             Step::Detach(name) => Some(name),
             _ => None,
         })
+    }
+
+    /// The next session started is waited for until the sender
+    /// says how its program got on.
+    pub fn listens(&self) -> Sender<Began> {
+        let (tell, told) = channel();
+        let word = Word::Awaited(Box::new(Told(Mutex::new(told))));
+        *self.word.lock().expect("lock") = Some(word);
+        tell
+    }
+
+    fn word(&self) -> Word {
+        let next = self.word.lock().expect("lock").take();
+        next.unwrap_or(Word::Never)
+    }
+
+    fn status(&self, name: &SessionName) -> Option<SessionStatus> {
+        let sessions = self.sessions.lock().expect("lock");
+        let known = sessions.iter().find(|s| &s.name == name);
+        known.map(|s| s.status.clone())
+    }
+
+    /// Lists `name` as live, once the listings it lags by have gone by.
+    fn brings_up(&self, name: &SessionName, cwd: Option<PathBuf>) {
+        let mut sessions = self.sessions.lock().expect("lock");
+        sessions.retain(|s| &s.name != name);
+        sessions.push(SessionInfo {
+            name: name.clone(),
+            status: SessionStatus::Live { cwd },
+        });
+        let listings = std::mem::take(&mut *self.start_lag.lock().expect("lock"));
+        if listings > 0 {
+            self.lagging.lock().expect("lock").push(Lag {
+                name: name.clone(),
+                listings,
+                shown: None,
+            });
+        }
     }
 
     fn named(&self, pick: impl Fn(Step) -> Option<SessionName>) -> Vec<SessionName> {
@@ -528,7 +585,7 @@ impl SessionHost for FakeHost {
             .collect())
     }
 
-    fn attach(&self, name: &SessionName, _: Attachment) -> LaunchSpec {
+    fn attach(&self, name: &SessionName, _: Attachment, _: WhenDown) -> LaunchSpec {
         LaunchSpec::new("attach").arg(name.as_str())
     }
 
@@ -542,12 +599,7 @@ impl SessionHost for FakeHost {
         })
     }
 
-    fn create(
-        &self,
-        name: &HostName,
-        pane: &PaneCommand,
-        _: Attachment,
-    ) -> Result<LaunchSpec, HostError> {
+    fn create(&self, name: &HostName, pane: &PaneCommand) -> Result<Word, HostError> {
         if *self.create_fails.lock().expect("lock") {
             return Err(HostError::Io {
                 context: "creating a session".into(),
@@ -555,15 +607,19 @@ impl SessionHost for FakeHost {
             });
         }
         let name = name.session();
+        if let Some(SessionStatus::Live { .. }) = self.status(name) {
+            return Err(HostError::Live(name.clone()));
+        }
         self.journal.push(Step::Create(name.clone()));
         self.created.lock().expect("succeeds").push(Created {
             pane: pane.clone(),
             record: self.records.lock().expect("lock").get(name).cloned(),
         });
-        Ok(LaunchSpec::new("create").arg(name.as_str()))
+        self.brings_up(name, Some(pane.cwd().to_path_buf()));
+        Ok(self.word())
     }
 
-    fn start_detached(&self, name: &SessionName) -> Result<(), HostError> {
+    fn start_detached(&self, name: &SessionName) -> Result<Word, HostError> {
         self.journal.push(Step::Detach(name.clone()));
         if *self.start_fails.lock().expect("lock") {
             return Err(HostError::Io {
@@ -571,21 +627,12 @@ impl SessionHost for FakeHost {
                 source: std::io::Error::other("no host"),
             });
         }
-        let mut sessions = self.sessions.lock().expect("lock");
-        sessions.retain(|s| &s.name != name);
-        sessions.push(SessionInfo {
-            name: name.clone(),
-            status: SessionStatus::Live { cwd: None },
-        });
-        let listings = std::mem::take(&mut *self.start_lag.lock().expect("lock"));
-        if listings > 0 {
-            self.lagging.lock().expect("lock").push(Lag {
-                name: name.clone(),
-                listings,
-                shown: None,
-            });
+        match self.status(name) {
+            Some(SessionStatus::Live { .. }) => return Ok(Word::Never),
+            Some(SessionStatus::Exited { cwd }) => self.brings_up(name, cwd),
+            None => self.brings_up(name, None),
         }
-        Ok(())
+        Ok(self.word())
     }
 
     fn kill(&self, session: &Running) -> Result<(), HostError> {

@@ -3,7 +3,7 @@
 //! the rest.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -16,13 +16,15 @@ use agent_core::model::Running;
 use agent_core::names::{HostName, NameLimit, SessionName};
 use agent_core::ports::{
     Attachment, ClientControl, ClientId, Extent, HostError, Liveness, Observation, PaneCommand,
-    Rendering, SessionHost, SessionInfo, SessionStatus, Sighting, Window, WindowHandle,
+    Rendering, SessionHost, SessionInfo, SessionStatus, Sighting, WhenDown, Window, WindowHandle,
+    Word,
 };
 use agent_core::process::{LaunchSpec, parallel_map};
 use agent_host::{ClientInfo, ClientRef, Purpose, Scrollback, Style};
 use agent_places::Processes;
 use agent_session::{
-    Control, ControlError, Creation, HostFiles, HostRecord, RuntimeDir, forget, probe,
+    Control, ControlError, Creation, HostFiles, HostRecord, RuntimeDir, Starter, forget,
+    handover_variable, probe,
 };
 
 /// The longest session name the native host takes before the socket path
@@ -198,7 +200,14 @@ impl Native {
         command
     }
 
-    fn spawn(&self, name: &SessionName, command: Option<&PaneCommand>) -> Result<(), HostError> {
+    /// `program` is what the session runs. Only this one says how it got on, so
+    /// nothing is heard of a session that runs anything else.
+    fn spawn(
+        &self,
+        name: &SessionName,
+        program: &OsStr,
+        command: Vec<OsString>,
+    ) -> Result<Word, HostError> {
         let runtime = self
             .runtime
             .open(Creation::Create)
@@ -211,22 +220,32 @@ impl Native {
             .map_err(failed("creating the host directory"))?;
         let mut args: Vec<OsString> = vec![name.as_str().into(), "--spawn".into()];
         args.extend(["--osc52".into(), self.osc52.word().into()]);
-        if let Some(pane) = command {
-            args.extend(["--cwd".into(), pane.cwd().into(), "--".into()]);
-            args.push(pane.program().into());
-            args.extend(pane.args().iter().map(OsString::from));
-        }
-        let output = self
-            .host_command(&args)
+        args.extend(command);
+        let starter = (program == self.exe)
+            .then(|| Starter::listen(&runtime, self.files.record(name)).ok())
+            .flatten();
+        let mut host = self.host_command(&args);
+        match &starter {
+            Some(starter) => host.env(handover_variable(), starter.path()),
+            None => host.env_remove(handover_variable()),
+        };
+        let output = host
             .output()
             .map_err(failed(format!("starting the host of {name}")))?;
         if output.status.success() {
-            return Ok(());
+            return Ok(match starter {
+                Some(starter) => Word::Awaited(Box::new(starter)),
+                None => Word::Never,
+            });
         }
         let said = String::from_utf8_lossy(&output.stderr);
-        Err(HostError::Io {
+        let error = HostError::Io {
             context: format!("starting the host of {name}"),
             source: io::Error::other(said.trim().to_owned()),
+        };
+        Err(match probe(&self.files.record(name)) {
+            Ok(agent_session::Liveness::Live) => HostError::Live(name.clone()),
+            _ => error,
         })
     }
 
@@ -330,18 +349,19 @@ impl SessionHost for Native {
         .map_err(failed("asking which sessions are live"))?
     }
 
-    fn attach(&self, name: &SessionName, how: Attachment) -> LaunchSpec {
-        let start = ["--start", "--osc52", self.osc52.word()];
+    fn attach(&self, name: &SessionName, how: Attachment, when_down: WhenDown) -> LaunchSpec {
+        let spec = match when_down {
+            WhenDown::Fail => self.attach_command(name, &[]),
+            WhenDown::Start => {
+                self.attach_command(name, &["--start", "--osc52", self.osc52.word()])
+            }
+        };
         match how {
             Attachment::Window => {
                 let detach = self.detach.to_string();
-                self.attach_command(name, &start)
-                    .args(["--detach-key", detach.as_str()])
+                spec.args(["--detach-key", detach.as_str()])
             }
-            Attachment::Preview => {
-                self.attach_command(name, &start)
-                    .args(["--as", "preview", "--detach-key", "none"])
-            }
+            Attachment::Preview => spec.args(["--as", "preview", "--detach-key", "none"]),
         }
     }
 
@@ -353,29 +373,34 @@ impl SessionHost for Native {
         Ok(Observation { spec, size })
     }
 
-    fn create(
-        &self,
-        name: &HostName,
-        pane: &PaneCommand,
-        how: Attachment,
-    ) -> Result<LaunchSpec, HostError> {
-        let name = name.session();
-        self.spawn(name, Some(pane))?;
-        Ok(self.attach(name, how).cwd(pane.cwd()))
+    fn create(&self, name: &HostName, pane: &PaneCommand) -> Result<Word, HostError> {
+        let mut command = vec!["--cwd".into(), pane.cwd().into(), "--".into()];
+        command.push(pane.program().into());
+        command.extend(pane.args().iter().map(OsString::from));
+        self.spawn(name.session(), pane.program(), command)
     }
 
-    fn start_detached(&self, name: &SessionName) -> Result<(), HostError> {
-        let record = self.files.record(name);
-        match probe(&record).map_err(failed(format!("probing {name}")))? {
-            agent_session::Liveness::Live => Ok(()),
-            agent_session::Liveness::Dead => self.spawn(name, None),
-            agent_session::Liveness::Unrecorded => Err(HostError::Io {
-                context: format!("starting {name} detached"),
-                source: io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("no record at {}", record.display()),
-                ),
-            }),
+    fn start_detached(&self, name: &SessionName) -> Result<Word, HostError> {
+        let path = self.files.record(name);
+        let missing = || HostError::Io {
+            context: format!("starting {name} detached"),
+            source: io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no record at {}", path.display()),
+            ),
+        };
+        match probe(&path).map_err(failed(format!("probing {name}")))? {
+            agent_session::Liveness::Live => Ok(Word::Never),
+            agent_session::Liveness::Dead => {
+                let record = HostRecord::read(&path)
+                    .map_err(failed(format!("starting {name} detached")))?
+                    .ok_or_else(missing)?;
+                match self.spawn(name, record.program.as_ref(), Vec::new()) {
+                    Err(HostError::Live(_)) => Ok(Word::Never),
+                    spawned => spawned,
+                }
+            }
+            agent_session::Liveness::Unrecorded => Err(missing()),
         }
     }
 

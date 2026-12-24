@@ -1,7 +1,7 @@
 use super::*;
 use crate::fixtures::{attach_landings, connect, fleet, sighted};
 use crate::model::{Landing, Mode, Seat};
-use agent_core::ops::{Delivery, Launch};
+use agent_core::ops::Reached;
 use agent_core::process::LaunchSpec;
 
 const SHOWN: &str = "auth-refresh-2";
@@ -40,12 +40,41 @@ fn unconnected(agent: &str) -> Model {
     m
 }
 
-fn launch_of(agent: &str) -> Launch {
-    Launch {
+fn shown(agent: &str) -> Arrived {
+    Arrived {
         session: name(agent),
         spec: LaunchSpec::new("cat"),
-        delivery: Delivery::None,
     }
+}
+
+fn starts(m: &mut Model, agent: &str, ticket: Ticket, how: Result<Reached, StartFailed>) {
+    let name = name(agent);
+    assert!(update(m, Msg::Started { name, ticket, how }).is_empty());
+}
+
+fn no_program() -> StartFailed {
+    use agent_core::ports::{Began, Reason};
+    let world = agent_core::testing::World::new();
+    let why = Began::Failed(Reason::said("no such program"));
+    world.host.listens().send(why).expect("is listened to");
+    let at = world.exited(SHOWN);
+    let launch = agent_core::ops::start(world.svc(), &at, world.harness(), None).expect("starts");
+    launch.wait().expect_err("fails")
+}
+
+const NO_PROGRAM: &str = "auth-refresh-2 didn't start: no such program";
+
+fn said(m: &Model) -> Option<&str> {
+    m.status.as_ref().map(|status| status.text.as_str())
+}
+
+/// The agent shown in NAV, its start launched and not heard of yet.
+fn starting(agent: &str) -> (Model, Ticket) {
+    let mut m = unconnected(agent);
+    let ticket = connecting_for(&mut m, agent, Landing::Preview);
+    land(&mut m, agent, ticket);
+    connect(&mut m, agent, Mode::Nav);
+    (m, ticket)
 }
 
 fn waiting_ticket(m: &Model) -> Ticket {
@@ -70,7 +99,7 @@ fn land(m: &mut Model, agent: &str, ticket: Ticket) -> Vec<Effect> {
         m,
         Msg::Launched {
             ticket,
-            result: Ok(launch_of(agent)),
+            result: Ok(shown(agent)),
         },
     )
 }
@@ -232,11 +261,10 @@ fn a_launch_submitted_from_the_form_waits_to_preview() {
     let landed = land(&mut m, session.as_str(), ticket);
     assert!(matches!(landed.as_slice(), [Effect::Connect { .. }]));
     assert_eq!(arrives(&m, ticket), Landing::Preview);
-    assert!(
-        m.status
-            .as_ref()
-            .is_some_and(|s| s.text == format!("{session} is ready · ⏎ enters"))
-    );
+    assert_eq!(said(&m), None);
+    starts(&mut m, session.as_str(), ticket, Ok(Reached::Running));
+    let ready = format!("{session} is ready · ⏎ enters");
+    assert_eq!(said(&m), Some(ready.as_str()));
 }
 
 #[test]
@@ -391,4 +419,71 @@ fn selecting_an_agent_the_form_is_still_launching_is_refused_and_keeps_its_pane(
             .as_ref()
             .is_some_and(|s| s.text.contains("still starting"))
     );
+}
+
+#[test]
+fn an_agent_is_said_to_be_ready_only_once_it_runs_and_only_while_it_is_previewed() {
+    let (mut m, ticket) = starting(SHOWN);
+    assert_eq!(said(&m), None);
+    starts(&mut m, SHOWN, ticket, Ok(Reached::Running));
+    let ready = format!("{SHOWN} is ready · ⏎ enters");
+    assert_eq!(said(&m), Some(ready.as_str()));
+
+    let (mut m, ticket) = starting(SHOWN);
+    m.pane.connection_mut().expect("connected").mode = Mode::Agent;
+    starts(&mut m, SHOWN, ticket, Ok(Reached::Running));
+    assert_eq!(said(&m), None);
+}
+
+#[test]
+fn a_start_that_timed_out_doesnt_say_to_attach() {
+    let (mut m, ticket) = starting(SHOWN);
+    starts(&mut m, SHOWN, ticket, Ok(Reached::Late));
+    let waiting = format!("{SHOWN} hasn't started yet");
+    assert_eq!(said(&m), Some(waiting.as_str()));
+}
+
+#[test]
+fn a_failed_start_empties_the_pane_so_its_client_ending_doesnt_hide_why() {
+    let (mut m, ticket) = starting(SHOWN);
+    starts(&mut m, SHOWN, ticket, Err(no_program()));
+    assert!(matches!(m.pane, Pane::Empty));
+    connection_ended(&mut m);
+    assert_eq!(said(&m), Some(NO_PROGRAM));
+}
+
+#[test]
+fn a_failure_that_comes_before_the_client_leaves_nothing_to_connect() {
+    let mut m = unconnected(SHOWN);
+    let ticket = connecting_for(&mut m, SHOWN, Landing::Preview);
+    land(&mut m, SHOWN, ticket);
+    starts(&mut m, SHOWN, ticket, Err(no_program()));
+    assert!(m.pane.awaiting(ticket).is_none());
+    assert_eq!(said(&m), Some(NO_PROGRAM));
+}
+
+#[test]
+fn a_failure_is_dropped_once_its_agent_was_removed_or_started_again() {
+    let (mut m, ticket) = starting(SHOWN);
+    m.agents.remove(&name(SHOWN));
+    starts(&mut m, SHOWN, ticket, Err(no_program()));
+    assert_eq!(said(&m), None);
+
+    let (mut m, first) = starting(SHOWN);
+    let second = connecting_for(&mut m, SHOWN, Landing::Preview);
+    land(&mut m, SHOWN, second);
+    starts(&mut m, SHOWN, first, Err(no_program()));
+    assert_eq!(said(&m), None);
+    starts(&mut m, SHOWN, second, Err(no_program()));
+    assert_eq!(said(&m), Some(NO_PROGRAM));
+}
+
+#[test]
+fn a_start_cut_short_by_a_kill_is_not_a_failed_one() {
+    let (mut m, ticket) = starting(SHOWN);
+    update(&mut m, key(KeyCode::Char('d')));
+    let effects = update(&mut m, key(KeyCode::Char('y')));
+    assert!(matches!(effects.as_slice(), [Effect::Job(Job::Kill(_))]));
+    starts(&mut m, SHOWN, ticket, Err(no_program()));
+    assert_eq!(said(&m), None);
 }

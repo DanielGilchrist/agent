@@ -14,7 +14,8 @@ use agent_core::discover;
 use agent_core::model::{Removable, Running, Snapshot, Startable};
 use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
 use agent_core::ops::{
-    self, Approved, Backend, Fleet, Launch, RemovalPlan, Removed, Restart, RestartApproval,
+    self, Approved, Backend, Fleet, Launch, Reached, RemovalPlan, Removed, Restart,
+    RestartApproval, StartFailed,
 };
 use agent_core::paths::RepoRoot;
 use agent_core::ports::{
@@ -22,6 +23,7 @@ use agent_core::ports::{
     HostError, Log, Observation, Place, Probe, PullRequestHead, Rendering, Sighting,
     TranscriptStamp,
 };
+use agent_core::process::LaunchSpec;
 use crossterm::event::{KeyEvent, MouseEvent};
 
 use crate::cause::Cause;
@@ -58,7 +60,13 @@ pub enum Msg {
     Snapshot(Result<(Snapshot, Vec<String>), Cause>),
     Launched {
         ticket: Ticket,
-        result: Result<Launch, Cause>,
+        result: Result<Arrived, Cause>,
+    },
+    /// What came of the session shown for `ticket`, which always follows it.
+    Started {
+        name: SessionName,
+        ticket: Ticket,
+        how: Result<Reached, StartFailed>,
     },
     /// The text of a session's terminal, as `Job::ReadScrollback` asked.
     ScrollbackRead(ScrollbackRead),
@@ -209,6 +217,12 @@ pub enum Outcome {
     Finished(String),
 }
 
+/// A session a launch reached, to show before it is known how it got on.
+pub struct Arrived {
+    pub session: SessionName,
+    pub spec: LaunchSpec,
+}
+
 /// Why a message wasn't typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendError {
@@ -243,7 +257,7 @@ pub enum Job {
     PasteImage {
         to: SessionName,
     },
-    /// Resurrect an exited session the host replays, marking the launch first.
+    /// Resurrect an exited session the host replays.
     Resurrect {
         name: SessionName,
         ticket: Ticket,
@@ -1208,20 +1222,20 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
                 .harness(&harness)
                 .and_then(|h| ops::start(svc, &at, h, None))
                 .map_err(err);
-            Msg::Launched { ticket, result }
+            return launched(ticket, result, msgs);
         }
-        Job::Resurrect { name, ticket } => Msg::Launched {
-            ticket,
-            result: ops::resurrect(svc, &name).map_err(err),
-        },
+        Job::Resurrect { name, ticket } => {
+            let result = ops::resurrect(svc, &name).map_err(err);
+            return launched(ticket, result, msgs);
+        }
         Job::Launch {
             launch,
             harness,
             ticket,
-        } => Msg::Launched {
-            ticket,
-            result: launch_session(svc, launch, &harness).map_err(err),
-        },
+        } => {
+            let result = launch_session(svc, launch, &harness).map_err(err);
+            return launched(ticket, result, msgs);
+        }
         Job::Reply { to, prompt, ticket } => {
             let result = send_error(ops::inject(svc, &to, ops::Injection::Message(&prompt)));
             Msg::Sent { to, ticket, result }
@@ -1280,6 +1294,36 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
             Msg::Done(ops::list_repo(svc, &dir).map(Outcome::Listed).map_err(err))
         }
     })
+}
+
+/// The session is shown at once, and how it got on follows. The wait has a
+/// thread of its own, since it can take seconds, which starts once the session
+/// was sent to be shown so its answer can't come first.
+fn launched(ticket: Ticket, result: Result<Launch, Cause>, msgs: &Sender<Msg>) -> Option<Msg> {
+    let launch = match result {
+        Ok(launch) => launch,
+        Err(why) => {
+            return Some(Msg::Launched {
+                ticket,
+                result: Err(why),
+            });
+        }
+    };
+    let name = launch.session.clone();
+    let shown = Arrived {
+        session: name.clone(),
+        spec: launch.spec.clone(),
+    };
+    let _ = msgs.send(Msg::Launched {
+        ticket,
+        result: Ok(shown),
+    });
+    let msgs = msgs.clone();
+    thread::spawn(move || {
+        let how = launch.wait();
+        let _ = msgs.send(Msg::Started { name, ticket, how });
+    });
+    None
 }
 
 /// What a job with nothing to report unless it failed replies.
@@ -1442,8 +1486,9 @@ mod tests {
             &self,
             name: &SessionName,
             how: agent_core::ports::Attachment,
+            when_down: agent_core::ports::WhenDown,
         ) -> agent_core::process::LaunchSpec {
-            self.0.attach(name, how)
+            self.0.attach(name, how, when_down)
         }
         fn observe(
             &self,
@@ -1455,11 +1500,13 @@ mod tests {
             &self,
             name: &agent_core::names::HostName,
             pane: &agent_core::ports::PaneCommand,
-            how: agent_core::ports::Attachment,
-        ) -> Result<agent_core::process::LaunchSpec, agent_core::ports::HostError> {
-            self.0.create(name, pane, how)
+        ) -> Result<agent_core::ports::Word, agent_core::ports::HostError> {
+            self.0.create(name, pane)
         }
-        fn start_detached(&self, name: &SessionName) -> Result<(), agent_core::ports::HostError> {
+        fn start_detached(
+            &self,
+            name: &SessionName,
+        ) -> Result<agent_core::ports::Word, agent_core::ports::HostError> {
             self.0.start_detached(name)
         }
         fn kill(&self, session: &Running) -> Result<(), agent_core::ports::HostError> {
@@ -1494,27 +1541,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_image_paste_and_a_message_run_on_one_queue_in_the_order_they_were_sent() {
-        use agent_core::ports::SessionHost;
-        use agent_core::testing::{
-            FakeForge, FakeHarness, FakeHarnesses, FakeHost, FakeVcs, Journal, MemStore,
-        };
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let root = dir.path().join("src/api");
+    fn backend_in(
+        dir: &std::path::Path,
+        host: impl agent_core::ports::SessionHost + 'static,
+    ) -> (Arc<Backend>, RepoRoot) {
+        use agent_core::testing::{FakeForge, FakeHarness, FakeHarnesses, FakeVcs, MemStore};
+        let root = dir.join("src/api");
         std::fs::create_dir_all(&root).expect("creates");
-        let host = Arc::new(FakeHost::with(Journal::default()));
-        let backend = Arc::new(Backend {
-            vcs: Box::new(FakeVcs::new(&root)),
+        let vcs = FakeVcs::new(&root);
+        let repo = vcs.root.clone();
+        let backend = Backend {
+            vcs: Box::new(vcs),
             forge: Box::new(FakeForge::default()),
-            host: Box::new(SharedHost(Arc::clone(&host))),
+            host: Box::new(host),
             store: Box::new(MemStore::default()),
             harnesses: Box::new(FakeHarnesses(FakeHarness::default())),
-            layout: agent_core::paths::Layout::new(dir.path().join("w")).expect("absolute"),
+            layout: agent_core::paths::Layout::new(dir.join("w")).expect("absolute"),
             exe: "/bin/agent".into(),
             own: None,
             attachment: agent_core::ports::Attachment::Window,
-        });
+        };
+        (Arc::new(backend), repo)
+    }
+
+    #[test]
+    fn an_image_paste_and_a_message_run_on_one_queue_in_the_order_they_were_sent() {
+        use agent_core::ports::SessionHost;
+        use agent_core::testing::{FakeHost, Journal};
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let host = Arc::new(FakeHost::with(Journal::default()));
+        let (backend, _) = backend_in(dir.path(), SharedHost(Arc::clone(&host)));
         let (msgs, replies) = mpsc::channel();
         let (refresh, _) = mpsc::channel();
         let (jobs, worker) = spawn_job_queue(backend, msgs, refresh);
@@ -1547,6 +1603,50 @@ mod tests {
             .collect();
         assert_eq!(written, [b"<image>".to_vec(), b"hi\r".to_vec()]);
         let _ = host.name_limit();
+    }
+
+    #[test]
+    fn a_session_is_shown_before_it_is_known_why_it_didnt_start() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let host = agent_core::testing::FakeHost::default();
+        let program = host.listens();
+        let (backend, repo) = backend_in(dir.path(), host);
+        let harness = backend.services().harnesses.default_harness().id().clone();
+        let (msgs, replies) = mpsc::channel();
+        let ticket = crate::fixtures::fleet(1).ticket();
+        let job = Job::Launch {
+            launch: Launchable::Create {
+                name: "fix".parse().expect("parses"),
+                repo: RepoChoice::Known(repo),
+                task: None,
+            },
+            harness,
+            ticket,
+        };
+        let worker = thread::spawn(move || run(&backend, job, &msgs).is_none());
+        let shown = replies.recv_timeout(PATIENCE);
+        assert!(matches!(shown, Ok(Msg::Launched { result: Ok(_), .. })));
+        assert!(replies.try_recv().is_err(), "the program is still starting");
+        program
+            .send(agent_core::ports::Began::Failed(
+                agent_core::ports::Reason::said("no such program"),
+            ))
+            .expect("is waited for");
+        assert!(worker.join().expect("runs"), "nothing else is answered");
+        let Ok(Msg::Started {
+            name,
+            ticket: answered,
+            how: Err(why),
+        }) = replies.recv_timeout(PATIENCE)
+        else {
+            panic!("the failure follows");
+        };
+        assert_eq!((name.as_str(), answered), ("fix", ticket));
+        assert!(
+            why.to_string()
+                .starts_with("fix didn't start: no such program"),
+            "{why}"
+        );
     }
 
     #[test]

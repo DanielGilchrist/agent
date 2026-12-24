@@ -369,7 +369,7 @@ mod tests {
         assert!(r.result.is_ok(), "{:?}", r.result);
         assert_eq!(r.out, "agent restart: restarted fix\n");
         assert_eq!(r.asked.len(), 0);
-        assert_eq!(w.host.detached().len(), 1);
+        assert_eq!(w.host.created.lock().expect("lock").len(), 1);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use agent_core::activity::{Activity, AgentId, Hold, Standing, State, TranscriptR
 use agent_core::config::KeyField;
 use agent_core::model::{Entry, EntryState, RepoKey, Snapshot};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
-use agent_core::ops::{Approved, Launch, RemovalPlan};
+use agent_core::ops::{Approved, Reached, RemovalPlan, StartFailed};
 use agent_core::paths::{RepoRoot, Typed, typed_path};
 use agent_core::ports::{
     ActivityDetail, ClientId, Listing, Observation, Probe, TranscriptStamp, Unlisted,
@@ -41,7 +41,8 @@ use crate::track::{Compose, Found, ImagePaste, Probed, Seen};
 use crate::tree::ChangesView;
 use crate::typed::{Columns, Message};
 use crate::worker::{
-    ImageError, Job, Msg, Outcome, OutputRead, OutputRequest, ScrollbackRead, SendError, Sightings,
+    Arrived, ImageError, Job, Msg, Outcome, OutputRead, OutputRequest, ScrollbackRead, SendError,
+    Sightings,
 };
 
 mod marks;
@@ -176,7 +177,7 @@ pub enum Effect {
         ticket: Ticket,
     },
     Connect {
-        launch: Launch,
+        shown: Arrived,
         ticket: Ticket,
     },
     /// Ask the harness's model to name the form's prompt.
@@ -272,6 +273,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         Msg::FleetPlanned { ticket, result } => restart::on_fleet_planned(m, ticket, result),
         Msg::Restarted { name, finish } => restart::on_restarted(m, &name, finish),
         Msg::Launched { ticket, result } => on_launched(m, ticket, result),
+        Msg::Started { name, ticket, how } => on_started(m, &name, ticket, how),
         Msg::Observed { ticket, result } => on_observed(m, ticket, result),
         Msg::Done(Ok(outcome)) => {
             report(m, outcome);
@@ -1058,8 +1060,7 @@ fn attach(m: &mut Model, name: SessionName, landing: Landing) -> Vec<Effect> {
     vec![Effect::Attach { name, ticket }]
 }
 
-/// Whether `name` exited meanwhile, which attaching would resurrect, and
-/// the pane has nothing to show then.
+/// Whether `name` exited meanwhile, so the pane has nothing to show.
 fn empty_if_exited(m: &mut Model, name: &SessionName) -> bool {
     let exited = !m.attachable(name);
     if exited {
@@ -1282,12 +1283,14 @@ fn show_selected(m: &mut Model) -> Option<Effect> {
 
 /// A start or create finished: connect, or say why it failed where the
 /// user is looking (the form that asked, or the status bar).
-fn on_launched(m: &mut Model, ticket: Ticket, result: Result<Launch, Cause>) -> Vec<Effect> {
+fn on_launched(m: &mut Model, ticket: Ticket, result: Result<Arrived, Cause>) -> Vec<Effect> {
     m.launching.retain(|(t, _)| *t != ticket);
     match result {
-        Ok(launch) => {
+        Ok(shown) => {
             let now = m.clock.wall();
-            m.track(&launch.session).launched(now);
+            let tracked = m.track(&shown.session);
+            tracked.launched(now);
+            tracked.starting = Some(ticket);
             if matches!(&m.overlay, Overlay::New(form) if matches!(form.phase, Phase::Submitting { ticket: t, .. } if t == ticket))
             {
                 m.overlay = Overlay::None;
@@ -1299,15 +1302,11 @@ fn on_launched(m: &mut Model, ticket: Ticket, result: Result<Launch, Cause>) -> 
             ) = &mut m.follow
                 && *t == ticket
             {
-                name.clone_from(&launch.session);
+                name.clone_from(&shown.session);
             }
             // A backgrounded launch no longer has the pane waiting on it, so
             // this connects nothing. Its follow previews it instead.
-            if matches!(&m.pane, Pane::Connecting { ticket: t, landing: Landing::Preview, .. } if *t == ticket)
-            {
-                m.info(format!("{} is ready · ⏎ enters", launch.session));
-            }
-            vec![Effect::Connect { launch, ticket }]
+            vec![Effect::Connect { shown, ticket }]
         }
         Err(e) => {
             m.abandon(ticket);
@@ -1325,6 +1324,46 @@ fn on_launched(m: &mut Model, ticket: Ticket, result: Result<Launch, Cause>) -> 
             Vec::new()
         }
     }
+}
+
+/// Says how the start shown for `ticket` got on, unless the agent was stopped,
+/// removed or started again since.
+fn on_started(
+    m: &mut Model,
+    name: &SessionName,
+    ticket: Ticket,
+    how: Result<Reached, StartFailed>,
+) -> Vec<Effect> {
+    let awaited = m
+        .tracked_mut(name)
+        .and_then(|tracked| tracked.starting.take_if(|started| *started == ticket));
+    if awaited.is_none() {
+        return Vec::new();
+    }
+    let previewed = match &m.pane {
+        Pane::Connected(c) => &c.name == name && c.mode == Mode::Nav,
+        Pane::Connecting {
+            ticket: waiting,
+            landing: Landing::Preview,
+            ..
+        } => *waiting == ticket,
+        Pane::Empty | Pane::Checking { .. } | Pane::Connecting { .. } | Pane::Elsewhere { .. } => {
+            false
+        }
+    };
+    match how {
+        Ok(Reached::Running) if previewed => m.info(format!("{name} is ready · ⏎ enters")),
+        Ok(Reached::Running) => {}
+        Ok(Reached::Late) => m.warn(format!("{name} hasn't started yet")),
+        Err(why) => {
+            m.abandon(ticket);
+            if m.pane.connection().is_some_and(|c| &c.name == name) {
+                m.set_pane(Pane::Empty);
+            }
+            m.error(why);
+        }
+    }
+    Vec::new()
 }
 
 /// Says how a finished job went.
@@ -4097,21 +4136,26 @@ fn submit(m: &mut Model) -> Vec<Effect> {
     })]
 }
 
-fn drop_connection_to(m: &mut Model, name: &SessionName) {
+/// For an agent about to be stopped on purpose, whose session ending is no
+/// failure to start.
+fn let_go_of(m: &mut Model, name: &SessionName) {
+    if let Some(tracked) = m.tracked_mut(name) {
+        tracked.starting = None;
+    }
     if m.pane.session() == Some(name) {
         m.set_pane(Pane::Empty);
     }
 }
 
 fn remove(m: &mut Model, approved: Approved) -> Vec<Effect> {
-    drop_connection_to(m, &approved.name());
+    let_go_of(m, &approved.name());
     vec![Effect::Job(Job::Remove(approved))]
 }
 
 fn on_confirm_key(m: &mut Model, confirm: Confirm, key: &KeyEvent) -> Vec<Effect> {
     match (confirm, key.code) {
         (Confirm::Kill(running), KeyCode::Char('y') | KeyCode::Enter) => {
-            drop_connection_to(m, running.name());
+            let_go_of(m, running.name());
             vec![Effect::Job(Job::Kill(running))]
         }
         (Confirm::Quit(_), KeyCode::Char('y') | KeyCode::Enter) => vec![Effect::Quit],
@@ -4128,7 +4172,7 @@ fn on_confirm_key(m: &mut Model, confirm: Confirm, key: &KeyEvent) -> Vec<Effect
         (Confirm::Remove(proposal), KeyCode::Char(key)) => match proposal.answer(key) {
             Ok(Answer::Remove(approved)) => remove(m, approved),
             Ok(Answer::KillOnly(running)) => {
-                drop_connection_to(m, running.name());
+                let_go_of(m, running.name());
                 vec![Effect::Job(Job::Kill(running))]
             }
             Err(proposal) => {
@@ -6082,10 +6126,9 @@ mod tests {
             &mut m,
             Msg::Launched {
                 ticket,
-                result: Ok(Launch {
+                result: Ok(Arrived {
                     session: name("idle"),
                     spec: agent_core::process::LaunchSpec::new("agent"),
-                    delivery: agent_core::ops::Delivery::None,
                 }),
             },
         );

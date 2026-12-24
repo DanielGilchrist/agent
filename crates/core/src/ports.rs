@@ -816,6 +816,10 @@ pub enum HostError {
     },
     #[error("couldn't detach client {client}: {reason}")]
     Detach { client: ClientId, reason: String },
+    /// Starting a session failed and it is live: another start won, or its
+    /// host came up late.
+    #[error("{0} is already running")]
+    Live(SessionName),
 }
 
 /// A terminal application, by the short name it goes by (`wezterm`, `iTerm`).
@@ -939,6 +943,63 @@ pub struct Observation {
     pub size: TermSize,
 }
 
+/// How the program in a session a host started got on. It hands over by being
+/// replaced by the agent's harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Began {
+    HandedOver,
+    /// It ended, or its session did, without handing over.
+    Failed(Reason),
+    /// It did neither while it was waited for, so it may still do either.
+    Unknown,
+}
+
+/// Why a program couldn't hand over, to tell the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reason(String);
+
+impl Reason {
+    /// `said` is the program's own words, blank when it had none.
+    pub fn said(said: &str) -> Self {
+        Self(match said.trim() {
+            "" => "it ended without saying why".to_owned(),
+            said => said.to_owned(),
+        })
+    }
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The word of the program in a session that was just started. Dropping it
+/// leaves the program to carry on unheard.
+pub trait Handover: std::fmt::Debug + Send + Sync {
+    /// Blocks until the program hands over, or fails and its session is over,
+    /// `within` at the longest.
+    fn wait(self: Box<Self>, within: Duration) -> Began;
+}
+
+/// What will be heard of the program in a session.
+#[derive(Debug)]
+#[must_use = "a started program may still fail"]
+pub enum Word {
+    Awaited(Box<dyn Handover>),
+    /// The session was already live, another binary recorded it, or there was
+    /// no way to listen.
+    Never,
+}
+
+/// What attaching does when nothing runs the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenDown {
+    Fail,
+    /// Start it as its last `create` set it up. Nobody hears how that goes.
+    Start,
+}
+
 pub trait SessionHost: Send + Sync {
     /// What the host accepts as a session name.
     fn name_limit(&self) -> NameLimit;
@@ -947,21 +1008,16 @@ pub trait SessionHost: Send + Sync {
     /// session is asked where its terminal is. A host that doesn't answer
     /// within `within` is an error, so a prompt never waits on it.
     fn liveness(&self, within: Duration) -> Result<Vec<(SessionName, Liveness)>, HostError>;
-    /// Attach to an existing (live or resurrectable) session in the foreground.
-    fn attach(&self, name: &SessionName, how: Attachment) -> LaunchSpec;
+    /// Attach to an existing session in the foreground.
+    fn attach(&self, name: &SessionName, how: Attachment, when_down: WhenDown) -> LaunchSpec;
     /// Observe a live session without joining it.
     fn observe(&self, name: &SessionName) -> Result<Observation, HostError>;
     /// Create `name` running `pane`, replacing a dead session of the same
-    /// name, and attach in the foreground.
-    fn create(
-        &self,
-        name: &HostName,
-        pane: &PaneCommand,
-        how: Attachment,
-    ) -> Result<LaunchSpec, HostError>;
+    /// name. Over a live one it fails with [`HostError::Live`].
+    fn create(&self, name: &HostName, pane: &PaneCommand) -> Result<Word, HostError>;
     /// Run `name` with no client attached. A live session is left alone.
     /// Otherwise it starts with the pane its last `create` set up.
-    fn start_detached(&self, name: &SessionName) -> Result<(), HostError>;
+    fn start_detached(&self, name: &SessionName) -> Result<Word, HostError>;
     /// Stop a session. It can be resurrected later.
     fn kill(&self, session: &Running) -> Result<(), HostError>;
     /// Stop a session and forget it.
@@ -1646,14 +1702,53 @@ pub struct PendingPrompt {
     pub prompt: Prompt,
     #[serde(alias = "queued")]
     pub since: SystemTime,
+    /// Set on the first prompt for a fresh, detached worktree. An older
+    /// binary ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opening: Option<Opening>,
+}
+
+/// What the first prompt for a fresh worktree says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Opening {
+    /// Only how to begin in the worktree, which the user didn't write.
+    Intro,
+    /// The user's task, behind the intro.
+    Task,
 }
 
 impl PendingPrompt {
-    pub fn now(prompt: Prompt) -> Self {
+    fn now(prompt: Prompt) -> Self {
         Self {
             prompt,
             since: SystemTime::now(),
+            opening: None,
         }
+    }
+
+    fn opening(task: Option<&Prompt>) -> Self {
+        let intro: Prompt = "This worktree is detached at the repo's default branch. Once you understand the task, \
+                             create a branch with `git checkout -b <kebab-case-name>` named for it before making any \
+                             changes."
+            .parse()
+            .expect("the intro is a valid prompt");
+        let (prompt, opening) = match task {
+            Some(task) => {
+                let label = "Task:".parse().expect("a valid prompt");
+                (intro.then(&label).then(task), Opening::Task)
+            }
+            None => (intro, Opening::Intro),
+        };
+        Self {
+            opening: Some(opening),
+            ..Self::now(prompt)
+        }
+    }
+
+    /// Whether any of it is the user's.
+    pub fn has_a_task(&self) -> bool {
+        self.opening != Some(Opening::Intro)
     }
 }
 
@@ -1673,13 +1768,30 @@ impl AgentRecord {
         }
     }
 
+    /// The record of an agent whose worktree was just made.
+    pub fn in_new_worktree(harness: HarnessId) -> Self {
+        Self {
+            harness,
+            pending: Some(PendingPrompt::opening(None)),
+        }
+    }
+
     /// This agent's record for another launch. A new prompt replaces the
-    /// pending one, and without one an unacknowledged pending prompt stays.
+    /// pending one, behind the intro while that is still pending. Without one
+    /// the pending prompt stays.
     #[must_use]
     pub fn relaunched(self, prompt: Option<Prompt>) -> Self {
-        match prompt {
-            Some(prompt) => Self::new(self.harness, Some(prompt)),
-            None => self,
+        let Some(prompt) = prompt else {
+            return self;
+        };
+        let opens = self.pending.is_some_and(|p| p.opening.is_some());
+        Self {
+            harness: self.harness,
+            pending: Some(if opens {
+                PendingPrompt::opening(Some(&prompt))
+            } else {
+                PendingPrompt::now(prompt)
+            }),
         }
     }
 

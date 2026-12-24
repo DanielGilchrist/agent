@@ -4,7 +4,7 @@ use agent_core::names::{InvalidPrompt, Prompt, SessionName};
 use agent_core::ops::{RemovalPlan, Restart, RestartApproval};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::{Effect, Job, ctrl, drop_connection_to, edit, restart, unreachable_state};
+use super::{Effect, Job, ctrl, edit, let_go_of, restart, unreachable_state};
 use crate::cause::Cause;
 use crate::marks::{Broadcast, Bulk, Gather, Gathering, Marks, Sending, Several, Skipped};
 use crate::model::{
@@ -410,7 +410,7 @@ pub(super) fn on_confirm_key(m: &mut Model, confirm: Confirm, code: KeyCode) -> 
             kills
                 .into_iter()
                 .map(|running| {
-                    drop_connection_to(m, running.name());
+                    let_go_of(m, running.name());
                     Effect::Job(Job::Kill(running))
                 })
                 .collect()

@@ -19,7 +19,8 @@ use crate::paths::{AgentWorktree, Layout, PathError, RepoRoot, WorktreeState};
 use crate::ports::{
     AgentRecord, Attachment, BranchPullRequest, CommandOutput, Fetch, Forge, Harness, HarnessError,
     HarnessId, Harnesses, HostError, LaunchCtx, ListError, Listing, Probe, Replaced, SessionHost,
-    SessionInfo, SessionStatus, Store, StoreError, TranscriptStamp, Unlisting, Vcs, WorktreeStart,
+    SessionInfo, SessionStatus, Store, StoreError, TranscriptStamp, Unlisting, Vcs, WhenDown, Word,
+    WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec, can_run};
 
@@ -102,6 +103,10 @@ pub enum Error {
     Lingers(SessionName),
     #[error("{0} didn't start")]
     NotStarted(SessionName),
+    #[error(transparent)]
+    StartFailed(#[from] StartFailed),
+    #[error("{0} hasn't started yet. Attach to see what it's waiting for")]
+    NotStartedYet(SessionName),
     #[error("{0} appeared since it was checked. Try again")]
     Appeared(AgentName),
     #[error("{branch} is checked out at {}, {}", .path.display(), says("outside the agent worktrees"))]
@@ -196,25 +201,16 @@ pub struct Services<'a> {
 }
 
 impl Services<'_> {
+    /// Attaches to a live session. One that ended isn't started again, so a
+    /// start that failed is never repeated by showing it.
+    pub fn attach(&self, name: &SessionName) -> LaunchSpec {
+        self.host.attach(name, self.attachment, WhenDown::Fail)
+    }
+
     pub fn harness(&self, id: &HarnessId) -> Result<&dyn Harness> {
         self.harnesses
             .get(id)
             .ok_or_else(|| Error::UnknownHarness(id.clone()))
-    }
-}
-
-/// The first prompt for an agent in a fresh, detached worktree.
-pub fn bootstrap_prompt(task: Option<&Prompt>) -> Prompt {
-    let intro: Prompt = "This worktree is detached at the repo's default branch. Once you understand the task, \
-                         create a branch with `git checkout -b <kebab-case-name>` named for it before making any \
-                         changes."
-        .parse()
-        .expect("the intro is a valid prompt");
-    match task {
-        Some(task) => intro
-            .then(&"Task:".parse().expect("a valid prompt"))
-            .then(task),
-        None => intro,
     }
 }
 
@@ -349,6 +345,13 @@ pub struct Unlisted {
 
 pub(crate) fn find_session(svc: Services<'_>, name: &SessionName) -> Result<Option<SessionInfo>> {
     Ok(svc.host.sessions()?.into_iter().find(|s| &s.name == name))
+}
+
+fn is_live(svc: Services<'_>, name: &SessionName) -> Result<bool> {
+    Ok(matches!(
+        find_session(svc, name)?.map(|s| s.status),
+        Some(SessionStatus::Live { .. })
+    ))
 }
 
 /// The one agent worktree named `name`, if any.
@@ -521,24 +524,6 @@ pub fn plan_session(svc: Services<'_>, name: &SessionName) -> Result<AttachPlan>
         presence: session.status.presence(),
         cwd,
     }))
-}
-
-/// What happened to the task passed to [`execute`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Delivery {
-    None,
-    /// Typed into the running agent.
-    Injected,
-    /// Passed to the harness when the agent next launches.
-    AtLaunch,
-}
-
-/// What to run in a terminal to reach an agent.
-#[derive(Debug, Clone)]
-pub struct Launch {
-    pub session: SessionName,
-    pub spec: LaunchSpec,
-    pub delivery: Delivery,
 }
 
 /// Gathers the facts for `name` and plans how to reach it.
@@ -749,7 +734,7 @@ struct LaunchMark<'a> {
 impl LaunchMark<'_> {
     /// `launched`, after ending the record when it failed so a launch that
     /// never came up isn't left reading as starting.
-    fn settle<T>(self, launched: Result<T>) -> Result<T> {
+    fn settle<T, E>(self, launched: Result<T, E>) -> Result<T, E> {
         if launched.is_err() {
             let _ = self
                 .svc
@@ -761,7 +746,7 @@ impl LaunchMark<'_> {
 }
 
 /// Records that `name` is about to launch, so a record left by an earlier
-/// run reads as booting from before the session can be listed. `exec_spec`
+/// run reads as booting from before the session can be listed. [`exec`]
 /// refines it once the harness is started.
 fn mark_launch<'a>(svc: Services<'a>, name: &SessionName) -> Result<LaunchMark<'a>> {
     svc.store
@@ -775,35 +760,47 @@ fn mark_launch<'a>(svc: Services<'a>, name: &SessionName) -> Result<LaunchMark<'
 /// Marks a resurrection when `agent` started the session. One it didn't
 /// start runs no `agent exec`, so nothing would ever refine or end the mark
 /// and the session's missing record, which tells the TUI it can't know what
-/// is open in it, would be replaced by a false one. It is made last, once
-/// nothing else can fail, and it is `exec_spec` that ends the record if the
-/// launch then fails.
-fn mark_resurrection(svc: Services<'_>, name: &SessionName) -> Result<()> {
-    if let Some(record) = svc.store.record(name)? {
-        Installed::find(harness_of(svc, &record)?)?;
-        svc.store
-            .report(name, Reported::main(MainEvent::Launched(Join::Untraced)))?;
-    }
-    Ok(())
+/// is open in it, would be replaced by a false one.
+fn mark_resurrection<'a>(svc: Services<'a>, name: &SessionName) -> Result<Option<LaunchMark<'a>>> {
+    let Some(record) = svc.store.record(name)? else {
+        return Ok(None);
+    };
+    Installed::find(harness_of(svc, &record)?)?;
+    mark_launch(svc, name).map(Some)
 }
 
-/// Attaches to the exited session `session`, which resurrects and runs
-/// `agent exec` again.
+/// Starts the exited session `session` again with the command its host kept,
+/// and attaches to it.
 pub fn resurrect(svc: Services<'_>, session: &SessionName) -> Result<Launch> {
-    let launch = join(svc, session, None)?;
-    mark_resurrection(svc, session)?;
-    Ok(launch)
+    resurrect_in(svc, session, None)
 }
 
-/// Attaches to the existing session `session` (resurrecting it if it
-/// exited), typing `task` into it first.
+fn resurrect_in(svc: Services<'_>, session: &SessionName, cwd: Option<PathBuf>) -> Result<Launch> {
+    if is_live(svc, session)? {
+        return join_in(svc, session, None, cwd);
+    }
+    let mark = mark_resurrection(svc, session)?;
+    let word = svc.host.start_detached(session).map_err(Error::from);
+    let word = match mark {
+        Some(mark) => mark.settle(word),
+        None => word,
+    }?;
+    Ok(launch_to(svc, session, cwd, word, Delivery::None))
+}
+
+/// Attaches to the live session `session`, typing `task` into it first.
 pub fn join(svc: Services<'_>, session: &SessionName, task: Option<&Prompt>) -> Result<Launch> {
+    join_in(svc, session, task, None)
+}
+
+fn join_in(
+    svc: Services<'_>,
+    session: &SessionName,
+    task: Option<&Prompt>,
+    cwd: Option<PathBuf>,
+) -> Result<Launch> {
     let delivery = deliver(svc, session, task)?;
-    Ok(Launch {
-        session: session.clone(),
-        spec: svc.host.attach(session, svc.attachment),
-        delivery,
-    })
+    Ok(launch_to(svc, session, cwd, Word::Never, delivery))
 }
 
 /// Creates the agent `name` in `repo`, refusing if anything has taken the
@@ -848,26 +845,12 @@ pub fn execute(
             cwd,
             presence: Presence::Exited,
             ..
-        } => {
-            mark_resurrection(svc, &session)?;
-            Ok(Launch {
-                spec: attach_spec(svc, &session, cwd),
-                session,
-                delivery: Delivery::None,
-            })
-        }
+        } => resurrect_in(svc, &session, cwd),
         Plan::Attach {
             cwd,
             presence: Presence::Live,
             ..
-        } => {
-            let delivery = deliver(svc, &session, task)?;
-            Ok(Launch {
-                spec: attach_spec(svc, &session, cwd),
-                session,
-                delivery,
-            })
-        }
+        } => join_in(svc, &session, task, cwd),
         // The session is live while git checks the files out again, so the
         // TUI lists it as an orphan until the next refresh after this.
         Plan::Recreate { worktree, repo } => {
@@ -880,30 +863,42 @@ pub fn execute(
                 }
                 None => Delivery::None,
             };
-            Ok(Launch {
-                spec: svc
-                    .host
-                    .attach(&session, svc.attachment)
-                    .cwd(worktree.at().path()),
-                session,
-                delivery,
-            })
+            let cwd = Some(worktree.at().path().to_path_buf());
+            Ok(launch_to(svc, &session, cwd, Word::Never, delivery))
         }
         Plan::Start(Start::New { worktree, repo }) => {
             let installed = Installed::for_agent(svc, &session, harness)?;
             create_worktree(svc, &repo, &worktree, &WorktreeStart::DefaultBase)?;
-            let at = Startable::worktree(worktree);
-            start_then(svc, &at, installed, Some(bootstrap_prompt(task)), || Ok(()))
+            let before = svc.store.record(&session)?;
+            let opened = AgentRecord::in_new_worktree(installed.0.id().clone());
+            recorded::replace(svc, &session, before.as_ref(), &opened)?;
+            start_found(
+                svc,
+                &Startable::worktree(worktree),
+                installed,
+                task.cloned(),
+            )
         }
         Plan::Start(Start::Existing(at)) => start(svc, &at, harness, task.cloned()),
     }
 }
 
-fn attach_spec(svc: Services<'_>, session: &SessionName, cwd: Option<PathBuf>) -> LaunchSpec {
-    let spec = svc.host.attach(session, svc.attachment);
-    match cwd {
-        Some(cwd) => spec.cwd(cwd),
-        None => spec,
+fn launch_to(
+    svc: Services<'_>,
+    name: &SessionName,
+    cwd: Option<PathBuf>,
+    word: Word,
+    delivery: Delivery,
+) -> Launch {
+    let spec = svc.attach(name);
+    Launch {
+        session: name.clone(),
+        spec: match cwd {
+            Some(cwd) => spec.cwd(cwd),
+            None => spec,
+        },
+        delivery,
+        word,
     }
 }
 
@@ -928,30 +923,21 @@ pub fn start(
     prompt: Option<Prompt>,
 ) -> Result<Launch> {
     let installed = Installed::for_agent(svc, &at.name(), harness)?;
-    start_then(svc, at, installed, prompt, || Ok(()))
+    start_found(svc, at, installed, prompt)
 }
 
-/// [`start`] with the harness already found, and `then` run while the launch is still marked, so a failure
-/// in it ends the record like any other failed launch.
-fn start_then(
+fn start_found(
     svc: Services<'_>,
     at: &Startable,
-    Installed(harness): Installed<'_>,
+    installed: Installed<'_>,
     prompt: Option<Prompt>,
-    then: impl FnOnce() -> Result<()>,
 ) -> Result<Launch> {
-    let name = at.name();
-    let before = svc.store.record(&name)?;
-    let delivery = match prompt {
-        None => Delivery::None,
-        Some(_) => Delivery::AtLaunch,
-    };
-    let spec = Recorded::store(svc, at, before, harness.id(), prompt)?.create(then)?;
-    Ok(Launch {
-        session: name,
-        spec,
-        delivery,
-    })
+    let Installed(harness) = installed;
+    let recorded = Recorded::store(svc, at, harness, prompt)?;
+    let delivery = recorded.delivery();
+    let word = recorded.create()?;
+    let cwd = Some(at.cwd().to_path_buf());
+    Ok(launch_to(svc, &at.name(), cwd, word, delivery))
 }
 
 /// Attach to the session for `repo`'s main checkout, starting it if there
@@ -961,11 +947,9 @@ pub fn open_repo(svc: Services<'_>, repo: &RepoRoot, harness: &dyn Harness) -> R
     let at = Startable::main(listable(svc, repo)?);
     let name = at.name();
     let launch = match find_session(svc, &name)?.map(|s| s.status) {
-        Some(SessionStatus::Live { .. }) => Launch {
-            spec: svc.host.attach(&name, svc.attachment).cwd(repo.path()),
-            session: name,
-            delivery: Delivery::None,
-        },
+        Some(SessionStatus::Live { .. }) => {
+            join_in(svc, &name, None, Some(repo.path().to_path_buf()))?
+        }
         Some(SessionStatus::Exited { .. }) | None => start(svc, &at, harness, None)?,
     };
     svc.store.list_repo(repo)?;
@@ -1002,16 +986,38 @@ pub fn attach_here(
     execute(svc, plan, None, harness)
 }
 
-/// The harness command for a session's pane. A pending prompt is passed until
-/// the agent shows activity after it was recorded, then dropped, so a crash
-/// before the agent saw it retries and a resurrection doesn't replay it.
-pub fn exec_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<LaunchSpec> {
+/// Gives `run` the harness command for a session's pane, to replace this
+/// process with, and ends the record when it comes back with why it couldn't.
+/// A pending prompt is passed until the agent shows activity after it was
+/// recorded, then dropped, so a crash before the agent saw it retries and a
+/// resurrection doesn't replay it.
+pub fn exec<T, E: From<Error>>(
+    svc: Services<'_>,
+    name: &SessionName,
+    workdir: &Path,
+    run: impl FnOnce(LaunchSpec) -> Result<T, E>,
+) -> Result<T, E> {
     let mark = mark_launch(svc, name).ok();
-    let spec = launch_spec(svc, name, workdir);
+    let ran = launch_spec(svc, name, workdir)
+        .map_err(E::from)
+        .and_then(run);
     match mark {
-        Some(mark) => mark.settle(spec),
-        None => spec,
+        Some(mark) => mark.settle(ran),
+        None => ran,
     }
+}
+
+/// Drops the pending prompt of `record` once its agent has seen it, and says
+/// whether it did. If activity can't be read, the prompt is kept: resending
+/// beats losing it.
+fn drop_seen(record: &mut AgentRecord, harness: &dyn Harness, workdir: &Path) -> bool {
+    let seen = record
+        .pending()
+        .and_then(|p| harness.acknowledged(workdir, p).ok().flatten());
+    if let Some(seen) = seen {
+        record.acknowledge(seen);
+    }
+    seen.is_some()
 }
 
 fn launch_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<LaunchSpec> {
@@ -1020,13 +1026,8 @@ fn launch_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<
         .record(name)?
         .ok_or_else(|| Error::NoRecord(name.clone()))?;
     let Installed(harness) = Installed::find(svc.harness(record.harness())?)?;
-    // If activity can't be read, keep the prompt: resending beats losing it.
-    if let Some(seen) = record
-        .pending()
-        .and_then(|p| harness.acknowledged(workdir, p).ok().flatten())
-    {
-        let before = record.clone();
-        record.acknowledge(seen);
+    let before = record.clone();
+    if drop_seen(&mut record, harness, workdir) {
         match svc.store.replace_record(name, Some(&before), &record)? {
             // Another start's record isn't this launch's to acknowledge.
             Replaced::Done | Replaced::Changed => {}
@@ -1281,6 +1282,8 @@ pub fn spawn_sweep(svc: Services<'_>, removed: &[AgentWorktree]) -> Result<()> {
     Ok(())
 }
 
+mod launch;
+pub use launch::{Delivery, Launch, Reached, StartFailed};
 mod recorded;
 use recorded::Recorded;
 mod removal;

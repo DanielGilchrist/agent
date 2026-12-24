@@ -1,7 +1,7 @@
 use agent_core::names::SessionName;
 use agent_core::ops::{Fleet, Restart, RestartApproval, StopPolicy};
 
-use super::{Effect, Job, drop_connection_to, waiting_on};
+use super::{Effect, Job, let_go_of, waiting_on};
 use crate::cause::Cause;
 use crate::model::{
     Confirm, Finish, FleetAsk, Model, Overlay, Planning, Reach, RestartAsk, Ticket, Unrestartable,
@@ -154,7 +154,7 @@ pub(super) fn begin(m: &mut Model, mut restarts: Vec<Restart>) -> Vec<Effect> {
     }
     let names: Vec<SessionName> = restarts.iter().map(Restart::name).collect();
     for name in &names {
-        drop_connection_to(m, name);
+        let_go_of(m, name);
     }
     m.restarts.get_or_insert_with(Default::default).add(names);
     m.status = None;

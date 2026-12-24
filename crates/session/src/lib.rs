@@ -6,6 +6,7 @@ mod control;
 mod daemon;
 mod egress;
 mod environment;
+mod handover;
 mod host;
 mod ledger;
 mod paths;
@@ -21,6 +22,7 @@ pub use client::{
 pub use control::{ANSWER_WITHIN, Control, ControlError};
 pub use daemon::{DaemonError, detach_from_terminal};
 pub use environment::{own_session, session_variable};
+pub use handover::{Started, Starter, handover_variable};
 pub use host::{HostConfig, HostError, Launch, Timing, serve};
 pub use paths::{
     Creation, HostFiles, Runtime, RuntimeDir, RuntimeError, SocketPath, SocketPathTooLong, Unfit,

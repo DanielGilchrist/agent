@@ -1,8 +1,7 @@
-use super::{Error, LaunchMark, Result, Services, mark_launch};
+use super::{Delivery, Error, Result, Services, drop_seen, is_live, mark_launch};
 use crate::model::Startable;
-use crate::names::Prompt;
-use crate::ports::{AgentRecord, HarnessId, PaneCommand, Replaced};
-use crate::process::LaunchSpec;
+use crate::names::{Prompt, SessionName};
+use crate::ports::{AgentRecord, Harness, HostError, PaneCommand, Replaced, Word};
 
 /// An agent whose record is stored for the session [`create`](Self::create)
 /// starts. It is the only source of the `agent exec` command, which reads the
@@ -16,65 +15,66 @@ pub(super) struct Recorded<'a> {
 }
 
 impl<'a> Recorded<'a> {
+    /// Refuses a live session before anything is written, since the record and
+    /// the activity are its agent's.
+    ///
     /// A second start that reads after this stored can still have its prompt
     /// launched by this one. Closing that needs a lock held across the create.
     pub(super) fn store(
         svc: Services<'a>,
         at: &'a Startable,
-        before: Option<AgentRecord>,
-        harness: &HarnessId,
+        harness: &dyn Harness,
         prompt: Option<Prompt>,
     ) -> Result<Self> {
-        let expected = before.clone();
-        let without_this_start = before.unwrap_or_else(|| AgentRecord::new(harness.clone(), None));
+        if is_live(svc, &at.name())? {
+            return Err(HostError::Live(at.name()).into());
+        }
+        let before = svc.store.record(&at.name())?;
+        let mut without_this_start = before
+            .clone()
+            .unwrap_or_else(|| AgentRecord::new(harness.id().clone(), None));
+        drop_seen(&mut without_this_start, harness, at.cwd());
         let stored = without_this_start.clone().relaunched(prompt);
-        match svc
-            .store
-            .replace_record(&at.name(), expected.as_ref(), &stored)?
-        {
-            Replaced::Done => Ok(Self {
-                svc,
-                at,
-                stored,
-                without_this_start,
-            }),
-            Replaced::Changed => Err(Error::ChangedWhileStarting(at.name())),
+        replace(svc, &at.name(), before.as_ref(), &stored)?;
+        Ok(Self {
+            svc,
+            at,
+            stored,
+            without_this_start,
+        })
+    }
+
+    pub(super) fn delivery(&self) -> Delivery {
+        match self.stored.pending() {
+            Some(pending) if pending.has_a_task() => Delivery::AtLaunch,
+            Some(_) | None => Delivery::None,
         }
     }
 
-    /// `then` runs once the session exists, while the launch is still marked.
-    /// The prompt stays when it fails, since the program may have read it.
-    pub(super) fn create(self, then: impl FnOnce() -> Result<()>) -> Result<LaunchSpec> {
-        match self.marked_session() {
-            Ok((mark, spec)) => mark.settle(then().map(|()| spec)),
-            Err(e) => {
-                self.withdraw();
-                Err(e)
-            }
-        }
+    pub(super) fn create(self) -> Result<Word> {
+        self.marked_session().inspect_err(|_| self.withdraw())
     }
 
-    fn marked_session(&self) -> Result<(LaunchMark<'a>, LaunchSpec)> {
+    /// The launch is only marked while the session is created. From then on
+    /// its `agent exec` says how it goes. A session that is live anyway is the
+    /// one the record speaks of, so the record isn't ended.
+    fn marked_session(&self) -> Result<Word> {
         let mark = mark_launch(self.svc, &self.at.name())?;
         let pane = PaneCommand::new(
             self.svc.exe,
             vec!["exec".into(), self.at.name().to_string()],
             self.at.cwd(),
         );
-        match self
-            .svc
-            .host
-            .create(self.at.host_name(), &pane, self.svc.attachment)
-        {
-            Ok(spec) => Ok((mark, spec)),
-            Err(e) => mark.settle(Err(e.into())),
+        match self.svc.host.create(self.at.host_name(), &pane) {
+            Err(live @ HostError::Live(_)) => Err(live.into()),
+            created => mark.settle(created.map_err(Error::from)),
         }
     }
 
     /// Takes back the prompt the user was told wasn't delivered, so a later
     /// start doesn't send it. The record stays, because a host that timed out
     /// may still come up and its `agent exec` needs one.
-    fn withdraw(self) {
+    fn withdraw(&self) {
         let name = self.at.name();
         match self
             .svc
@@ -86,5 +86,18 @@ impl<'a> Recorded<'a> {
                 "{name}: the prompt of a failed start is still pending: {e}"
             )),
         }
+    }
+}
+
+/// Stores `record` for `name` unless another start replaced `before` first.
+pub(super) fn replace(
+    svc: Services<'_>,
+    name: &SessionName,
+    before: Option<&AgentRecord>,
+    record: &AgentRecord,
+) -> Result<()> {
+    match svc.store.replace_record(name, before, record)? {
+        Replaced::Done => Ok(()),
+        Replaced::Changed => Err(Error::ChangedWhileStarting(name.clone())),
     }
 }

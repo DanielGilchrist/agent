@@ -92,7 +92,6 @@ fn a_restart_checks_kills_the_session_stops_the_process_marks_the_launch_then_st
             Step::Stop(at.cwd().to_path_buf()),
             Step::Report(session("fix")),
             Step::Create(session("fix")),
-            Step::Detach(session("fix")),
         ]
     );
     assert!(w.harnesses.0.survivors.lock().expect("lock").is_empty());
@@ -194,7 +193,7 @@ fn a_process_the_harness_only_registers_after_the_kill_is_waited_for_and_stopped
     let at_kill = steps.iter().position(|s| matches!(s, Step::Kill(_)));
     let at_stop = steps.iter().position(|s| matches!(s, Step::Stop(_)));
     assert!(at_kill < at_stop && at_stop.is_some(), "{steps:?}");
-    assert!(steps.contains(&Step::Detach(session("fix"))));
+    assert!(steps.contains(&Step::Create(session("fix"))));
 }
 
 #[test]
@@ -227,7 +226,7 @@ fn an_exited_agent_with_a_busy_process_needs_forcing_and_is_started_by_a_restart
     let done = run(&w, interrupting.force()).expect("restarts");
     assert_eq!(done.end, End::Started);
     assert!(!steps(&w).contains(&Step::Kill(session("fix"))));
-    assert_eq!(w.host.detached().len(), 1);
+    assert!(steps(&w).contains(&Step::Create(session("fix"))));
 }
 
 #[test]
@@ -290,14 +289,14 @@ fn a_live_plan_for_a_session_that_exited_since_is_not_killed_again() {
     w.host.sessions.lock().expect("lock").clear();
     run(&w, approved).expect("restarts");
     assert_eq!(w.host.killed(), vec![]);
-    assert_eq!(w.host.detached(), vec![session("fix")]);
+    assert!(steps(&w).contains(&Step::Create(session("fix"))));
 }
 
 #[test]
-fn a_session_that_cant_be_started_detached_ends_the_launch_mark() {
+fn a_restart_whose_session_cant_be_created_ends_the_launch_mark() {
     let w = World::new();
     let at = w.agent("fix", Doing::Idle);
-    *w.host.start_fails.lock().expect("lock") = true;
+    *w.host.create_fails.lock().expect("lock") = true;
     assert!(matches!(run(&w, go(&w, &at)), Err(Error::Host(_))));
     let activity = w.store.activities.lock().expect("lock")[&session("fix")].clone();
     assert!(
@@ -321,8 +320,6 @@ fn a_session_the_host_lists_late_is_waited_for_and_one_that_never_shows_is_an_er
         run(&never, go(&never, &at)),
         Err(Error::NotStarted(name)) if name == session("fix")
     ));
-    let activity = never.store.activities.lock().expect("lock")[&session("fix")].clone();
-    assert!(activity.boot(std::time::SystemTime::now()).is_none());
 }
 
 #[test]
