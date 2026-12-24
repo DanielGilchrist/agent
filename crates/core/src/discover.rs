@@ -490,17 +490,16 @@ impl Claims {
             hash_map::Entry::Vacant(free) => {
                 free.insert(site.path().to_path_buf());
                 let head = head.clone();
-                let session = occupant.presence();
                 let kind = match site {
                     Site::Main(repo) => EntryKind::Main {
                         repo,
                         head,
-                        session,
+                        session: occupant.main_session(),
                     },
                     Site::Agent(worktree) => EntryKind::Agent {
                         worktree: Hosting::admit(self.limit, worktree),
                         head,
-                        session,
+                        session: occupant.presence(),
                     },
                 };
                 self.add(RepoKey::Root(root.clone()), Entry::new(name, kind));

@@ -10,11 +10,12 @@ use agent_core::activity::{Activity, AgentId, Hold, Standing, State, TranscriptR
 use agent_core::config::KeyField;
 use agent_core::model::{Entry, EntryState, RepoKey, Snapshot};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
-use agent_core::ops::{Approved, Reached, RemovalPlan, StartFailed};
+use agent_core::ops::{Approved, Deletes, Reached, RemovalPlan, StartFailed};
 use agent_core::paths::{RepoRoot, Typed, typed_path};
 use agent_core::ports::{
     ActivityDetail, ClientId, Listing, Observation, Probe, TranscriptStamp, Unlisted,
 };
+use agent_core::tenancy::SessionFate;
 use agent_term::{CellPos, encode_key, encode_mouse};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
@@ -4196,7 +4197,17 @@ fn let_go_of(m: &mut Model, name: &SessionName) {
 }
 
 fn remove(m: &mut Model, approved: Approved) -> Vec<Effect> {
-    let_go_of(m, &approved.name());
+    match approved.plan().deletes() {
+        Deletes::Session
+        | Deletes::Agent {
+            session: SessionFate::Goes | SessionFate::GoesAlone(_),
+            ..
+        } => let_go_of(m, &approved.name()),
+        Deletes::Agent {
+            session: SessionFate::Stays(_),
+            ..
+        } => {}
+    }
     vec![Effect::Job(Job::Remove(approved))]
 }
 

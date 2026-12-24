@@ -12,6 +12,7 @@ use agent_core::ports::{
     ClientControl, ClientId, HostError, Liveness, PaneCommand, Place, SessionHost, SessionStatus,
     WhenDown, Window, WindowHandle, Word,
 };
+use agent_core::tenancy::Deletable;
 use agent_host::{HostFrame, Role, Take};
 use agent_native::Native;
 use agent_session::testing::{Conn, WAIT, eventually, size};
@@ -382,7 +383,9 @@ fn a_record_whose_host_is_gone_is_an_exited_session_and_other_files_are_not_sess
             cwd: Some("/old/place".into())
         }
     );
-    f.native.delete(&name("stale")).expect("deletes");
+    f.native
+        .delete(&Deletable::for_testing(name("stale")))
+        .expect("deletes");
     assert_eq!(f.native.sessions().expect("lists"), Vec::new());
     assert!(!files.log(&name("stale")).exists());
 }
@@ -440,7 +443,9 @@ fn deleting_a_live_session_stops_it_and_forgets_it() {
     f.create("gone", ECHO);
     let gone = name("gone");
     assert!(f.screen_shows(&gone, "READY"));
-    f.native.delete(&gone).expect("deletes");
+    f.native
+        .delete(&Deletable::for_testing(gone.clone()))
+        .expect("deletes");
     assert_eq!(f.liveness(&gone), None);
     assert!(!f.files().record(&gone).exists());
 }

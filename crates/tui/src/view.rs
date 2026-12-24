@@ -14,6 +14,7 @@ use agent_core::names::{Checkout, NameLimit, SessionName};
 use agent_core::ops::{Deletes, DoomedBranch};
 use agent_core::ports::{BranchPullRequest, PullRequestState};
 use agent_core::several::Several;
+use agent_core::tenancy::SessionFate;
 use ratatui::backend::Backend;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -1813,19 +1814,10 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
             let plan = proposal.plan();
             let mut body = match plan.deletes() {
                 Deletes::Agent {
-                    branches: Some(branches),
-                    ..
-                } => {
-                    let mut lines = vec![Line::raw(format!(
-                        "Deletes the session, the worktree and {}:",
-                        branch_count(branches)
-                    ))];
-                    lines.extend(branch_rows(branches, danger.add_modifier(Modifier::BOLD)));
-                    lines
-                }
-                Deletes::Agent { branches: None, .. } => vec![Line::raw(
-                    "Deletes the session and the worktree. It created no branch.",
-                )],
+                    worktree: _,
+                    session,
+                    branches,
+                } => agent_removal_lines(session, branches),
                 Deletes::Session => vec![Line::raw(
                     "Deletes the session. No files or branches are touched.",
                 )],
@@ -2081,6 +2073,42 @@ fn branch_rows(branches: &Several<DoomedBranch>, danger: Style) -> Vec<Line<'sta
         .collect()
 }
 
+fn agent_removal_lines(
+    session: &SessionFate,
+    branches: Option<&Several<DoomedBranch>>,
+) -> Vec<Line<'static>> {
+    let (with_branches, alone, stays) = match session {
+        SessionFate::Goes => (
+            "the session, the worktree",
+            "the session and the worktree",
+            None,
+        ),
+        SessionFate::GoesAlone(namesake) => (
+            "any session it has, the worktree",
+            "the worktree and any session it has",
+            Some(Line::raw(format!("{namesake}."))),
+        ),
+        SessionFate::Stays(bystander) => (
+            "the worktree",
+            "the worktree",
+            Some(Line::raw(format!("The session stays. {bystander}."))),
+        ),
+    };
+    let mut lines = match branches {
+        Some(branches) => {
+            let mut lines = vec![Line::raw(format!(
+                "Deletes {with_branches} and {}:",
+                branch_count(branches)
+            ))];
+            lines.extend(branch_rows(branches, error().add_modifier(Modifier::BOLD)));
+            lines
+        }
+        None => vec![Line::raw(format!("Deletes {alone}. It created no branch."))],
+    };
+    lines.extend(stays);
+    lines
+}
+
 fn marked_rows<T>(
     bulk: &Bulk<T>,
     lead: &str,
@@ -2117,6 +2145,30 @@ fn marked_kills_card(bulk: &Bulk<Running>) -> Card {
     (format!("Kill {n} marked"), body, keys, warning())
 }
 
+fn marked_removals_summary(bulk: &Bulk<Proposal>) -> &'static str {
+    let worktrees: Vec<&SessionFate> = bulk
+        .go
+        .iter()
+        .filter_map(|proposal| match proposal.plan().deletes() {
+            Deletes::Agent { session, .. } => Some(session),
+            Deletes::Session => None,
+        })
+        .collect();
+    let staying = worktrees
+        .iter()
+        .filter(|fate| matches!(fate, SessionFate::Stays(_)))
+        .count();
+    if worktrees.is_empty() {
+        "Deletes the sessions. No files or branches are touched."
+    } else if staying == 0 {
+        "Deletes each session, worktree and the branches listed."
+    } else if staying == bulk.go.count().get() {
+        "Deletes each worktree and the branches listed. The sessions stay."
+    } else {
+        "Deletes each worktree, the branches listed and the sessions that don't stay."
+    }
+}
+
 fn marked_removals_card(bulk: &Bulk<Proposal>) -> Card {
     let n = bulk.go.count();
     let danger = error().add_modifier(Modifier::BOLD);
@@ -2124,13 +2176,24 @@ fn marked_removals_card(bulk: &Bulk<Proposal>) -> Card {
         let plan = proposal.plan();
         let (deletes, branches) = match plan.deletes() {
             Deletes::Agent {
-                branches: Some(branches),
-                ..
-            } => (
-                format!("worktree and {}", branch_count(branches)),
-                branch_rows(branches, danger),
-            ),
-            Deletes::Agent { branches: None, .. } => ("worktree".to_string(), Vec::new()),
+                worktree: _,
+                session,
+                branches,
+            } => {
+                let worktree = match branches {
+                    Some(branches) => format!("worktree and {}", branch_count(branches)),
+                    None => "worktree".to_string(),
+                };
+                let deletes = match session {
+                    SessionFate::Goes => worktree,
+                    SessionFate::GoesAlone(_) => {
+                        format!("{worktree} · any scratch directory stays")
+                    }
+                    SessionFate::Stays(_) => format!("{worktree} · session stays"),
+                };
+                let rows = branches.map(|branches| branch_rows(branches, danger));
+                (deletes, rows.unwrap_or_default())
+            }
             Deletes::Session => ("session only".to_string(), Vec::new()),
         };
         let mut rows = vec![Line::from(vec![
@@ -2145,10 +2208,7 @@ fn marked_removals_card(bulk: &Bulk<Proposal>) -> Card {
         );
         rows
     });
-    body.push(Line::styled(
-        "Deletes each session, worktree and the branches listed.",
-        dim(),
-    ));
+    body.push(Line::styled(marked_removals_summary(bulk), dim()));
     let (key, label, border) = if bulk.loses_work() {
         ("Y", format!("discard and remove {n}"), error())
     } else {
@@ -2977,14 +3037,7 @@ mod tests {
             },
         );
         world.vcs.dirty.lock().expect("lock").insert(path, 3);
-        let name: SessionName = agent.parse().expect("a name");
-        let target = agent_core::ops::removable(world.svc(), &name).expect("removable");
-        Proposal::from(
-            agent_core::ops::plan_removal(world.svc(), target)
-                .expect("plans")
-                .elsewhere()
-                .expect("not own"),
-        )
+        Proposal::from(crate::fixtures::planned_removal(world, agent))
     }
 
     fn texts(lines: &[Line<'_>]) -> Vec<String> {
@@ -3040,6 +3093,166 @@ mod tests {
                     "  3 uncommitted files"
                 ]
             );
+        }
+    }
+
+    /// `agent`'s removal while its name is the session of another checkout,
+    /// or of nobody knows which.
+    fn removal_leaving_a_session(
+        world: &agent_core::testing::World,
+        agent: &str,
+        launched: Option<&Path>,
+    ) -> Proposal {
+        removal_with_branches(world, agent);
+        world.launched_in(agent, launched);
+        Proposal::from(crate::fixtures::planned_removal(world, agent))
+    }
+
+    #[test]
+    fn the_removal_confirmation_says_which_session_stays_and_offers_no_kill() {
+        let world = agent_core::testing::World::new();
+        let main = world.vcs.root.path().to_path_buf();
+        for (launched, says) in [
+            (
+                Some(main.as_path()),
+                format!("The session stays. It was launched in {}.", main.display()),
+            ),
+            (
+                None,
+                "The session stays. Where it was launched isn't known.".to_string(),
+            ),
+        ] {
+            let proposal = removal_leaving_a_session(&world, "payroll-fix", launched);
+            assert_eq!(proposal.offers().len(), 1);
+            let card = confirm_card(&Confirm::Remove(proposal), SystemTime::UNIX_EPOCH);
+            assert_eq!(
+                texts(&card.body),
+                [
+                    "Deletes the worktree and 2 branches:",
+                    "  first-try  2 unmerged commits",
+                    "  fix",
+                    &says,
+                    "3 uncommitted files",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn the_removal_confirmation_says_what_stays_for_another_agent_of_the_same_name() {
+        let world = agent_core::testing::World::new();
+        let proposal = removal_with_branches(&world, "payroll-fix");
+        let worktree = match proposal.plan().deletes() {
+            Deletes::Agent { worktree, .. } => worktree.clone(),
+            Deletes::Session => panic!("a worktree"),
+        };
+        let other = world.layout.root().join("zoo/payroll-fix");
+        std::fs::create_dir_all(other.join(".git")).expect("creates");
+        let target = agent_core::model::Removable::Worktree(worktree);
+        let plan = agent_core::ops::plan_removal(world.svc(), target)
+            .expect("plans")
+            .elsewhere()
+            .expect("not own");
+        let bulk = crate::marks::Bulk {
+            go: Several::of(vec![Proposal::from(plan.clone())]).expect("one"),
+            skipped: Vec::new(),
+        };
+        let one = Confirm::Remove(Proposal::from(plan));
+        let marked = Confirm::MarkedRemovals(Box::new(bulk));
+        assert_eq!(
+            texts(&confirm_card(&one, SystemTime::UNIX_EPOCH).body),
+            [
+                "Deletes any session it has, the worktree and 2 branches:",
+                "  first-try  2 unmerged commits",
+                "  fix",
+                &format!(
+                    "Any scratch directory stays for the agent of the same name in {}.",
+                    other.display()
+                ),
+                "3 uncommitted files",
+            ]
+        );
+        assert_eq!(
+            texts(&confirm_card(&marked, SystemTime::UNIX_EPOCH).body)[0],
+            "payroll-fix  worktree and 2 branches · any scratch directory stays"
+        );
+    }
+
+    #[test]
+    fn the_whole_path_of_a_session_that_stays_is_shown_on_a_small_screen() {
+        let world = agent_core::testing::World::new();
+        let long = format!("/{}/api", ["src"; 30].join("/"));
+        let proposal = removal_leaving_a_session(&world, "payroll-fix", Some(Path::new(&long)));
+        let confirm = Confirm::Remove(proposal);
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("a terminal");
+        terminal
+            .draw(|frame| draw_confirm(frame, &confirm, SystemTime::UNIX_EPOCH))
+            .expect("draws");
+        let shown: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .filter(|symbol| !matches!(*symbol, " " | "│" | "┃"))
+            .collect();
+        for line in [long.as_str(), "3uncommittedfiles", "discard"] {
+            assert!(shown.contains(line), "{line}: {shown}");
+        }
+    }
+
+    fn removal_of_a_lone_session(world: &agent_core::testing::World, name: &str) -> Proposal {
+        use agent_core::ports::SessionStatus;
+
+        world.add_session(name, SessionStatus::Live { cwd: None });
+        Proposal::from(crate::fixtures::planned_removal(world, name))
+    }
+
+    #[test]
+    fn the_marked_removal_confirmation_is_true_of_the_sessions_that_go_and_the_ones_that_stay() {
+        type Removal = fn(&agent_core::testing::World, &str) -> Proposal;
+        let goes: Removal = removal_with_branches;
+        let stays: Removal = |world, agent| removal_leaving_a_session(world, agent, None);
+        let alone: Removal = removal_of_a_lone_session;
+        let rows = [
+            (goes, "worktree and 2 branches"),
+            (stays, "worktree and 2 branches · session stays"),
+            (alone, "session only"),
+        ];
+        let none_stays = "Deletes each session, worktree and the branches listed.";
+        let some_stay =
+            "Deletes each worktree, the branches listed and the sessions that don't stay.";
+        for (marked, summary) in [
+            ([0, 0], none_stays),
+            ([0, 2], none_stays),
+            ([0, 1], some_stay),
+            ([1, 2], some_stay),
+            (
+                [1, 1],
+                "Deletes each worktree and the branches listed. The sessions stay.",
+            ),
+            (
+                [2, 2],
+                "Deletes the sessions. No files or branches are touched.",
+            ),
+        ] {
+            let world = agent_core::testing::World::new();
+            let named = [("payroll-fix", marked[0]), ("auth-refresh", marked[1])];
+            let bulk = crate::marks::Bulk {
+                go: Several::of(named.map(|(agent, row)| rows[row].0(&world, agent))).expect("two"),
+                skipped: Vec::new(),
+            };
+            let card = confirm_card(
+                &Confirm::MarkedRemovals(Box::new(bulk)),
+                SystemTime::UNIX_EPOCH,
+            );
+            let body = texts(&card.body);
+            for (agent, row) in named {
+                let line = format!("{agent}  {}", rows[row].1);
+                assert!(body.contains(&line), "{line}: {body:?}");
+            }
+            assert_eq!(body.last().map(String::as_str), Some(summary));
         }
     }
 

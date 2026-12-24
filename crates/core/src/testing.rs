@@ -13,7 +13,7 @@ use crate::activity::{
     Activity, Input, MainEvent, Move, Reported, Standing, TaskId, ToolId, TranscriptRef,
 };
 use crate::model::{Head, HostedWorktree, Running, Startable, Worktree};
-use crate::names::{AgentName, BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
+use crate::names::{BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
 use crate::ops::Services;
 use crate::paths::{AgentWorktree, Layout, RepoRoot};
 use crate::ports::{
@@ -27,13 +27,14 @@ use crate::ports::{
     WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
-use crate::tenancy::{Now, SessionListing};
+use crate::tenancy::{Deletable, Now, OwnName, SessionListing};
 
 /// What the fakes did to the world, in order, so a test can assert that one
 /// port was used before another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     Kill(SessionName),
+    Delete(SessionName),
     Stop(PathBuf),
     Report(SessionName),
     Create(SessionName),
@@ -414,6 +415,9 @@ pub struct FakeHost {
     pub create_fails: Mutex<bool>,
     /// Killing a session fails.
     pub kill_fails: Mutex<bool>,
+    /// What another checkout starts under the name of the next session
+    /// killed, before anything can look again.
+    pub taken_over: Mutex<Option<SessionStatus>>,
     /// Starting a session detached fails.
     pub start_fails: Mutex<bool>,
     /// What is heard of the program of the next session started.
@@ -674,12 +678,15 @@ impl SessionHost for FakeHost {
             .filter(|s| &s.name == name)
         {
             let cwd = s.cwd().map(Path::to_path_buf);
-            s.status = SessionStatus::Exited { cwd };
+            let taken_over = self.taken_over.lock().expect("lock").take();
+            s.status = taken_over.unwrap_or(SessionStatus::Exited { cwd });
         }
         Ok(())
     }
 
-    fn delete(&self, name: &SessionName) -> Result<(), HostError> {
+    fn delete(&self, session: &Deletable) -> Result<(), HostError> {
+        let name = session.name();
+        self.journal.push(Step::Delete(name.clone()));
         self.deleted.lock().expect("lock").push(name.clone());
         self.sessions
             .lock()
@@ -804,7 +811,8 @@ impl Store for MemStore {
         Ok(self.records.lock().expect("lock").keys().cloned().collect())
     }
 
-    fn forget(&self, name: &SessionName) -> Result<(), StoreError> {
+    fn forget(&self, session: &Deletable) -> Result<(), StoreError> {
+        let name = session.name();
         self.unpin(name)?;
         self.records.lock().expect("lock").remove(name);
         self.activities.lock().expect("lock").remove(name);
@@ -831,11 +839,11 @@ impl Store for MemStore {
             .then(|| Self::scratch_path(name)))
     }
 
-    fn remove_scratch(&self, name: &AgentName) -> Result<(), StoreError> {
+    fn remove_scratch(&self, own: &OwnName) -> Result<(), StoreError> {
         self.scratches
             .lock()
             .expect("lock")
-            .retain(|s| s.as_str() != name.as_str());
+            .retain(|s| s.as_str() != own.agent().as_str());
         Ok(())
     }
 
@@ -1205,6 +1213,16 @@ impl World {
         });
     }
 
+    /// `name`'s session is live, and was launched in `cwd` if that is known.
+    pub fn launched_in(&self, name: &str, cwd: Option<&Path>) {
+        for session in self.host.sessions.lock().expect("lock").iter_mut() {
+            if session.name.as_str() == name {
+                let cwd = cwd.map(Path::to_path_buf);
+                session.status = SessionStatus::Live { cwd };
+            }
+        }
+    }
+
     pub fn existing_worktree(&self, name: &str) -> AgentWorktree {
         let wt = self
             .layout
@@ -1215,7 +1233,8 @@ impl World {
         wt
     }
 
-    /// An agent with a record, a live session and an activity.
+    /// An agent with a record, a live session launched in its worktree and an
+    /// activity.
     pub fn agent(&self, name: &str, doing: Doing) -> Startable {
         let wt = self.existing_worktree(name);
         let session: SessionName = name.parse().expect("parses");
@@ -1223,7 +1242,8 @@ impl World {
             session.clone(),
             AgentRecord::new(self.harness().id().clone(), None),
         );
-        self.add_session(name, SessionStatus::Live { cwd: None });
+        let cwd = Some(wt.path().to_path_buf());
+        self.add_session(name, SessionStatus::Live { cwd });
         let event = match doing {
             Doing::Idle => MainEvent::Finished {
                 summary: None,

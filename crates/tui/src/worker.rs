@@ -1512,8 +1512,11 @@ mod tests {
         fn kill(&self, session: &Running) -> Result<(), agent_core::ports::HostError> {
             self.0.kill(session)
         }
-        fn delete(&self, name: &SessionName) -> Result<(), agent_core::ports::HostError> {
-            self.0.delete(name)
+        fn delete(
+            &self,
+            session: &agent_core::tenancy::Deletable,
+        ) -> Result<(), agent_core::ports::HostError> {
+            self.0.delete(session)
         }
         fn write(
             &self,

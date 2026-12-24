@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use agent_core::activity::{Activity, Move, Reported};
-use agent_core::names::{AgentName, SessionName};
+use agent_core::names::SessionName;
 use agent_core::paths::{PathError, RepoRoot, home};
 use agent_core::ports::{AgentRecord, Hint, Listing, Replaced, Store, StoreError, Unlisting};
+use agent_core::tenancy::{Deletable, OwnName};
 use nix::fcntl::{Flock, FlockArg};
 
 /// Pins and agent records under `$XDG_STATE_HOME/<name>`, by the
@@ -380,7 +381,8 @@ impl Store for FsStore {
         write_atomic(&self.selection_path(), &json)
     }
 
-    fn forget(&self, name: &SessionName) -> Result<(), StoreError> {
+    fn forget(&self, session: &Deletable) -> Result<(), StoreError> {
+        let name = session.name();
         self.unpin(name)?;
         let _lock = self.lock()?;
         for path in [self.record_path(name), self.activity_path(name)] {
@@ -412,8 +414,8 @@ impl Store for FsStore {
         }
     }
 
-    fn remove_scratch(&self, name: &AgentName) -> Result<(), StoreError> {
-        let path = self.scratch_path(name.as_str())?;
+    fn remove_scratch(&self, own: &OwnName) -> Result<(), StoreError> {
+        let path = self.scratch_path(own.agent().as_str())?;
         match std::fs::remove_dir_all(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_err(&path)(e)),
             _ => Ok(()),
@@ -565,7 +567,9 @@ mod tests {
         put(&store, "a", &record);
         store.pin(&name("a")).expect("succeeds");
         assert_eq!(store.record(&name("a")).expect("succeeds"), Some(record));
-        store.forget(&name("a")).expect("succeeds");
+        store
+            .forget(&Deletable::for_testing(name("a")))
+            .expect("succeeds");
         assert_eq!(store.record(&name("a")).expect("succeeds"), None);
         assert_eq!(
             store.pinned().expect("succeeds"),
@@ -654,7 +658,9 @@ mod tests {
         put(store, "a", &record);
         store.pin(&name("a")).expect("succeeds");
         store.pin(&name("b")).expect("succeeds");
-        store.forget(&name("a")).expect("succeeds");
+        store
+            .forget(&Deletable::for_testing(name("a")))
+            .expect("succeeds");
         assert_eq!(store.record(&name("a")).expect("succeeds"), None);
         assert_eq!(store.pinned().expect("succeeds"), [name("b")]);
     }
@@ -669,14 +675,16 @@ mod tests {
         let other = store.scratch(&name("b")).expect("succeeds");
         assert_eq!(store.scratch(&name("a")).expect("succeeds"), scratch);
         assert!(scratch.join("notes.txt").exists());
-        store.forget(&name("a")).expect("succeeds");
+        store
+            .forget(&Deletable::for_testing(name("a")))
+            .expect("succeeds");
         assert!(scratch.join("notes.txt").exists());
-        let agent: AgentName = "a".parse().expect("parses");
-        store.remove_scratch(&agent).expect("succeeds");
+        let own = OwnName::for_testing("a".parse().expect("parses"));
+        store.remove_scratch(&own).expect("succeeds");
         assert!(!scratch.exists());
         assert!(other.is_dir());
         store
-            .remove_scratch(&agent)
+            .remove_scratch(&own)
             .expect("nothing left is nothing to delete");
     }
 

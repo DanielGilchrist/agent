@@ -80,6 +80,8 @@ pub enum Error {
     OwnSession(SessionName),
     #[error("{0} changed since the removal was confirmed. Check it again")]
     Changed(SessionName),
+    #[error("the session {0} that was listed is gone. Check it again")]
+    SessionGone(SessionName),
     #[error("{name} {}", .stops.became())]
     WouldStop {
         name: SessionName,
@@ -1216,7 +1218,7 @@ pub fn checkout_launch(
 /// A plan for a session other than the caller's own, the only kind that can
 /// be approved. `O` is what is known of the caller's own session.
 #[derive(Debug)]
-pub enum Planned<E, O = E> {
+pub enum Planned<E, O> {
     Elsewhere(E),
     Own(Own<O>),
 }
@@ -1301,8 +1303,8 @@ mod recorded;
 use recorded::Recorded;
 mod removal;
 pub use removal::{
-    Approved, BranchLoss, Consent, Deletes, Doom, DoomedBranch, Hazard, Hazardous, RemovalPlan,
-    Removed, merged, plan_removal, removable, remove,
+    Approved, BranchLoss, Consent, Deletes, Doom, DoomedBranch, Hazard, Hazardous, OwnRemoval,
+    RemovalPlan, Removed, merged, plan_removal, removable, remove,
 };
 
 mod restart;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::fixtures::fleet;
+use crate::fixtures::{fleet, planned_removal};
 use crate::marks::{Broadcast, Mark};
 use agent_core::testing::{Doing, World};
 
@@ -427,11 +427,25 @@ fn d_with_only_unkillable_marks_says_why_and_opens_nothing() {
 
 fn removal_plan(world: &World, agent: &str) -> agent_core::ops::RemovalPlan {
     world.agent(agent, Doing::Idle);
-    let target = agent_core::ops::removable(world.svc(), &name(agent)).expect("removable");
-    agent_core::ops::plan_removal(world.svc(), target)
-        .expect("plans")
-        .elsewhere()
-        .expect("not own")
+    planned_removal(world, agent)
+}
+
+#[test]
+fn a_removal_lets_go_of_the_agents_terminal_only_when_its_session_goes() {
+    for stays in [false, true] {
+        let world = World::new();
+        let mut plan = removal_plan(&world, "auth-refresh-2");
+        if stays {
+            world.launched_in("auth-refresh-2", None);
+            plan = planned_removal(&world, "auth-refresh-2");
+        }
+        let mut m = fleet(10);
+        crate::fixtures::connect(&mut m, "auth-refresh-2", crate::model::Mode::Nav);
+        m.overlay = Overlay::Confirm(Confirm::Remove(crate::model::Proposal::from(plan)));
+        let effects = update(&mut m, key(KeyCode::Char('y')));
+        assert!(matches!(effects.as_slice(), [Effect::Job(Job::Remove(_))]));
+        assert_eq!(m.pane.session().is_some(), stays);
+    }
 }
 
 #[test]

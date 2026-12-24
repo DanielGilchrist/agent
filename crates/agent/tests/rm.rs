@@ -1,9 +1,10 @@
 //! `agent rm` against a real repo and worktree, in a scratch home, state,
 //! worktrees root and runtime directory.
 
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use agent_session::testing::{WAIT, eventually};
 
@@ -36,8 +37,10 @@ impl Scratch {
         scratch
     }
 
+    /// With no links in it, as a process sees its own directory.
     fn path(&self, rest: &str) -> PathBuf {
-        self.dir.path().join(rest)
+        let base = self.dir.path().canonicalize().expect("exists");
+        base.join(rest)
     }
 
     fn agent(&self, args: &[&str]) -> Output {
@@ -56,6 +59,14 @@ impl Scratch {
             .env_remove("AGENT_SESSION")
             .current_dir(self.dir.path());
         command
+    }
+
+    /// Starts a session called `name` in `cwd`, running `script`.
+    fn host(&self, name: &str, cwd: &Path, script: &str) {
+        let args = ["session", "host", name, "--spawn", "--", "sh", "-c", script];
+        let mut command = self.command(&args);
+        let started = command.current_dir(cwd).output().expect("runs");
+        assert!(started.status.success(), "{}", text(&started.stderr));
     }
 
     /// A clone `work`, and the agent `fix` that made `first-try` with a
@@ -139,6 +150,155 @@ fn rm_names_every_branch_it_would_delete_and_deletes_them_with_the_scratch_direc
     );
 }
 
+#[test]
+fn rm_leaves_a_session_of_the_same_name_launched_elsewhere_and_says_so() {
+    let scratch = Scratch::new();
+    let (work, worktree) = scratch.agent_with_branches();
+    let tmp = scratch.path("state/agent/scratch/fix");
+    std::fs::create_dir_all(&tmp).expect("creates");
+    scratch.host("fix", &work, "read x");
+
+    let forced = scratch.agent(&["rm", "--force", "fix"]);
+    assert!(forced.status.success(), "{}", text(&forced.stderr));
+    assert_eq!(
+        text(&forced.stdout),
+        format!(
+            "agent rm: removed fix and its branches first-try, fix. The session fix stays. \
+             It was launched in {}",
+            work.display()
+        )
+    );
+    assert_eq!(text(&forced.stderr), "");
+    assert!(!worktree.exists());
+    assert!(tmp.exists());
+    let listed = text(&scratch.agent(&["ls"]).stdout);
+    assert!(listed.contains("fix"), "{listed}");
+}
+
+/// The main checkout `work`, and an agent called `work` in another repo. That
+/// repo sorts after `work`, so the main checkout is the one that is listed.
+fn repo_and_an_agent_of_its_name(scratch: &Scratch) -> (PathBuf, PathBuf) {
+    let (work, _) = scratch.agent_with_branches();
+    (work, zoo_agent(scratch, "work"))
+}
+
+/// A clone `zoo` of `work`'s origin, and its agent `name`.
+fn zoo_agent(scratch: &Scratch, name: &str) -> PathBuf {
+    let worktree = scratch.path("wt/zoo").join(name);
+    let to = worktree.to_str().expect("utf-8");
+    git_at(scratch.dir.path(), 60, &["clone", "-q", "origin", "zoo"]);
+    git_at(
+        &scratch.path("zoo"),
+        200,
+        &["worktree", "add", "-q", "--detach", to, "origin/main"],
+    );
+    worktree
+}
+
+fn has_session(scratch: &Scratch, name: &str) -> bool {
+    scratch
+        .path(&format!("state/agent/hosts/{name}.json"))
+        .exists()
+}
+
+#[test]
+fn rm_with_no_name_in_a_repo_removes_its_session_and_never_an_agent_of_its_name() {
+    let scratch = Scratch::new();
+    let (work, agent) = repo_and_an_agent_of_its_name(&scratch);
+    let rm = || scratch.command(&["rm"]).current_dir(&work).output();
+
+    let nothing = rm().expect("runs");
+    assert!(agent.exists());
+    assert_eq!(
+        text(&nothing.stderr),
+        "Error: no agent or session named work"
+    );
+
+    scratch.host("work", &work, "read x");
+    assert!(has_session(&scratch, "work"));
+    let removed = rm().expect("runs");
+    assert_eq!(
+        text(&removed.stdout),
+        "agent rm: killed work. It has no worktree to remove",
+        "{}",
+        text(&removed.stderr)
+    );
+    assert!(agent.exists());
+    assert!(!has_session(&scratch, "work"));
+}
+
+#[test]
+fn rm_with_no_name_in_a_repos_own_session_removes_that_session_in_the_background() {
+    let scratch = Scratch::new();
+    let (work, agent) = repo_and_an_agent_of_its_name(&scratch);
+    scratch.host("work", &work, &format!("'{AGENT}' rm; read x"));
+    assert!(
+        eventually(WAIT, || !has_session(&scratch, "work") || !agent.exists()),
+        "the detached removal removed nothing"
+    );
+    assert!(agent.exists());
+    assert!(!has_session(&scratch, "work"));
+}
+
+#[test]
+fn rm_in_the_background_removes_only_the_session_it_was_handed() {
+    let scratch = Scratch::new();
+    let (work, _) = scratch.agent_with_branches();
+    scratch.host("work", &work, "read x");
+    let handed = |launched: &[&str]| {
+        let args: Vec<&str> = ["rm", "--session", "work"]
+            .iter()
+            .chain(launched)
+            .copied()
+            .collect();
+        scratch.agent(&args)
+    };
+    for other in [
+        &["--launched-in", "/elsewhere"][..],
+        &["--launched-unknown"],
+    ] {
+        assert_eq!(
+            text(&handed(other).stderr),
+            "Error: the session work that was listed is gone. Check it again"
+        );
+    }
+    assert!(!handed(&[]).status.success());
+    assert!(has_session(&scratch, "work"));
+    let removed = handed(&["--launched-in", work.to_str().expect("utf-8")]);
+    assert!(removed.status.success(), "{}", text(&removed.stderr));
+    assert!(!has_session(&scratch, "work"));
+}
+
+#[test]
+fn rm_all_removes_the_worktrees_it_listed_when_two_share_a_name() {
+    let scratch = Scratch::new();
+    let (_, first) = scratch.agent_with_branches();
+    let second = zoo_agent(&scratch, "fix");
+    let tmp = scratch.path("state/agent/scratch/fix");
+    std::fs::create_dir_all(&tmp).expect("creates");
+    let mut rm = scratch
+        .command(&["rm", "--all", "--force"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("runs");
+    let mut stdin = rm.stdin.take().expect("piped");
+    stdin.write_all(b"yes\n").expect("answers");
+    let done = rm.wait_with_output().expect("ends");
+    assert!(done.status.success(), "{}", text(&done.stderr));
+    let said = text(&done.stdout);
+    let first_said = format!(
+        "agent rm: removed fix and its branches first-try, fix. Any scratch directory stays \
+         for the agent of the same name in {}\nagent rm: removed fix",
+        second.display()
+    );
+    assert!(said.ends_with(&first_said), "{said}");
+    assert!(!first.exists());
+    assert!(!second.exists());
+    assert!(!tmp.exists());
+}
+
 /// Removing or restarting its own session ends the process that asked, so
 /// both ask from inside the session they end.
 #[test]
@@ -146,10 +306,7 @@ fn rm_from_inside_the_agents_own_session_removes_it_in_the_background() {
     let scratch = Scratch::new();
     let (_, worktree) = scratch.agent_with_branches();
     let script = format!("'{AGENT}' rm --force fix; read x");
-    let started = scratch.agent(&[
-        "session", "host", "fix", "--spawn", "--", "sh", "-c", &script,
-    ]);
-    assert!(started.status.success(), "{}", text(&started.stderr));
+    scratch.host("fix", &worktree, &script);
 
     assert!(
         eventually(WAIT, || !worktree.exists()),

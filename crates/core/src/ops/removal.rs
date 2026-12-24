@@ -4,11 +4,12 @@ use std::io;
 use std::num::NonZeroUsize;
 
 use super::{Error, Own, Planned, Result, Services, find_session, find_worktree, io_error};
-use crate::model::{Removable, Running};
+use crate::model::{ListedSession, Removable, Running, ToStop};
 use crate::names::{AgentName, BranchName, SessionName};
 use crate::paths::{AgentWorktree, RepoRoot, TrashSlot};
-use crate::ports::{BranchAge, BranchState, SessionInfo, SessionStatus};
+use crate::ports::{BranchAge, BranchState};
 use crate::several::Several;
+use crate::tenancy::{Holder, Picked, Relook, SessionFate, Stopped};
 
 /// Something a removal would destroy that exists nowhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,16 +281,32 @@ enum Target {
         worktree: AgentWorktree,
         repo: RepoRoot,
         survey: Box<Survey>,
+        session: SessionFate,
     },
-    Session(SessionName),
+    Session(Picked),
 }
 
 /// What removing an agent would do, as seen when it was planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovalPlan {
     target: Target,
-    /// Its session, if running, for killing it alone instead.
+    /// The session it deletes, if running, for killing it alone instead.
     running: Option<Running>,
+}
+
+/// What removing the caller's own session would do, which can't be done from
+/// inside it. The plan isn't given out, since it could be approved.
+#[derive(Debug)]
+pub struct OwnRemoval(RemovalPlan);
+
+impl OwnRemoval {
+    pub fn hazards(&self) -> Vec<Hazard> {
+        self.0.hazards()
+    }
+
+    pub fn deletes(&self) -> Deletes<'_> {
+        self.0.deletes()
+    }
 }
 
 /// A plan that would lose something. Only this can be forced.
@@ -312,10 +329,11 @@ impl Hazardous {
 pub enum Deletes<'a> {
     /// The session only: there's no worktree or branch.
     Session,
-    /// The session, the worktree, the branches the agent created in it and
-    /// the one it is on.
+    /// The worktree, the branches the agent created in it and the one it is
+    /// on, and what `session` says of the session and all kept under its name.
     Agent {
         worktree: &'a AgentWorktree,
+        session: &'a SessionFate,
         branches: Option<&'a Several<DoomedBranch>>,
     },
 }
@@ -368,7 +386,7 @@ impl RemovalPlan {
     pub fn name(&self) -> SessionName {
         match &self.target {
             Target::Agent { worktree, .. } => worktree.name().session(),
-            Target::Session(name) => name.clone(),
+            Target::Session(session) => session.name().clone(),
         }
     }
 
@@ -392,9 +410,13 @@ impl RemovalPlan {
     pub fn deletes(&self) -> Deletes<'_> {
         match &self.target {
             Target::Agent {
-                worktree, survey, ..
+                worktree,
+                survey,
+                session,
+                repo: _,
             } => Deletes::Agent {
                 worktree,
+                session,
                 branches: survey.branches.as_ref(),
             },
             Target::Session(_) => Deletes::Session,
@@ -424,56 +446,48 @@ pub fn removable(svc: Services<'_>, name: &SessionName) -> Result<Removable> {
         return Ok(Removable::Worktree(worktree));
     }
     match find_session(svc, name)? {
-        Some(_) => Ok(Removable::Session(name.clone())),
+        Some(session) => Ok(Removable::Session(ListedSession::from(&session))),
         None => Err(Error::NotFound(name.clone())),
     }
 }
 
 /// The session this process runs in is never offered for killing, and
-/// removing it is a [`Planned::Own`].
-pub fn plan_removal(svc: Services<'_>, target: Removable) -> Result<Planned<RemovalPlan>> {
-    let plan = plan_target(svc, target, svc.own)?;
-    Ok(if svc.own == Some(&plan.name()) {
-        Planned::Own(Own::new(plan.name(), plan))
-    } else {
-        Planned::Elsewhere(plan)
-    })
-}
-
-fn plan_target(
+/// removing it is a [`Planned::Own`]. A worktree whose name another
+/// checkout's session has is removed without that session, even from inside
+/// it.
+pub fn plan_removal(
     svc: Services<'_>,
     target: Removable,
-    own: Option<&SessionName>,
-) -> Result<RemovalPlan> {
-    let running = |session: Option<SessionInfo>| match session {
-        Some(SessionInfo {
-            name,
-            status: SessionStatus::Live { .. },
-        }) if own != Some(&name) => Some(Running::new(name)),
-        _ => None,
-    };
-    match target {
-        Removable::Session(name) => {
-            let session = find_session(svc, &name)?.ok_or_else(|| Error::NotFound(name.clone()))?;
-            Ok(RemovalPlan {
-                target: Target::Session(name),
-                running: running(Some(session)),
-            })
+) -> Result<Planned<RemovalPlan, OwnRemoval>> {
+    let (target, to_stop) = match target {
+        Removable::Session(listed) => {
+            let session =
+                Picked::look(svc.host, &listed)?.ok_or(Error::SessionGone(listed.name))?;
+            let to_stop = session.to_stop(svc.own);
+            (Target::Session(session), to_stop)
         }
         Removable::Worktree(worktree) => {
-            let running = running(find_session(svc, &worktree.name().session())?);
+            let holder = Holder::look(svc.host, svc.layout, &worktree)?;
             let repo = repo_of(svc, &worktree)?;
             let survey = Box::new(Survey::take(svc, &repo, &worktree)?);
-            Ok(RemovalPlan {
-                target: Target::Agent {
-                    worktree,
-                    repo,
-                    survey,
-                },
-                running,
-            })
+            let target = Target::Agent {
+                worktree,
+                repo,
+                survey,
+                session: holder.fate(),
+            };
+            (target, holder.to_stop(svc.own))
         }
-    }
+    };
+    let plan = |running| RemovalPlan { target, running };
+    Ok(match to_stop {
+        ToStop::Caller => {
+            let plan = plan(None);
+            Planned::Own(Own::new(plan.name(), OwnRemoval(plan)))
+        }
+        ToStop::Kill(running) => Planned::Elsewhere(plan(Some(running))),
+        ToStop::Nothing => Planned::Elsewhere(plan(None)),
+    })
 }
 
 fn repo_of(svc: Services<'_>, worktree: &AgentWorktree) -> Result<RepoRoot> {
@@ -493,8 +507,24 @@ pub enum Removed {
         trashed: TrashSlot,
         /// The branches deleted, in the order the plan listed them.
         branches: Vec<BranchName>,
+        session: SessionFate,
         warnings: Vec<String>,
     },
+}
+
+/// Whose the worktree's name is now, refused when that isn't what the plan
+/// `showed`.
+fn holder_as_shown(
+    svc: Services<'_>,
+    worktree: &AgentWorktree,
+    showed: &SessionFate,
+) -> Result<Holder> {
+    let holder = Holder::look(svc.host, svc.layout, worktree)?;
+    if holder.fate() == *showed {
+        Ok(holder)
+    } else {
+        Err(Error::Changed(worktree.name().session()))
+    }
 }
 
 pub fn remove(svc: Services<'_>, approved: Approved) -> Result<Removed> {
@@ -503,30 +533,33 @@ pub fn remove(svc: Services<'_>, approved: Approved) -> Result<Removed> {
         Approval::Forced(plan) => (plan, Recheck::TargetOnly),
     };
     let name = plan.name();
-    let (worktree, repo, planned) = match plan.target {
-        Target::Session(name) => {
-            svc.host.delete(&name)?;
-            svc.store.forget(&name)?;
+    let (worktree, repo, planned, session) = match plan.target {
+        Target::Session(picked) => {
+            let session = match picked.look_again(svc.host, svc.own)? {
+                Relook::Same(session) => session,
+                Relook::Changed => return Err(Error::Changed(name)),
+                Relook::Caller => return Err(Error::OwnSession(name)),
+            };
+            svc.host.delete(&session)?;
+            svc.store.forget(&session)?;
             return Ok(Removed::Session(name));
         }
         Target::Agent {
             worktree,
             repo,
             survey,
-        } => (worktree, repo, survey),
+            session,
+        } => (worktree, repo, survey, session),
     };
 
     // Stop the agent (resurrectably) so nothing changes under the final
     // check. Only once the worktree is safely in the trash is the session
     // deleted for good. The session may have been started since the plan.
-    let stopped = match find_session(svc, &name)?.map(|s| s.status) {
-        Some(SessionStatus::Live { .. }) => {
-            svc.host.kill(&Running::new(name.clone()))?;
-            Some(&name)
-        }
-        Some(SessionStatus::Exited { .. }) => Some(&name),
-        None => None,
-    };
+    match holder_as_shown(svc, &worktree, &session)?.to_stop(svc.own) {
+        ToStop::Caller => return Err(Error::OwnSession(name)),
+        ToStop::Kill(running) => svc.host.kill(&running)?,
+        ToStop::Nothing => {}
+    }
     // The reflogs that name the agent's branches go with the worktree's
     // admin dir when it is pruned, so the last look is before the move.
     let now = Survey::take(svc, &repo, &worktree)?;
@@ -543,6 +576,13 @@ pub fn remove(svc: Services<'_>, approved: Approved) -> Result<Removed> {
     let trash = svc.layout.trash();
     std::fs::create_dir_all(&trash).map_err(io_error(format!("creating {}", trash.display())))?;
     let slot = svc.layout.trash_slot(worktree.name());
+    // The name can have changed hands since the kill, or the session be running
+    // again and have written files since the survey. No lock is held across a
+    // start and a removal, so a session started under the name between this
+    // look and the deletes below is still deleted.
+    let stopped = holder_as_shown(svc, &worktree, &session)?
+        .stopped()
+        .ok_or(Error::Changed(name))?;
     std::fs::rename(worktree.path(), slot.path()).map_err(io_error(format!(
         "moving {} to the trash",
         worktree.path().display()
@@ -556,27 +596,12 @@ pub fn remove(svc: Services<'_>, approved: Approved) -> Result<Removed> {
             false
         }
     };
-    if let Some(session) = stopped {
-        warn(
-            "deleting the session",
-            svc.host.delete(session).map_err(Error::from),
-        );
-    }
+    delete_kept(svc, &stopped, &mut warn);
     warn(
         "pruning worktrees",
         svc.vcs.prune_worktrees(&repo).map_err(Error::from),
     );
     let branches = delete_branches(svc, &repo, planned.branches, &mut warn);
-    warn(
-        &says("forgetting the agent"),
-        svc.store.forget(&name).map_err(Error::from),
-    );
-    warn(
-        "deleting its scratch directory",
-        svc.store
-            .remove_scratch(worktree.name())
-            .map_err(Error::from),
-    );
     if let Some(parent) = worktree.path().parent()
         && let Err(e) = std::fs::remove_dir(parent)
         && !matches!(
@@ -590,8 +615,35 @@ pub fn remove(svc: Services<'_>, approved: Approved) -> Result<Removed> {
         worktree,
         trashed: slot,
         branches,
+        session,
         warnings,
     })
+}
+
+/// Deletes the session, and what is kept under its name, that go with a
+/// worktree, saying through `warn` what couldn't be.
+fn delete_kept(
+    svc: Services<'_>,
+    stopped: &Stopped,
+    warn: &mut impl FnMut(&str, Result<()>) -> bool,
+) {
+    if let Some(session) = stopped.session() {
+        warn(
+            "deleting the session",
+            svc.host.delete(session).map_err(Error::from),
+        );
+    }
+    let Some(own) = stopped.name() else {
+        return;
+    };
+    warn(
+        &says("forgetting the agent"),
+        svc.store.forget(&own.kept()).map_err(Error::from),
+    );
+    warn(
+        "deleting its scratch directory",
+        svc.store.remove_scratch(own).map_err(Error::from),
+    );
 }
 
 /// Deletes `branches`, saying through `warn` which couldn't be, and returns

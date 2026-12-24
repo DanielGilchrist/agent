@@ -1,10 +1,11 @@
 use std::time::{Duration, SystemTime};
 
 use super::{
-    Error, Installed, Own, Planned, Reached, Result, Services, is_live, snapshot, start_found,
+    Error, Installed, Own, Planned, Reached, Result, Services, find_session, is_live, snapshot,
+    start_found,
 };
 use crate::activity::{Activity, BackgroundCommands, Busy, counted_commands};
-use crate::model::{Presence, Running, Startable};
+use crate::model::{Presence, Running, Startable, ToStop};
 use crate::names::SessionName;
 use crate::ports::{HarnessId, Lookup, SurvivorState};
 
@@ -371,11 +372,15 @@ enum Seen {
 }
 
 impl Seen {
+    fn live(lookup: &Lookup) -> Self {
+        Self::Live {
+            stoppable: lookup.stoppable_state(),
+        }
+    }
+
     fn of(was: &Was, lookup: &Lookup) -> Self {
         match was {
-            Was::Live { .. } => Self::Live {
-                stoppable: lookup.stoppable_state(),
-            },
+            Was::Live { .. } => Self::live(lookup),
             Was::Down { .. } => Self::Exited {
                 process: lookup.state(),
             },
@@ -421,15 +426,19 @@ fn plan_for(
             label: harness.label(),
         });
     }
-    let was = if is_live(svc, &name)? {
-        Was::Live {
-            running: Running::new(name.clone()),
+    let to_stop = find_session(svc, &name)?
+        .map(|session| ToStop::of(&name, session.status.presence(), svc.own));
+    let was = match to_stop {
+        Some(ToStop::Kill(running)) => Was::Live { running },
+        Some(ToStop::Caller) => {
+            Installed::find(harness)?;
+            let stops = would_stop(activity.as_ref(), Seen::live(&lookup));
+            return Ok(Planned::Own(Own::new(name, OwnRestart { stops })));
         }
-    } else {
-        Was::Down {
+        Some(ToStop::Nothing) | None => Was::Down {
             survivor: lookup.state(),
             then,
-        }
+        },
     };
     match was.end() {
         End::Started => {
@@ -438,9 +447,6 @@ fn plan_for(
         End::LeftExited => {}
     }
     let stops = would_stop(activity.as_ref(), Seen::of(&was, &lookup));
-    if matches!(was, Was::Live { .. }) && svc.own == Some(&name) {
-        return Ok(Planned::Own(Own::new(name, OwnRestart { stops })));
-    }
     let plan = RestartPlan {
         at,
         harness: record.harness().clone(),

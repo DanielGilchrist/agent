@@ -20,6 +20,7 @@ use agent_core::ports::{
     Word,
 };
 use agent_core::process::{LaunchSpec, parallel_map};
+use agent_core::tenancy::Deletable;
 use agent_host::{ClientInfo, ClientRef, Purpose, Scrollback, Style};
 use agent_places::Processes;
 use agent_session::{
@@ -408,7 +409,8 @@ impl SessionHost for Native {
         self.stop(session.name())
     }
 
-    fn delete(&self, name: &SessionName) -> Result<(), HostError> {
+    fn delete(&self, session: &Deletable) -> Result<(), HostError> {
+        let name = session.name();
         self.stop(name)?;
         forget(&self.files.record(name), &self.files.log(name))
             .map_err(failed(format!("forgetting {name}")))

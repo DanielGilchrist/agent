@@ -2,12 +2,16 @@
 //! checkouts can want the same one, and the directory a session was launched
 //! in says whose it is.
 
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::model::{Checkout, EntryKind, Head, HostedRepo, Presence};
-use crate::names::SessionName;
-use crate::paths::{AgentWorktree, Layout, resolved};
+use crate::model::{
+    Checkout, EntryKind, Head, HostedRepo, ListedSession, MainSession, Presence, ToStop,
+};
+use crate::names::{AgentName, SessionName};
+use crate::ops;
+use crate::paths::{AgentWorktree, Layout, WorktreeState, resolved};
 use crate::ports::{HostError, SessionHost, SessionInfo};
 use crate::process::parallel_map;
 
@@ -65,6 +69,13 @@ impl LaunchDir {
             now: Now::look(&launched, &real, layout),
             launched,
             real,
+        }
+    }
+
+    fn launched(&self) -> Option<&Path> {
+        match self {
+            Self::Unknown => None,
+            Self::Known { launched, .. } => Some(launched),
         }
     }
 }
@@ -187,16 +198,14 @@ impl Stray<'_> {
         EntryKind::Adopted {
             checkout,
             head,
+            cwd: self.0.dir.launched().map(Path::to_path_buf),
             presence: self.0.presence,
         }
     }
 
     pub(crate) fn orphan(&self) -> EntryKind {
         EntryKind::Orphan {
-            cwd: match &self.0.dir {
-                LaunchDir::Unknown => None,
-                LaunchDir::Known { launched, .. } => Some(launched.clone()),
-            },
+            cwd: self.0.dir.launched().map(Path::to_path_buf),
             presence: self.0.presence,
         }
     }
@@ -272,11 +281,18 @@ impl Tenancy {
 /// Made only from what a [`Tenancy`] holds, and never from one that is
 /// another directory's.
 #[derive(Debug)]
-pub(crate) struct Occupant(Option<Presence>);
+pub(crate) struct Occupant(Option<SeenSession>);
 
 impl Occupant {
     pub(crate) fn presence(&self) -> Option<Presence> {
-        self.0
+        self.0.as_ref().map(|session| session.presence)
+    }
+
+    pub(crate) fn main_session(&self) -> Option<MainSession> {
+        self.0.as_ref().map(|session| MainSession {
+            presence: session.presence,
+            cwd: session.dir.launched().map(Path::to_path_buf),
+        })
     }
 }
 
@@ -288,13 +304,285 @@ impl From<Vacancy> for Occupant {
 
 impl From<OurSession> for Occupant {
     fn from(OurSession(session): OurSession) -> Self {
-        Self(Some(session.presence))
+        Self(Some(session))
     }
 }
 
 impl From<UnplacedSession> for Occupant {
     fn from(UnplacedSession(session): UnplacedSession) -> Self {
-        Self(Some(session.presence))
+        Self(Some(session))
+    }
+}
+
+/// Proof that a session, and the record and activity kept under its name,
+/// can be deleted: the user picked the session itself, or it goes with the
+/// worktree it belongs to. It is only as good as the look it was made from,
+/// so it can't be cloned or kept in a plan.
+#[derive(Debug)]
+pub struct Deletable(SessionName);
+
+impl Deletable {
+    pub fn name(&self) -> &SessionName {
+        &self.0
+    }
+
+    /// For tests of a host or a store outside this crate.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn for_testing(name: SessionName) -> Self {
+        Self(name)
+    }
+}
+
+/// A session the user picked to delete, whichever checkout it is in, as the
+/// host listed it then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Picked(SessionInfo);
+
+/// What a second look at a [`Picked`] session found.
+#[derive(Debug)]
+pub(crate) enum Relook {
+    Same(Deletable),
+    /// It is gone, was launched somewhere else, or had exited and is running.
+    Changed,
+    /// The caller runs in it.
+    Caller,
+}
+
+impl Picked {
+    /// `None` when the session that was `listed` is gone, even if another
+    /// launched somewhere else has its name.
+    pub(crate) fn look(
+        host: &dyn SessionHost,
+        listed: &ListedSession,
+    ) -> Result<Option<Self>, HostError> {
+        let mut sessions = host.sessions()?.into_iter();
+        Ok(sessions
+            .find(|session| ListedSession::from(session) == *listed)
+            .map(Self))
+    }
+
+    pub(crate) fn name(&self) -> &SessionName {
+        &self.0.name
+    }
+
+    pub(crate) fn to_stop(&self, own: Option<&SessionName>) -> ToStop {
+        ToStop::of(&self.0.name, self.0.status.presence(), own)
+    }
+
+    pub(crate) fn look_again(
+        self,
+        host: &dyn SessionHost,
+        own: Option<&SessionName>,
+    ) -> Result<Relook, HostError> {
+        let Some(now) = Self::look(host, &ListedSession::from(&self.0))? else {
+            return Ok(Relook::Changed);
+        };
+        if let ToStop::Caller = now.to_stop(own) {
+            return Ok(Relook::Caller);
+        }
+        let started = match (self.0.status.presence(), now.0.status.presence()) {
+            (Presence::Exited, Presence::Live) => true,
+            (Presence::Live, _) | (Presence::Exited, Presence::Exited) => false,
+        };
+        Ok(if started {
+            Relook::Changed
+        } else {
+            Relook::Same(Deletable(now.0.name))
+        })
+    }
+}
+
+/// An agent worktree's name when what the store keeps under it can go with
+/// the worktree: nothing else is called that, and its session isn't running.
+#[derive(Debug)]
+pub struct OwnName(AgentName);
+
+impl OwnName {
+    pub fn agent(&self) -> &AgentName {
+        &self.0
+    }
+
+    /// What the store keeps under the name, with or without a session.
+    pub(crate) fn kept(&self) -> Deletable {
+        Deletable(self.0.session())
+    }
+
+    /// For tests of a store outside this crate.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn for_testing(agent: AgentName) -> Self {
+        Self(agent)
+    }
+}
+
+/// A session with an agent worktree's name that isn't known to be the
+/// worktree's, so it outlives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bystander {
+    /// `None` when the host doesn't know.
+    launched: Option<PathBuf>,
+}
+
+impl fmt::Display for Bystander {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.launched {
+            Some(path) => write!(f, "It was launched in {}", path.display()),
+            None => f.write_str("Where it was launched isn't known"),
+        }
+    }
+}
+
+/// Another repo's agent worktree of the same name, which starts with what is
+/// kept under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Namesake(PathBuf);
+
+impl Namesake {
+    fn of(worktree: &AgentWorktree, layout: &Layout) -> io::Result<Option<Self>> {
+        let named = layout.named(worktree.name())?;
+        Ok(named
+            .into_iter()
+            .find(|(other, state)| match state {
+                WorktreeState::Ready | WorktreeState::Initialising | WorktreeState::Unlinked(_) => {
+                    other.path() != worktree.path()
+                }
+                WorktreeState::Gone => false,
+            })
+            .map(|(other, _)| Self(other.path().to_path_buf())))
+    }
+}
+
+impl fmt::Display for Namesake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Any scratch directory stays for the agent of the same name in {}",
+            self.0.display()
+        )
+    }
+}
+
+/// What removing an agent worktree does to the session of its name, and to
+/// all that is kept under the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionFate {
+    /// Deleted, if there is any, with all that is kept.
+    Goes,
+    /// Deleted, if there is any. All that is kept stays for the namesake.
+    GoesAlone(Namesake),
+    Stays(Bystander),
+}
+
+#[derive(Debug)]
+pub(crate) enum Kept {
+    Own(AgentName),
+    Shared(Namesake),
+}
+
+/// Whose an agent worktree's name is, for removing the worktree.
+#[derive(Debug)]
+pub(crate) enum Holder {
+    Worktree {
+        session: Option<OurSession>,
+        kept: Kept,
+    },
+    Bystander(Bystander),
+}
+
+/// What goes with an agent worktree, and proof that no session of its own was
+/// running in it.
+#[derive(Debug)]
+pub(crate) struct Stopped {
+    session: Option<Deletable>,
+    name: Option<OwnName>,
+}
+
+impl Stopped {
+    pub(crate) fn session(&self) -> Option<&Deletable> {
+        self.session.as_ref()
+    }
+
+    pub(crate) fn name(&self) -> Option<&OwnName> {
+        self.name.as_ref()
+    }
+}
+
+impl Holder {
+    /// Reads the disk, but only for the session of the worktree's name and
+    /// the worktrees that share it.
+    pub(crate) fn look(
+        host: &dyn SessionHost,
+        layout: &Layout,
+        worktree: &AgentWorktree,
+    ) -> Result<Self, ops::Error> {
+        let site = Site::Agent(worktree.clone());
+        let session = match Tenancy::look(host, layout, &site)? {
+            Tenancy::Vacant(Vacancy(())) => None,
+            Tenancy::Ours(session) => Some(session),
+            Tenancy::Theirs { at } => {
+                return Ok(Self::Bystander(Bystander { launched: Some(at) }));
+            }
+            Tenancy::Unplaced(UnplacedSession(session)) => {
+                return Ok(Self::Bystander(Bystander {
+                    launched: session.dir.launched().map(Path::to_path_buf),
+                }));
+            }
+        };
+        let namesake = Namesake::of(worktree, layout).map_err(|source| ops::Error::Io {
+            context: format!("scanning {}", layout.root().display()),
+            source,
+        })?;
+        Ok(Self::Worktree {
+            session,
+            kept: namesake.map_or_else(|| Kept::Own(worktree.name().clone()), Kept::Shared),
+        })
+    }
+
+    pub(crate) fn fate(&self) -> SessionFate {
+        match self {
+            Self::Worktree {
+                kept: Kept::Own(_), ..
+            } => SessionFate::Goes,
+            Self::Worktree {
+                kept: Kept::Shared(namesake),
+                ..
+            } => SessionFate::GoesAlone(namesake.clone()),
+            Self::Bystander(bystander) => SessionFate::Stays(bystander.clone()),
+        }
+    }
+
+    pub(crate) fn to_stop(&self, own: Option<&SessionName>) -> ToStop {
+        match self {
+            Self::Worktree {
+                session: Some(OurSession(session)),
+                ..
+            } => ToStop::of(&session.name, session.presence, own),
+            Self::Worktree { session: None, .. } | Self::Bystander(_) => ToStop::Nothing,
+        }
+    }
+
+    /// `None` while the worktree's own session is running.
+    pub(crate) fn stopped(self) -> Option<Stopped> {
+        let (session, kept) = match self {
+            Self::Worktree { session, kept } => (session, kept),
+            Self::Bystander(_) => {
+                return Some(Stopped {
+                    session: None,
+                    name: None,
+                });
+            }
+        };
+        let session = match session {
+            Some(OurSession(session)) => match session.presence {
+                Presence::Live => return None,
+                Presence::Exited => Some(Deletable(session.name)),
+            },
+            None => None,
+        };
+        let name = match kept {
+            Kept::Own(agent) => Some(OwnName(agent)),
+            Kept::Shared(_) => None,
+        };
+        Some(Stopped { session, name })
     }
 }
 

@@ -659,6 +659,18 @@ pub fn booting() -> Session {
     }
 }
 
+/// The plan for removing `agent` as `world` is now.
+pub fn planned_removal(
+    world: &agent_core::testing::World,
+    agent: &str,
+) -> agent_core::ops::RemovalPlan {
+    let target = agent_core::ops::removable(world.svc(), &name(agent)).expect("removable");
+    agent_core::ops::plan_removal(world.svc(), target)
+        .expect("plans")
+        .elsewhere()
+        .expect("not own")
+}
+
 /// What restarting `agent` comes to, which `world` gets, which `world` gets doing `doing`.
 pub fn restart_approval(
     world: &agent_core::testing::World,

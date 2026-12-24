@@ -36,7 +36,9 @@ fn a_failed_start_speaks_of_a_prompt_only_when_it_carried_one_of_the_users() {
     let failed = |w: &World, task: Option<&str>| {
         next_start(w, no_program());
         let failed = why(create_fix(w, task).expect("creates").wait());
-        w.host.kill(&Running::new(session("fix"))).expect("kills");
+        w.host
+            .kill(&Running::for_testing(session("fix")))
+            .expect("kills");
         failed
     };
     let bare = "fix didn't start: no such program";

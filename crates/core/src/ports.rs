@@ -11,12 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::activity::{Activity, AgentId, Move, Reported, Standing, TaskId, ToolId, TranscriptRef};
 use crate::model::{Head, Presence, Running, Worktree};
-use crate::names::{
-    AgentName, BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName,
-};
+use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName};
 use crate::paths::{AgentWorktree, RepoRoot};
 use crate::process::{CommandError, LaunchSpec};
 use crate::size::TermSize;
+use crate::tenancy::{Deletable, OwnName};
 
 /// A repository's worktrees: the main checkout and the linked ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1021,7 +1020,7 @@ pub trait SessionHost: Send + Sync {
     /// Stop a session. It can be resurrected later.
     fn kill(&self, session: &Running) -> Result<(), HostError>;
     /// Stop a session and forget it.
-    fn delete(&self, name: &SessionName) -> Result<(), HostError>;
+    fn delete(&self, session: &Deletable) -> Result<(), HostError>;
     /// Raw input for the session's focused pane.
     fn write(&self, name: &SessionName, bytes: &[u8]) -> Result<(), HostError>;
     fn screen(
@@ -1893,7 +1892,8 @@ pub trait Store: Send + Sync {
         before: Option<&AgentRecord>,
         record: &AgentRecord,
     ) -> Result<Replaced, StoreError>;
-    fn forget(&self, name: &SessionName) -> Result<(), StoreError>;
+    /// Drops the session's pin, record and activity.
+    fn forget(&self, session: &Deletable) -> Result<(), StoreError>;
     /// `name`'s own directory for temporary files, made if missing. It
     /// outlives the session, and only [`remove_scratch`](Self::remove_scratch)
     /// deletes it.
@@ -1901,9 +1901,9 @@ pub trait Store: Send + Sync {
     /// `name`'s scratch directory if one has been made, never making one, so
     /// a read can't bring back one that removal deleted.
     fn existing_scratch(&self, name: &SessionName) -> Result<Option<PathBuf>, StoreError>;
-    /// Deletes `name`'s scratch directory and everything in it. One never
-    /// made is nothing to delete.
-    fn remove_scratch(&self, name: &AgentName) -> Result<(), StoreError>;
+    /// Deletes the scratch directory kept under the name and everything in it.
+    /// One never made is nothing to delete.
+    fn remove_scratch(&self, own: &OwnName) -> Result<(), StoreError>;
     /// Appends `message` to the error log. It can't fail the caller.
     fn note(&self, message: &str);
     /// Applies what `name`'s harness reported to its activity.
