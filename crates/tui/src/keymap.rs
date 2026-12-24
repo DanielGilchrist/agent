@@ -1107,7 +1107,7 @@ pub const BINDINGS: &[Binding] = &[
             verb: "remove",
             single: |s| s.can(|a| a.remove).then_some("remove"),
         },
-        "Remove the worktree and the branches the agent created, with its session, any background session known to be its own and its scratch directory unless they may belong to another agent. Agents started inside the worktree go with it. It lists each branch and anything that would be lost and asks first.",
+        "Remove the worktree and the branches the agent created, with its session, any background session known to be its own and its scratch directory unless they may belong to another agent. It lists each branch and anything that would be lost and asks first.",
     ),
     Binding::new(
         &["r"],

@@ -92,7 +92,7 @@ fn startable(svc: Services<'_>, name: &SessionName) -> Result<Startable> {
                 me = command::name()
             )
         }
-        Unstartable::Stuck(why) => anyhow::anyhow!("{name} can't be restarted: {why}"),
+        Unstartable::Unhosted(why) => anyhow::anyhow!("{name} can't be restarted: {why}"),
     })
 }
 

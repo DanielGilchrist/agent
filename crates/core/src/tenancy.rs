@@ -7,11 +7,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::conversation::OwnConversation;
-use crate::discover::{self, Warning};
+use crate::discover;
 use crate::model::{
-    AgentFolder, Folder, HostedRepo, ListedSession, Presence, Running, ToStop, Unclaimed, Whose,
+    Checkout, EntryKind, Head, HostedRepo, ListedSession, Presence, Running, ToStop,
 };
-use crate::names::{NameLimit, SessionName};
+use crate::names::SessionName;
 use crate::ops;
 use crate::paths::{AgentWorktree, Layout, RepoRoot, WorktreeState, resolved};
 use crate::ports::{
@@ -19,21 +19,12 @@ use crate::ports::{
 };
 use crate::process::parallel_map;
 
-mod claimed;
-mod inside;
-mod launcher;
-pub use claimed::TakenBy;
-pub(crate) use claimed::{ClaimedName, ClaimedWorktree};
-pub use inside::Stranger;
-pub(crate) use inside::{Inside, Left, Vacated};
-use launcher::Launcher;
-
 /// What is at the directory a session was launched in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Now {
     Standing,
-    /// Gone from where agent worktrees live, or left there with no checkout in
-    /// it. A main checkout never lived there, so none can have moved from it.
+    /// Gone from where agent worktrees live. A main checkout never lived
+    /// there, so none can have moved from it.
     RemovedWorktree,
     /// Gone from anywhere else, as when a repo is moved or renamed.
     Gone,
@@ -42,7 +33,7 @@ pub(crate) enum Now {
 impl Now {
     /// A directory that can't be read, as when permission is denied, is
     /// taken to stand, so its session isn't given to another checkout.
-    fn look(name: &SessionName, launched: &Path, real: &Path, layout: &Layout) -> Self {
+    fn look(launched: &Path, real: &Path, layout: &Layout) -> Self {
         let stands = match std::fs::metadata(launched) {
             Ok(found) => found.is_dir(),
             Err(error) => !matches!(
@@ -50,11 +41,7 @@ impl Now {
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ),
         };
-        let emptied = || {
-            own_worktree(name, launched, real, layout)
-                .is_some_and(|own| own.state() == WorktreeState::Gone)
-        };
-        if stands && !emptied() {
+        if stands {
             Self::Standing
         } else if [launched, real]
             .iter()
@@ -65,19 +52,6 @@ impl Now {
             Self::Gone
         }
     }
-}
-
-/// The agent worktree called `name` that a session of that name was launched
-/// in, going by the path alone.
-fn own_worktree(
-    name: &SessionName,
-    launched: &Path,
-    real: &Path,
-    layout: &Layout,
-) -> Option<AgentWorktree> {
-    let mut at = [launched, real].into_iter();
-    at.find_map(|path| layout.worktree_at(path))
-        .filter(|own| own.name().session() == *name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,10 +67,10 @@ enum LaunchDir {
 }
 
 impl LaunchDir {
-    fn look(name: &SessionName, launched: PathBuf, layout: &Layout) -> Self {
+    fn look(launched: PathBuf, layout: &Layout) -> Self {
         let real = resolved(&launched);
         Self::Known {
-            now: Now::look(name, &launched, &real, layout),
+            now: Now::look(&launched, &real, layout),
             launched,
             real,
         }
@@ -110,12 +84,6 @@ struct SeenSession {
 }
 
 impl SeenSession {
-    /// Reads the disk.
-    fn look(session: SessionInfo, layout: &Layout) -> Self {
-        let name = session.name.clone();
-        Self::placed(session, |cwd| LaunchDir::look(&name, cwd, layout))
-    }
-
     fn placed(session: SessionInfo, place: impl FnOnce(PathBuf) -> LaunchDir) -> Self {
         Self {
             dir: session
@@ -126,62 +94,65 @@ impl SeenSession {
     }
 }
 
-/// The sessions the host listed, with what was at their directories then and
-/// who launched each. It can't be searched for a checkout's session by name,
-/// only asked for the [`Tenancy`] of a site.
+/// The sessions the host listed, with what was at their directories then.
+/// It can't be searched for a checkout's session by name, only asked for the
+/// [`Tenancy`] of a site.
 #[derive(Debug)]
 #[cfg_attr(any(test, feature = "testing"), derive(Default))]
-pub struct SessionListing(Vec<(SeenSession, Launcher)>);
+pub struct SessionListing(Vec<SeenSession>);
 
 impl SessionListing {
-    /// Reads the disk, so never on the UI thread. The records are listed after
-    /// the sessions, since each is stored before its session is made.
-    pub(crate) fn look(
-        host: &dyn SessionHost,
-        store: &dyn Store,
-        layout: &Layout,
-    ) -> Result<Self, ops::Error> {
-        let sessions = host.sessions()?;
-        let recorded = store.recorded()?.into_iter().collect();
-        Ok(Self(parallel_map(&sessions, |session| {
-            let launcher = Launcher::of(&session.name, &recorded);
-            (SeenSession::look(session.clone(), layout), launcher)
-        })))
+    /// Reads the disk, so never on the UI thread.
+    pub(crate) fn look(host: &dyn SessionHost, layout: &Layout) -> Result<Self, HostError> {
+        Ok(Self::seen(&host.sessions()?, layout))
     }
 
-    /// Made-up sessions whose directories have no links in them. This app
-    /// launched those that are `recorded`.
+    fn seen(sessions: &[SessionInfo], layout: &Layout) -> Self {
+        Self(parallel_map(sessions, |session| {
+            SeenSession::placed(session.clone(), |cwd| LaunchDir::look(cwd, layout))
+        }))
+    }
+
+    /// Made-up sessions whose directories have no links in them.
     #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn made_up(
-        sessions: impl IntoIterator<Item = (SessionInfo, Now)>,
-        recorded: &[SessionName],
-    ) -> Self {
-        let recorded = recorded.iter().cloned().collect();
-        let place = |(session, now): (SessionInfo, Now)| {
-            let launcher = Launcher::of(&session.name, &recorded);
-            let seen = SeenSession::placed(session, |launched| LaunchDir::Known {
+    pub(crate) fn made_up(sessions: impl IntoIterator<Item = (SessionInfo, Now)>) -> Self {
+        let place = |(session, now)| {
+            SeenSession::placed(session, |launched| LaunchDir::Known {
                 real: launched.clone(),
                 launched,
                 now,
-            });
-            (seen, launcher)
+            })
         };
         Self(sessions.into_iter().map(place).collect())
     }
 
     pub(crate) fn tenancy(&self, site: &Site) -> Tenancy {
         let name = site.name();
-        let mut sessions = self.0.iter().map(|(session, _)| session);
-        Tenancy::of(sessions.find(|session| session.info.name == name), site)
-    }
-
-    pub(crate) fn infos(&self) -> impl Iterator<Item = &SessionInfo> {
-        self.0.iter().map(|(session, _)| &session.info)
+        let Some(session) = self.0.iter().find(|s| s.info.name == name) else {
+            return Tenancy::Vacant(Vacancy(()));
+        };
+        match &session.dir {
+            LaunchDir::Known { launched, real, .. }
+                if launched == site.path() || real == site.path() =>
+            {
+                Tenancy::Ours(OurSession(session.clone()))
+            }
+            LaunchDir::Known {
+                launched,
+                now: Now::Standing | Now::RemovedWorktree,
+                ..
+            } => Tenancy::Theirs {
+                at: launched.clone(),
+            },
+            LaunchDir::Known { now: Now::Gone, .. } | LaunchDir::Unknown => {
+                Tenancy::Unplaced(UnplacedSession(session.clone()))
+            }
+        }
     }
 
     /// The real paths of the directories sessions were launched in.
     pub(crate) fn dirs(&self) -> impl Iterator<Item = &Path> {
-        self.0.iter().filter_map(|(session, _)| match &session.dir {
+        self.0.iter().filter_map(|session| match &session.dir {
             LaunchDir::Unknown => None,
             LaunchDir::Known { real, .. } => Some(real.as_path()),
         })
@@ -194,15 +165,15 @@ impl SessionListing {
     ) -> impl Iterator<Item = Stray<'_>> {
         self.0
             .iter()
-            .filter(move |(session, _)| !claimed(&session.info.name))
-            .map(|(session, launcher)| Stray(session, *launcher))
+            .filter(move |session| !claimed(&session.info.name))
+            .map(Stray)
     }
 }
 
 /// A session that is no checkout's own. Its presence is only given out as
 /// an entry that says so.
 #[derive(Debug)]
-pub(crate) struct Stray<'a>(&'a SeenSession, Launcher);
+pub(crate) struct Stray<'a>(&'a SeenSession);
 
 impl Stray<'_> {
     pub(crate) fn name(&self) -> &SessionName {
@@ -218,41 +189,18 @@ impl Stray<'_> {
         }
     }
 
-    /// Whether it is the session of `site`.
-    fn is_ours(&self, site: &Site) -> bool {
-        match Tenancy::of(Some(self.0), site) {
-            Tenancy::Ours(_) => true,
-            Tenancy::Vacant(_) | Tenancy::Theirs { .. } | Tenancy::Unplaced(_) => false,
+    pub(crate) fn adopted(&self, checkout: Checkout, head: Head) -> EntryKind {
+        EntryKind::Adopted {
+            checkout,
+            head,
+            session: self.0.info.clone(),
         }
     }
 
-    fn picked(&self) -> Picked {
-        Picked(self.0.info.clone())
-    }
-
-    fn whose(&self, layout: &Layout, limit: NameLimit) -> Whose {
-        let own = match &self.0.dir {
-            LaunchDir::Unknown => None,
-            LaunchDir::Known { launched, real, .. } => {
-                own_worktree(self.name(), launched, real, layout)
-            }
-        };
-        self.1.whose(self.name(), own, limit)
-    }
-
-    pub(crate) fn unclaimed(&self, layout: &Layout, limit: NameLimit) -> Unclaimed {
-        let folder = match &self.0.dir {
-            LaunchDir::Unknown => Folder::Unknown,
-            LaunchDir::Known { launched, now, .. } => {
-                let folder = AgentFolder::new(launched.clone());
-                match now {
-                    Now::Standing => Folder::There(folder),
-                    Now::RemovedWorktree | Now::Gone => Folder::Gone(folder),
-                }
-            }
-        };
-        let whose = self.whose(layout, limit);
-        Unclaimed::new(self.0.info.clone(), folder, whose)
+    pub(crate) fn orphan(&self) -> EntryKind {
+        EntryKind::Orphan {
+            session: self.0.info.clone(),
+        }
     }
 }
 
@@ -264,12 +212,6 @@ pub(crate) enum Site {
 }
 
 impl Site {
-    /// `None` when the repo's name can't be a session's.
-    fn main(svc: ops::Services<'_>, root: &RepoRoot) -> Option<Self> {
-        let repo = HostedRepo::admit(svc.host.name_limit(), root.clone());
-        repo.ok().map(Self::Main)
-    }
-
     pub(crate) fn name(&self) -> SessionName {
         match self {
             Self::Main(repo) => repo.host().session().clone(),
@@ -322,33 +264,9 @@ impl Tenancy {
         site: &Site,
     ) -> Result<Self, HostError> {
         let name = site.name();
-        let sessions = host.sessions()?;
-        let session = sessions.into_iter().find(|session| session.name == name);
-        let session = session.map(|session| SeenSession::look(session, layout));
-        Ok(Self::of(session.as_ref(), site))
-    }
-
-    fn of(session: Option<&SeenSession>, site: &Site) -> Self {
-        let Some(session) = session.filter(|session| session.info.name == site.name()) else {
-            return Self::Vacant(Vacancy(()));
-        };
-        match &session.dir {
-            LaunchDir::Known { launched, real, .. }
-                if launched == site.path() || real == site.path() =>
-            {
-                Self::Ours(OurSession(session.clone()))
-            }
-            LaunchDir::Known {
-                launched,
-                now: Now::Standing | Now::RemovedWorktree,
-                ..
-            } => Self::Theirs {
-                at: launched.clone(),
-            },
-            LaunchDir::Known { now: Now::Gone, .. } | LaunchDir::Unknown => {
-                Self::Unplaced(UnplacedSession(session.clone()))
-            }
-        }
+        let mut sessions = host.sessions()?;
+        sessions.retain(|session| session.name == name);
+        Ok(SessionListing::seen(&sessions, layout).tenancy(site))
     }
 }
 
@@ -431,31 +349,29 @@ impl Deletable {
     }
 }
 
-/// The session the user was shown under a name, or that it had none.
+/// Sessions as the user was shown them. Each has a name of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ShownSession(Option<SessionInfo>);
+pub(crate) struct ShownSessions(Vec<SessionInfo>);
 
-impl ShownSession {
-    /// Whether `now` was shown, is from the same start and isn't running if
-    /// it had exited. One that is gone since is no change.
-    pub(crate) fn covers(&self, now: &Self) -> bool {
-        match (&self.0, &now.0) {
-            (_, None) => true,
-            (None, Some(_)) => false,
-            (Some(shown), Some(now)) => is_still(shown, now),
-        }
+impl ShownSessions {
+    /// Whether each of `now` was shown, is from the same start and isn't
+    /// running if it had exited. One that is gone since is no change.
+    pub(crate) fn cover(&self, now: &Self) -> bool {
+        now.0
+            .iter()
+            .all(|now| self.0.iter().any(|shown| is_still(shown, now)))
     }
 
-    /// The same session once it was killed, so that finding it running again
-    /// is a change.
+    /// The same sessions once they were killed, so that finding one running
+    /// again is a change.
     pub(crate) fn killed(self) -> Self {
-        Self(self.0.map(killed))
+        Self(self.0.into_iter().map(killed).collect())
     }
 }
 
-impl From<Option<SessionInfo>> for ShownSession {
+impl From<Option<SessionInfo>> for ShownSessions {
     fn from(session: Option<SessionInfo>) -> Self {
-        Self(session)
+        Self(session.into_iter().collect())
     }
 }
 
@@ -477,9 +393,8 @@ fn killed(session: SessionInfo) -> SessionInfo {
     }
 }
 
-/// A session to delete, whichever checkout it is in, as the host listed it
-/// then: one the user picked, or a quick agent [`Inside`] a worktree that is
-/// removed.
+/// A session the user picked to delete, whichever checkout it is in, as the
+/// host listed it then.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Picked(SessionInfo);
 
@@ -497,18 +412,14 @@ pub(crate) enum Relook {
 impl Picked {
     /// `None` when the session that was `listed` is gone, even if another has
     /// its name.
-    pub(crate) fn find<'a>(
-        sessions: impl IntoIterator<Item = &'a SessionInfo>,
+    pub(crate) fn look(
+        host: &dyn SessionHost,
         listed: &ListedSession,
-    ) -> Option<Self> {
-        let mut sessions = sessions.into_iter();
-        sessions
-            .find(|session| ListedSession::from(*session) == *listed)
-            .map(|session| Self(session.clone()))
-    }
-
-    pub(crate) fn listed(&self) -> ListedSession {
-        (&self.0).into()
+    ) -> Result<Option<Self>, HostError> {
+        let mut sessions = host.sessions()?.into_iter();
+        Ok(sessions
+            .find(|session| ListedSession::from(session) == *listed)
+            .map(Self))
     }
 
     pub(crate) fn name(&self) -> &SessionName {
@@ -523,7 +434,7 @@ impl Picked {
         ToStop::of(&self.0, own)
     }
 
-    /// As [`ShownSession::killed`].
+    /// As [`ShownSessions::killed`].
     pub(crate) fn killed(self) -> Self {
         Self(killed(self.0))
     }
@@ -533,12 +444,11 @@ impl Picked {
     pub(crate) fn stopped(
         self,
         svc: ops::Services<'_>,
-        census: &Census,
         shown: &ScratchFate,
     ) -> Result<Option<Stopped>, ops::Error> {
         let name = self.name().clone();
         let record = svc.store.record(&name)?.map(Box::new);
-        let (kept, scratch) = self.kept(svc, census)?;
+        let (kept, scratch) = self.kept(svc)?;
         Ok(match self.presence() {
             Presence::Exited if scratch == *shown => Some(Stopped {
                 kept: match (kept, scratch) {
@@ -549,7 +459,7 @@ impl Picked {
                     ) => Some(KeptUnder::but_scratch(name, record)),
                     (Kept::Shared(_), _) => None,
                 },
-                session: Some(DeletableSession(self.listed())),
+                session: Some(DeletableSession((&self.0).into())),
             }),
             Presence::Exited | Presence::Live => None,
         })
@@ -559,30 +469,23 @@ impl Picked {
         Conversant::in_session(&self.0)
     }
 
-    /// What removing it does to the scratch directory of its name.
-    pub(crate) fn scratch(
-        &self,
-        svc: ops::Services<'_>,
-        census: &Census,
-    ) -> Result<ScratchFate, ops::Error> {
-        self.kept(svc, census).map(|(_, scratch)| scratch)
+    /// What removing it does to the scratch directory of its name. Reads the
+    /// disk and asks git about every repo.
+    pub(crate) fn scratch(&self, svc: ops::Services<'_>) -> Result<ScratchFate, ops::Error> {
+        self.kept(svc).map(|(_, scratch)| scratch)
     }
 
-    fn kept(
-        &self,
-        svc: ops::Services<'_>,
-        census: &Census,
-    ) -> Result<(Kept, ScratchFate), ops::Error> {
+    fn kept(&self, svc: ops::Services<'_>) -> Result<(Kept, ScratchFate), ops::Error> {
         let name = self.name();
-        let seen = SeenSession::look(self.0.clone(), svc.layout);
-        let kept = Kept::of(svc, census, name, |site, named| match site {
-            Site::Main(_) => match Tenancy::of(Some(&seen), site) {
+        let listing = SessionListing::seen(std::slice::from_ref(&self.0), svc.layout);
+        let kept = Kept::of(svc, name, |site, named| match site {
+            Site::Main(_) => match listing.tenancy(site) {
                 Tenancy::Ours(_) => true,
                 Tenancy::Unplaced(_) => named == 1,
                 Tenancy::Vacant(_) | Tenancy::Theirs { .. } => false,
             },
             Site::Agent(_) => false,
-        });
+        })?;
         let scratch = match &kept {
             Kept::Own => OwnScratch::look(svc, name)?.into(),
             Kept::Shared(keeper) => match svc.store.existing_scratch(name)? {
@@ -593,23 +496,22 @@ impl Picked {
         Ok((kept, scratch))
     }
 
-    /// Whether `now` is the same start and isn't running if it had exited.
-    pub(crate) fn covers(&self, now: &Self) -> bool {
-        is_still(&self.0, &now.0)
-    }
-
-    pub(crate) fn look_again(&self, census: &Census, own: Option<&SessionName>) -> Relook {
-        let Some(now) = Self::find(census.sessions.infos(), &self.listed()) else {
-            return Relook::Changed;
+    pub(crate) fn look_again(
+        &self,
+        host: &dyn SessionHost,
+        own: Option<&SessionName>,
+    ) -> Result<Relook, HostError> {
+        let Some(now) = Self::look(host, &ListedSession::from(&self.0))? else {
+            return Ok(Relook::Changed);
         };
-        if let ToStop::Caller(_) = now.to_stop(own) {
-            return Relook::Caller;
+        if let ToStop::Caller = now.to_stop(own) {
+            return Ok(Relook::Caller);
         }
-        if self.covers(&now) {
+        Ok(if is_still(&self.0, &now.0) {
             Relook::Same(now)
         } else {
             Relook::Changed
-        }
+        })
     }
 }
 
@@ -653,8 +555,7 @@ impl Conversant {
         host: &dyn SessionHost,
         session: &Running,
     ) -> Result<Option<Self>, HostError> {
-        let picked = Picked::find(&host.sessions()?, session.listed());
-        Ok(picked.map(|picked| picked.conversant()))
+        Ok(Picked::look(host, session.listed())?.map(|picked| picked.conversant()))
     }
 
     pub(crate) fn name(&self) -> &SessionName {
@@ -701,20 +602,9 @@ pub enum ScratchFate {
     Stays(Keeper),
 }
 
-impl ScratchFate {
-    /// Why it is left, as a sentence with no full stop.
-    pub fn left(&self) -> Option<String> {
-        match self {
-            Self::Missing | Self::Goes => None,
-            Self::MayBeInUse => Some(SCRATCH_MAY_BE_IN_USE.to_string()),
-            Self::Stays(keeper) => Some(keeper.to_string()),
-        }
-    }
-}
-
 /// What is said of a [`ScratchFate::MayBeInUse`] or a
 /// [`SessionFate::GoesButScratch`].
-const SCRATCH_MAY_BE_IN_USE: &str =
+pub const SCRATCH_MAY_BE_IN_USE: &str =
     "Its scratch directory stays, since a background session may still be using it";
 
 /// [`ScratchFate`] for a name no other checkout has.
@@ -778,75 +668,6 @@ pub enum SessionFate {
     Stays(Bystander),
 }
 
-impl SessionFate {
-    /// Why `session` or what is kept under its name is left, as a sentence
-    /// with no full stop.
-    pub fn left(&self, session: &SessionName) -> Option<String> {
-        match self {
-            Self::Goes => None,
-            Self::GoesButScratch => Some(SCRATCH_MAY_BE_IN_USE.to_string()),
-            Self::GoesAlone(keeper) => Some(keeper.to_string()),
-            Self::Stays(bystander) => Some(format!("The session {session} stays. {bystander}")),
-        }
-    }
-}
-
-/// Every session, agent worktree and main checkout there is. Taking one reads
-/// the disk and asks git about every repo, so everything decided at one moment
-/// shares one.
-pub(crate) struct Census {
-    pub(crate) sessions: SessionListing,
-    sites: Vec<Site>,
-    listed: Vec<RepoRoot>,
-    warnings: Vec<Warning>,
-}
-
-impl Census {
-    pub(crate) fn take(svc: ops::Services<'_>) -> Result<Self, ops::Error> {
-        let worktrees = svc.layout.scan_states().map_err(|source| ops::Error::Io {
-            context: format!("scanning {}", svc.layout.root().display()),
-            source,
-        })?;
-        let worktrees = worktrees.into_iter().filter_map(|(at, state)| match state {
-            WorktreeState::Ready | WorktreeState::Initialising | WorktreeState::Unlinked(_) => {
-                Some(Site::Agent(at))
-            }
-            WorktreeState::Gone => None,
-        });
-        let listed = svc.store.repos()?;
-        let sessions = SessionListing::look(svc.host, svc.store, svc.layout)?;
-        let (roots, warnings) = discover::roots(svc.vcs, &sessions, svc.layout, &listed);
-        let main = roots.iter().filter_map(|root| Site::main(svc, root));
-        Ok(Self {
-            sites: worktrees.chain(main).collect(),
-            sessions,
-            listed,
-            warnings,
-        })
-    }
-
-    /// The agent worktree or main checkout called `name`, however it is
-    /// spelt. A listed repo counts even when it can't be read.
-    fn checkout(&self, svc: ops::Services<'_>, name: &SessionName) -> Option<Site> {
-        let listed = self.listed.iter().filter_map(|root| Site::main(svc, root));
-        let mut sites = self.sites.iter().cloned().chain(listed);
-        sites.find(|site| is_same(&site.name(), name))
-    }
-
-    fn sessions_called<'a>(
-        &'a self,
-        name: &'a SessionName,
-    ) -> impl Iterator<Item = &'a SeenSession> {
-        let sessions = self.sessions.0.iter().map(|(session, _)| session);
-        sessions.filter(move |session| is_same(&session.info.name, name))
-    }
-}
-
-/// Whether two names are one on a disk that ignores case, as the store's can.
-fn is_same(one: &SessionName, other: &SessionName) -> bool {
-    one.as_str().eq_ignore_ascii_case(other.as_str())
-}
-
 /// Whose what is kept under a name is: the record, activity, pin and scratch
 /// directory.
 #[derive(Debug)]
@@ -857,27 +678,47 @@ pub(crate) enum Kept {
 
 impl Kept {
     /// Looks for an agent worktree or main checkout called `name` other than
-    /// the one `is_it` picks, which is told how many have the name. Case is
-    /// ignored, since the store's files can be on a disk that ignores it.
+    /// the one `is_it` picks, which is told how many have the name. Case is ignored, since the store's files can be
+    /// on a disk that ignores it. Reads the disk and asks git about every
+    /// repo.
     fn of(
         svc: ops::Services<'_>,
-        census: &Census,
         name: &SessionName,
         is_it: impl Fn(&Site, usize) -> bool,
-    ) -> Self {
-        let has_name = |site: &Site| is_same(&site.name(), name);
-        let named: Vec<&Site> = census.sites.iter().filter(|site| has_name(site)).collect();
+    ) -> Result<Self, ops::Error> {
+        let has_name = |site: &Site| site.name().as_str().eq_ignore_ascii_case(name.as_str());
+        let worktrees = svc.layout.scan_states().map_err(|source| ops::Error::Io {
+            context: format!("scanning {}", svc.layout.root().display()),
+            source,
+        })?;
+        let worktrees = worktrees.into_iter().filter_map(|(at, state)| match state {
+            WorktreeState::Ready | WorktreeState::Initialising | WorktreeState::Unlinked(_) => {
+                Some(Site::Agent(at))
+            }
+            WorktreeState::Gone => None,
+        });
+        let main = |root: &RepoRoot| {
+            let repo = HostedRepo::admit(svc.host.name_limit(), root.clone());
+            repo.ok().map(Site::Main)
+        };
+        let listed = svc.store.repos()?;
+        let sessions = SessionListing::look(svc.host, svc.layout)?;
+        let (roots, warnings) = discover::roots(svc.vcs, &sessions, svc.layout, &listed);
+        let named: Vec<Site> = worktrees
+            .chain(roots.iter().filter_map(main))
+            .filter(&has_name)
+            .collect();
         let other = |site: &Site| has_name(site) && !is_it(site, named.len());
         if let Some(site) = named.iter().find(|site| other(site)) {
-            return Self::Shared(Keeper::Namesake(site.path().to_path_buf()));
+            return Ok(Self::Shared(Keeper::Namesake(site.path().to_path_buf())));
         }
-        let wanted = |root: &RepoRoot| Site::main(svc, root).is_some_and(|site| other(&site));
-        let mut warnings = census.warnings.iter();
-        warnings
-            .find(|warning| warning.may_hide(&census.listed, wanted))
+        let wanted = |root: &RepoRoot| main(root).is_some_and(|site| other(&site));
+        Ok(warnings
+            .iter()
+            .find(|warning| warning.may_hide(&listed, wanted))
             .map_or(Self::Own, |warning| {
                 Self::Shared(Keeper::Unread(warning.to_string()))
-            })
+            }))
     }
 }
 
@@ -902,22 +743,22 @@ pub(crate) enum Claim {
     Shared(Keeper),
 }
 
-/// What a removal of a worktree was shown to do to the session of its agent.
+/// What a removal of a worktree was shown to do to the sessions of its agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShownHolder {
     pub(crate) fate: SessionFate,
-    pub(crate) session: ShownSession,
+    pub(crate) sessions: ShownSessions,
 }
 
 impl ShownHolder {
     pub(crate) fn covers(&self, now: &Self) -> bool {
-        self.fate == now.fate && self.session.covers(&now.session)
+        self.fate == now.fate && self.sessions.cover(&now.sessions)
     }
 
-    /// As [`ShownSession::killed`].
+    /// As [`ShownSessions::killed`].
     pub(crate) fn killed(self) -> Self {
         Self {
-            session: self.session.killed(),
+            sessions: self.sessions.killed(),
             ..self
         }
     }
@@ -958,9 +799,9 @@ pub(crate) struct Stopped {
 impl Stopped {
     /// [`HostError::Replaced`] when the session was started since the look.
     pub(crate) fn reserve(self, host: &dyn SessionHost) -> Result<Doomed<'_>, HostError> {
-        let reserve = |session: DeletableSession| Ok((host.reserve(&session)?, session.0));
+        let session = self.session.map(|session| host.reserve(&session));
         Ok(Doomed {
-            session: self.session.map(reserve).transpose()?,
+            session: session.transpose()?,
             kept: self.kept,
         })
     }
@@ -968,15 +809,11 @@ impl Stopped {
 
 /// A [`Stopped`] agent whose session, if it has one, can't be started.
 pub(crate) struct Doomed<'a> {
-    session: Option<(Box<dyn Reserved + 'a>, ListedSession)>,
+    session: Option<Box<dyn Reserved + 'a>>,
     kept: Option<KeptUnder>,
 }
 
 impl Doomed<'_> {
-    pub(crate) fn session(&self) -> Option<&ListedSession> {
-        self.session.as_ref().map(|(_, listed)| listed)
-    }
-
     /// The session goes last, so it is listed for another try when a step
     /// fails. With no session, only a changed record tells of a start since
     /// the look, and then nothing is deleted.
@@ -990,7 +827,7 @@ impl Doomed<'_> {
                 store.remove_scratch(own)?;
             }
         }
-        if let Some((session, _)) = self.session {
+        if let Some(session) = self.session {
             session.delete()?;
         }
         Ok(())
@@ -998,44 +835,43 @@ impl Doomed<'_> {
 }
 
 impl Holder {
-    /// With the census it was found in, for what else is asked at the same
-    /// moment.
+    /// Reads the disk, and asks git about every repo unless the session is a
+    /// bystander.
     pub(crate) fn look(
         svc: ops::Services<'_>,
         worktree: &AgentWorktree,
-    ) -> Result<(Self, Census), ops::Error> {
+    ) -> Result<Self, ops::Error> {
         let site = Site::Agent(worktree.clone());
         let name = site.name();
         // Before the session, so a start since is in one or the other. One
         // that can't be read only matters when the name is the worktree's own.
         let record = svc.store.record(&name);
-        let census = Census::take(svc)?;
-        let session = match census.sessions.tenancy(&site) {
+        let session = match Tenancy::look(svc.host, svc.layout, &site)? {
             Tenancy::Vacant(Vacancy(())) => None,
             Tenancy::Ours(session) => Some(session),
             Tenancy::Theirs { at } => {
-                let launched = Some(at);
-                return Ok((Self::Bystander(Bystander { launched }), census));
+                return Ok(Self::Bystander(Bystander { launched: Some(at) }));
             }
             Tenancy::Unplaced(UnplacedSession(session)) => {
-                let launched = session.info.cwd().map(Path::to_path_buf);
-                return Ok((Self::Bystander(Bystander { launched }), census));
+                return Ok(Self::Bystander(Bystander {
+                    launched: session.info.cwd().map(Path::to_path_buf),
+                }));
             }
         };
-        let claim = match Kept::of(svc, &census, &name, |other, _| *other == site) {
+        let claim = match Kept::of(svc, &name, |other, _| *other == site)? {
             Kept::Own => Claim::Own {
                 record: record?.map(Box::new),
                 scratch: OwnScratch::look(svc, &name)?,
             },
             Kept::Shared(keeper) => Claim::Shared(keeper),
         };
-        Ok((Self::Worktree { session, claim }, census))
+        Ok(Self::Worktree { session, claim })
     }
 
     pub(crate) fn shown(&self) -> ShownHolder {
         ShownHolder {
             fate: self.fate(),
-            session: self.session().cloned().into(),
+            sessions: self.session().cloned().into(),
         }
     }
 
@@ -1108,7 +944,7 @@ impl Holder {
         match (self, self.session()) {
             (Self::Worktree { .. }, Some(session)) => ToStop::of(session, own),
             (Self::Worktree { .. }, None) if own == Some(&worktree.name().session()) => {
-                ToStop::Caller(worktree.name().session())
+                ToStop::Caller
             }
             (Self::Worktree { .. }, None) | (Self::Bystander(_), _) => ToStop::Nothing,
         }
@@ -1146,12 +982,7 @@ mod tests {
     use super::*;
 
     fn now(launched: &Path, layout: &Layout) -> Now {
-        now_of("other", launched, layout)
-    }
-
-    fn now_of(name: &str, launched: &Path, layout: &Layout) -> Now {
-        let name = name.parse().expect("parses");
-        match LaunchDir::look(&name, launched.to_path_buf(), layout) {
+        match LaunchDir::look(launched.to_path_buf(), layout) {
             LaunchDir::Known { now, .. } => now,
             LaunchDir::Unknown => panic!("a path was given"),
         }
@@ -1176,8 +1007,6 @@ mod tests {
             assert_eq!(now(&removed, &layout), Now::RemovedWorktree);
             std::fs::create_dir_all(&removed).expect("creates");
             assert_eq!(now(&removed, &layout), Now::Standing);
-            let own = now_of("api", &base.path().join("w/web/api"), &layout);
-            assert_eq!(own, Now::RemovedWorktree, "it has no checkout");
             std::fs::remove_dir_all(base.path().join("w")).expect("removes");
         }
     }

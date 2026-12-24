@@ -11,12 +11,10 @@ use agent_core::actions::Kind;
 use agent_core::config::KeyField;
 use agent_core::model::{Entry, Head, Repo, Running};
 use agent_core::names::{Checkout, NameLimit, SessionName};
-use agent_core::ops::{
-    BackgroundFate, Deletes, DoomedBranch, Hazard, Interrupted, RemovalPlan, SessionRemoval,
-};
+use agent_core::ops::{BackgroundFate, Deletes, DoomedBranch};
 use agent_core::ports::{BranchPullRequest, PullRequestState, SurvivorState};
 use agent_core::several::Several;
-use agent_core::tenancy::{ScratchFate, SessionFate, Stranger};
+use agent_core::tenancy::{SCRATCH_MAY_BE_IN_USE, ScratchFate, SessionFate};
 use ratatui::backend::Backend;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -38,8 +36,7 @@ use crate::model::{
     HelpState, Launchable, Load, Model, NameCheck, NameSource, NamingState, NewAgent, OfferEffect,
     Overlay, Pane, Peek, Phase, PrBranch, Proposal, Pulse, Query, Reach, RepoInput, RestartAsk,
     Screen, StatusKind, Submission, Tab, Unsent, View, Waiting, Watch, WatchView, Windows,
-    WorkRoom, cannot_start, elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars,
-    repo_matches,
+    WorkRoom, elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
 };
 use crate::palette::Palette;
 use crate::switcher::{self, SearchField, Searchable, SwitchRow, Switcher};
@@ -47,13 +44,10 @@ use crate::track::Compose;
 use crate::typed::{Columns, Message, Room, Wrapped, scrolled};
 use crate::update::{Pick, Picks, Untypeable, Unusable, picker_matches, untypeable};
 
-mod card;
 mod log;
 mod page;
 mod sidebar;
 pub(crate) use sidebar::activity_message;
-
-use card::{Body, Lead, Listed};
 
 const SIDEBAR_MAX: u16 = 60;
 const SIDEBAR_MIN: u16 = 28;
@@ -756,7 +750,7 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
             Reach::Other {
                 enter: Enter::Refused(why),
                 ..
-            } => Line::styled(cannot_start(entry.name(), &why), error()),
+            } => Line::styled(why.to_string(), error()),
         },
     };
     centered(frame, area, vec![line]);
@@ -1773,7 +1767,7 @@ fn form_keys<'a>(
 /// its border and the colour of that border.
 struct ConfirmCard {
     title: String,
-    body: Body,
+    body: Vec<Line<'static>>,
     keys: Vec<Span<'static>>,
     border: Style,
 }
@@ -1791,24 +1785,24 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
     let (title, body, keys, border) = match confirm {
         Confirm::Kill(running) => (
             format!("Kill {}", running.name()),
-            lines([
+            vec![
                 Line::raw("Stops the session and any background session known to be its own."),
                 Line::raw("The checkout and branch stay."),
                 Line::styled("Resurrect it from the sidebar.", dim()),
-            ]),
+            ],
             [destructive("y/⏎", "kill"), hints(&[("n/Esc", "cancel")])].concat(),
             warn,
         ),
         Confirm::Quit(unsent) => (
             "Quit with unsent work".to_string(),
-            lines([
+            vec![
                 Line::raw(format!(
                     "{} would be lost. {}",
                     unsent_words(*unsent),
                     says("Agents keep running.")
                 )),
                 Line::styled("They live in this TUI, not on disk.", dim()),
-            ]),
+            ],
             [destructive("y/⏎", "quit"), hints(&[("n/Esc", "stay")])].concat(),
             warn,
         ),
@@ -1819,6 +1813,20 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
         Confirm::MarkedRestarts(bulk) => marked_restarts_card(bulk, now),
         Confirm::Remove(proposal) => {
             let plan = proposal.plan();
+            let mut body = match plan.deletes() {
+                Deletes::Agent {
+                    worktree: _,
+                    session,
+                    branches,
+                } => agent_removal_lines(session, branches),
+                Deletes::Session { scratch } => session_removal_lines(scratch),
+            };
+            body.extend(background_line(plan.background()).map(Line::raw));
+            body.extend(
+                plan.worktree_hazards()
+                    .iter()
+                    .map(|h| Line::styled(h.to_string(), danger.add_modifier(Modifier::BOLD))),
+            );
             let mut keys: Vec<Span<'_>> = proposal
                 .offers()
                 .into_iter()
@@ -1841,12 +1849,7 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
                 Proposal::Clean(_) => warn,
                 Proposal::Hazardous(_) => danger,
             };
-            (
-                format!("Remove {}", plan.name()),
-                removal_body(plan),
-                keys,
-                border,
-            )
+            (format!("Remove {}", plan.name()), body, keys, border)
         }
     };
     ConfirmCard {
@@ -1871,7 +1874,7 @@ fn interrupt_glyph(stops: &Stops, now: SystemTime) -> Span<'static> {
     }
 }
 
-type Card = (String, Body, Vec<Span<'static>>, Style);
+type Card = (String, Vec<Line<'static>>, Vec<Span<'static>>, Style);
 
 /// The key that goes ahead with something that interrupts or destroys, which
 /// is BOLD Red so it differs from the border.
@@ -1909,16 +1912,16 @@ fn may_stop_lines(commands: &BackgroundCommands) -> Vec<Line<'static>> {
 fn restart_card(ask: &RestartAsk, now: SystemTime) -> Card {
     let plan = ask.plan();
     let stops = ask.stops();
-    let mut body = Body::default();
+    let mut body = Vec::new();
     match stops.and_then(|stops| Some((stops, stops.activity()?))) {
         Some((stops, interrupts)) => {
-            body.line(Line::from(vec![
+            body.push(Line::from(vec![
                 interrupt_glyph(stops, now),
                 Span::raw(format!(" {}", interrupts.label())),
             ]));
-            body.line(Line::raw("The activity stops. The conversation resumes."));
+            body.push(Line::raw("The activity stops. The conversation resumes."));
         }
-        None => body.line(Line::raw(format!(
+        None => body.push(Line::raw(format!(
             "Restarts {}. The conversation resumes.",
             plan.label()
         ))),
@@ -1927,7 +1930,7 @@ fn restart_card(ask: &RestartAsk, now: SystemTime) -> Card {
         body.extend(may_stop_lines(commands));
     }
     if let Some(windows) = &ask.windows {
-        body.line(Line::styled(
+        body.push(Line::styled(
             format!("{} · its window disconnects", elsewhere_note(windows)),
             warning(),
         ));
@@ -1936,22 +1939,37 @@ fn restart_card(ask: &RestartAsk, now: SystemTime) -> Card {
     (format!("Restart {}?", plan.name()), body, keys, warning())
 }
 
-fn busy_rows(fleet: &Fleet, now: SystemTime) -> impl Iterator<Item = Line<'static>> {
-    fleet.would_stop().iter().map(move |b| {
-        let plan = b.plan();
-        let stops = b.stops();
-        let what = match plan.end() {
-            End::Started => stops.label(),
-            End::LeftExited => format!(
-                "{}, stays exited",
-                stops.label_naming(|_| format!("{} working", plan.label()))
-            ),
-        };
-        Line::from(vec![
-            interrupt_glyph(b.stops(), now),
-            Span::raw(format!(" {}  {what}", plan.name())),
-        ])
-    })
+const BUSY_LISTED: usize = 5;
+
+/// One row per busy agent, up to [`BUSY_LISTED`].
+fn busy_rows(fleet: &Fleet, now: SystemTime) -> Vec<Line<'static>> {
+    let mut rows: Vec<Line<'static>> = fleet
+        .would_stop()
+        .iter()
+        .take(BUSY_LISTED)
+        .map(|b| {
+            let plan = b.plan();
+            let stops = b.stops();
+            let what = match plan.end() {
+                End::Started => stops.label(),
+                End::LeftExited => format!(
+                    "{}, stays exited",
+                    stops.label_naming(|_| format!("{} working", plan.label()))
+                ),
+            };
+            Line::from(vec![
+                interrupt_glyph(b.stops(), now),
+                Span::raw(format!(" {}  {what}", plan.name())),
+            ])
+        })
+        .collect();
+    if fleet.would_stop().len() > BUSY_LISTED {
+        rows.push(Line::styled(
+            format!("+{} more busy", fleet.would_stop().len() - BUSY_LISTED),
+            dim(),
+        ));
+    }
+    rows
 }
 
 /// The line after the busy rows: the idle agents, the exited ones whose
@@ -2012,10 +2030,9 @@ fn fleet_warning(fleet: &Fleet) -> &'static str {
 
 fn restarts_card(ask: &FleetAsk, now: SystemTime) -> Card {
     let fleet = &ask.fleet;
-    let mut body = Body::default();
-    body.list(Listed::Busy, Lead::Level, busy_rows(fleet, now));
+    let mut body = busy_rows(fleet, now);
     body.extend(fleet_summary(ask).map(Line::raw));
-    body.line(Line::styled(fleet_warning(fleet), dim()));
+    body.push(Line::styled(fleet_warning(fleet), dim()));
     let mut keys = go_ahead("y", &format!("restart {}", fleet.total()));
     if !fleet.would_stop().is_empty() {
         keys.push(Span::raw("i"));
@@ -2029,228 +2046,133 @@ fn restarts_card(ask: &FleetAsk, now: SystemTime) -> Card {
     (fleet.title(), body, keys, warning())
 }
 
-pub(crate) fn agent_count(count: usize) -> String {
-    says(&counted(count, "agent", "agents")).into_owned()
-}
+/// The most marked agents a bulk confirmation lists one by one.
+const MARKED_LISTED: usize = 8;
 
-fn counted(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
-
-/// `a`, `a and b` or `a, b and c`.
-fn and_list(parts: &[String]) -> String {
-    match parts {
-        [] => String::new(),
-        [one] => one.clone(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
-    }
-}
-
-fn lines<const N: usize>(lines: [Line<'static>; N]) -> Body {
-    let mut body = Body::default();
-    body.extend(lines);
-    body
-}
-
-/// Work that would be lost.
-fn danger() -> Style {
-    error().add_modifier(Modifier::BOLD)
-}
-
-/// `21 branches, 2 may lose commits`, since a list of them can be cut.
+/// One row or more per agent a bulk confirmation goes ahead with, up to
+/// [`MARKED_LISTED`] agents, then a row per agent it leaves alone, after
+/// `lead` so its name lines up with the others'.
 fn branch_count(branches: &Several<DoomedBranch>) -> String {
-    let count = counted(branches.count().get(), "branch", "branches");
-    let losing = branches.iter().filter(|b| b.loss().is_some()).count();
-    if losing == 0 {
-        count
-    } else {
-        format!("{count}, {losing} may lose commits")
+    match branches.count().get() {
+        1 => "1 branch".to_string(),
+        n => format!("{n} branches"),
     }
 }
 
-/// `3 agents inside, 1 busy`, since a list of them can be cut.
-fn inside_count<'a>(
-    inside: impl Iterator<Item = &'a SessionRemoval>,
-    what: &str,
-) -> Option<String> {
-    let interrupts: Vec<Interrupted> = inside.map(SessionRemoval::interrupts).collect();
-    let busy = interrupts.iter().filter(|i| **i == Interrupted::Work);
-    let busy = match busy.count() {
-        0 => String::new(),
-        n => format!(", {n} busy"),
-    };
-    let count = agent_count(interrupts.len());
-    (!interrupts.is_empty()).then(|| format!("{count} {what}{busy}"))
-}
-
-/// A branch to a row with what deleting it loses, those that lose something
-/// first.
-fn branch_rows(branches: &Several<DoomedBranch>) -> Vec<Line<'static>> {
-    let mut branches: Vec<&DoomedBranch> = branches.iter().collect();
-    branches.sort_by_key(|branch| branch.loss().is_none());
-    let row = |branch: &DoomedBranch| {
-        let name = Span::raw(branch.name().to_string());
-        let loss = branch.loss();
-        let loss = loss.map(|loss| Span::styled(format!("  {loss}"), danger()));
-        Line::from_iter([name].into_iter().chain(loss))
-    };
-    branches.into_iter().map(row).collect()
-}
-
-fn hazard_line(hazard: &Hazard) -> Line<'static> {
-    Line::styled(format!("Loses {hazard}."), danger())
-}
-
-/// Work that would be lost, then what is stopped, then the branches, then
-/// what stays.
-fn removal_body(plan: &RemovalPlan) -> Body {
-    let mut body = Body::default();
-    body.extend(plan.worktree_hazards().iter().map(hazard_line));
-    match plan.deletes() {
-        Deletes::Session { scratch } => {
-            body.extend(session_removal_lines(scratch));
-            body.extend(background_stops(plan.background()));
-            body.extend(plan.background().left().map(sentence));
-        }
-        Deletes::Agent {
-            worktree: _,
-            session,
-            branches,
-            inside,
-            strangers,
-        } => {
-            body.extend(background_stops(plan.background()));
-            if let Some(heading) = inside_heading(inside) {
-                body.line(heading);
-                body.list(
-                    Listed::Agents,
-                    Lead::Indented,
-                    inside.iter().map(inside_row),
-                );
+/// One row per branch a removal deletes, with what deleting it loses.
+fn branch_rows(branches: &Several<DoomedBranch>, danger: Style) -> Vec<Line<'static>> {
+    branches
+        .iter()
+        .map(|branch| {
+            let mut spans = vec![Span::raw(format!("  {}", branch.name()))];
+            if let Some(loss) = branch.loss() {
+                spans.push(Span::styled(format!("  {loss}"), danger));
             }
-            let goes = match session {
-                SessionFate::Goes | SessionFate::GoesButScratch => Some("the session"),
-                SessionFate::GoesAlone(_) => Some("any session it has"),
-                SessionFate::Stays(_) => None,
-            };
-            let goes = goes.into_iter().chain(["the worktree"]).map(String::from);
-            let mut goes: Vec<String> = goes.collect();
-            match branches {
-                Some(branches) => {
-                    goes.push(branch_count(branches));
-                    body.line(format!("Deletes {}:", and_list(&goes)));
-                    body.list(Listed::Branches, Lead::Indented, branch_rows(branches));
-                }
-                None => body.line(format!(
-                    "Deletes {}. It created no branch.",
-                    and_list(&goes)
-                )),
-            }
-            body.extend(plan.background().left().map(sentence));
-            body.extend(session.left(&plan.name()).map(sentence));
-            body.list(Listed::Staying, Lead::Level, stranger_rows(strangers));
-        }
-    }
-    body
+            Line::from(spans)
+        })
+        .collect()
 }
 
-fn sentence(said: String) -> Line<'static> {
-    Line::raw(said + ".")
-}
-
-fn background_stops(background: &BackgroundFate) -> Option<Line<'static>> {
+fn background_line(background: &BackgroundFate) -> Option<String> {
     match background {
         BackgroundFate::Stops(SurvivorState::Busy) => {
-            Some(Line::raw("Stops its background session, which is working."))
+            Some("Stops its background session, which is working.".to_string())
         }
         BackgroundFate::Stops(SurvivorState::Idle) => {
-            Some(Line::raw("Stops its background session."))
+            Some("Stops its background session.".to_string())
         }
-        BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => None,
-    }
-}
-
-fn inside_heading(inside: &[SessionRemoval]) -> Option<String> {
-    let goes = |agent: &&SessionRemoval| *agent.scratch() == ScratchFate::Goes;
-    let scratch = match (inside.iter().filter(goes).count(), inside.len()) {
-        (0, _) => String::new(),
-        (1, 1) => " and its scratch directory".to_string(),
-        (all, agents) if all == agents => " and their scratch directories".to_string(),
-        (some, _) => format!(
-            " and {}",
-            counted(some, "scratch directory", "scratch directories")
-        ),
-    };
-    let count = inside_count(inside.iter(), &format!("inside it{scratch}"))?;
-    Some(format!("Stops and deletes {count}:"))
-}
-
-fn stranger_rows(strangers: &[Stranger]) -> impl Iterator<Item = Line<'static>> {
-    strangers
-        .iter()
-        .map(|stranger| sentence(stranger.to_string()))
-}
-
-fn inside_row(agent: &SessionRemoval) -> Line<'static> {
-    let scratch = match agent.scratch() {
-        ScratchFate::Missing | ScratchFate::Goes => "",
-        ScratchFate::MayBeInUse | ScratchFate::Stays(_) => " · scratch directory stays",
-    };
-    let background = background_note(agent.background());
-    Line::from(vec![
-        Span::raw(agent.name().to_string()),
-        Span::styled(format!("  {}{background}{scratch}", agent.seen()), dim()),
-    ])
-}
-
-/// What follows an agent's row about its background session.
-fn background_note(background: &BackgroundFate) -> String {
-    match background {
-        BackgroundFate::Stops(SurvivorState::Busy) => {
-            " · stops its working background session".to_string()
+        BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => {
+            background.staying().map(|why| format!("Any {why}."))
         }
-        BackgroundFate::Stops(SurvivorState::Idle) => " · stops its background session".to_string(),
-        BackgroundFate::Stays(other) => format!(" · any background session stays for {other}"),
-        BackgroundFate::Unknown => {
-            " · any background session stays, since its conversation isn't known".to_string()
-        }
-        BackgroundFate::NoneFound => String::new(),
     }
 }
 
 fn session_removal_lines(scratch: &ScratchFate) -> Vec<Line<'static>> {
+    let alone = "Deletes the session. No files or branches are touched.";
     match scratch {
+        ScratchFate::Missing => vec![Line::raw(alone)],
         ScratchFate::Goes => vec![
             Line::raw("Deletes the session and its scratch directory."),
             Line::raw("No other files or branches are touched."),
         ],
-        ScratchFate::Missing | ScratchFate::MayBeInUse | ScratchFate::Stays(_) => {
-            let alone = "Deletes the session. No files or branches are touched.";
-            let left = scratch.left().map(sentence);
-            [Line::raw(alone)].into_iter().chain(left).collect()
-        }
+        ScratchFate::MayBeInUse => vec![
+            Line::raw(alone),
+            Line::raw(format!("{SCRATCH_MAY_BE_IN_USE}.")),
+        ],
+        ScratchFate::Stays(keeper) => vec![Line::raw(alone), Line::raw(format!("{keeper}."))],
     }
 }
 
-/// The marked agents a bulk action leaves alone, each with why.
-fn skipped_rows<T>(bulk: &Bulk<T>) -> impl Iterator<Item = Line<'static>> {
-    bulk.skipped.iter().map(|skipped| {
-        let row = format!("{}  skipped · {}", skipped.name, skipped.why);
-        Line::styled(row, dim())
-    })
+fn agent_removal_lines(
+    session: &SessionFate,
+    branches: Option<&Several<DoomedBranch>>,
+) -> Vec<Line<'static>> {
+    let (with_branches, alone, stays) = match session {
+        SessionFate::Goes => (
+            "the session, the worktree",
+            "the session and the worktree",
+            None,
+        ),
+        SessionFate::GoesButScratch => (
+            "the session, the worktree",
+            "the session and the worktree",
+            Some(Line::raw(format!("{SCRATCH_MAY_BE_IN_USE}."))),
+        ),
+        SessionFate::GoesAlone(keeper) => (
+            "any session it has, the worktree",
+            "the worktree and any session it has",
+            Some(Line::raw(format!("{keeper}."))),
+        ),
+        SessionFate::Stays(bystander) => (
+            "the worktree",
+            "the worktree",
+            Some(Line::raw(format!("The session stays. {bystander}."))),
+        ),
+    };
+    let mut lines = match branches {
+        Some(branches) => {
+            let mut lines = vec![Line::raw(format!(
+                "Deletes {with_branches} and {}:",
+                branch_count(branches)
+            ))];
+            lines.extend(branch_rows(branches, error().add_modifier(Modifier::BOLD)));
+            lines
+        }
+        None => vec![Line::raw(format!("Deletes {alone}. It created no branch."))],
+    };
+    lines.extend(stays);
+    lines
+}
+
+fn marked_rows<T>(
+    bulk: &Bulk<T>,
+    lead: &str,
+    rows: impl Fn(&T) -> Vec<Line<'static>>,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = bulk.go.iter().take(MARKED_LISTED).flat_map(rows).collect();
+    let more = bulk.go.count().get().saturating_sub(MARKED_LISTED);
+    if more > 0 {
+        lines.push(Line::styled(format!("+{more} more"), dim()));
+    }
+    lines.extend(bulk.skipped.iter().map(|skipped| {
+        Line::styled(
+            format!("{lead}{}  skipped · {}", skipped.name, skipped.why),
+            dim(),
+        )
+    }));
+    lines
 }
 
 fn marked_kills_card(bulk: &Bulk<Running>) -> Card {
     let n = bulk.go.count();
-    let mut body = Body::default();
-    let names = bulk.go.iter().map(|go| Line::raw(go.name().to_string()));
-    body.list(Listed::Marked, Lead::Level, names);
-    body.list(Listed::Skipped, Lead::Level, skipped_rows(bulk));
-    body.line(Line::styled(
+    let mut body = marked_rows(bulk, "", |running| {
+        vec![Line::raw(running.name().to_string())]
+    });
+    body.push(Line::styled(
         "Stops the sessions and any background sessions known to be their own.",
         dim(),
     ));
-    body.line(Line::styled("Checkouts and branches stay.", dim()));
+    body.push(Line::styled("Checkouts and branches stay.", dim()));
     let keys = [
         go_ahead("y/⏎", &format!("kill {n}")),
         hints(&[("n/Esc", "cancel")]),
@@ -2259,162 +2181,119 @@ fn marked_kills_card(bulk: &Bulk<Running>) -> Card {
     (format!("Kill {n} marked"), body, keys, warning())
 }
 
-/// What goes in all, since the rows can be cut.
-fn marked_removals_summary(bulk: &Bulk<Proposal>) -> String {
-    let mut worktrees = 0;
-    let mut staying = 0;
-    let mut branches = 0;
-    let mut scratches = 0;
-    for proposal in bulk.go.iter() {
-        match proposal.plan().deletes() {
-            Deletes::Agent {
-                session,
-                branches: created,
-                ..
-            } => {
-                worktrees += 1;
-                staying += usize::from(matches!(session, SessionFate::Stays(_)));
-                branches += created.map_or(0, |created| created.count().get());
+fn marked_removals_summary(bulk: &Bulk<Proposal>) -> &'static str {
+    let worktrees: Vec<&SessionFate> = bulk
+        .go
+        .iter()
+        .filter_map(|proposal| match proposal.plan().deletes() {
+            Deletes::Agent { session, .. } => Some(session),
+            Deletes::Session { .. } => None,
+        })
+        .collect();
+    let staying = worktrees
+        .iter()
+        .filter(|fate| matches!(fate, SessionFate::Stays(_)))
+        .count();
+    let scratch_goes = bulk.go.iter().any(|proposal| {
+        matches!(
+            proposal.plan().deletes(),
+            Deletes::Session {
+                scratch: ScratchFate::Goes
             }
-            Deletes::Session { scratch } => {
-                scratches += usize::from(*scratch == ScratchFate::Goes);
-            }
-        }
-    }
-    let branches = (branches > 0).then(|| counted(branches, "branch", "branches"));
-    if worktrees == 0 && scratches == 0 {
-        return "Deletes the sessions. No files or branches are touched.".to_string();
-    }
-    if worktrees == 0 {
-        let scratches = counted(scratches, "scratch directory", "scratch directories");
-        return format!("Deletes the sessions and {scratches}. No branches are touched.");
-    }
-    let (first, last, stays) = if staying == 0 {
-        (Some("each session"), None, "")
+        )
+    });
+    if worktrees.is_empty() && scratch_goes {
+        "Deletes the sessions and the scratch directories listed. No branches are touched."
+    } else if worktrees.is_empty() {
+        "Deletes the sessions. No files or branches are touched."
+    } else if staying == 0 {
+        "Deletes each session, worktree and the branches listed."
     } else if staying == bulk.go.count().get() {
-        (None, None, " The sessions stay.")
+        "Deletes each worktree and the branches listed. The sessions stay."
     } else {
-        (None, Some("the sessions that don't stay"), "")
-    };
-    let goes = first.into_iter().chain(["each worktree"]).map(String::from);
-    let goes = goes.chain(branches).chain(last.map(String::from));
-    format!("Deletes {}.{stays}", and_list(&goes.collect::<Vec<_>>()))
-}
-
-/// A marked agent with what it loses, the agents that go with it, its
-/// branches and what stays.
-fn marked_removal_item(proposal: &Proposal) -> Body {
-    let plan = proposal.plan();
-    let background = background_note(plan.background());
-    let head = |deletes: &str| {
-        Body::from(Line::from(vec![
-            Span::raw(plan.name().to_string()),
-            Span::styled(format!("  {deletes}{background}"), dim()),
-        ]))
-    };
-    match plan.deletes() {
-        Deletes::Session { scratch } => head(match scratch {
-            ScratchFate::Missing => "session only",
-            ScratchFate::Goes => "session and scratch directory",
-            ScratchFate::MayBeInUse | ScratchFate::Stays(_) => {
-                "session only · scratch directory stays"
-            }
-        }),
-        Deletes::Agent {
-            worktree: _,
-            session,
-            branches,
-            inside,
-            strangers,
-        } => {
-            let worktree = match branches {
-                Some(branches) => format!("worktree and {}", branch_count(branches)),
-                None => "worktree".to_string(),
-            };
-            let stays = match session {
-                SessionFate::Goes => "",
-                SessionFate::GoesButScratch => " · scratch directory stays",
-                SessionFate::GoesAlone(_) => " · any scratch directory stays",
-                SessionFate::Stays(_) => " · session stays",
-            };
-            let mut item = head(&format!("{worktree}{stays}"));
-            let hazards = plan.worktree_hazards();
-            item.extend(hazards.iter().map(|hazard| {
-                let mut line = hazard_line(hazard);
-                line.spans.insert(0, Span::raw("  "));
-                line
-            }));
-            let agents = inside.iter().map(|agent| {
-                let mut row = inside_row(agent);
-                row.push_span(Span::styled(" · removed with it", dim()));
-                row
-            });
-            item.list(Listed::Agents, Lead::Indented, agents);
-            let branches = branches.map(branch_rows).unwrap_or_default();
-            item.list(Listed::Branches, Lead::Indented, branches);
-            item.list(Listed::Staying, Lead::Indented, stranger_rows(strangers));
-            item
-        }
+        "Deletes each worktree, the branches listed and the sessions that don't stay."
     }
-}
-
-/// Whether the marked agent's own background session is in the middle of
-/// something, which its row says and a cut list doesn't.
-fn stops_working_background(proposal: &Proposal) -> bool {
-    *proposal.plan().background() == BackgroundFate::Stops(SurvivorState::Busy)
 }
 
 fn marked_removals_card(bulk: &Bulk<Proposal>) -> Card {
-    let marked = bulk.go.count().get();
-    let inside = bulk.inside().count();
-    let mut body = Body::default();
-    let losing = bulk.go.iter().filter(|go| go.loses_work()).count();
-    if losing > 0 && marked > 1 {
-        let lost = format!("Loses work in {losing} of the {marked} marked.");
-        body.line(Line::styled(lost, danger()));
-    }
-    let mut go: Vec<&Proposal> = bulk.go.iter().collect();
-    go.sort_by_key(|proposal| {
-        let mut inside = proposal.plan().inside().iter();
-        let interrupts = stops_working_background(proposal)
-            || inside.any(|agent| agent.interrupts() == Interrupted::Work);
-        (!proposal.loses_work(), !interrupts)
+    let n = bulk.go.count();
+    let danger = error().add_modifier(Modifier::BOLD);
+    let mut body = marked_rows(bulk, "", |proposal| {
+        let plan = proposal.plan();
+        let (deletes, branches) = match plan.deletes() {
+            Deletes::Agent {
+                worktree: _,
+                session,
+                branches,
+            } => {
+                let worktree = match branches {
+                    Some(branches) => format!("worktree and {}", branch_count(branches)),
+                    None => "worktree".to_string(),
+                };
+                let deletes = match session {
+                    SessionFate::Goes => worktree,
+                    SessionFate::GoesButScratch => {
+                        format!("{worktree} · scratch directory stays")
+                    }
+                    SessionFate::GoesAlone(_) => {
+                        format!("{worktree} · any scratch directory stays")
+                    }
+                    SessionFate::Stays(_) => format!("{worktree} · session stays"),
+                };
+                let rows = branches.map(|branches| branch_rows(branches, danger));
+                (deletes, rows.unwrap_or_default())
+            }
+            Deletes::Session { scratch } => {
+                let deletes = match scratch {
+                    ScratchFate::Missing => "session only",
+                    ScratchFate::Goes => "session and scratch directory",
+                    ScratchFate::MayBeInUse | ScratchFate::Stays(_) => {
+                        "session only · scratch directory stays"
+                    }
+                };
+                (deletes.to_string(), Vec::new())
+            }
+        };
+        let background = match plan.background() {
+            BackgroundFate::Stops(SurvivorState::Busy) => {
+                " · stops its working background session".to_string()
+            }
+            BackgroundFate::Stops(SurvivorState::Idle) => {
+                " · stops its background session".to_string()
+            }
+            BackgroundFate::Stays(other) => {
+                format!(" · any background session stays for {other}")
+            }
+            BackgroundFate::Unknown => {
+                " · any background session stays, since its conversation isn't known".to_string()
+            }
+            BackgroundFate::NoneFound => String::new(),
+        };
+        let mut rows = vec![Line::from(vec![
+            Span::raw(plan.name().to_string()),
+            Span::styled(format!("  {deletes}{background}"), dim()),
+        ])];
+        rows.extend(branches);
+        rows.extend(
+            plan.worktree_hazards()
+                .iter()
+                .map(|h| Line::styled(format!("  {h}"), danger)),
+        );
+        rows
     });
-    let items = go.into_iter().map(marked_removal_item);
-    body.list(Listed::Marked, Lead::Level, items);
-    body.list(Listed::Skipped, Lead::Level, skipped_rows(bulk));
-    let stopping = bulk.go.iter().filter(|go| stops_working_background(go));
-    let stopping = match stopping.count() {
-        0 => None,
-        1 => Some("Stops the working background session of 1 marked.".to_string()),
-        n => Some(format!(
-            "Stops the working background sessions of {n} marked."
-        )),
-    };
-    body.extend(stopping.map(|said| Line::styled(said, dim())));
-    if let Some(count) = inside_count(bulk.inside(), "inside") {
-        body.line(Line::styled(format!("Stops and deletes {count}."), dim()));
-    }
-    body.line(Line::styled(marked_removals_summary(bulk), dim()));
-    let total = marked + inside;
+    body.push(Line::styled(marked_removals_summary(bulk), dim()));
     let (key, label, border) = if bulk.loses_work() {
-        ("Y", format!("discard and remove {total}"), error())
+        ("Y", format!("discard and remove {n}"), error())
     } else {
-        ("y", format!("remove {total}"), warning())
+        ("y", format!("remove {n}"), warning())
     };
     let keys = [go_ahead(key, &label), hints(&[("n/Esc", "cancel")])].concat();
-    let title = match inside {
-        0 => format!("Remove {marked} marked"),
-        n => format!("Remove {marked} marked and {} inside", agent_count(n)),
-    };
-    (title, body, keys, border)
+    (format!("Remove {n} marked"), body, keys, border)
 }
 
 fn marked_restarts_card(bulk: &Bulk<RestartAsk>, now: SystemTime) -> Card {
     let n = bulk.go.count();
-    let mut go: Vec<&RestartAsk> = bulk.go.iter().collect();
-    go.sort_by_key(|ask| ask.stops().is_none());
-    let rows = go.into_iter().map(|ask| {
+    let mut body = marked_rows(bulk, "  ", |ask| {
         let plan = ask.plan();
         let mut spans = match ask.stops() {
             Some(stops) => vec![
@@ -2432,16 +2311,9 @@ fn marked_restarts_card(bulk: &Bulk<RestartAsk>, now: SystemTime) -> Card {
                 warning(),
             ));
         }
-        Line::from(spans)
+        vec![Line::from(spans)]
     });
-    let mut body = Body::default();
-    body.list(Listed::Marked, Lead::Level, rows);
-    body.list(Listed::Skipped, Lead::Indented, skipped_rows(bulk));
-    let resume = match bulk.go.iter().filter(|ask| ask.stops().is_some()).count() {
-        0 => "Conversations resume.".to_string(),
-        stops => format!("Interrupts {stops} of them. Conversations resume."),
-    };
-    body.line(Line::styled(resume, dim()));
+    body.push(Line::styled("Conversations resume.", dim()));
     let keys = [
         go_ahead("y/⏎", &format!("restart {n}")),
         hints(&[("n/Esc", "cancel")]),
@@ -2476,16 +2348,23 @@ fn draw_confirm(frame: &mut Frame<'_>, confirm: &Confirm, now: SystemTime) {
         keys,
         border,
     } = confirm_card(confirm, now);
-    let content = body.width().max(line_width(&keys) + 4);
+    let content = body
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .max(line_width(&keys) + 4);
     let area = overlay_area(
         frame,
         u16::try_from(content + 6).unwrap_or(u16::MAX),
         u16::MAX,
     );
     let inner_width = usize::from(area.width).saturating_sub(6).max(1);
-    let room = usize::from(area.height).saturating_sub(4);
-    let body = body.rows(inner_width, room);
-    let height = u16::try_from(body.len() + 4).unwrap_or(u16::MAX);
+    let wrapped: usize = body
+        .iter()
+        .map(|l| l.width().div_ceil(inner_width).max(1))
+        .sum();
+    let height = u16::try_from(wrapped + 4).unwrap_or(u16::MAX);
     let area = overlay_area(frame, area.width, height);
     clear_around(frame, area);
     let mut lines = vec![Line::raw("")];
@@ -2493,8 +2372,8 @@ fn draw_confirm(frame: &mut Frame<'_>, confirm: &Confirm, now: SystemTime) {
         l.spans.insert(0, Span::raw("  "));
         l
     }));
-    let block = overlay_block(&title, keys, border);
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    let paragraph = Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
+    frame.render_widget(paragraph.block(overlay_block(&title, keys, border)), area);
 }
 
 fn draw_checking(frame: &mut Frame<'_>, now: SystemTime, title: &str, checking: &str) {
@@ -3234,8 +3113,8 @@ mod tests {
         Proposal::from(crate::fixtures::planned_removal(world, agent))
     }
 
-    fn texts(body: Body) -> Vec<String> {
-        body.whole().iter().map(ToString::to_string).collect()
+    fn texts(lines: &[Line<'_>]) -> Vec<String> {
+        lines.iter().map(ToString::to_string).collect()
     }
 
     #[test]
@@ -3245,18 +3124,17 @@ mod tests {
             &Confirm::Remove(removal_with_branches(&world, "payroll-fix")),
             SystemTime::UNIX_EPOCH,
         );
-        let body = card.body.whole();
         assert_eq!(
-            body.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            texts(&card.body),
             [
-                "Loses 3 uncommitted files.",
-                "Deletes the session, the worktree and 2 branches, 1 may lose commits:",
+                "Deletes the session, the worktree and 2 branches:",
                 "  first-try  2 unmerged commits",
                 "  fix",
+                "3 uncommitted files",
             ]
         );
-        let branch = body[2].spans.last().expect("the loss");
-        assert_eq!([body[0].style, branch.style], [danger(), danger()]);
+        let loss = card.body[1].spans.last().expect("the loss");
+        assert_eq!(loss.style.fg, error().fg);
     }
 
     #[test]
@@ -3274,20 +3152,18 @@ mod tests {
             &Confirm::MarkedRemovals(Box::new(bulk)),
             SystemTime::UNIX_EPOCH,
         );
-        let body = texts(card.body);
+        let body = texts(&card.body);
         for agent in ["payroll-fix", "auth-refresh"] {
             let at = body
                 .iter()
-                .position(|line| {
-                    *line == format!("{agent}  worktree and 2 branches, 1 may lose commits")
-                })
+                .position(|line| *line == format!("{agent}  worktree and 2 branches"))
                 .expect("the agent's row");
             assert_eq!(
                 body[at + 1..at + 4],
                 [
-                    "  Loses 3 uncommitted files.",
                     "  first-try  2 unmerged commits",
                     "  fix",
+                    "  3 uncommitted files"
                 ]
             );
         }
@@ -3312,27 +3188,24 @@ mod tests {
         for (launched, says) in [
             (
                 Some(main.as_path()),
-                format!(
-                    "The session payroll-fix stays. It was launched in {}.",
-                    main.display()
-                ),
+                format!("The session stays. It was launched in {}.", main.display()),
             ),
             (
                 None,
-                "The session payroll-fix stays. Where it was launched isn't known.".to_string(),
+                "The session stays. Where it was launched isn't known.".to_string(),
             ),
         ] {
             let proposal = removal_leaving_a_session(&world, "payroll-fix", launched);
             assert_eq!(proposal.offers().len(), 1);
             let card = confirm_card(&Confirm::Remove(proposal), SystemTime::UNIX_EPOCH);
             assert_eq!(
-                texts(card.body),
+                texts(&card.body),
                 [
-                    "Loses 3 uncommitted files.",
-                    "Deletes the worktree and 2 branches, 1 may lose commits:",
+                    "Deletes the worktree and 2 branches:",
                     "  first-try  2 unmerged commits",
                     "  fix",
                     &says,
+                    "3 uncommitted files",
                 ]
             );
         }
@@ -3360,21 +3233,21 @@ mod tests {
         let one = Confirm::Remove(Proposal::from(plan));
         let marked = Confirm::MarkedRemovals(Box::new(bulk));
         assert_eq!(
-            texts(confirm_card(&one, SystemTime::UNIX_EPOCH).body),
+            texts(&confirm_card(&one, SystemTime::UNIX_EPOCH).body),
             [
-                "Loses 3 uncommitted files.",
-                "Deletes any session it has, the worktree and 2 branches, 1 may lose commits:",
+                "Deletes any session it has, the worktree and 2 branches:",
                 "  first-try  2 unmerged commits",
                 "  fix",
                 &format!(
                     "Any scratch directory stays for the agent of the same name in {}.",
                     other.display()
                 ),
+                "3 uncommitted files",
             ]
         );
         assert_eq!(
-            texts(confirm_card(&marked, SystemTime::UNIX_EPOCH).body)[0],
-            "payroll-fix  worktree and 2 branches, 1 may lose commits · any scratch directory stays"
+            texts(&confirm_card(&marked, SystemTime::UNIX_EPOCH).body)[0],
+            "payroll-fix  worktree and 2 branches · any scratch directory stays"
         );
     }
 
@@ -3402,271 +3275,6 @@ mod tests {
         }
     }
 
-    /// `payroll-fix`'s removal with `count` agents inside, the first working
-    /// and the rest exited, and `run-1`, which another program launched.
-    fn removal_with_agents_inside(world: &agent_core::testing::World, count: usize) -> Proposal {
-        use agent_core::ports::SessionStatus;
-
-        let worktree = match removal_with_branches(world, "payroll-fix").plan().deletes() {
-            Deletes::Agent { worktree, .. } => worktree.path().to_path_buf(),
-            Deletes::Session { .. } => panic!("a worktree"),
-        };
-        let cwd = || Some(worktree.clone());
-        let quick = world.agent("web-1", agent_core::testing::Doing::Working);
-        std::fs::remove_dir_all(quick.cwd()).expect("removes its worktree");
-        world.launched_in("web-1", Some(&worktree));
-        for n in 2..=count {
-            let name = format!("web-{n}");
-            world.add_session(&name, SessionStatus::Exited { cwd: cwd() });
-            world.converses(&name);
-        }
-        world.add_session("run-1", SessionStatus::Live { cwd: cwd() });
-        Proposal::from(crate::fixtures::planned_removal(world, "payroll-fix"))
-    }
-
-    /// The same with 21 branches, the last of them unmerged.
-    fn removal_with_everything(world: &agent_core::testing::World, count: usize) -> Proposal {
-        let proposal = removal_with_agents_inside(world, count);
-        let Deletes::Agent { worktree, .. } = proposal.plan().deletes() else {
-            panic!("a worktree");
-        };
-        let branch = |name: &str| name.parse().expect("a branch name");
-        let mut branches: Vec<_> = (1..=19).map(|n| branch(&format!("a-{n:02}"))).collect();
-        branches.extend([branch("first-try"), branch("fix")]);
-        world.vcs.set_created(worktree.path(), &branches);
-        Proposal::from(crate::fixtures::planned_removal(world, "payroll-fix"))
-    }
-
-    const SIZES: [(u16, u16); 3] = [(200, 50), (100, 30), (80, 24)];
-
-    fn drawn(confirm: &Confirm, (width, height): (u16, u16)) -> Vec<String> {
-        let mut terminal =
-            Terminal::new(ratatui::backend::TestBackend::new(width, height)).expect("a terminal");
-        terminal
-            .draw(|frame| draw_confirm(frame, confirm, SystemTime::UNIX_EPOCH))
-            .expect("draws");
-        let cells = terminal.backend().buffer().content();
-        let symbols = |row: &[ratatui::buffer::Cell]| -> String {
-            row.iter().map(ratatui::buffer::Cell::symbol).collect()
-        };
-        let rows = cells.chunks(usize::from(width)).map(symbols);
-        rows.map(|row| {
-            let row = row.trim().trim_matches(['│', '┃']);
-            row.strip_prefix("  ").unwrap_or(row).trim_end().to_string()
-        })
-        .collect()
-    }
-
-    fn marked(proposals: Vec<Proposal>) -> Confirm {
-        Confirm::MarkedRemovals(Box::new(crate::marks::Bulk {
-            go: Several::of(proposals).expect("one or more"),
-            skipped: Vec::new(),
-        }))
-    }
-
-    /// Whether `rows` say `text`, over as many rows as it takes.
-    fn say(rows: &[String], text: &str) -> bool {
-        let rows: Vec<&str> = rows.iter().map(|row| row.trim()).collect();
-        rows.join(" ").contains(text)
-    }
-
-    const STRANGER: &str =
-        "run-1 (running) loses its folder but isn't stopped. It wasn't started by agent.";
-
-    #[test]
-    fn the_removal_confirmation_names_the_agents_inside_and_what_isnt_ours() {
-        use agent_core::ports::Store;
-
-        let world = agent_core::testing::World::new();
-        let one = Confirm::Remove(removal_with_agents_inside(&world, 2));
-        let body = |confirm: &Confirm| texts(confirm_card(confirm, SystemTime::UNIX_EPOCH).body);
-        assert_eq!(
-            body(&one),
-            [
-                "Loses 3 uncommitted files.",
-                "Stops and deletes 2 agents inside it, 1 busy:",
-                "  web-1  working",
-                "  web-2  exited",
-                "Deletes the session, the worktree and 2 branches, 1 may lose commits:",
-                "  first-try  2 unmerged commits",
-                "  fix",
-                STRANGER,
-            ]
-        );
-        world
-            .store
-            .scratch(&"web-2".parse().expect("parses"))
-            .expect("makes one");
-        let plan = || Proposal::from(crate::fixtures::planned_removal(&world, "payroll-fix"));
-        assert_eq!(
-            body(&Confirm::Remove(plan()))[1],
-            "Stops and deletes 2 agents inside it and 1 scratch directory, 1 busy:"
-        );
-        world
-            .store
-            .scratch(&"web-1".parse().expect("parses"))
-            .expect("makes one");
-        assert_eq!(
-            body(&Confirm::Remove(plan()))[1],
-            "Stops and deletes 2 agents inside it and their scratch directories, 1 busy:"
-        );
-        let card = confirm_card(&marked(vec![plan()]), SystemTime::UNIX_EPOCH);
-        assert_eq!(card.title, "Remove 1 marked and 2 agents inside");
-        assert_eq!(card.keys[1].content, " discard and remove 3");
-        assert_eq!(
-            texts(card.body),
-            [
-                "payroll-fix  worktree and 2 branches, 1 may lose commits",
-                "  Loses 3 uncommitted files.",
-                "  web-1  working · removed with it",
-                "  web-2  exited · removed with it",
-                "  first-try  2 unmerged commits",
-                "  fix",
-                &format!("  {STRANGER}"),
-                "Stops and deletes 2 agents inside, 1 busy.",
-                "Deletes each session, each worktree and 2 branches.",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_long_list_of_branches_hides_no_other_loss_and_no_working_agent() {
-        for size in SIZES {
-            let world = agent_core::testing::World::new();
-            let one = drawn(&Confirm::Remove(removal_with_everything(&world, 1)), size);
-            for wanted in [
-                "Loses 3 uncommitted files.",
-                "Stops and deletes 1 agent inside it, 1 busy:",
-                "web-1  working",
-                "the worktree and 21 branches, 1 may lose commits:",
-                "first-try  2 unmerged commits",
-                STRANGER,
-                "Y discard and remove",
-            ] {
-                assert!(say(&one, wanted), "{wanted} at {size:?}\n{one:#?}");
-            }
-            let branch = |row: &&String| row.starts_with("  a-") || row.starts_with("  f");
-            let listed = one.iter().filter(branch).count();
-            let more = format!("  +{} more branches", 21 - listed);
-            assert_eq!(one.contains(&more), listed < 21, "{size:?}\n{one:#?}");
-        }
-    }
-
-    #[test]
-    fn each_list_is_cut_on_its_own_and_says_what_it_leaves_out() {
-        let world = agent_core::testing::World::new();
-        let shown = drawn(
-            &Confirm::Remove(removal_with_everything(&world, 15)),
-            (80, 24),
-        );
-        assert!(say(&shown, "15 agents inside it, 1 busy:"), "{shown:#?}");
-        assert!(say(&shown, "web-1  working"), "{shown:#?}");
-        let agents = shown.iter().filter(|r| r.starts_with("  web-")).count();
-        let more = format!("  +{} more agents", 15 - agents);
-        assert!(shown.contains(&more), "{shown:#?}");
-        let branches = |row: &&String| row.starts_with("  a-") || row.starts_with("  f");
-        let branches = shown.iter().filter(branches).count();
-        let more = format!("  +{} more branches", 21 - branches);
-        assert!(shown.contains(&more), "{shown:#?}");
-        assert!(agents > 1 && branches > 1, "{shown:#?}");
-        assert!(say(&shown, STRANGER), "{shown:#?}");
-    }
-
-    #[test]
-    fn a_bulk_removal_too_long_for_the_screen_counts_all_of_it_and_lists_losses_first() {
-        for size in SIZES {
-            let world = agent_core::testing::World::new();
-            let mut proposals: Vec<Proposal> = (0..60)
-                .map(|n| removal_of_a_lone_session(&world, &format!("lone-{n}")))
-                .collect();
-            proposals.push(removal_with_everything(&world, 15));
-            let shown = drawn(&marked(proposals), size);
-            for wanted in [
-                "Remove 61 marked and 15 agents inside",
-                "Loses work in 1 of the 61 marked.",
-                "payroll-fix  worktree and 21 branches, 1 may lose commits",
-                "Loses 3 uncommitted files.",
-                "web-1  working · removed with it",
-                "Stops and deletes 15 agents inside, 1 busy.",
-                "Deletes each session, each worktree and 21 branches.",
-                "Y discard and remove 76",
-            ] {
-                assert!(say(&shown, wanted), "{wanted} at {size:?}\n{shown:#?}");
-            }
-            let listed = shown.iter().filter(|r| r.starts_with("lone-")).count();
-            let more = format!("+{} more marked", 60 - listed);
-            assert!(shown.contains(&more), "{size:?}\n{shown:#?}");
-        }
-    }
-
-    #[test]
-    fn a_marked_agent_whose_background_session_works_is_listed_first_and_counted() {
-        for size in SIZES {
-            let world = agent_core::testing::World::new();
-            let mut proposals: Vec<Proposal> = (0..60)
-                .map(|n| removal_of_a_lone_session(&world, &format!("lone-{n}")))
-                .collect();
-            proposals.push(removal_with_a_background_session(
-                &world,
-                SurvivorState::Busy,
-            ));
-            let shown = drawn(&marked(proposals), size);
-            let mut rows = shown.iter().skip_while(|row| !row.starts_with("api  "));
-            assert!(
-                rows.any(|row| row.starts_with("lone-")),
-                "{size:?}\n{shown:#?}"
-            );
-            let counted = "Stops the working background session of 1 marked.";
-            assert!(say(&shown, counted), "{size:?}\n{shown:#?}");
-        }
-    }
-
-    #[test]
-    fn killing_only_the_worktrees_own_agent_says_whose_session_stops() {
-        for (agents, wanted) in [(0, "d kill only"), (1, "d kill payroll-fix only")] {
-            let world = agent_core::testing::World::new();
-            let proposal = match agents {
-                0 => removal_with_branches(&world, "payroll-fix"),
-                n => removal_with_agents_inside(&world, n),
-            };
-            let shown = drawn(&Confirm::Remove(proposal), (80, 24));
-            assert!(say(&shown, wanted), "{shown:#?}");
-        }
-    }
-
-    #[test]
-    fn a_bulk_restart_lists_and_counts_those_it_interrupts_first() {
-        use agent_core::testing::Doing;
-
-        let world = agent_core::testing::World::new();
-        let ask = |n: usize, doing| RestartAsk {
-            go: crate::fixtures::restart_approval(&world, &format!("a-{n}"), doing),
-            windows: None,
-        };
-        let mut asks: Vec<RestartAsk> = (0..30).map(|n| ask(n, Doing::Idle)).collect();
-        asks.push(ask(30, Doing::Working));
-        let bulk = crate::marks::Bulk {
-            go: Several::of(asks).expect("some"),
-            skipped: vec![crate::marks::Skipped {
-                name: "own".parse().expect("parses"),
-                why: "this TUI runs in it".to_string(),
-            }],
-        };
-        let shown = drawn(&Confirm::MarkedRestarts(Box::new(bulk)), (80, 24));
-        for wanted in [
-            "a-30  working",
-            "own  skipped · this TUI runs in it",
-            "Interrupts 1 of them. Conversations resume.",
-        ] {
-            assert!(say(&shown, wanted), "{wanted}\n{shown:#?}");
-        }
-        let listed = shown.iter().filter(|row| row.contains("a-")).count();
-        assert!(
-            shown.contains(&format!("+{} more marked", 31 - listed)),
-            "{shown:#?}"
-        );
-    }
-
     /// `api`, whose session was launched in the repo's checkout, with a
     /// scratch directory and a background session in `state`.
     fn removal_with_a_background_session(
@@ -3688,25 +3296,22 @@ mod tests {
 
     #[test]
     fn removing_a_session_says_its_scratch_directory_goes_and_its_background_session_stops() {
-        for (state, stops, rows) in [
+        for (state, stops, row) in [
             (
                 SurvivorState::Idle,
                 "Stops its background session.",
-                &["api  session and scratch directory · stops its background session"][..],
+                "api  session and scratch directory · stops its background session",
             ),
             (
                 SurvivorState::Busy,
                 "Stops its background session, which is working.",
-                &[
-                    "api  session and scratch directory · stops its working background session",
-                    "Stops the working background session of 1 marked.",
-                ],
+                "api  session and scratch directory · stops its working background session",
             ),
         ] {
             let world = agent_core::testing::World::new();
             let one = Confirm::Remove(removal_with_a_background_session(&world, state));
             assert_eq!(
-                texts(confirm_card(&one, SystemTime::UNIX_EPOCH).body),
+                texts(&confirm_card(&one, SystemTime::UNIX_EPOCH).body),
                 [
                     "Deletes the session and its scratch directory.",
                     "No other files or branches are touched.",
@@ -3719,12 +3324,11 @@ mod tests {
                 skipped: Vec::new(),
             }));
             assert_eq!(
-                texts(confirm_card(&marked, SystemTime::UNIX_EPOCH).body),
+                texts(&confirm_card(&marked, SystemTime::UNIX_EPOCH).body),
                 [
-                    rows,
-                    &["Deletes the sessions and 1 scratch directory. No branches are touched."],
+                    row,
+                    "Deletes the sessions and the scratch directories listed. No branches are touched.",
                 ]
-                .concat()
             );
         }
     }
@@ -3742,7 +3346,7 @@ mod tests {
                 go: Several::of([planned()]).expect("one"),
                 skipped: Vec::new(),
             }));
-            let body = |confirm| texts(confirm_card(&confirm, SystemTime::UNIX_EPOCH).body);
+            let body = |confirm| texts(&confirm_card(&confirm, SystemTime::UNIX_EPOCH).body);
             (
                 body(Confirm::Remove(planned()))[2].clone(),
                 body(marked)[0].clone(),
@@ -3763,7 +3367,7 @@ mod tests {
         records().insert("api".parse().expect("parses"), older);
         let body = Proposal::from(crate::fixtures::planned_removal(&world, "api"));
         assert_eq!(
-            texts(confirm_card(&Confirm::Remove(body), SystemTime::UNIX_EPOCH).body),
+            texts(&confirm_card(&Confirm::Remove(body), SystemTime::UNIX_EPOCH).body),
             [
                 "Deletes the session. No files or branches are touched.",
                 "Its scratch directory stays, since a background session may still be using it.",
@@ -3786,33 +3390,21 @@ mod tests {
         let stays: Removal = |world, agent| removal_leaving_a_session(world, agent, None);
         let alone: Removal = removal_of_a_lone_session;
         let rows = [
-            (goes, "worktree and 2 branches, 1 may lose commits"),
-            (
-                stays,
-                "worktree and 2 branches, 1 may lose commits · session stays",
-            ),
+            (goes, "worktree and 2 branches"),
+            (stays, "worktree and 2 branches · session stays"),
             (alone, "session only"),
         ];
+        let none_stays = "Deletes each session, worktree and the branches listed.";
+        let some_stay =
+            "Deletes each worktree, the branches listed and the sessions that don't stay.";
         for (marked, summary) in [
-            (
-                [0, 0],
-                "Deletes each session, each worktree and 4 branches.",
-            ),
-            (
-                [0, 2],
-                "Deletes each session, each worktree and 2 branches.",
-            ),
-            (
-                [0, 1],
-                "Deletes each worktree, 4 branches and the sessions that don't stay.",
-            ),
-            (
-                [1, 2],
-                "Deletes each worktree, 2 branches and the sessions that don't stay.",
-            ),
+            ([0, 0], none_stays),
+            ([0, 2], none_stays),
+            ([0, 1], some_stay),
+            ([1, 2], some_stay),
             (
                 [1, 1],
-                "Deletes each worktree and 4 branches. The sessions stay.",
+                "Deletes each worktree and the branches listed. The sessions stay.",
             ),
             (
                 [2, 2],
@@ -3829,7 +3421,7 @@ mod tests {
                 &Confirm::MarkedRemovals(Box::new(bulk)),
                 SystemTime::UNIX_EPOCH,
             );
-            let body = texts(card.body);
+            let body = texts(&card.body);
             for (agent, row) in named {
                 let line = format!("{agent}  {}", rows[row].1);
                 assert!(body.contains(&line), "{line}: {body:?}");

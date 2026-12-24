@@ -44,7 +44,7 @@ pub(super) fn request_restart(m: &mut Model) -> Vec<Effect> {
             me = agent_core::command::name()
         )),
         Reach::Other {
-            restart: Err(Unrestartable::Nowhere(Unstartable::Stuck(why))),
+            restart: Err(Unrestartable::Nowhere(Unstartable::Unhosted(why))),
             ..
         } => m.error(format!("can't restart {name}: {why}")),
     }

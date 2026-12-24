@@ -11,20 +11,20 @@ use agent_core::brand::{self, says};
 use agent_core::command;
 use agent_core::config::Config;
 use agent_core::editor::{Editor, EditorError, Target};
-use agent_core::model::{ListedSession, Presence, Removable};
+use agent_core::model::{Entry, ListedSession, Presence, Removable};
 use agent_core::names::{AgentName, BranchName, Checkout, Prompt, SessionName};
 use agent_core::ops::{
     self, Backend, BackgroundFate, Consent, Deletes, Delivery, DoomedBranch, Hazard, Launch,
-    OwnRemoval, Planned, Reached, RemovalPlan, Removed, Services, SessionRemoval,
+    Planned, Reached, Removed, Services,
 };
 use agent_core::paths::{self, Layout, RepoRoot, WorktreeState};
 use agent_core::ports::{
     Attachment, Extent, Harness, HarnessId, Identity, LaunchId, Listing, Liveness, Rendering,
-    SessionHost, SessionStatus, SurvivorState, Unlisting, WhenDown, Word,
+    SessionHost, SessionStatus, Unlisting, WhenDown, Word,
 };
 use agent_core::process::LaunchSpec;
 use agent_core::several::Several;
-use agent_core::tenancy::ScratchFate;
+use agent_core::tenancy::{SCRATCH_MAY_BE_IN_USE, ScratchFate, SessionFate};
 use agent_git::{Git, GitHub};
 use agent_harness::Registry;
 use agent_native::Native;
@@ -122,22 +122,6 @@ enum Cmd {
         #[arg(long)]
         headless: bool,
     },
-    /// Start an agent in the current folder, with no worktree, and attach it.
-    ///
-    /// It gets a name like `api-2`. It waits up to 30 seconds for the harness, and says why if
-    /// that can't run. With no terminal to attach, it then returns
-    Quick {
-        /// Its first prompt, which may start with a hyphen
-        #[arg(allow_hyphen_values = true, value_parser = quick_prompt)]
-        prompt: Option<Prompt>,
-        /// The folder (defaults to the cwd)
-        #[arg(long = "in", value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
-        folder: Option<PathBuf>,
-        /// Print `headless_session:`, `headless_cwd:` and a `headless_arg:` line per argument of
-        /// the command that attaches, instead of attaching
-        #[arg(long)]
-        headless: bool,
-    },
     /// Attach the worktree for <branch> or a GitHub PR link, creating it from a local or origin branch.
     ///
     /// It waits up to 30 seconds for a harness it starts, and says why if that can't run. With no
@@ -154,12 +138,8 @@ enum Cmd {
         headless: bool,
     },
     /// Remove an agent's worktree and the branches it created, with its session and scratch
-    /// directory unless they may belong to another agent.
+    /// directory unless they may belong to another agent (inferred from the cwd).
     ///
-    /// Agents started with quick inside the worktree are stopped and removed with it. An agent with
-    /// no worktree only loses its session and scratch directory. With no name, it is the agent
-    /// running this, refused in another agent's folder, or else the one the cwd is in,
-    /// refused when several are there.
     /// A background session known to be its own is stopped too, and nothing is removed if that fails
     Rm {
         name: Option<SessionName>,
@@ -173,12 +153,10 @@ enum Cmd {
         handed_over: HandedOver,
     },
     /// Restart an agent's harness so it runs the installed version, then resume its
-    /// conversation.
+    /// conversation (inferred from the cwd).
     ///
-    /// With no name, it is the agent running this, refused in another agent's folder, or else the
-    /// one the cwd is in. It waits up to 30 seconds for the harness to start, and says why if it
-    /// can't. The session it is run in restarts in the background, and for that one it returns at
-    /// once
+    /// It waits up to 30 seconds for the harness to start, and says why if it can't. The session
+    /// it is run in restarts in the background, and for that one it returns at once
     Restart {
         name: Option<SessionName>,
         /// Interrupt an agent that is working
@@ -221,15 +199,9 @@ enum Cmd {
         #[arg(long)]
         file: Option<PathBuf>,
     },
-    /// Pin an agent to the top of the TUI.
-    ///
-    /// With no name, it is the agent running this, refused in another agent's folder, or else the
-    /// one the cwd is in
+    /// Pin an agent to the top of the TUI (inferred from the cwd)
     Pin { name: Option<SessionName> },
-    /// Unpin an agent.
-    ///
-    /// With no name, it is the agent running this, refused in another agent's folder, or else the
-    /// one the cwd is in
+    /// Unpin an agent
     Unpin { name: Option<SessionName> },
     /// Run the harness for a session's pane (used in session records)
     #[command(hide = true)]
@@ -251,18 +223,6 @@ enum Cmd {
     /// Finish deleting removed worktrees
     #[command(hide = true)]
     Sweep { worktrees: Vec<PathBuf> },
-}
-
-/// A first prompt, unless it reads as a mistyped flag: a lone word such as
-/// `--hedless`, or one with a value such as `--dir=my docs`.
-fn quick_prompt(text: &str) -> Result<Prompt, String> {
-    let mut words = text.split_whitespace();
-    let first = words.next().unwrap_or_default();
-    let has_value = first.starts_with("--") && first.contains('=');
-    if first.starts_with('-') && (words.next().is_none() || has_value) {
-        return Err("there is no such flag. To send it as a prompt, put a word before it".into());
-    }
-    text.parse().map_err(|why| format!("{why}"))
 }
 
 /// What an `rm` that runs in the background removes, as the one that started
@@ -604,11 +564,42 @@ fn repo_arg(svc: Services<'_>, repo: Option<PathBuf>) -> Result<Option<RepoRoot>
     Ok(ops::repo_for(svc, &dir)?)
 }
 
+/// The session for the agent worktree or repo checkout containing the cwd.
 fn infer_name(svc: Services<'_>, name: Option<SessionName>) -> Result<SessionName> {
-    match name {
-        Some(name) => Ok(name),
-        None => Ok(ops::here(svc, &cwd()?)?.name()),
+    if let Some(name) = name {
+        return Ok(name);
     }
+    let cwd = cwd()?;
+    if let Some(wt) = svc.layout.enclosing(&cwd) {
+        return Ok(wt.name().session());
+    }
+    Ok(entry_around(svc, &cwd)?.name().clone())
+}
+
+fn entry_around(svc: Services<'_>, cwd: &Path) -> Result<Entry> {
+    let (snapshot, _) = ops::snapshot(svc)?;
+    snapshot
+        .containing(cwd)
+        .map(|(_, entry)| entry.clone())
+        .context(says("not inside an agent's checkout (pass a name)"))
+}
+
+/// What removing the agent worktree or repo checkout containing the cwd acts
+/// on. A name wouldn't do, since a worktree of another repo can share it.
+fn infer_removable(svc: Services<'_>) -> Result<Removable> {
+    let cwd = cwd()?;
+    match svc.layout.enclosing_state(&cwd) {
+        Some((worktree, WorktreeState::Ready | WorktreeState::Unlinked(_))) => {
+            return Ok(Removable::Worktree(worktree));
+        }
+        Some((worktree, WorktreeState::Initialising)) => {
+            return Err(ops::Error::Creating(worktree.name().clone()).into());
+        }
+        Some((_, WorktreeState::Gone)) | None => {}
+    }
+    let entry = entry_around(svc, &cwd)?;
+    let target = entry.removable();
+    Ok(target.ok_or_else(|| ops::Error::NotFound(entry.name().clone()))?)
 }
 
 fn read_prompt(file: &Path) -> Result<Prompt> {
@@ -618,23 +609,7 @@ fn read_prompt(file: &Path) -> Result<Prompt> {
         .with_context(|| format!("{} is empty", file.display()))
 }
 
-/// A prompt written in the editor, in a file that goes unless it is kept.
-struct Written {
-    prompt: Prompt,
-    file: tempfile::TempPath,
-}
-
-impl Written {
-    /// `why` it couldn't be sent, with where to find it.
-    fn kept(self, why: &ops::Error) -> anyhow::Error {
-        match self.file.keep() {
-            Ok(path) => anyhow::anyhow!("{why}. The prompt is kept in {}", path.display()),
-            Err(lost) => anyhow::anyhow!("{why}. The prompt couldn't be kept: {lost}"),
-        }
-    }
-}
-
-fn edit_prompt(name: &AgentName, editor: &Editor) -> Result<Option<Written>> {
+fn edit_prompt(name: &AgentName, editor: &Editor) -> Result<Option<Prompt>> {
     let file = tempfile::Builder::new()
         .prefix(&format!("{}-{name}-", command::APP))
         .suffix(".md")
@@ -644,9 +619,7 @@ fn edit_prompt(name: &AgentName, editor: &Editor) -> Result<Option<Written>> {
     if !ended.success() {
         return Ok(None);
     }
-    let file = file.into_temp_path();
-    let prompt = std::fs::read_to_string(&file)?.parse().ok();
-    Ok(prompt.map(|prompt| Written { prompt, file }))
+    Ok(std::fs::read_to_string(file.path())?.parse().ok())
 }
 
 /// Where a launched session ends up.
@@ -779,14 +752,12 @@ fn attach(
         (Seed::Text(prompt), ..) => Some(prompt),
         (Seed::File(file), ..) => Some(read_prompt(&file)?),
         (Seed::Editor(editor), Frontend::Foreground, Some(worktree)) => {
-            ops::check_startable(svc, &plan, harness)?;
-            let Some(written) = edit_prompt(worktree.name(), &editor?)? else {
+            ops::check_installed(svc, &plan, harness)?;
+            let Some(prompt) = edit_prompt(worktree.name(), &editor?)? else {
                 println!("{me}: cancelled (empty prompt)", me = command::name());
                 return Ok(());
             };
-            let launch = ops::execute(svc, plan, Some(&written.prompt), harness)
-                .map_err(|why| written.kept(&why))?;
-            return finish(launch, frontend);
+            Some(prompt)
         }
         (Seed::Editor(_) | Seed::None, ..) => None,
     };
@@ -812,67 +783,47 @@ fn and_branches<'a>(branches: impl IntoIterator<Item = &'a BranchName>) -> Strin
     }
 }
 
-/// ` and stopped its background session`, or nothing when none was.
-fn and_background(background: &BackgroundFate) -> &'static str {
-    match background {
-        BackgroundFate::Stops(_) => " and stopped its background session",
-        BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => "",
+fn staying(name: &AgentName, session: &SessionFate) -> String {
+    match session {
+        SessionFate::Goes => String::new(),
+        SessionFate::GoesButScratch => format!(". {SCRATCH_MAY_BE_IN_USE}"),
+        SessionFate::GoesAlone(keeper) => format!(". {keeper}"),
+        SessionFate::Stays(bystander) => format!(". The session {name} stays. {bystander}"),
     }
 }
 
-/// ` and its branches a, b, with c (working), d (exited) inside it`, or
-/// nothing when only the worktree goes. An agent's background session is named
-/// when it is working, since the agent can read as exited.
-fn planned_too(deletes: Deletes<'_>) -> String {
-    match deletes {
-        Deletes::Agent {
-            branches, inside, ..
-        } => {
-            let branches = branches.into_iter().flat_map(Several::iter);
-            let inside = inside.iter().map(|agent| {
-                let background = match agent.background() {
-                    BackgroundFate::Stops(SurvivorState::Busy) => {
-                        ", stops its working background session"
-                    }
-                    BackgroundFate::Stops(SurvivorState::Idle)
-                    | BackgroundFate::NoneFound
-                    | BackgroundFate::Unknown
-                    | BackgroundFate::Stays(_) => "",
-                };
-                format!("{} ({}{background})", agent.name(), agent.seen())
-            });
-            format!(
-                "{}{}",
-                and_branches(branches.map(DoomedBranch::name)),
-                with_inside(inside)
-            )
+/// ` and stopped its background session`, or why one may be left.
+fn and_background(background: &BackgroundFate) -> String {
+    match background {
+        BackgroundFate::Stops(_) => " and stopped its background session".to_string(),
+        BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => {
+            background
+                .staying()
+                .map(|why| format!(". Any {why}"))
+                .unwrap_or_default()
         }
+    }
+}
+
+fn scratch_too(scratch: &ScratchFate) -> String {
+    match scratch {
+        ScratchFate::Missing => String::new(),
+        ScratchFate::Goes => ". Its scratch directory is deleted".to_string(),
+        ScratchFate::MayBeInUse => format!(". {SCRATCH_MAY_BE_IN_USE}"),
+        ScratchFate::Stays(keeper) => format!(". {keeper}"),
+    }
+}
+
+fn planned_branches(deletes: Deletes<'_>) -> String {
+    match deletes {
+        Deletes::Agent { branches, .. } => and_branches(
+            branches
+                .into_iter()
+                .flat_map(Several::iter)
+                .map(DoomedBranch::name),
+        ),
         Deletes::Session { .. } => String::new(),
     }
-}
-
-fn with_inside(agents: impl Iterator<Item = String>) -> String {
-    let agents: Vec<String> = agents.collect();
-    if agents.is_empty() {
-        return String::new();
-    }
-    format!(", with {} inside it", agents.join(", "))
-}
-
-/// `Stopped the background sessions of a, b`, if any was.
-fn stopped_inside(inside: &[SessionRemoval]) -> Option<String> {
-    let stopped = |agent: &&SessionRemoval| matches!(agent.background(), BackgroundFate::Stops(_));
-    let names = inside.iter().filter(stopped);
-    let names: Vec<String> = names.map(|agent| agent.name().to_string()).collect();
-    let what = match names.len() {
-        0 => return None,
-        1 => "session",
-        _ => "sessions",
-    };
-    Some(format!(
-        "Stopped the background {what} of {}",
-        names.join(", ")
-    ))
 }
 
 fn refuse_unless_forced(
@@ -887,34 +838,22 @@ fn refuse_unless_forced(
     let why: Vec<String> = hazards.iter().map(ToString::to_string).collect();
     bail!(
         "refusing to remove {name}{}: {} (re-run with --force to discard)",
-        planned_too(deletes),
+        planned_branches(deletes),
         why.join(", ")
     );
 }
 
 fn remove(svc: Services<'_>, target: &Removable, consent: Consent) -> Result<String> {
-    let plan = ops::plan_removal(svc, target.clone())?;
-    remove_planned(svc, target, plan, consent)
-}
-
-/// Removes what `plan` says goes with `target`.
-fn remove_planned(
-    svc: Services<'_>,
-    target: &Removable,
-    plan: Planned<RemovalPlan, OwnRemoval>,
-    consent: Consent,
-) -> Result<String> {
-    let plan = match plan {
+    let plan = match ops::plan_removal(svc, target.clone())? {
         Planned::Own(own) => {
             let hazards = own.plan().hazards();
-            let name = own.plan().name();
-            refuse_unless_forced(&name, &hazards, own.plan().deletes(), consent)?;
+            refuse_unless_forced(&own.name(), &hazards, own.plan().deletes(), consent)?;
             let needed = if hazards.is_empty() {
                 Consent::Clean
             } else {
                 Consent::Discard
             };
-            return remove_own(&name, own.plan().deletes(), target, needed);
+            return remove_own(&own.name(), target, needed);
         }
         Planned::Elsewhere(plan) => plan,
     };
@@ -926,46 +865,45 @@ fn remove_planned(
             hazardous.force()
         }
     };
-    let removed = ops::remove(svc, approved)?;
-    let mut said = match &removed {
-        Removed::Session(session) => {
-            let mut said = vec![
-                format!(
-                    "killed {}{}",
-                    session.name(),
-                    and_background(session.background())
-                ),
-                "It has no worktree to remove".to_string(),
-            ];
-            if *session.scratch() == ScratchFate::Goes {
-                said.push("Its scratch directory is deleted".to_string());
-            }
-            said
+    Ok(match ops::remove(svc, approved)? {
+        Removed::Session {
+            name,
+            background,
+            scratch,
+        } => {
+            let stopped_or_staying = and_background(&background);
+            let (stopped, staying) = match background {
+                BackgroundFate::Stops(_) => (stopped_or_staying.as_str(), ""),
+                BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => {
+                    ("", stopped_or_staying.as_str())
+                }
+            };
+            format!(
+                "killed {name}{stopped}. It has no worktree to remove{}{staying}",
+                scratch_too(&scratch)
+            )
         }
         Removed::Agent {
             worktree,
             branches,
+            session,
             background,
-            inside,
             warnings,
             ..
         } => {
-            ops::spawn_sweep(svc, std::slice::from_ref(worktree))?;
-            for warning in warnings {
+            ops::spawn_sweep(svc, std::slice::from_ref(&worktree))?;
+            for warning in &warnings {
                 eprintln!("{me} rm: warning: {warning}", me = command::name());
             }
-            let head = format!(
+            format!(
                 "removed {}{}{}{}",
                 worktree.name(),
-                and_branches(branches),
-                and_background(background),
-                with_inside(inside.iter().map(|agent| agent.name().to_string())),
-            );
-            [head].into_iter().chain(stopped_inside(inside)).collect()
+                and_branches(&branches),
+                and_background(&background),
+                staying(worktree.name(), &session)
+            )
         }
-    };
-    said.extend(removed.left_behind());
-    Ok(said.join(". "))
+    })
 }
 
 /// Runs `agent <args>` in a process that outlives this one: outside the
@@ -989,12 +927,7 @@ fn detached_self(args: &[&OsStr]) -> Result<()> {
 
 /// Removing the session this runs in would kill the removal halfway, so
 /// hand it to a detached `agent rm`.
-fn remove_own(
-    name: &SessionName,
-    deletes: Deletes<'_>,
-    target: &Removable,
-    consent: Consent,
-) -> Result<String> {
+fn remove_own(name: &SessionName, target: &Removable, consent: Consent) -> Result<String> {
     let force = match consent {
         Consent::Clean => None,
         Consent::Discard => Some(OsStr::new("--force")),
@@ -1003,8 +936,7 @@ fn remove_own(
     let args: Vec<&OsStr> = args.chain(HandedOver::args(target)).collect();
     detached_self(&args).context("starting the removal")?;
     Ok(format!(
-        "removing {name}{} in the background. This session is about to end",
-        planned_too(deletes)
+        "removing {name} in the background. This session is about to end"
     ))
 }
 
@@ -1108,7 +1040,7 @@ fn rm_one(
             });
         }
         (Some(name), None) => ops::removable(svc, &name)?,
-        (None, None) => ops::here(svc, &cwd()?)?.removable()?,
+        (None, None) => infer_removable(svc)?,
     };
     println!(
         "{me} rm: {}",
@@ -1124,107 +1056,27 @@ fn rm_all(svc: Services<'_>, consent: Consent) -> Result<()> {
         println!("{me} rm: nothing to remove", me = command::name());
         return Ok(());
     }
+    println!("{me} rm --all will remove:", me = command::name());
+    for wt in &worktrees {
+        println!("  {}", wt.path().display());
+    }
+    if ask_line("type 'yes' to proceed: ")? != "yes" {
+        bail!("aborted");
+    }
     let mut failed = 0;
-    let mut fail = |name: &AgentName, why: &anyhow::Error| {
-        failed += 1;
-        eprintln!("{me} rm: {name}: {why:#}", me = command::name());
-    };
-    let mut plans = Vec::new();
-    for worktree in worktrees {
-        let target = Removable::Worktree(worktree.clone());
-        match ops::plan_removal(svc, target.clone()) {
-            Ok(plan) => plans.push((worktree, target, plan)),
-            Err(e) => fail(worktree.name(), &e.into()),
-        }
-    }
-    if !plans.is_empty() {
-        println!("{me} rm --all will remove:", me = command::name());
-        for (worktree, _, plan) in &plans {
-            println!("  {}{}", worktree.path().display(), planned_row(plan));
-            if let Deletes::Agent { strangers, .. } = planned_deletes(plan) {
-                for stranger in strangers {
-                    println!("    {stranger}");
-                }
+    for wt in &worktrees {
+        match remove(svc, &Removable::Worktree(wt.clone()), consent) {
+            Ok(message) => println!("{me} rm: {message}", me = command::name()),
+            Err(e) => {
+                failed += 1;
+                eprintln!("{me} rm: {}: {e:#}", wt.name(), me = command::name());
             }
-        }
-        if ask_line("type 'yes' to proceed: ")? != "yes" {
-            bail!("aborted");
-        }
-    }
-    // Removing the one this runs in can end it.
-    plans.sort_by_key(|(_, _, plan)| matches!(plan, Planned::Own(_)));
-    let mut gone: Vec<AgentName> = Vec::new();
-    for (worktree, target, shown) in plans {
-        let name = worktree.name();
-        // Once one of two worktrees of a name went, what is kept under it is
-        // the other's alone, which its plan can't have known.
-        let is_last_of_name = gone
-            .iter()
-            .any(|gone| gone.as_str().eq_ignore_ascii_case(name.as_str()));
-        // A removal handed over plans again, so it is compared here.
-        let plan = match shown {
-            Planned::Elsewhere(_) if !is_last_of_name => Ok(shown),
-            Planned::Elsewhere(_) | Planned::Own(_) => replan(svc, &target, &shown),
-        };
-        match plan.and_then(|plan| remove_planned(svc, &target, plan, consent)) {
-            Ok(message) => {
-                println!("{me} rm: {message}", me = command::name());
-                gone.push(name.clone());
-            }
-            Err(e) => fail(worktree.name(), &e),
         }
     }
     if failed > 0 {
         bail!("{failed} {}", says("agent(s) not removed"));
     }
     Ok(())
-}
-
-/// The plan for `target` now, refused when the one `shown` doesn't cover it.
-fn replan(
-    svc: Services<'_>,
-    target: &Removable,
-    shown: &Planned<RemovalPlan, OwnRemoval>,
-) -> Result<Planned<RemovalPlan, OwnRemoval>> {
-    let plan = ops::plan_removal(svc, target.clone())?;
-    let covered = match (shown, &plan) {
-        (Planned::Elsewhere(shown), Planned::Elsewhere(now)) => shown.covers(now),
-        (Planned::Own(shown), Planned::Own(now)) => shown.plan().covers(now.plan()),
-        (Planned::Elsewhere(_), Planned::Own(_)) | (Planned::Own(_), Planned::Elsewhere(_)) => {
-            false
-        }
-    };
-    if covered {
-        Ok(plan)
-    } else {
-        let name = match plan {
-            Planned::Elsewhere(plan) => plan.name(),
-            Planned::Own(own) => own.plan().name(),
-        };
-        Err(ops::Error::Changed(name).into())
-    }
-}
-
-/// What goes with a worktree, then what would be lost.
-fn planned_row(plan: &Planned<RemovalPlan, OwnRemoval>) -> String {
-    let hazards = match plan {
-        Planned::Elsewhere(plan) => plan.hazards(),
-        Planned::Own(own) => own.plan().hazards(),
-    };
-    let hazards: Vec<String> = hazards.iter().map(ToString::to_string).collect();
-    let lost = if hazards.is_empty() {
-        String::new()
-    } else {
-        format!(": {}", hazards.join(", "))
-    };
-    format!("{}{lost}", planned_too(planned_deletes(plan)))
-}
-
-fn planned_deletes(plan: &Planned<RemovalPlan, OwnRemoval>) -> Deletes<'_> {
-    match plan {
-        Planned::Elsewhere(plan) => plan.deletes(),
-        Planned::Own(own) => own.plan().deletes(),
-    }
 }
 
 fn ls(svc: Services<'_>) -> Result<()> {
@@ -1245,9 +1097,8 @@ fn ls(svc: Services<'_>) -> Result<()> {
                 None => String::new(),
             };
             let path = e
-                .folder()
-                .known()
-                .map_or_else(|| "-".into(), |at| at.path().display().to_string());
+                .path()
+                .map_or_else(|| "-".into(), |p| p.display().to_string());
             [
                 repo.name().into_owned(),
                 e.name().to_string(),
@@ -1477,9 +1328,14 @@ fn checkout_command(
     harness: &dyn Harness,
 ) -> Result<()> {
     let repo = repo_arg(svc, repo)?.ok_or(ops::Error::NoRepo)?;
-    finish(
-        ops::checkout_launch(svc, &repo, branch, name, harness)?,
+    let name = ops::checkout(svc, &repo, branch, name, harness)?;
+    attach(
+        svc,
+        &Attachable::Agent(name),
+        Seed::None,
+        Some(&repo),
         frontend,
+        harness,
     )
 }
 
@@ -1568,17 +1424,8 @@ fn main() -> Result<()> {
     let editor = Editor::from_env();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let backend = backend(attachment_for(&argv))?;
-    run(command, cli.harness.as_ref(), editor, backend)
-}
-
-fn run(
-    command: Cmd,
-    harness: Option<&HarnessId>,
-    editor: Result<Editor, EditorError>,
-    backend: Backend,
-) -> Result<()> {
     let svc = backend.services();
-    let harness = chosen_harness(svc, harness)?;
+    let harness = chosen_harness(svc, cli.harness.as_ref())?;
     match command {
         Cmd::Tui => agent_tui::run(agent_tui::Options {
             config: config()?,
@@ -1616,14 +1463,6 @@ fn run(
                 harness,
             )
         }
-        Cmd::Quick {
-            prompt,
-            folder,
-            headless,
-        } => finish(
-            ops::quick(svc, &dir_arg(folder)?, prompt, harness)?,
-            Frontend::from_flag(headless),
-        ),
         Cmd::Checkout {
             branch,
             name,
@@ -1682,31 +1521,6 @@ mod tests {
         assert_eq!(attachment_for(&args("tui")), Attachment::Preview);
         assert_eq!(attachment_for(&args("attach fix")), Attachment::Window);
         assert_eq!(attachment_for(&args("repo")), Attachment::Window);
-    }
-
-    #[test]
-    fn an_agent_inside_is_said_to_stop_its_working_background_session() {
-        use agent_core::testing::{Doing, Lurking, World};
-
-        let w = World::new();
-        let worktree = w.agent("fix", Doing::Idle).cwd().to_path_buf();
-        for (name, state) in [
-            ("api-2", SurvivorState::Idle),
-            ("api-3", SurvivorState::Busy),
-        ] {
-            let folder = worktree.join(name);
-            std::fs::create_dir(&folder).expect("creates");
-            w.harnesses.0.lurk(&folder, Lurking::Survivor(state));
-            let cwd = Some(folder);
-            w.add_session(name, SessionStatus::Exited { cwd });
-            w.converses(name);
-        }
-        let target = ops::removable(w.svc(), &"fix".parse().expect("parses")).expect("found");
-        let plan = ops::plan_removal(w.svc(), target).expect("plans");
-        assert_eq!(
-            planned_too(planned_deletes(&plan)),
-            ", with api-3 (exited, stops its working background session), api-2 (exited) inside it"
-        );
     }
 
     #[test]
@@ -1785,40 +1599,6 @@ mod tests {
         assert!(parse(&["--seed", "f"]).is_ok());
         assert!(parse(&["--prompt", "hi"]).is_ok());
         assert!(parse(&["--prompt", "hi", "--seed", "f"]).is_err());
-    }
-
-    fn quick(args: &[&str]) -> Result<(Option<String>, Option<PathBuf>, bool), String> {
-        let argv = ["agent", "quick"].iter().chain(args);
-        match Cli::try_parse_from(argv).map(|cli| cli.command) {
-            Ok(Some(Cmd::Quick {
-                prompt,
-                folder,
-                headless,
-            })) => Ok((prompt.map(|p| p.to_string()), folder, headless)),
-            Ok(_) => panic!("quick is its own command"),
-            Err(refused) => Err(refused.to_string()),
-        }
-    }
-
-    #[test]
-    fn a_quick_prompt_may_start_with_a_hyphen() {
-        for text in ["-v fails, why?", "--headless is broken", "-h says nothing"] {
-            let wanted = |headless| Ok((Some(text.to_string()), Some("docs".into()), headless));
-            assert_eq!(quick(&[text, "--in", "docs"]), wanted(false));
-            assert_eq!(quick(&["--in=docs", "--headless", text]), wanted(true));
-            assert_eq!(quick(&["--in", "docs", text, "--headless"]), wanted(true));
-        }
-    }
-
-    #[test]
-    fn a_mistyped_flag_of_quick_is_refused_and_not_sent_as_its_prompt() {
-        for typo in ["--hedless", "-x", "--dir=docs", "--dir=my docs"] {
-            for args in [&[typo][..], &[typo, "fix it"], &["fix it", typo]] {
-                assert!(quick(args).is_err(), "{args:?}");
-            }
-        }
-        let refused = quick(&["--hedless"]).expect_err("a typo");
-        assert!(refused.contains("there is no such flag"), "{refused}");
     }
 
     #[test]

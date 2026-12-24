@@ -336,7 +336,7 @@ fn unrestartable(why: Unrestartable) -> String {
         Unrestartable::Nowhere(Unstartable::NotOurs) => {
             format!("{} didn't start it", agent_core::command::name())
         }
-        Unrestartable::Nowhere(Unstartable::Stuck(why)) => why.to_string(),
+        Unrestartable::Nowhere(Unstartable::Unhosted(why)) => why.to_string(),
     }
 }
 
@@ -378,13 +378,6 @@ pub(super) fn on_restart_planned(
     Vec::new()
 }
 
-/// The plans less those of a session that goes with another's worktree, which
-/// lists it.
-fn without_those_inside(plans: &[RemovalPlan]) -> Vec<RemovalPlan> {
-    let goes = |plan: &RemovalPlan| plans.iter().any(|other| other.takes(plan));
-    plans.iter().filter(|plan| !goes(plan)).cloned().collect()
-}
-
 /// Once every plan has answered, the confirmation listing them, or an
 /// error when none can go ahead.
 fn confirm_if_gathered(m: &mut Model) {
@@ -418,11 +411,7 @@ fn confirm_if_gathered(m: &mut Model) {
             }
         }
         Gathering::Removals(gather) => {
-            match Several::of(
-                without_those_inside(&gather.planned)
-                    .into_iter()
-                    .map(Proposal::from),
-            ) {
+            match Several::of(gather.planned.into_iter().map(Proposal::from)) {
                 Some(go) => {
                     m.overlay = Overlay::Confirm(Confirm::MarkedRemovals(Box::new(Bulk {
                         go,
@@ -454,12 +443,7 @@ pub(super) fn on_confirm_key(m: &mut Model, confirm: Confirm, code: KeyCode) -> 
             let approved: Vec<_> = bulk.go.into_vec().into_iter().map(Proposal::go).collect();
             let names: Vec<SessionName> = approved
                 .iter()
-                .flat_map(|approved| {
-                    let inside = approved.plan().inside().iter();
-                    inside
-                        .map(|agent| agent.name().clone())
-                        .chain([approved.name()])
-                })
+                .map(agent_core::ops::Approved::name)
                 .collect();
             m.unmark(&names);
             approved

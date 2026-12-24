@@ -1,6 +1,6 @@
 //! In-memory ports for exercising use cases without git, a session host or a disk store.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -14,21 +14,19 @@ use crate::activity::{
     ToolId, TranscriptRef,
 };
 use crate::conversation::OwnConversation;
-use crate::model::{
-    AgentFolder, Head, HostedWorktree, ListedSession, Running, Startable, Worktree,
-};
+use crate::model::{Head, HostedWorktree, ListedSession, Running, Startable, Worktree};
 use crate::names::{BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
 use crate::ops::Services;
 use crate::paths::{AgentWorktree, Layout, RepoRoot};
 use crate::ports::{
     AgentRecord, Attachment, Began, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches,
     CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase,
-    Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError, HarnessId, Harnesses,
-    HeldName, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching, ListError, Listing,
-    Liveness, LocalBranch, Lookup, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead,
-    RemoteBranch, RemoteRef, Rendering, Replaced, RepoWorktrees, Reserved, Seen, SessionHost,
-    SessionInfo, SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState, TranscriptStamp,
-    Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
+    Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError, HarnessId, Harnesses, Hint,
+    HostError, Identity, LaunchCtx, LaunchId, Launching, ListError, Listing, Liveness, LocalBranch,
+    Lookup, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch,
+    RemoteRef, Rendering, Replaced, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo,
+    SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState, TranscriptStamp, Unlisted,
+    Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
@@ -184,7 +182,7 @@ impl Vcs for FakeVcs {
             .collect();
         Ok(RepoWorktrees {
             main: Worktree {
-                path: repo.path().into(),
+                path: self.root.path().into(),
                 head: Head::Detached,
             },
             linked,
@@ -435,8 +433,8 @@ pub struct FakeHost {
     pub written: Mutex<Vec<(SessionName, Vec<u8>)>>,
     /// Creating a session fails, as when the host can't be reached.
     pub create_fails: Mutex<bool>,
-    /// The sessions that can't be killed.
-    pub kill_fails: Mutex<Vec<SessionName>>,
+    /// Killing a session fails.
+    pub kill_fails: Mutex<bool>,
     /// What another checkout starts under the name of the next session
     /// killed, before anything can look again.
     pub taken_over: Mutex<Option<SessionStatus>>,
@@ -455,16 +453,12 @@ pub struct FakeHost {
     lagging: Mutex<Vec<Lag>>,
     /// Another start gets in just before the next session is reserved.
     pub started_first: AtomicBool,
-    /// What happens to the sessions just before each of the next listings.
-    pub before_listing: Mutex<VecDeque<SessionsChange>>,
     reserved: Mutex<Vec<SessionName>>,
     /// How many starts were given an identity.
     launches: AtomicUsize,
     records: Records,
     pub journal: Journal,
 }
-
-pub type SessionsChange = Box<dyn FnOnce(&mut Vec<SessionInfo>) + Send>;
 
 type Records = Arc<Mutex<HashMap<SessionName, AgentRecord>>>;
 
@@ -597,13 +591,7 @@ impl FakeHost {
 /// The sessions as seen while every directory they were launched in is there,
 /// for an [`Observation`](crate::discover::Observation) of made-up paths.
 pub fn standing(sessions: Vec<SessionInfo>) -> SessionListing {
-    standing_recorded(sessions, &[])
-}
-
-/// [`standing`], where the ones that are `recorded` have an agent record.
-pub fn standing_recorded(sessions: Vec<SessionInfo>, recorded: &[SessionName]) -> SessionListing {
-    let standing = sessions.into_iter().map(|session| (session, Now::Standing));
-    SessionListing::made_up(standing, recorded)
+    SessionListing::made_up(sessions.into_iter().map(|session| (session, Now::Standing)))
 }
 
 pub const NAME_LIMIT: NameLimit = NameLimit::new(NonZeroUsize::new(20).expect("nonzero"));
@@ -619,9 +607,6 @@ impl SessionHost for FakeHost {
                 context: "listing sessions".into(),
                 source: std::io::Error::other("host unreadable"),
             });
-        }
-        if let Some(change) = self.before_listing.lock().expect("lock").pop_front() {
-            change(&mut self.sessions.lock().expect("lock"));
         }
         let mut listed = self.sessions.lock().expect("lock").clone();
         let mut lagging = self.lagging.lock().expect("lock");
@@ -727,7 +712,7 @@ impl SessionHost for FakeHost {
             },
         }
         self.journal.push(Step::Kill(name.clone()));
-        if self.kill_fails.lock().expect("lock").contains(name) {
+        if *self.kill_fails.lock().expect("lock") {
             return Err(HostError::Io {
                 context: format!("killing {name}"),
                 source: std::io::Error::other("no host"),
@@ -903,22 +888,7 @@ pub struct MemStore {
     pub scratches: Mutex<Vec<SessionName>>,
     /// Deleting a scratch directory fails.
     pub scratch_fails: AtomicBool,
-    /// The names being held, in lower case.
-    pub held: Mutex<HashSet<String>>,
     pub journal: Journal,
-}
-
-struct MemHeld<'a> {
-    store: &'a MemStore,
-    name: String,
-}
-
-impl HeldName for MemHeld<'_> {}
-
-impl Drop for MemHeld<'_> {
-    fn drop(&mut self) {
-        self.store.held.lock().expect("lock").remove(&self.name);
-    }
 }
 
 impl MemStore {
@@ -993,19 +963,6 @@ impl Store for MemStore {
         }
         records.insert(name.clone(), record.clone());
         Ok(Replaced::Done)
-    }
-
-    fn hold(&self, name: &SessionName) -> Result<Option<Box<dyn HeldName + '_>>, StoreError> {
-        let name = name.as_str().to_ascii_lowercase();
-        let is_free = self.held.lock().expect("lock").insert(name.clone());
-        Ok(is_free.then(|| -> Box<dyn HeldName> { Box::new(MemHeld { store: self, name }) }))
-    }
-
-    fn kept(&self) -> Result<Vec<SessionName>, StoreError> {
-        let mut names = self.recorded()?;
-        names.extend(self.activities.lock().expect("lock").keys().cloned());
-        names.extend(self.scratches.lock().expect("lock").iter().cloned());
-        Ok(names)
     }
 
     fn recorded(&self) -> Result<Vec<SessionName>, StoreError> {
@@ -1157,15 +1114,11 @@ pub enum Lurking {
     Survivor(SurvivorState),
     /// Alive but not stoppable for this many more lookups.
     Appears { after: usize, state: SurvivorState },
-    /// Not there for this many more lookups, then stoppable.
-    Later { after: usize, state: SurvivorState },
     /// Alive and never stoppable, like a process still in its terminal.
     Interactive(SurvivorState),
     /// Alive in a terminal in another directory.
     Elsewhere,
 }
-
-pub type Aftermath = Box<dyn FnOnce() + Send>;
 
 type Lurkers = Arc<Mutex<HashMap<PathBuf, Lurking>>>;
 
@@ -1204,8 +1157,6 @@ pub struct FakeHarness {
     /// Processes left running after their session was killed, by workdir.
     pub survivors: Lurkers,
     pub stop: Arc<Mutex<Stopping>>,
-    /// What else happens once the next survivor is told to stop.
-    pub stopped: Arc<Mutex<Option<Aftermath>>>,
     /// Looking for a survivor fails, as when its registry can't be read.
     pub lookup_fails: AtomicBool,
     /// The harness has no key for pasting an image.
@@ -1237,7 +1188,6 @@ impl FakeHarness {
             calls: Mutex::default(),
             survivors: Lurkers::default(),
             stop: Arc::new(Mutex::new(Stopping::Works)),
-            stopped: Arc::default(),
             lookup_fails: AtomicBool::new(false),
             no_image_paste: AtomicBool::new(false),
             missing: AtomicBool::new(false),
@@ -1260,16 +1210,12 @@ struct FakeProcess {
     workdir: PathBuf,
     survivors: Lurkers,
     stop: Arc<Mutex<Stopping>>,
-    stopped: Arc<Mutex<Option<Aftermath>>>,
     journal: Journal,
 }
 
 impl Stop for FakeProcess {
     fn stop(self: Box<Self>) -> Result<(), HarnessError> {
         self.journal.push(Step::Stop(self.workdir.clone()));
-        if let Some(aftermath) = self.stopped.lock().expect("lock").take() {
-            aftermath();
-        }
         let stopping = *self.stop.lock().expect("lock");
         match stopping {
             Stopping::Works => {
@@ -1343,7 +1289,7 @@ impl Harness for FakeHarness {
 
     fn command_output(
         &self,
-        _: &AgentFolder,
+        _: &Path,
         scratch: Option<&Path>,
         _: &OwnConversation,
         _: &TaskId,
@@ -1381,20 +1327,12 @@ impl Harness for FakeHarness {
                 workdir: workdir.clone(),
                 survivors: Arc::clone(&self.survivors),
                 stop: Arc::clone(&self.stop),
-                stopped: Arc::clone(&self.stopped),
                 journal: self.journal.clone(),
             })
         };
         Ok(match lurkers.get_mut(&workdir) {
             None => Lookup::Gone,
             Some(Lurking::Survivor(state)) => Lookup::Survivor(Survivor::new(*state, process())),
-            Some(Lurking::Later { after, .. }) if *after > 0 => {
-                *after -= 1;
-                Lookup::Gone
-            }
-            Some(Lurking::Later { state, .. }) => {
-                Lookup::Survivor(Survivor::new(*state, process()))
-            }
             Some(Lurking::Appears { after, state }) if *after == 0 => {
                 Lookup::Survivor(Survivor::new(*state, process()))
             }

@@ -10,8 +10,8 @@ use agent_core::activity::{
     Running as RunningCommand, State, Subagent, TaskId, ToolId,
 };
 use agent_core::model::{
-    Entry, EntryKind, EntryState, Removable, Repo, RepoKey, Revival, Running, Snapshot, StartDir,
-    Startable, Stuck, Unstartable,
+    Entry, EntryKind, EntryState, Removable, Repo, RepoKey, Revival, Running, Snapshot, Startable,
+    Unstartable,
 };
 use agent_core::names::{
     AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName,
@@ -25,7 +25,7 @@ use agent_core::ports::{
     ActivityDetail, CallKind, Change, ClientId, FileState, HarnessId, Observation, Place, Progress,
     Readiness, Uncommitted, WorktreeFacts,
 };
-use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal, truncate_end};
+use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal};
 use ratatui::layout::Rect;
 
 use crate::cause::Cause;
@@ -1456,14 +1456,11 @@ pub enum Enter {
     /// Start an exited agent again through `agent`, resuming its
     /// conversation.
     Restart(Startable),
-    /// Let the session host replay a session we never launched.
+    /// Let the session host replay a session we don't own the checkout of.
     Resurrect,
     Start(Startable),
-    Refused(Stuck),
-}
-
-pub(crate) fn cannot_start(name: &SessionName, why: &Stuck) -> String {
-    format!("can't start {name}: {why}")
+    /// The session host can't take the agent's name.
+    Refused(NameError),
 }
 
 impl Enter {
@@ -1708,16 +1705,12 @@ pub enum Answer {
 /// A key a [`Proposal`] offers.
 pub struct Offer {
     pub key: char,
-    pub label: String,
+    pub label: &'static str,
     pub effect: OfferEffect,
 }
 
 /// Stops the session and keeps everything else, when it's running.
 const KILL_ONLY: char = 'd';
-
-/// The most of a name [`KILL_ONLY`]'s label shows, which leaves the box room
-/// for its other keys at 80 columns.
-const KILL_ONLY_COLUMNS: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfferEffect {
@@ -1739,13 +1732,6 @@ impl Proposal {
         match self {
             Self::Clean(approved) => approved.plan(),
             Self::Hazardous(hazardous) => hazardous.plan(),
-        }
-    }
-
-    pub fn loses_work(&self) -> bool {
-        match self {
-            Self::Clean(_) => false,
-            Self::Hazardous(_) => true,
         }
     }
 
@@ -1772,18 +1758,12 @@ impl Proposal {
         let (key, label) = self.primary();
         let remove = Offer {
             key,
-            label: label.to_string(),
+            label,
             effect: OfferEffect::Destroys,
         };
-        let plan = self.plan();
-        let label = if plan.inside().is_empty() {
-            "kill only".to_string()
-        } else {
-            kill_only_label(&plan.name())
-        };
-        let kill = plan.kill_only().map(|_| Offer {
+        let kill = self.plan().kill_only().map(|_| Offer {
             key: KILL_ONLY,
-            label,
+            label: "kill only",
             effect: OfferEffect::Keeps,
         });
         std::iter::once(remove).chain(kill).collect()
@@ -1799,11 +1779,6 @@ impl Proposal {
             _ => Err(self),
         }
     }
-}
-
-fn kill_only_label(name: &SessionName) -> String {
-    let name = truncate_end(name.as_str(), KILL_ONLY_COLUMNS);
-    format!("kill {name} only")
 }
 
 /// An agent that can be messaged.
@@ -2242,7 +2217,7 @@ pub struct Model {
     pub status: Option<Status>,
     pub preview_at: Option<Instant>,
     pub areas: Areas,
-    pub start_dir: Start,
+    pub start_dir: PathBuf,
     pub own_session: Option<SessionName>,
     pub harness: HarnessId,
     pub harness_label: String,
@@ -2325,29 +2300,6 @@ pub struct Model {
     pub pulls: crate::switcher::PullIndex,
 }
 
-/// The directory the TUI was started in, whose repo a worker is asked for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Start {
-    Asking(PathBuf),
-    Answered(StartDir),
-}
-
-impl Start {
-    pub fn path(&self) -> &Path {
-        match self {
-            Self::Asking(path) => path,
-            Self::Answered(dir) => &dir.path,
-        }
-    }
-
-    pub fn dir(&self) -> Option<&StartDir> {
-        match self {
-            Self::Asking(_) => None,
-            Self::Answered(dir) => Some(dir),
-        }
-    }
-}
-
 impl Model {
     pub fn new(
         start_dir: PathBuf,
@@ -2369,7 +2321,7 @@ impl Model {
             status: None,
             preview_at: None,
             areas: Areas::default(),
-            start_dir: Start::Asking(start_dir),
+            start_dir,
             own_session,
             harness,
             harness_label,
@@ -3661,7 +3613,7 @@ impl Model {
             return AgentStatus::Restarting;
         }
         match entry.state() {
-            EntryState::Idle(_) => return AgentStatus::NoSession,
+            EntryState::Idle(_) | EntryState::Unhostable(_) => return AgentStatus::NoSession,
             EntryState::Exited(_) => return AgentStatus::Exited,
             EntryState::Live => {}
         }
@@ -4081,12 +4033,10 @@ impl Model {
             }
             _ if connected => Enter::Attach,
             (_, Some(Starting::Asked(ticket))) => Enter::Await(ticket),
-            (EntryState::Exited(Ok(Revival::Restart(at))), None) => Enter::Restart(at),
-            (EntryState::Exited(Ok(Revival::Resurrect)), None) => Enter::Resurrect,
-            (EntryState::Idle(Ok(at)), None) => Enter::Start(at),
-            (EntryState::Exited(Err(why)) | EntryState::Idle(Err(why)), None) => {
-                Enter::Refused(why)
-            }
+            (EntryState::Exited(Revival::Restart(at)), None) => Enter::Restart(at),
+            (EntryState::Exited(Revival::Resurrect), None) => Enter::Resurrect,
+            (EntryState::Idle(at), None) => Enter::Start(at),
+            (EntryState::Unhostable(why), None) => Enter::Refused(why),
         };
         Reach::Other {
             enter,
@@ -4324,8 +4274,7 @@ impl Model {
             Some(Follow::Restored(name)) if first => {
                 let here = self
                     .snapshot()
-                    .zip(self.start_dir.dir())
-                    .and_then(|(s, dir)| s.containing(dir))
+                    .and_then(|s| s.containing(&self.start_dir))
                     .map(|(_, e)| e.name().clone());
                 let cursor = match here {
                     Some(here) => self.entry_cursor(&here),
@@ -4415,9 +4364,8 @@ impl Model {
                 .and_then(|k| snapshot.repo(k))
                 .and_then(|r| entry_of(lead(visibility, r)))
                 .or_else(|| {
-                    start_dir
-                        .dir()
-                        .and_then(|dir| snapshot.containing(dir))
+                    snapshot
+                        .containing(start_dir)
                         .or_else(|| snapshot.entries().next())
                         .and_then(|(_, e)| entry_of(e))
                 }),
@@ -4447,7 +4395,7 @@ impl Model {
             self.snapshot(),
             &self.catalogue,
             self.own_session.as_ref(),
-            self.start_dir.path(),
+            &self.start_dir,
             self.home.as_deref(),
             self.name_limit,
         )
@@ -4853,7 +4801,7 @@ pub enum NameCheck {
         name: AgentName,
         repo: String,
     },
-    /// An agent that isn't running: ⏎ starts it with the task.
+    /// An agent worktree with no session: ⏎ starts it with the task.
     Idle {
         name: AgentName,
         repo: String,
@@ -4897,18 +4845,15 @@ impl NameCheck {
         let repo = repo.name().into_owned();
         match (entry.kind(), entry.state()) {
             (_, EntryState::Live) => Self::Live { name, repo },
-            (_, EntryState::Exited(Ok(Revival::Resurrect))) => Self::Exited { name, repo },
+            (_, EntryState::Exited(Revival::Resurrect)) => Self::Exited { name, repo },
             (
-                EntryKind::Agent { .. } | EntryKind::Adopted { .. } | EntryKind::Orphan { .. },
-                EntryState::Idle(Ok(at)) | EntryState::Exited(Ok(Revival::Restart(at))),
+                EntryKind::Agent { .. },
+                EntryState::Idle(at) | EntryState::Exited(Revival::Restart(at)),
             ) => Self::Idle { name, repo, at },
-            (
-                EntryKind::Main { .. },
-                EntryState::Exited(Ok(Revival::Restart(_))) | EntryState::Idle(Ok(_)),
-            ) => Self::MainCheckout { repo },
-            (_, EntryState::Exited(Err(why)) | EntryState::Idle(Err(why))) => {
-                Self::Invalid(why.to_string())
+            (_, EntryState::Exited(Revival::Restart(_)) | EntryState::Idle(_)) => {
+                Self::MainCheckout { repo }
             }
+            (_, EntryState::Unhostable(why)) => Self::Invalid(why.to_string()),
         }
     }
 }
@@ -5724,16 +5669,6 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_keys_of_a_removal_fit_80_columns_however_long_its_agents_name_is() {
-        let long = "a-name-as-long-as-any-agent-can-be-given-to-it";
-        let label = kill_only_label(&long.parse().expect("parses"));
-        let keys = format!(" Y discard and remove  d {label}  n/Esc cancel ");
-        assert!(keys.chars().count() <= 74, "{keys}");
-        assert!(label.starts_with("kill a-name"), "{label}");
-        assert!(label.ends_with(" only"), "{label}");
-    }
 
     #[test]
     fn the_next_start_is_the_one_after_going_forward_and_this_sections_going_back_from_inside_it() {

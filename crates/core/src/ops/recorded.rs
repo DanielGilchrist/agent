@@ -1,6 +1,6 @@
 use super::{Delivery, Error, Result, Services, drop_seen, is_live, mark_launch};
 use crate::conversation::OwnConversation;
-use crate::model::{OnDisk, Startable};
+use crate::model::Startable;
 use crate::names::{Prompt, SessionName};
 use crate::ports::{AgentRecord, Harness, HostError, PaneCommand, Replaced, StoreError, Word};
 
@@ -23,11 +23,10 @@ impl<'a> Recorded<'a> {
     /// launched by this one. Closing that needs a lock held across the create.
     pub(super) fn store(
         svc: Services<'a>,
-        on_disk: OnDisk<'a>,
+        at: &'a Startable,
         harness: &dyn Harness,
         prompt: Option<Prompt>,
     ) -> Result<Self> {
-        let at = on_disk.at();
         if is_live(svc, &at.name())? {
             return Err(HostError::Live(at.name()).into());
         }
@@ -106,13 +105,6 @@ impl<'a> Recorded<'a> {
             read = theirs;
         }
     }
-}
-
-pub(super) fn on_disk(at: &Startable) -> Result<OnDisk<'_>> {
-    at.on_disk().map_err(|why| Error::Stuck {
-        name: at.name(),
-        why,
-    })
 }
 
 /// Stores `record` for `name` unless another start replaced `before` first.

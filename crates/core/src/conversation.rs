@@ -73,16 +73,15 @@ fn current(launches: &Launches, activity: Option<&Activity>) -> Option<Current> 
         .or(launched_into.map(|at| Current { at, talk }))
 }
 
-/// The agents other than `name` that were last in the conversation at `at` too.
+/// An agent other than `name` that was last in the conversation at `at` too.
 /// One whose record can't be read is taken at its activity's word.
 pub(crate) fn also_in(
     store: &dyn Store,
     name: &SessionName,
     at: &TranscriptRef,
-) -> Result<Vec<SessionName>, StoreError> {
+) -> Result<Option<SessionName>, StoreError> {
     let activities = store.activities()?;
-    let mut recorded = store.recorded()?;
-    recorded.retain(|other| {
+    Ok(store.recorded()?.into_iter().find(|other| {
         let launches = match store.record(other) {
             Ok(None) => Launches::Never,
             Ok(Some(record)) => record.launches().clone(),
@@ -90,6 +89,5 @@ pub(crate) fn also_in(
         };
         other != name
             && current(&launches, activities.get(other)).is_some_and(|theirs| theirs.at == *at)
-    });
-    Ok(recorded)
+    }))
 }

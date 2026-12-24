@@ -2,7 +2,7 @@
 //! any are marked, and what those bulk actions hold while they run.
 
 use agent_core::names::SessionName;
-use agent_core::ops::{RemovalPlan, RestartApproval, SessionRemoval};
+use agent_core::ops::{RemovalPlan, RestartApproval};
 pub use agent_core::several::Several;
 
 use crate::model::{Proposal, StatusKind, Ticket};
@@ -203,12 +203,7 @@ impl Bulk<Proposal> {
     }
 
     pub fn loses_work(&self) -> bool {
-        self.go.iter().any(Proposal::loses_work)
-    }
-
-    /// The agents that go with the worktrees of the marked ones.
-    pub fn inside(&self) -> impl Iterator<Item = &SessionRemoval> {
-        self.go.iter().flat_map(|p| p.plan().inside())
+        self.go.iter().any(|p| matches!(p, Proposal::Hazardous(_)))
     }
 }
 

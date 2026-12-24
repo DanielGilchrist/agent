@@ -5,13 +5,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::model::{
-    Checkout, Entry, EntryKind, Head, HostedRepo, Hosting, Repo, RepoKey, Snapshot, Unclaimed,
-    Worktree,
+    Checkout, Entry, EntryKind, Head, HostedRepo, Hosting, Repo, RepoKey, Snapshot, Worktree,
 };
 use crate::names::{NameError, NameLimit, SessionName};
-use crate::ops;
 use crate::paths::{Layout, RepoRoot, Unlink, WorktreeState};
-use crate::ports::{RepoWorktrees, SessionHost, Store, Vcs};
+use crate::ports::{HostError, RepoWorktrees, SessionHost, Vcs};
 use crate::process::{CommandError, parallel_map};
 use crate::tenancy::{Occupant, SessionListing, Site, Stray, Tenancy};
 
@@ -151,11 +149,10 @@ enum Candidate {
 pub fn observe(
     vcs: &dyn Vcs,
     host: &dyn SessionHost,
-    store: &dyn Store,
     layout: &Layout,
     listed: &[RepoRoot],
-) -> Result<Observation, ops::Error> {
-    let sessions = SessionListing::look(host, store, layout)?;
+) -> Result<Observation, HostError> {
+    let sessions = SessionListing::look(host, layout)?;
     let (roots, mut warnings) = roots(vcs, &sessions, layout, listed);
     let mut repos = Vec::new();
     for (root, result) in roots.iter().zip(parallel_map(&roots, |r| vcs.worktrees(r))) {
@@ -343,8 +340,7 @@ pub fn assemble(
         .strays(|name| claims.holders.contains_key(name))
         .collect();
     for stray in strays {
-        let session = stray.unclaimed(layout, limit);
-        let (key, kind) = placement(&stray, session, &checkouts);
+        let (key, kind) = placement(&stray, &checkouts);
         claims.add(key, Entry::new(stray.name().clone(), kind));
     }
 
@@ -483,7 +479,6 @@ fn checkouts<'a>(
 /// Where a session that no checkout claimed is shown.
 fn placement(
     stray: &Stray<'_>,
-    session: Unclaimed,
     checkouts: &[(&RepoRoot, &Worktree, Checkout)],
 ) -> (RepoKey, EntryKind) {
     let innermost = checkouts
@@ -493,16 +488,9 @@ fn placement(
     match innermost {
         Some((root, wt, checkout)) => (
             RepoKey::Root((*root).clone()),
-            EntryKind::Adopted {
-                checkout: checkout.clone(),
-                head: wt.head.clone(),
-                session,
-            },
+            stray.adopted(checkout.clone(), wt.head.clone()),
         ),
-        None => (
-            RepoKey::Orphan(stray.name().clone()),
-            EntryKind::Orphan { session },
-        ),
+        None => (RepoKey::Orphan(stray.name().clone()), stray.orphan()),
     }
 }
 
@@ -577,7 +565,7 @@ fn pin_present(grouped: &mut [(RepoKey, Vec<Entry>)], pins: &[SessionName]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{EntryState, Presence, Stuck};
+    use crate::model::{EntryState, Presence};
     use crate::ports::{Identity, SessionInfo, SessionStatus};
     use crate::tenancy::Now;
     use crate::testing::NAME_LIMIT;
@@ -616,7 +604,7 @@ mod tests {
     type Seen = (SessionInfo, Now);
 
     fn listing(sessions: &[Seen]) -> SessionListing {
-        SessionListing::made_up(sessions.iter().cloned(), &[])
+        SessionListing::made_up(sessions.iter().cloned())
     }
 
     fn session(n: &str, presence: Presence, cwd: Option<&str>, now: Now) -> Seen {
@@ -888,7 +876,7 @@ mod tests {
         );
         let idle = repo.entry(&name("idle")).expect("succeeds");
         assert_eq!(idle.presence(), None);
-        let EntryState::Idle(Ok(at)) = idle.state() else {
+        let EntryState::Idle(at) = idle.state() else {
             panic!("idle should be startable")
         };
         assert_eq!(at.cwd(), std::path::Path::new("/w/api/idle"));
@@ -907,22 +895,9 @@ mod tests {
             .expect("listed");
         assert!(matches!(
             long.state(),
-            EntryState::Idle(Err(Stuck::Unhosted(NameError::TooLong { limit: 20, .. })))
+            EntryState::Unhostable(NameError::TooLong { limit: 20, .. })
         ));
         assert!(long.removable().is_some());
-
-        let long = "/w/api/a-worktree-name-over-the-limit";
-        let name = "a-worktree-name-over-the-limit";
-        let obs = Observation {
-            sessions: listing(&[standing(name, Presence::Exited, long)]),
-            ..obs
-        };
-        let snap = snapshot(&obs, &[]);
-        let state = snap.repos()[0].entry(&self::name(name)).map(Entry::state);
-        assert!(matches!(
-            state,
-            Some(EntryState::Exited(Err(Stuck::Unhosted(_))))
-        ));
     }
 
     #[test]

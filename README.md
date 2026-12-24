@@ -99,9 +99,6 @@ Agents can also be managed from the command line. See `--help` for a list of com
 # Start an agent on a new worktree
 agent attach fix-login -e "Fix the login redirect"
 
-# Start an agent in the current folder, with no worktree
-agent quick "Why is this test flaky?"
-
 # Check out a branch or a pull request to work on
 agent checkout https://github.com/owner/repo/pull/123
 

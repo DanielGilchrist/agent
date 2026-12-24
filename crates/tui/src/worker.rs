@@ -11,7 +11,7 @@ use agent_core::actions::CommandLine;
 use agent_core::activity::{Activity, AgentId, Hold, Standing, TaskId, TranscriptRef};
 use agent_core::config::Sources;
 use agent_core::discover;
-use agent_core::model::{AgentFolder, Removable, Snapshot, StartDir, Startable};
+use agent_core::model::{Removable, Snapshot, Startable};
 use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
 use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, Fleet, Kill, Launch, Reached, RemovalPlan, Removed,
@@ -57,8 +57,6 @@ pub enum Msg {
     Mouse(MouseEvent),
     Paste(String),
     Resize,
-    /// Sent once, before the first snapshot.
-    StartDir(StartDir),
     Snapshot(Result<(Snapshot, Vec<String>), Cause>),
     Launched {
         ticket: Ticket,
@@ -190,7 +188,7 @@ pub struct OutputRequest {
     pub name: SessionName,
     pub id: TaskId,
     pub ticket: Ticket,
-    pub folder: AgentFolder,
+    pub workdir: PathBuf,
 }
 
 /// The answer to the [`OutputRequest`] made under `ticket`.
@@ -206,7 +204,11 @@ pub enum Outcome {
         name: SessionName,
         background: BackgroundFate,
     },
-    Removed(Box<Removed>),
+    Removed {
+        name: SessionName,
+        background: BackgroundFate,
+        warnings: Vec<String>,
+    },
     Pinned(SessionName),
     Unpinned(SessionName),
     /// A repo was asked into the list.
@@ -418,26 +420,26 @@ impl Workers {
             .request((key.name().clone(), at), (worktree, key, reuse));
     }
 
-    /// Asks for what subagent `id` of an agent that runs in `folder` has done.
-    pub fn read_subagent(&self, name: SessionName, id: AgentId, folder: AgentFolder) {
-        self.subagents.request((name, id), folder);
+    /// Asks for what subagent `id` of an agent working in `workdir` has done.
+    pub fn read_subagent(&self, name: SessionName, id: AgentId, workdir: PathBuf) {
+        self.subagents.request((name, id), workdir);
     }
 
-    /// Asks for what the agent that runs in `folder` has done this activity.
-    pub fn read_activity(&self, name: SessionName, folder: AgentFolder) {
-        self.activities.request(name, folder);
+    /// Asks for what the agent working in `workdir` has done this activity.
+    pub fn read_activity(&self, name: SessionName, workdir: PathBuf) {
+        self.activities.request(name, workdir);
     }
 
-    /// Asks what background command `id` of the agent that runs in `folder` has
+    /// Asks what background command `id` of the agent working in `workdir` has
     /// printed. A request for it still waiting is replaced and never answered.
     pub fn read_command_output(&self, request: OutputRequest) {
         let OutputRequest {
             name,
             id,
             ticket,
-            folder,
+            workdir,
         } = request;
-        self.outputs.request((name, id), (folder, ticket));
+        self.outputs.request((name, id), (workdir, ticket));
     }
 
     /// Asks what the transcript at `at` says of the activity `standing` proves,
@@ -649,10 +651,10 @@ fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Doc
 }
 
 /// Reads subagent transcripts.
-type SubagentReader = Queue<(SessionName, AgentId), AgentFolder>;
+type SubagentReader = Queue<(SessionName, AgentId), PathBuf>;
 
 /// Reads agents' current activities.
-type ActivityReader = Queue<SessionName, AgentFolder>;
+type ActivityReader = Queue<SessionName, PathBuf>;
 
 /// Serves a queue of reads on `threads` threads. `read` does one and says
 /// what came back. The answer goes out before the key is free again, so a
@@ -694,12 +696,12 @@ fn spawn_subagent_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Sub
         backend,
         msgs,
         SUBAGENT_READERS,
-        |backend, (name, id), folder| {
+        |backend, (name, id), workdir| {
             vec![Msg::Subagent {
                 name: name.clone(),
                 id: id.clone(),
                 detail: ops::harness_for(backend.services(), name)
-                    .and_then(|harness| Ok(harness.subagent(&folder, id)?))
+                    .and_then(|harness| Ok(harness.subagent(&workdir, id)?))
                     .map_err(|e| Cause::of(&e)),
             }]
         },
@@ -718,29 +720,29 @@ fn spawn_transcript_readers(
 }
 
 fn spawn_activity_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<ActivityReader> {
-    spawn_readers(backend, msgs, SUBAGENT_READERS, |backend, name, folder| {
+    spawn_readers(backend, msgs, SUBAGENT_READERS, |backend, name, workdir| {
         vec![Msg::Activity {
             name: name.clone(),
-            detail: ops::activity_detail(backend.services(), name, &folder)
+            detail: ops::activity_detail(backend.services(), name, &workdir)
                 .map_err(|e| Cause::of(&e)),
         }]
     })
 }
 
 /// Reads what background commands have printed.
-type OutputReader = Queue<(SessionName, TaskId), (AgentFolder, Ticket)>;
+type OutputReader = Queue<(SessionName, TaskId), (PathBuf, Ticket)>;
 
 fn spawn_output_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<OutputReader> {
     spawn_readers(
         backend,
         msgs,
         SUBAGENT_READERS,
-        |backend, (name, id), (folder, ticket)| {
+        |backend, (name, id), (workdir, ticket)| {
             vec![Msg::CommandOutput(OutputRead {
                 name: name.clone(),
                 id: id.clone(),
                 ticket,
-                result: ops::command_output(backend.services(), name, &folder, id)
+                result: ops::command_output(backend.services(), name, &workdir, id)
                     .map_err(|e| Cause::of(&e)),
             })]
         },
@@ -941,20 +943,12 @@ fn spawn_lookout(scan: &Scan, msgs: &Sender<Msg>) -> Arc<Lookout> {
 
 /// Two threads: one refreshes the snapshot, coalescing requests. The other
 /// runs user actions in order. A slow refresh never delays an action.
-pub fn spawn(
-    backend: Arc<Backend>,
-    sources: Sources,
-    start_dir: PathBuf,
-    msgs: Sender<Msg>,
-) -> Workers {
+pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Workers {
     let (refresh, refresh_rx) = mpsc::channel::<()>();
     {
         let backend = Arc::clone(&backend);
         let msgs = msgs.clone();
         thread::spawn(move || {
-            if msgs.send(asked_start_dir(&backend, start_dir)).is_err() {
-                return;
-            }
             let mut heard = HashMap::new();
             let mut offered = (Vec::new(), Vec::new());
             loop {
@@ -1156,12 +1150,6 @@ fn run_action(label: &str, launch: &CommandLine, msgs: &Sender<Msg>) -> Result<O
             format!(": {last}")
         }
     )))
-}
-
-/// A directory git can't be asked about counts as in no repo.
-fn asked_start_dir(backend: &Backend, path: PathBuf) -> Msg {
-    let repo = ops::repo_for(backend.services(), &path).ok().flatten();
-    Msg::StartDir(StartDir { path, repo })
 }
 
 fn refreshed_snapshot(backend: &Backend, catalogue: &discover::Catalogue) -> Msg {
@@ -1383,15 +1371,31 @@ fn stop(svc: ops::Services<'_>, kill: &Kill) -> ops::Result<Outcome> {
 }
 
 fn remove(svc: ops::Services<'_>, approved: Approved) -> Result<Outcome, Cause> {
-    let mut removed = ops::remove(svc, approved).map_err(|e| Cause::of(&e))?;
-    if let Removed::Agent {
-        worktree, warnings, ..
-    } = &mut removed
-        && let Err(e) = ops::spawn_sweep(svc, std::slice::from_ref(worktree))
-    {
-        warnings.push(Cause::of(&e).to_string());
+    match ops::remove(svc, approved).map_err(|e| Cause::of(&e))? {
+        Removed::Session {
+            name, background, ..
+        } => Ok(Outcome::Removed {
+            name,
+            background,
+            warnings: Vec::new(),
+        }),
+        Removed::Agent {
+            worktree,
+            background,
+            mut warnings,
+            ..
+        } => {
+            let name = worktree.name().session();
+            if let Err(e) = ops::spawn_sweep(svc, &[worktree]) {
+                warnings.push(Cause::of(&e).to_string());
+            }
+            Ok(Outcome::Removed {
+                name,
+                background,
+                warnings,
+            })
+        }
     }
-    Ok(Outcome::Removed(Box::new(removed)))
 }
 
 fn close_elsewhere(
@@ -1574,31 +1578,6 @@ mod tests {
             attachment: agent_core::ports::Attachment::Window,
         };
         (Arc::new(backend), repo)
-    }
-
-    #[test]
-    fn the_repo_of_the_start_folder_is_answered_before_the_first_snapshot() {
-        use agent_core::testing::{FakeHost, Journal};
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let (backend, repo) = backend_in(dir.path(), FakeHost::with(Journal::default()));
-        let (msgs, replies) = mpsc::channel();
-        let start = repo.path().to_path_buf();
-        let workers = spawn(backend, Sources::default(), start.clone(), msgs);
-        workers.refresh.send(()).expect("asks");
-        let answered = loop {
-            match replies.recv_timeout(PATIENCE).expect("an answer") {
-                Msg::StartDir(answered) => break answered,
-                Msg::Snapshot(_) => panic!("a snapshot came first"),
-                _ => {}
-            }
-        };
-        assert_eq!(
-            answered,
-            StartDir {
-                path: start,
-                repo: Some(repo)
-            }
-        );
     }
 
     #[test]

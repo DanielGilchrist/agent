@@ -16,7 +16,7 @@ use ratatui::layout::Rect;
 
 use crate::clipboard::{ClipboardScanner, ClipboardWrite};
 use crate::escapes::{Sequence, consume};
-use crate::hosted::{pty_size, start_in, to_io};
+use crate::hosted::{pty_size, to_io};
 use crate::{Emulator, Modes, Screen, TermSize};
 
 /// Output chunks buffered before the reader waits for the UI to catch up.
@@ -133,7 +133,7 @@ impl<E: Emulator> Terminal<E> {
         let mut cmd = CommandBuilder::new(spec.program());
         cmd.args(spec.arguments());
         if let Some(cwd) = spec.working_dir() {
-            start_in(&mut cmd, cwd)?;
+            cmd.cwd(cwd);
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");

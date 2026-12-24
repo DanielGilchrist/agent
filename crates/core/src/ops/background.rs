@@ -1,19 +1,12 @@
 //! The process an agent's harness keeps running with no terminal, stopped
 //! along with the agent.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-
 use super::restart::{Patience, clear};
 use super::{Error, Result, Services};
-use crate::activity::TranscriptRef;
 use crate::conversation::{OwnConversation, also_in};
 use crate::model::{Presence, Running};
 use crate::names::SessionName;
-use crate::ports::{Harness, HarnessError, Lookup, SurvivorState};
-use crate::process::parallel_map;
+use crate::ports::{Harness, Lookup, SurvivorState};
 use crate::tenancy::Conversant;
 
 /// What stopping an agent does to the background session of its
@@ -30,11 +23,6 @@ pub enum BackgroundFate {
 }
 
 impl BackgroundFate {
-    /// Whether `now` stops no more than this does.
-    pub(super) fn covers(&self, now: &Self) -> bool {
-        now.stops() <= self.stops()
-    }
-
     fn stops(&self) -> Option<SurvivorState> {
         match self {
             Self::Stops(state) => Some(*state),
@@ -53,11 +41,6 @@ impl BackgroundFate {
             }
             Self::NoneFound | Self::Stops(_) => None,
         }
-    }
-
-    /// [`Self::staying`] as a sentence with no full stop.
-    pub fn left(&self) -> Option<String> {
-        self.staying().map(|why| format!("Any {why}"))
     }
 }
 
@@ -90,37 +73,8 @@ impl From<Running> for Kill {
     }
 }
 
-/// The agents that are stopped together, each as it was seen. One in the
-/// conversation of another of them doesn't keep its background session. One
-/// with no [`Conversant`] is left out, since what is recorded under its name
-/// can be another's.
-pub(super) struct Together(HashMap<SessionName, Member>);
-
-struct Member {
-    workdir: Option<PathBuf>,
-    seen: Presence,
-}
-
-impl Together {
-    pub(super) fn of<'a>(
-        agents: impl IntoIterator<Item = (Option<&'a Conversant>, Presence)>,
-    ) -> Self {
-        let members = agents.into_iter().filter_map(|(agent, seen)| {
-            let agent = agent?;
-            let workdir = agent.workdir().map(Path::to_path_buf);
-            Some((agent.name().clone(), Member { workdir, seen }))
-        });
-        Self(members.collect())
-    }
-}
-
 enum Looked {
-    /// `seen` is live while any agent stopped together with this one runs in
-    /// the conversation, itself included.
-    Found {
-        lookup: Lookup,
-        seen: Presence,
-    },
+    Found(Lookup),
     SharedWith(SessionName),
     Unrecorded,
 }
@@ -142,23 +96,17 @@ fn unlooked(svc: Services<'_>, name: &SessionName) -> BackgroundFate {
 struct Background<'a> {
     svc: Services<'a>,
     harness: &'a dyn Harness,
-    name: &'a SessionName,
-    member: &'a Member,
-    together: &'a Together,
+    agent: Conversant,
 }
 
 impl<'a> Background<'a> {
-    /// `None` when what is kept under the name may be another's, or there is
+    /// `None` when there is no agent whose own the conversation is, or it has
     /// no record.
-    fn of(
-        svc: Services<'a>,
-        name: &'a SessionName,
-        together: &'a Together,
-    ) -> Result<Option<Self>> {
-        let Some(member) = together.0.get(name) else {
+    fn of(svc: Services<'a>, agent: Option<Conversant>) -> Result<Option<Self>> {
+        let Some(agent) = agent else {
             return Ok(None);
         };
-        let Some(record) = svc.store.record(name)? else {
+        let Some(record) = svc.store.record(agent.name())? else {
             return Ok(None);
         };
         let harness = svc
@@ -168,9 +116,7 @@ impl<'a> Background<'a> {
         Ok(Some(Self {
             svc,
             harness,
-            name,
-            member,
-            together,
+            agent,
         }))
     }
 
@@ -178,93 +124,42 @@ impl<'a> Background<'a> {
     /// another process as the session ends. One that was never recorded could
     /// only be guessed from what is in the folder, so nothing is found for it.
     fn look(&self) -> Result<Looked> {
-        let own = OwnConversation::of(self.svc.store, self.name)?;
+        let name = self.agent.name();
+        let own = OwnConversation::of(self.svc.store, name)?;
         let current = match &own {
-            OwnConversation::NotYet => {
-                return Ok(Looked::Found {
-                    lookup: Lookup::Gone,
-                    seen: Presence::Exited,
-                });
-            }
+            OwnConversation::NotYet => return Ok(Looked::Found(Lookup::Gone)),
             OwnConversation::Unrecorded { .. } => return Ok(Looked::Unrecorded),
             OwnConversation::Last { current, .. } => current,
         };
-        let mut in_it = vec![self.member];
-        for other in also_in(self.svc.store, self.name, &current.at)? {
-            match self.together.0.get(&other) {
-                None => return Ok(Looked::SharedWith(other)),
-                Some(member) => in_it.push(member),
-            }
-        }
-        Ok(Looked::Found {
-            lookup: self.find(&own, &in_it)?,
-            seen: if in_it.iter().any(|member| member.seen == Presence::Live) {
-                Presence::Live
-            } else {
-                Presence::Exited
-            },
+        Ok(match also_in(self.svc.store, name, &current.at)? {
+            Some(other) => Looked::SharedWith(other),
+            None => Looked::Found(self.harness.survivor(self.agent.workdir(), &own)?),
         })
     }
 
-    /// What is in the terminal of one agent's folder is elsewhere for another
-    /// in the same conversation, so it is looked for from each.
-    fn find(&self, own: &OwnConversation, in_it: &[&Member]) -> Result<Lookup> {
-        let rank = |lookup: &Lookup| match lookup {
-            Lookup::Gone => 0,
-            Lookup::Elsewhere => 1,
-            Lookup::NotYet(_) => 2,
-            Lookup::Survivor(_) => 3,
-        };
-        let folders: BTreeSet<Option<&Path>> = in_it
-            .iter()
-            .map(|member| member.workdir.as_deref())
-            .collect();
-        let mut found = Lookup::Gone;
-        for folder in folders {
-            let next = self.harness.survivor(folder, own)?;
-            if rank(&next) > rank(&found) {
-                found = next;
+    /// What stopping the agent would stop beside its session, which was
+    /// `seen`. A process in the terminal of a live session is that session's
+    /// own.
+    fn beside(&self, seen: Presence) -> Result<BackgroundFate> {
+        match (self.look()?, seen) {
+            (Looked::SharedWith(other), _) => Ok(BackgroundFate::Stays(other)),
+            (Looked::Unrecorded, _) => Ok(BackgroundFate::Unknown),
+            (Looked::Found(Lookup::Survivor(survivor)), _) => {
+                Ok(BackgroundFate::Stops(survivor.state()))
             }
-        }
-        Ok(found)
-    }
-
-    /// Says which of several agents a harness failed for.
-    fn named(&self, error: Error) -> Error {
-        match error {
-            Error::Harness(HarnessError { context, source }) => Error::Harness(HarnessError {
-                context: format!("{}: {context}", self.name),
-                source,
-            }),
-            named => named,
-        }
-    }
-
-    /// What stopping the agent would stop beside its session. A process in
-    /// the terminal of a live session is that session's own.
-    fn beside(&self) -> Result<BackgroundFate> {
-        let (lookup, seen) = match self.look().map_err(|error| self.named(error))? {
-            Looked::SharedWith(other) => return Ok(BackgroundFate::Stays(other)),
-            Looked::Unrecorded => return Ok(BackgroundFate::Unknown),
-            Looked::Found { lookup, seen } => (lookup, seen),
-        };
-        match (lookup, seen) {
-            (Lookup::Survivor(survivor), _) => Ok(BackgroundFate::Stops(survivor.state())),
-            (Lookup::NotYet(_), Presence::Exited) => Err(Error::StillInTerminal {
-                name: self.name.clone(),
+            (Looked::Found(Lookup::NotYet(_)), Presence::Exited) => Err(Error::StillInTerminal {
+                name: self.agent.name().clone(),
                 label: self.harness.label(),
             }),
-            (Lookup::NotYet(_), Presence::Live) | (Lookup::Elsewhere | Lookup::Gone, _) => {
-                Ok(BackgroundFate::NoneFound)
-            }
+            (Looked::Found(Lookup::NotYet(_)), Presence::Live)
+            | (Looked::Found(Lookup::Elsewhere | Lookup::Gone), _) => Ok(BackgroundFate::NoneFound),
         }
     }
 
     /// Returns what it did once nothing of the conversation runs in the
     /// background. One open in a terminal in another directory is the user's
-    /// and is left. A session that ends can go on in the background, but one
-    /// that had exited has nothing to add to what was `shown`.
-    fn stop(&self, shown: &BackgroundFate, patience: Patience) -> Result<BackgroundFate> {
+    /// and is left.
+    fn stop(&self, patience: Patience) -> Result<BackgroundFate> {
         let mut did = BackgroundFate::NoneFound;
         let lookup = || {
             Ok(match self.look()? {
@@ -276,262 +171,79 @@ impl<'a> Background<'a> {
                     did = BackgroundFate::Unknown;
                     Lookup::Gone
                 }
-                Looked::Found { lookup, seen } => {
-                    if let Lookup::Survivor(survivor) = &lookup {
-                        let more = Some(survivor.state()) > shown.stops();
-                        if did == BackgroundFate::NoneFound && seen == Presence::Exited && more {
-                            return Err(Error::Changed(self.name.clone()));
-                        }
-                        did = BackgroundFate::Stops(survivor.state());
-                    }
-                    lookup
+                Looked::Found(Lookup::Survivor(survivor)) => {
+                    did = BackgroundFate::Stops(survivor.state());
+                    Lookup::Survivor(survivor)
                 }
+                Looked::Found(lookup) => lookup,
             })
         };
-        clear(self.name, self.harness.label(), lookup, patience)?;
+        clear(self.agent.name(), self.harness.label(), lookup, patience)?;
         Ok(did)
     }
 }
 
-/// What stopping an agent, with those it is stopped `together` with, does to
-/// the background session of its conversation.
+/// The background session of an agent whose session was `seen`, which is
+/// `None` when what is kept under its name may be another's.
 pub(super) fn beside(
     svc: Services<'_>,
     name: &SessionName,
-    together: &Together,
+    agent: Option<Conversant>,
+    seen: Presence,
 ) -> Result<BackgroundFate> {
-    match Background::of(svc, name, together)? {
-        Some(background) => background.beside(),
+    match Background::of(svc, agent)? {
+        Some(background) => background.beside(seen),
         None => Ok(unlooked(svc, name)),
     }
 }
 
-/// An agent to stop.
-pub(super) struct ToHalt {
-    pub(super) name: SessionName,
-    /// `None` when what is kept under its name may be another's.
-    pub(super) agent: Option<Conversant>,
-    /// Its session, if the caller found it running.
-    pub(super) running: Option<Running>,
-    /// What the user was shown would stop beside it.
-    pub(super) shown: BackgroundFate,
-}
-
-impl ToHalt {
-    fn seen(&self) -> (Option<&Conversant>, Presence) {
-        let seen = match self.running {
-            Some(_) => Presence::Live,
-            None => Presence::Exited,
-        };
-        (self.agent.as_ref(), seen)
-    }
-
-    /// Refused when its background session is more than the user was shown.
-    fn check(&self, svc: Services<'_>, together: &Together) -> Result<()> {
-        if self.shown.covers(&beside(svc, &self.name, together)?) {
-            Ok(())
-        } else {
-            Err(Error::Changed(self.name.clone()))
-        }
-    }
-
-    fn kill(&self, svc: Services<'_>) -> Result<()> {
-        if let Some(running) = &self.running {
-            svc.host.kill(running)?;
-        }
-        Ok(())
-    }
-
-    fn stop_background(
-        &self,
-        svc: Services<'_>,
-        together: &Together,
-        patience: Patience,
-    ) -> Result<BackgroundFate> {
-        match Background::of(svc, &self.name, together)? {
-            Some(background) => background.stop(&self.shown, patience),
-            None => Ok(unlooked(svc, &self.name)),
-        }
-    }
-}
-
-/// Proof that the session `of` was seen with is killed, if it was running,
-/// and that no background session of its conversation that was its to stop was
-/// left after that. Either can have been started again since.
-pub(super) struct Halted<T> {
-    of: T,
+/// Proof that an agent, and its background session if it stops, were stopped.
+pub(super) struct Halted {
     background: BackgroundFate,
 }
 
-impl<T> Halted<T> {
-    pub(super) fn of(&self) -> &T {
-        &self.of
-    }
-
-    /// With what became of its background session.
-    pub(super) fn into_parts(self) -> (T, BackgroundFate) {
-        (self.of, self.background)
+impl Halted {
+    pub(super) fn into_background(self) -> BackgroundFate {
+        self.background
     }
 }
 
-/// Some of the agents to be removed together couldn't be stopped, so none was
-/// removed.
-#[derive(Debug)]
-pub struct NotStopped {
-    failed: Vec<(SessionName, Arc<Error>)>,
-    /// Those that were running, or whose background session was, and aren't
-    /// any more.
-    stopped: Vec<SessionName>,
-}
-
-impl NotStopped {
-    fn of<'a>(done: impl IntoIterator<Item = (&'a ToHalt, Stopping)>) -> Self {
-        let mut failed = Vec::new();
-        let mut stopped = Vec::new();
-        for (agent, did) in done {
-            let name = agent.name.clone();
-            match did {
-                Err(why) => failed.push((name, why)),
-                Ok(BackgroundFate::Stops(_)) => stopped.push(name),
-                Ok(_) if agent.running.is_some() => stopped.push(name),
-                Ok(_) => {}
-            }
-        }
-        Self { failed, stopped }
-    }
-}
-
-impl fmt::Display for NotStopped {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (name, why) in &self.failed {
-            write!(f, "couldn't stop {name}: {why}. ")?;
-        }
-        match self.stopped.as_slice() {
-            [] => {}
-            [one] => write!(f, "{one} is stopped. ")?,
-            [first @ .., last] => {
-                write!(
-                    f,
-                    "{} and {last} are stopped. ",
-                    super::comma_separated(first)
-                )?;
-            }
-        }
-        f.write_str("Nothing was removed.")
-    }
-}
-
-/// Stops the background session of each conversation once, whichever of the
-/// agents in it asks, and answers all of them with that.
-struct Stops<'a> {
-    svc: Services<'a>,
-    together: &'a Together,
-    patience: Patience,
-    conversations: BTreeMap<TranscriptRef, OnceLock<Stopping>>,
-}
-
-type Stopping = Result<BackgroundFate, Arc<Error>>;
-
-impl<'a> Stops<'a> {
-    fn new(svc: Services<'a>, together: &'a Together, patience: Patience) -> Self {
-        let names = together.0.keys();
-        Self {
-            svc,
-            together,
-            patience,
-            conversations: names
-                .filter_map(|name| Some((conversation(svc, name)?, OnceLock::new())))
-                .collect(),
-        }
-    }
-
-    /// An agent that moved to another conversation since is on its own.
-    fn stop(&self, agent: &ToHalt) -> Stopping {
-        let stop = || {
-            agent
-                .stop_background(self.svc, self.together, self.patience)
-                .map_err(Arc::new)
-        };
-        let of_its_own = self.together.0.contains_key(&agent.name);
-        let at = of_its_own.then(|| conversation(self.svc, &agent.name));
-        match at.flatten().and_then(|at| self.conversations.get(&at)) {
-            Some(once) => once.get_or_init(stop).clone(),
-            None => stop(),
-        }
-    }
-}
-
-/// `None` when it isn't known. A record that can't be read fails the stop,
-/// which reads it again.
-fn conversation(svc: Services<'_>, name: &SessionName) -> Option<TranscriptRef> {
-    match OwnConversation::of(svc.store, name) {
-        Ok(OwnConversation::Last { current, .. }) => Some(current.at),
-        Ok(OwnConversation::NotYet | OwnConversation::Unrecorded { .. }) | Err(_) => None,
-    }
-}
-
-/// Stops one agent and its background session. Refused before touching either
-/// when the background one is more than the user was shown.
-pub(super) fn halt<T>(
+/// Stops the session the caller found `running`, if it was, then the
+/// background one. Refused before touching either when the background one is
+/// more than the user was `shown`.
+pub(super) fn halt(
     svc: Services<'_>,
-    (of, agent): (T, ToHalt),
+    name: &SessionName,
+    agent: Option<Conversant>,
+    running: Option<&Running>,
+    shown: &BackgroundFate,
     patience: Patience,
-) -> Result<Halted<T>> {
-    let alone = Together::of([agent.seen()]);
-    agent.check(svc, &alone)?;
-    agent.kill(svc)?;
-    let background = agent.stop_background(svc, &alone, patience)?;
-    Ok(Halted { of, background })
-}
-
-/// [`halt`] for a worktree's `own` agent and the `others` in it, sessions
-/// first. Refused before touching any when one is refused. After that a
-/// failure of one doesn't keep the rest from being stopped.
-pub(super) fn halt_together<A, B>(
-    svc: Services<'_>,
-    own: (A, ToHalt),
-    others: Vec<(B, ToHalt)>,
-    patience: Patience,
-) -> Result<(Halted<A>, Vec<Halted<B>>)> {
-    let agents: Vec<&ToHalt> = std::iter::once(&own.1)
-        .chain(others.iter().map(|(_, agent)| agent))
-        .collect();
-    let together = Together::of(agents.iter().map(|agent| agent.seen()));
-    each(&agents, |agent| agent.check(svc, &together))?;
-
-    let killed = parallel_map(&agents, |agent| agent.kill(svc).map_err(Arc::new));
-    let killed: Vec<_> = agents.iter().copied().zip(killed).collect();
-    let stops = Stops::new(svc, &together, patience);
-    let done = parallel_map(&killed, |(agent, killed)| {
-        killed.clone().and_then(|()| stops.stop(agent))
-    });
-    let fates: Result<Vec<BackgroundFate>, _> = done.iter().cloned().collect();
-    let Ok([background, backgrounds @ ..]) = fates.as_deref() else {
-        return Err(Error::NotStopped(NotStopped::of(
-            agents.into_iter().zip(done),
-        )));
+) -> Result<Halted> {
+    let seen = running.map_or(Presence::Exited, |_| Presence::Live);
+    let background = Background::of(svc, agent)?;
+    let found = match &background {
+        Some(background) => background.beside(seen)?,
+        None => unlooked(svc, name),
     };
-    let halted = others.into_iter().zip(backgrounds);
-    Ok((
-        Halted {
-            of: own.0,
-            background: background.clone(),
-        },
-        halted
-            .map(|((of, _), background)| Halted {
-                of,
-                background: background.clone(),
-            })
-            .collect(),
-    ))
-}
-
-/// `f` over every one of `items` at once, and the first failure if any.
-pub(super) fn each<T: Sync, R: Send>(
-    items: &[T],
-    f: impl Fn(&T) -> Result<R> + Sync,
-) -> Result<Vec<R>> {
-    parallel_map(items, f).into_iter().collect()
+    if found.stops() > shown.stops() {
+        return Err(Error::Changed(name.clone()));
+    }
+    if let Some(running) = running {
+        svc.host.kill(running)?;
+    }
+    let background = match (background, seen, &found) {
+        (Some(background), Presence::Live, _)
+        | (Some(background), Presence::Exited, BackgroundFate::Stops(_)) => {
+            background.stop(patience)?
+        }
+        (None, ..)
+        | (
+            Some(_),
+            Presence::Exited,
+            BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_),
+        ) => found,
+    };
+    Ok(Halted { background })
 }
 
 /// Stops a session, and the background session of its conversation, and
@@ -553,19 +265,13 @@ pub(super) fn kill_within(
         Conversant::running(svc.host, running)?.ok_or_else(|| Error::Changed(name.clone()))?;
     match shown {
         Shown::Looked(shown) => {
-            let agent = ToHalt {
-                name: name.clone(),
-                agent: Some(agent),
-                running: Some(running.clone()),
-                shown: shown.clone(),
-            };
-            Ok(halt(svc, ((), agent), patience)?.into_parts().1)
+            let halted = halt(svc, name, Some(agent), Some(running), shown, patience)?;
+            Ok(halted.into_background())
         }
         Shown::Unlooked => {
             svc.host.kill(running)?;
-            let alone = Together::of([(Some(&agent), Presence::Live)]);
-            match Background::of(svc, name, &alone)? {
-                Some(background) => background.stop(&BackgroundFate::NoneFound, patience),
+            match Background::of(svc, Some(agent))? {
+                Some(background) => background.stop(patience),
                 None => Ok(BackgroundFate::NoneFound),
             }
         }

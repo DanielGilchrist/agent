@@ -253,7 +253,7 @@ fn a_kill_that_fails_stops_the_restart_before_the_process_is_touched() {
     let w = World::new();
     let at = w.agent("fix", Doing::Idle);
     lurk(&w, &at, Lurking::Survivor(SurvivorState::Idle));
-    w.host.kill_fails.lock().expect("lock").push(session("fix"));
+    *w.host.kill_fails.lock().expect("lock") = true;
     assert!(matches!(run(&w, go(&w, &at)), Err(Error::Host(_))));
     assert_eq!(steps(&w), vec![Step::Kill(session("fix"))]);
 }

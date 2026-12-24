@@ -12,10 +12,7 @@ use crate::activity::{
 };
 use crate::conversation::OwnConversation;
 use crate::discover::{self, Warning};
-use crate::model::{
-    AgentFolder, HostedRepo, HostedWorktree, OnDisk, Presence, Snapshot, Startable, Stuck,
-    Unclaimed, Unstartable,
-};
+use crate::model::{HostedRepo, HostedWorktree, Presence, Snapshot, Startable};
 use crate::names::{
     AgentName, BranchName, Checkout, InvalidPrompt, NameError, NameLimit, Prompt, SessionName,
 };
@@ -27,7 +24,7 @@ use crate::ports::{
     WhenDown, Word, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec, can_run};
-use crate::tenancy::{ClaimedName, ClaimedWorktree, Occupant, Site, TakenBy, Tenancy};
+use crate::tenancy::{Occupant, Site, Tenancy};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -68,19 +65,6 @@ pub enum Error {
     Unstorable(PathBuf),
     #[error("{0} already exists. Move it aside first")]
     Occupied(PathBuf),
-    #[error("{} is not a folder", .0.display())]
-    NotAFolder(PathBuf),
-    #[error("{name} can't be started: {why}")]
-    Stuck { name: SessionName, why: Stuck },
-    #[error("{}", says("no agent is here (pass a name)"))]
-    NobodyHere,
-    #[error("{} here: {} (pass a name)", says("several agents are"), comma_separated(.0))]
-    SeveralHere(Vec<SessionName>),
-    #[error("this runs in {own}, but the folder is {}'s (pass a name)", comma_separated(.here))]
-    AnotherHere {
-        own: SessionName,
-        here: Vec<SessionName>,
-    },
     #[error("{name}'s worktree {} is gone. Run this from its repo to recreate it", .path.display())]
     WorktreeGone { name: SessionName, path: PathBuf },
     #[error("{0} isn't running, so the prompt can't be delivered. Attach first, then send it")]
@@ -95,13 +79,6 @@ pub enum Error {
     ChangedWhileStarting(SessionName),
     #[error("{0} is the session this runs in. Remove it from somewhere else")]
     OwnSession(SessionName),
-    #[error("This runs in {own}, which is inside {removed}. Remove {removed} from somewhere else.")]
-    InsideRemoved {
-        own: SessionName,
-        removed: SessionName,
-    },
-    #[error("{0}")]
-    NotStopped(NotStopped),
     #[error("{0} changed since it was shown. Check it again")]
     Changed(SessionName),
     #[error("the session {0} that was listed is gone. Check it again")]
@@ -136,8 +113,6 @@ pub enum Error {
     NotStartedYet(SessionName),
     #[error("{name} is already the session for {}", .path.display())]
     SessionElsewhere { name: SessionName, path: PathBuf },
-    #[error("{name} is taken. {by}")]
-    Taken { name: SessionName, by: TakenBy },
     #[error("{0} appeared since it was checked. Try again")]
     Appeared(AgentName),
     #[error("{branch} is checked out at {}, {}", .path.display(), says("outside the agent worktrees"))]
@@ -169,11 +144,6 @@ fn not_found(program: &OsStr) -> String {
     } else {
         format!("there is no `{shown}` on your PATH")
     }
-}
-
-fn comma_separated(names: &[SessionName]) -> String {
-    let names: Vec<&str> = names.iter().map(SessionName::as_str).collect();
-    names.join(", ")
 }
 
 fn display_paths(paths: &[PathBuf]) -> String {
@@ -280,7 +250,7 @@ pub struct Refreshed {
 pub fn refresh(svc: Services<'_>, catalogue: &discover::Catalogue) -> Result<Refreshed> {
     let listed = svc.store.repos()?;
     let pins = svc.store.pinned()?;
-    let mut obs = discover::observe(svc.vcs, svc.host, svc.store, svc.layout, &listed)?;
+    let mut obs = discover::observe(svc.vcs, svc.host, svc.layout, &listed)?;
     let assembled =
         discover::assemble_checked(&obs, svc.layout, &pins, catalogue, svc.host.name_limit());
     let mut warnings = assembled.warnings;
@@ -564,35 +534,10 @@ pub(crate) fn plan_attach(facts: &AttachFacts<'_>) -> Result<AttachPlan> {
     Ok(AttachPlan(plan))
 }
 
-/// How an exited agent of ours that no checkout was found for starts again,
-/// `None` for any other session.
-fn plan_again(svc: Services<'_>, session: &SessionInfo) -> Result<Option<AttachPlan>> {
-    match session.status.presence() {
-        Presence::Live => return Ok(None),
-        Presence::Exited => {}
-    }
-    let (snapshot, _) = snapshot(svc)?;
-    let entry = snapshot.entry(&session.name);
-    match entry
-        .and_then(|(_, entry)| entry.unclaimed())
-        .map(Unclaimed::startable)
-    {
-        Some(Ok(at)) => Ok(Some(AttachPlan(Plan::Start(Start::Existing(at))))),
-        Some(Err(Unstartable::Stuck(why))) => Err(Error::Stuck {
-            name: session.name.clone(),
-            why,
-        }),
-        Some(Err(Unstartable::NotOurs)) | None => Ok(None),
-    }
-}
-
 /// How to reach a session that is no agent worktree, such as a repo's own
 /// session. Nothing is created: it is attached or it isn't there.
 pub fn plan_session(svc: Services<'_>, name: &SessionName) -> Result<AttachPlan> {
     let session = find_session(svc, name)?.ok_or_else(|| Error::NotFound(name.clone()))?;
-    if let Some(again) = plan_again(svc, &session)? {
-        return Ok(again);
-    }
     let cwd = match &session.status {
         SessionStatus::Live { cwd } | SessionStatus::Exited { cwd } => cwd.clone(),
     };
@@ -607,11 +552,6 @@ pub fn plan_session(svc: Services<'_>, name: &SessionName) -> Result<AttachPlan>
 pub fn plan(svc: Services<'_>, name: &AgentName, repo: Option<&RepoRoot>) -> Result<AttachPlan> {
     let existing = find_worktree(svc, name)?;
     let session = find_session(svc, &name.session())?;
-    if let (None, Some(session)) = (&existing, &session)
-        && let Some(again) = plan_again(svc, session)?
-    {
-        return Ok(again);
-    }
     plan_attach(&AttachFacts {
         name,
         existing: existing.as_ref(),
@@ -626,10 +566,10 @@ pub fn plan(svc: Services<'_>, name: &AgentName, repo: Option<&RepoRoot>) -> Res
 fn create_worktree(
     svc: Services<'_>,
     repo: &RepoRoot,
-    claimed: &ClaimedWorktree<'_>,
+    new: &HostedWorktree,
     start: &WorktreeStart,
 ) -> Result<()> {
-    let at = claimed.worktree().at();
+    let at = new.at();
     if at.path().exists() {
         return Err(Error::Occupied(at.path().to_path_buf()));
     }
@@ -752,47 +692,39 @@ fn harness_of<'a>(svc: Services<'a>, record: &AgentRecord) -> Result<&'a dyn Har
         .ok_or_else(|| Error::UnknownHarness(record.harness().clone()))
 }
 
-/// Refuses when `plan` would start a harness that isn't installed, or an agent
-/// whose name is taken, for a caller about to ask the user for something first.
-/// The name can still be taken by the time the plan is carried out.
-pub fn check_startable(svc: Services<'_>, plan: &AttachPlan, harness: &dyn Harness) -> Result<()> {
-    let start = match &plan.0 {
-        Plan::Start(start) => start,
-        Plan::Attach { .. } | Plan::Recreate { .. } => return Ok(()),
-    };
-    Installed::for_agent(svc, &plan.session(), harness)?;
-    match start {
-        Start::New { worktree, repo } => {
-            ClaimedWorktree::claim(svc, repo, worktree.clone()).map(drop)
-        }
-        Start::Existing(_) => Ok(()),
+/// Refuses when `plan` would start a harness that isn't installed, for a
+/// caller about to ask the user for something first.
+pub fn check_installed(svc: Services<'_>, plan: &AttachPlan, harness: &dyn Harness) -> Result<()> {
+    match &plan.0 {
+        Plan::Start(_) => Installed::for_agent(svc, &plan.session(), harness).map(|_| ()),
+        Plan::Attach { .. } | Plan::Recreate { .. } => Ok(()),
     }
 }
 
-/// What the background command `task` of `name`, which runs in `folder`, has
+/// What the background command `task` of `name`, working in `workdir`, has
 /// printed, as its harness can find it in the agent's own files and its
 /// scratch directory.
 pub fn command_output(
     svc: Services<'_>,
     name: &SessionName,
-    folder: &AgentFolder,
+    workdir: &Path,
     task: &TaskId,
 ) -> Result<CommandOutput> {
     let harness = harness_for(svc, name)?;
     let scratch = svc.store.existing_scratch(name)?;
     let own = OwnConversation::of(svc.store, name)?;
-    Ok(harness.command_output(folder, scratch.as_deref(), &own, task)?)
+    Ok(harness.command_output(workdir, scratch.as_deref(), &own, task)?)
 }
 
-/// What `name`, which runs in `folder`, has done this activity, as its harness
+/// What `name`, working in `workdir`, has done this activity, as its harness
 /// recorded it in the agent's own conversation.
 pub fn activity_detail(
     svc: Services<'_>,
     name: &SessionName,
-    folder: &AgentFolder,
+    workdir: &Path,
 ) -> Result<Option<ActivityDetail>> {
     let own = OwnConversation::of(svc.store, name)?;
-    Ok(harness_for(svc, name)?.activity_detail(folder, &own)?)
+    Ok(harness_for(svc, name)?.activity_detail(workdir, &own)?)
 }
 
 /// Reads `name`'s transcript for what `standing` asks, and records the move
@@ -956,8 +888,7 @@ pub fn execute(
         // TUI lists it as an orphan until the next refresh after this.
         Plan::Recreate { worktree, repo } => {
             let clear = task.map(|_| check_typeable(svc, &session)).transpose()?;
-            let claimed = ClaimedWorktree::claim(svc, &repo, worktree)?;
-            create_worktree(svc, &repo, &claimed, &WorktreeStart::DefaultBase)?;
+            create_worktree(svc, &repo, &worktree, &WorktreeStart::DefaultBase)?;
             let delivery = match clear.zip(task) {
                 Some((clear, task)) => {
                     type_into(svc, &clear, Injection::Message(task))?;
@@ -965,17 +896,21 @@ pub fn execute(
                 }
                 None => Delivery::None,
             };
-            let cwd = Some(claimed.worktree().at().path().to_path_buf());
+            let cwd = Some(worktree.at().path().to_path_buf());
             Ok(launch_to(svc, &session, cwd, Word::Never, delivery))
         }
         Plan::Start(Start::New { worktree, repo }) => {
             let installed = Installed::for_agent(svc, &session, harness)?;
-            let appeared = worktree.at().name().clone();
-            let claimed = ClaimedWorktree::claim(svc, &repo, worktree)?;
-            let name = claimed.unoccupied().ok_or(Error::Appeared(appeared))?;
-            create_worktree(svc, &repo, &claimed, &WorktreeStart::DefaultBase)?;
+            create_worktree(svc, &repo, &worktree, &WorktreeStart::DefaultBase)?;
+            let before = svc.store.record(&session)?;
             let opened = AgentRecord::in_new_worktree(installed.0.id().clone());
-            start_new(svc, name, installed, &opened, task.cloned())
+            recorded::replace(svc, &session, before.as_ref(), &opened)?;
+            start_found(
+                svc,
+                &Startable::worktree(worktree),
+                installed,
+                task.cloned(),
+            )
         }
         Plan::Start(Start::Existing(at)) => start(svc, &at, harness, task.cloned()),
     }
@@ -1021,32 +956,17 @@ pub fn start(
     prompt: Option<Prompt>,
 ) -> Result<Launch> {
     let installed = Installed::for_agent(svc, &at.name(), harness)?;
-    start_found(svc, on_disk(at)?, installed, prompt)
-}
-
-/// Starts the first session of an agent, whose record is `opened` and not
-/// what another of its name left.
-fn start_new(
-    svc: Services<'_>,
-    claimed: &ClaimedName<'_>,
-    installed: Installed<'_>,
-    opened: &AgentRecord,
-    prompt: Option<Prompt>,
-) -> Result<Launch> {
-    let on_disk = on_disk(claimed.at())?;
-    recorded::replace(svc, &claimed.at().name(), claimed.left(), opened)?;
-    start_found(svc, on_disk, installed, prompt)
+    start_found(svc, at, installed, prompt)
 }
 
 fn start_found(
     svc: Services<'_>,
-    on_disk: OnDisk<'_>,
+    at: &Startable,
     installed: Installed<'_>,
     prompt: Option<Prompt>,
 ) -> Result<Launch> {
     let Installed(harness) = installed;
-    let recorded = Recorded::store(svc, on_disk, harness, prompt)?;
-    let at = on_disk.at();
+    let recorded = Recorded::store(svc, at, harness, prompt)?;
     let delivery = recorded.delivery();
     let word = recorded.create()?;
     let cwd = Some(at.cwd().to_path_buf());
@@ -1075,17 +995,17 @@ pub fn open_repo(svc: Services<'_>, repo: &RepoRoot, harness: &dyn Harness) -> R
 }
 
 /// Attach to the agent whose worktree is `worktree`, starting its session
-/// if it exited or never began, also when its repo was moved. Nothing is
-/// created: a worktree without a checkout is reported, not replaced.
+/// if it exited or never began. Nothing is created: a worktree without a
+/// checkout is reported, not replaced.
 pub fn attach_here(
     svc: Services<'_>,
     worktree: &AgentWorktree,
     harness: &dyn Harness,
 ) -> Result<Launch> {
     match worktree.state() {
-        WorktreeState::Ready | WorktreeState::Unlinked(_) => {}
+        WorktreeState::Ready => {}
         WorktreeState::Initialising => return Err(Error::Creating(worktree.name().clone())),
-        WorktreeState::Gone => {
+        WorktreeState::Unlinked(_) | WorktreeState::Gone => {
             return Err(Error::WorktreeGone {
                 name: worktree.name().session(),
                 path: worktree.path().to_path_buf(),
@@ -1186,17 +1106,17 @@ fn launch_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<
     Ok(spec)
 }
 
-/// Starts or joins the agent on `target` with no prompt, making its worktree
-/// if there is none. With no `name`, a pull request's agent is named after its
-/// number and branch. A pull request from the repo itself is its branch, so
-/// the agent can push to it. One from a fork is its head under `pr/N`.
-pub fn checkout_launch(
+/// Ensure an agent worktree exists for `target`. Returns its name. With
+/// no `name`, a pull request's agent is named after its number and branch.
+/// A pull request from the repo itself is its branch, so the agent can push
+/// to it. One from a fork is its head under `pr/N`.
+pub fn checkout(
     svc: Services<'_>,
     repo: &RepoRoot,
     target: &Checkout,
     name: Option<AgentName>,
     harness: &dyn Harness,
-) -> Result<Launch> {
+) -> Result<AgentName> {
     let (fetch, name) = match target {
         Checkout::Branch(branch) => (Fetch::Branch(branch.clone()), name),
         Checkout::PullRequest(pr) => {
@@ -1211,14 +1131,17 @@ pub fn checkout_launch(
 }
 
 /// The agent for `fetch`'s branch in `repo`: the worktree already on it,
-/// or a new one named `name` (else after the branch).
+/// or a new one named `name` (else after the branch). A branch is taken
+/// from the local branch, else origin's, fetched if unknown. A pull
+/// request head is always fetched, since origin's copy may be stale or
+/// another branch's altogether, and reset onto its `pr/N` branch.
 fn checkout_from(
     svc: Services<'_>,
     repo: &RepoRoot,
     fetch: &Fetch,
     name: Option<AgentName>,
     harness: &dyn Harness,
-) -> Result<Launch> {
+) -> Result<AgentName> {
     let branch = fetch.branch();
     let worktrees = svc.vcs.worktrees(repo)?;
     if worktrees.main.head.branch() == Some(&branch) {
@@ -1233,7 +1156,7 @@ fn checkout_from(
         .find(|wt| wt.head.branch() == Some(&branch))
     {
         return match svc.layout.worktree_at(&wt.path) {
-            Some(aw) => attach_own(svc, &aw, harness),
+            Some(aw) => Ok(aw.name().clone()),
             None => Err(Error::CheckedOutElsewhere {
                 branch,
                 path: wt.path.clone(),
@@ -1263,7 +1186,7 @@ fn checkout_from(
             return Err(Error::Occupied(existing.path().to_path_buf()));
         };
         if head.branch() == Some(&branch) {
-            return attach_own(svc, &existing, harness);
+            return Ok(name);
         }
         return Err(Error::NameTaken {
             name,
@@ -1271,45 +1194,8 @@ fn checkout_from(
         });
     }
     let new = HostedWorktree::admit(svc.host.name_limit(), at)?;
-    let installed = Installed::for_agent(svc, new.host().session(), harness)?;
-    let claimed = ClaimedWorktree::claim(svc, repo, new)?;
-    let start = checkout_start(svc, repo, fetch)?;
-    create_worktree(svc, repo, &claimed, &start)?;
-    if listable(svc, repo).is_ok() {
-        svc.store.list_repo(repo)?;
-    }
-    let Some(name) = claimed.unoccupied() else {
-        return attach_here(svc, claimed.worktree().at(), harness);
-    };
-    let opened = AgentRecord::new(installed.0.id().clone(), None);
-    start_new(svc, name, installed, &opened, None)
-}
-
-/// [`attach_here`], refused when the session of the worktree's name was
-/// launched in another directory.
-fn attach_own(
-    svc: Services<'_>,
-    worktree: &AgentWorktree,
-    harness: &dyn Harness,
-) -> Result<Launch> {
-    match tenancy(svc, &Site::Agent(worktree.clone()))? {
-        Tenancy::Theirs { at } => Err(Error::SessionElsewhere {
-            name: worktree.name().session(),
-            path: at,
-        }),
-        Tenancy::Ours(_) | Tenancy::Unplaced(_) | Tenancy::Vacant(_) => {
-            attach_here(svc, worktree, harness)
-        }
-    }
-}
-
-/// Where a new worktree for `fetch`'s branch starts: the local branch, else
-/// origin's, fetched if unknown. A pull request head is always fetched, since
-/// origin's copy may be stale or another branch's altogether, and reset onto
-/// its `pr/N` branch.
-fn checkout_start(svc: Services<'_>, repo: &RepoRoot, fetch: &Fetch) -> Result<WorktreeStart> {
-    let branch = fetch.branch();
-    Ok(match fetch {
+    Installed::for_agent(svc, new.host().session(), harness)?;
+    let start = match fetch {
         Fetch::PullRequest(_) => {
             svc.vcs.fetch(repo, fetch)?;
             match svc.vcs.remote_branch(repo, &branch)? {
@@ -1332,7 +1218,26 @@ fn checkout_start(svc: Services<'_>, repo: &RepoRoot, fetch: &Fetch) -> Result<W
                 }
             }
         }
-    })
+    };
+    create_worktree(svc, repo, &new, &start)?;
+    if listable(svc, repo).is_ok() {
+        svc.store.list_repo(repo)?;
+    }
+    Ok(name)
+}
+
+/// Checks `target` out as the agent `name` in `repo` and plans reaching
+/// it with no prompt, as `checkout` then `attach` would.
+pub fn checkout_launch(
+    svc: Services<'_>,
+    repo: &RepoRoot,
+    target: &Checkout,
+    name: Option<AgentName>,
+    harness: &dyn Harness,
+) -> Result<Launch> {
+    let name = checkout(svc, repo, target, name, harness)?;
+    let plan = plan(svc, &name, Some(repo))?;
+    execute(svc, plan, None, harness)
 }
 
 /// A plan for a session other than the caller's own, the only kind that can
@@ -1343,15 +1248,12 @@ pub enum Planned<E, O> {
     Own(Own<O>),
 }
 
-impl<E, O> Planned<E, O>
-where
-    Error: From<Own<O>>,
-{
-    /// The plan, refused when it would end the caller's own session.
+impl<E, O> Planned<E, O> {
+    /// The plan, or [`Error::OwnSession`] when it targets the caller's own session.
     pub fn elsewhere(self) -> Result<E> {
         match self {
             Self::Elsewhere(plan) => Ok(plan),
-            Self::Own(own) => Err(own.into()),
+            Self::Own(own) => Err(Error::OwnSession(own.name)),
         }
     }
 }
@@ -1415,18 +1317,15 @@ pub fn spawn_sweep(svc: Services<'_>, removed: &[AgentWorktree]) -> Result<()> {
 }
 
 mod background;
-pub use background::{BackgroundFate, Kill, NotStopped, kill};
+pub use background::{BackgroundFate, Kill, kill};
 mod launch;
 pub use launch::{Delivery, Launch, Reached, StartFailed};
-mod quick;
-pub use quick::{Here, here, quick};
 mod recorded;
-use recorded::{Recorded, on_disk};
+use recorded::Recorded;
 mod removal;
 pub use removal::{
-    Approved, BranchLoss, Consent, Deletes, Doom, DoomedBranch, Hazard, Hazardous, Interrupted,
-    LastSeen, OwnRemoval, RemovalPlan, Removed, SessionRemoval, merged, plan_removal, removable,
-    remove,
+    Approved, BranchLoss, Consent, Deletes, Doom, DoomedBranch, Hazard, Hazardous, OwnRemoval,
+    RemovalPlan, Removed, merged, plan_removal, removable, remove,
 };
 
 mod restart;
