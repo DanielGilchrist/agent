@@ -1,7 +1,9 @@
 //! Suggested agent names from a prompt: a linked issue's identifier and
 //! title if there is one, otherwise the prompt's meaningful words.
 
-use crate::names::{AgentName, BranchName, Checkout, NameLimit, PullRequest};
+use std::num::NonZeroUsize;
+
+use crate::names::{AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest};
 
 /// Words that carry no meaning in a name: articles, pronouns, and the way
 /// people talk to an agent ("can you figure out what's going on here").
@@ -253,6 +255,27 @@ pub fn suggest(prompt: &str, limit: NameLimit) -> Option<Suggestion> {
         })
 }
 
+const NO_REPO: &str = "no-repo";
+
+/// The `nth` name to try for an agent with no repo that does `task`:
+/// `no-repo-` and the words [`suggest`] picks, or `agent` when it picks none,
+/// then the same ending in `-2`, `-3` and so on, all within `limit`.
+pub fn for_no_repo(
+    task: &Prompt,
+    nth: NonZeroUsize,
+    limit: NameLimit,
+) -> Result<AgentName, NameError> {
+    let ending = match nth.get() {
+        1 => String::new(),
+        n => format!("-{n}"),
+    };
+    let around = NO_REPO.len() + "-".len() + ending.len();
+    let words = NonZeroUsize::new(limit.bytes().saturating_sub(around))
+        .and_then(|room| suggest(task.as_str(), NameLimit::new(room)))
+        .map_or_else(|| "agent".into(), |suggested| suggested.name.to_string());
+    limit.agent(&format!("{NO_REPO}-{words}{ending}"))
+}
+
 /// The name for an agent checking `target` out: the branch cut to fit, or
 /// `pr-482` for a pull request whose branch isn't known yet.
 pub fn for_checkout(target: &Checkout, limit: NameLimit) -> Option<AgentName> {
@@ -263,7 +286,7 @@ pub fn for_checkout(target: &Checkout, limit: NameLimit) -> Option<AgentName> {
 }
 
 /// The question to ask a harness's model for a name for `task`.
-pub fn question(task: &crate::names::Prompt, limit: NameLimit) -> crate::names::Prompt {
+pub fn question(task: &Prompt, limit: NameLimit) -> Prompt {
     format!(
         "Reply with only a short kebab-case name (at most {} characters: lowercase letters, digits \
          and hyphens) for a git branch for the task below. No other text.\n\nTask:\n{task}",
@@ -383,6 +406,40 @@ mod tests {
                 .as_deref(),
             Some("eng-42-timezone-bug")
         );
+    }
+
+    #[test]
+    fn an_agent_with_no_repo_is_named_after_its_task_within_the_limit() {
+        let named = |task: &str, nth, bytes| {
+            let limit = NameLimit::new(NonZeroUsize::new(bytes).expect("nonzero"));
+            let nth = NonZeroUsize::new(nth).expect("nonzero");
+            for_no_repo(&task.parse().expect("a prompt"), nth, limit).map(|n| n.to_string())
+        };
+        let long = "pull last week's github stats ".repeat(400);
+        for (task, nth, bytes, name) in [
+            ("pull the github stats", 1, 48, "no-repo-pull-github-stats"),
+            (
+                "pull the github stats",
+                12,
+                48,
+                "no-repo-pull-github-stats-12",
+            ),
+            ("pull the github stats", 2, 21, "no-repo-pull-github-2"),
+            ("pull the github stats", 2, 20, "no-repo-pull-2"),
+            ("?! ... 日本", 1, 48, "no-repo-agent"),
+            ("what is this", 3, 48, "no-repo-agent-3"),
+            (
+                &long,
+                1,
+                48,
+                "no-repo-pull-last-week-github-stats-pull-last",
+            ),
+            (&"x".repeat(9000), 2, 20, "no-repo-xxxxxxxxxx-2"),
+            ("ENG-42: fix it", 1, 48, "no-repo-eng-42-fix"),
+        ] {
+            assert_eq!(named(task, nth, bytes).as_deref(), Ok(name), "{task:.40}");
+        }
+        assert!(named("pull stats", 1, 8).is_err());
     }
 
     #[test]

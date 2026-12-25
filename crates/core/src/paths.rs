@@ -161,6 +161,21 @@ impl OwnFolder {
     }
 }
 
+/// Proof that this start made the folder, so it may delete it again.
+#[derive(Debug)]
+pub(crate) struct ClaimedFolder(OwnFolder);
+
+impl ClaimedFolder {
+    pub(crate) fn folder(&self) -> &OwnFolder {
+        &self.0
+    }
+
+    /// Deletes it, and fails when something is in it.
+    pub(crate) fn unclaim(self) -> io::Result<()> {
+        std::fs::remove_dir(self.0.path)
+    }
+}
+
 /// A directory git may be asked the repo of: never one in
 /// [`own_folders_dir`](Layout::own_folders_dir), since what an agent with no
 /// repo made in its folder is none.
@@ -267,6 +282,13 @@ pub enum WorktreeState {
 /// a repo's.
 fn is_hidden(name: &OsStr) -> bool {
     name.to_string_lossy().starts_with('.')
+}
+
+fn refuse_link(dir: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(dir).is_ok_and(|found| found.is_symlink()) {
+        return Err(io::Error::other("it is a link"));
+    }
+    Ok(())
 }
 
 fn default_root(installed: &str) -> String {
@@ -459,9 +481,7 @@ impl Layout {
     /// the directory they are in is a link, since what is past it isn't ours.
     pub fn own_folders(&self) -> io::Result<Vec<OwnFolder>> {
         let dir = self.own_folders_dir();
-        if std::fs::symlink_metadata(&dir).is_ok_and(|found| found.is_symlink()) {
-            return Err(io::Error::other("it is a link"));
-        }
+        refuse_link(&dir)?;
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) => {
@@ -480,6 +500,21 @@ impl Layout {
         }
         found.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(found)
+    }
+
+    /// Makes the folder of `name`, which only one of several starts at once can
+    /// do. `None` when something is already there. The directory it goes in is
+    /// made when missing.
+    pub(crate) fn claim_folder(&self, name: AgentName) -> io::Result<Option<ClaimedFolder>> {
+        let dir = self.own_folders_dir();
+        refuse_link(&dir)?;
+        std::fs::create_dir_all(&dir)?;
+        let folder = self.own_folder(name);
+        match std::fs::create_dir(&folder.path) {
+            Ok(()) => Ok(Some(ClaimedFolder(folder))),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn trash(&self) -> PathBuf {
@@ -668,8 +703,48 @@ mod tests {
             let link = layout.own_folders_dir();
             std::os::unix::fs::symlink(tmp.path().join(to), &link).expect("links");
             assert!(layout.own_folders().is_err(), "{to}");
+            let name = "stats".parse().expect("parses");
+            assert!(layout.claim_folder(name).is_err(), "{to}");
+            assert!(!tmp.path().join(to).join("stats").exists());
             std::fs::remove_file(link).expect("deletes");
         }
+    }
+
+    #[test]
+    fn only_one_of_the_starts_that_want_a_folder_makes_it() {
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        let layout = Layout::new(tmp.path().join("w")).expect("absolute");
+        let together = std::sync::Barrier::new(8);
+        let mut made = std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        together.wait();
+                        let name = "stats".parse().expect("parses");
+                        layout.claim_folder(name).expect("claims")
+                    })
+                })
+                .collect();
+            let claims = starts.into_iter().map(|s| s.join().expect("ends"));
+            claims.flatten().collect::<Vec<_>>()
+        });
+        let claimed = made.pop().expect("one claims it");
+        assert_eq!(made.len(), 0);
+        let path = claimed.folder().path().to_path_buf();
+        claimed.unclaim().expect("deletes");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_folder_something_was_put_in_is_not_unclaimed() {
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        let layout = Layout::new(tmp.path().join("w")).expect("absolute");
+        let name = "stats".parse().expect("parses");
+        let claimed = layout.claim_folder(name).expect("claims").expect("is free");
+        let file = claimed.folder().path().join("a");
+        std::fs::write(&file, "x").expect("writes");
+        assert!(claimed.unclaim().is_err());
+        assert!(file.exists());
     }
 
     #[test]

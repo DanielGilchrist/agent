@@ -2500,6 +2500,7 @@ mod launch;
 mod no_repo;
 mod removal;
 mod restart;
+mod start_no_repo;
 
 fn branches(names: &[&str]) -> BTreeSet<BranchName> {
     names.iter().map(|n| branch(n)).collect()

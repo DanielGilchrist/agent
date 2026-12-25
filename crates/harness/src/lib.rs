@@ -16,7 +16,7 @@ use agent_core::names::Prompt;
 use agent_core::ports::{
     ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, Harnesses, LaunchCtx,
     Launching, Log, Lookup, Maker, Outcome, PendingPrompt, Probe, Seen, TranscriptStamp,
-    ends_with_report,
+    UsersWords, ends_with_report,
 };
 use agent_core::process::{LaunchSpec, quiet};
 use serde::Deserialize;
@@ -1676,7 +1676,7 @@ fn claude_event(payload: &str) -> Option<Reported> {
             Routed::Main(MainEvent::Prompted(if notification {
                 Input::Notification
             } else {
-                Input::User(long(&prompt))
+                Input::User(UsersWords::from(&*prompt).cut_to(LONG))
             }))
         }
         Hook::PreToolUse {

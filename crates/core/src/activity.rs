@@ -7,6 +7,8 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ports::UsersWords;
+
 mod standing;
 
 pub use standing::{Asking, Going, Move, Standing, Stopped};
@@ -466,7 +468,7 @@ pub enum About {
 /// A prompt the agent received.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
-    User(String),
+    User(UsersWords),
     /// The harness telling the agent something, like a subagent finishing.
     Notification,
 }
@@ -1484,7 +1486,7 @@ impl Activity {
             MainEvent::Compacted => state,
             MainEvent::Prompted(input) => {
                 if let Input::User(text) = input {
-                    self.prompt = Some(text);
+                    self.prompt = Some(text.into());
                     self.prompts += 1;
                     self.prompt_event = self.events + 1;
                     self.keep_background();

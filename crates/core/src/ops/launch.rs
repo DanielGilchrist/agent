@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use super::Error;
 use crate::names::SessionName;
 use crate::ports::{Began, Reason, Word};
 use crate::process::LaunchSpec;
@@ -38,8 +39,8 @@ pub enum Reached {
     Late,
 }
 
-/// The program of a session that was started ended without handing over to
-/// the harness.
+/// An agent's session couldn't be made, or its program ended without handing
+/// over to the harness.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{}", self.told())]
 pub struct StartFailed {
@@ -49,6 +50,15 @@ pub struct StartFailed {
 }
 
 impl StartFailed {
+    /// `why` it failed with its task already on its record.
+    pub(super) fn keeping_its_task(name: SessionName, why: &Error) -> Self {
+        Self {
+            name,
+            why: Reason::said(&why.to_string()),
+            delivery: Delivery::AtLaunch,
+        }
+    }
+
     pub fn told(&self) -> Sentence {
         let kept = match self.delivery {
             Delivery::AtLaunch => ". Its prompt is sent when it starts",

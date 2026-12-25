@@ -1536,6 +1536,8 @@ mod background;
 pub use background::{BackgroundFate, Kill, kill};
 mod launch;
 pub use launch::{Delivery, Launch, Reached, StartFailed};
+mod no_repo;
+pub use no_repo::start_no_repo;
 mod recorded;
 use recorded::Recorded;
 mod removal;

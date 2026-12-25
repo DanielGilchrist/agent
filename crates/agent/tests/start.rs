@@ -100,8 +100,17 @@ impl Scratch {
         claude::env(self.0.path(), self.0.runtime())
     }
 
-    /// Runs it in a terminal until it ends, and gives what it showed.
     fn agent_in_a_terminal(&self, args: &[&str]) -> (String, u32) {
+        self.agent_in_a_watched_terminal(args, |_| {})
+    }
+
+    /// Runs it in a terminal until it ends, and gives what it showed. `watch`
+    /// is given all it has shown each time there is more.
+    fn agent_in_a_watched_terminal(
+        &self,
+        args: &[&str],
+        mut watch: impl FnMut(&str) + Send + 'static,
+    ) -> (String, u32) {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -122,7 +131,11 @@ impl Scratch {
         let mut screen = pair.master.try_clone_reader().expect("a reader");
         let reading = std::thread::spawn(move || {
             let mut shown = Vec::new();
-            let _ = screen.read_to_end(&mut shown);
+            let mut chunk = [0; 4096];
+            while let Ok(read @ 1..) = screen.read(&mut chunk) {
+                shown.extend_from_slice(&chunk[..read]);
+                watch(&String::from_utf8_lossy(&shown));
+            }
             shown
         });
         let code = exit_of(child.as_mut()).exit_code();
@@ -283,4 +296,91 @@ fn a_harness_that_couldnt_be_run_ends_its_agents_record() {
     let activity = store.activity(&"fix".parse().expect("a name"));
     let state = activity.expect("reads").expect("was launched").state;
     assert_eq!(state, agent_core::activity::State::Exited);
+}
+
+const STATS: &str = "pull the github stats";
+
+#[test]
+fn a_new_agent_runs_in_an_empty_folder_of_its_own_and_is_told_its_task() {
+    let scratch = Scratch::new();
+    scratch.runs();
+    let task = scratch.path("task.md");
+    std::fs::write(&task, format!("{STATS}\nand rank them\n")).expect("writes");
+    let from_file = ["new", "--file", task.to_str().expect("UTF-8")];
+    for (args, agent) in [
+        (&["new", STATS][..], "no-repo-pull-github-stats"),
+        (&from_file, "no-repo-pull-github-stats-rank-them"),
+        (&["new", STATS], "no-repo-pull-github-stats-2"),
+    ] {
+        assert_runs(&scratch.agent(args), agent);
+        let launched = scratch.launched_with();
+        let folder = scratch.path("wt/.no-repo").join(agent);
+        let pwd = folder.canonicalize().expect("exists");
+        assert!(launched.contains(STATS), "{launched}");
+        assert!(launched.contains("with no repo"), "{launched}");
+        assert!(
+            launched.contains(&format!("PWD={}\n", pwd.display())),
+            "{launched}"
+        );
+        assert_eq!(std::fs::read_dir(folder).expect("lists").count(), 0);
+        assert_eq!(scratch.state_of(agent), "live");
+    }
+}
+
+#[test]
+fn a_new_agent_whose_harness_couldnt_be_run_is_listed_and_sent_its_task_when_started_again() {
+    let scratch = Scratch::new();
+    scratch.cant_be_run();
+    let first = "no-repo-pull-github-stats";
+    assert_fails(
+        &scratch.agent(&["new", STATS]),
+        &(not_run(&scratch, first) + KEPT),
+    );
+    assert_eq!(scratch.state_of(first), "exited");
+
+    let second = "no-repo-pull-github-stats-2";
+    let shown = scratch.agent_in_a_terminal(&["new", STATS]);
+    let why = not_run(&scratch, second) + KEPT;
+    let started = format!("agent: starting {second}\r\nError: {why}");
+    assert_eq!(shown, (started, 1));
+
+    scratch.runs();
+    assert_runs(&scratch.agent(&["attach", first]), first);
+    let launched = scratch.launched_with();
+    assert!(launched.contains("with no repo"), "{launched}");
+    assert!(launched.contains(STATS), "{launched}");
+    let removed = scratch.agent(&["rm", second]);
+    assert!(removed.status.success(), "{}", said(&removed.stderr));
+    assert!(!scratch.path("wt/.no-repo").join(second).exists());
+}
+
+#[test]
+fn a_new_agent_is_attached_in_a_terminal() {
+    let scratch = Scratch::new();
+    let seen = scratch.path("seen");
+    let script = format!(
+        "#!/bin/sh\necho HARNESS\nuntil [ -e '{}' ]; do sleep 0.05; done\n",
+        seen.display()
+    );
+    claude::stand_in(scratch.0.path(), &script);
+    let (shown, _) = scratch.agent_in_a_watched_terminal(&["new", STATS], move |shown| {
+        if shown.contains("HARNESS") {
+            std::fs::write(&seen, "").expect("writes");
+        }
+    });
+    assert!(shown.contains("HARNESS"), "{shown}");
+    assert!(!shown.contains("is running"), "{shown}");
+}
+
+#[test]
+fn a_task_that_says_nothing_starts_nothing() {
+    let scratch = Scratch::new();
+    scratch.runs();
+    let empty = scratch.path("empty.md");
+    std::fs::write(&empty, " \n").expect("writes");
+    let empty = empty.to_str().expect("UTF-8");
+    for args in [&["new", " "][..], &["new", "--file", empty], &["new"]] {
+        assert!(!scratch.agent(args).status.success(), "{args:?}");
+    }
+    assert!(!scratch.path("wt").exists());
 }

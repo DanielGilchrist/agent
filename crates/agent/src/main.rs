@@ -12,7 +12,7 @@ use agent_core::command;
 use agent_core::config::Config;
 use agent_core::editor::{Editor, EditorError, Target};
 use agent_core::model::{Entry, ListedSession, Presence, Removable, RepoKey};
-use agent_core::names::{AgentName, BranchName, Checkout, Prompt, SessionName};
+use agent_core::names::{AgentName, BranchName, Checkout, InvalidPrompt, Prompt, SessionName};
 use agent_core::ops::{
     self, Backend, BackgroundFate, Consent, Deletes, Delivery, DoomedBranch, Hazard, Launch,
     Planned, Reached, Removed, Services,
@@ -121,6 +121,18 @@ enum Cmd {
         /// the command that attaches, instead of attaching
         #[arg(long)]
         headless: bool,
+    },
+    /// Start an agent with no repo, in an empty folder of its own.
+    ///
+    /// It is named after its task. It waits up to 30 seconds for the harness, and says why if that
+    /// can't run. With no terminal to attach, it then returns
+    #[command(group = ArgGroup::new("work").args(["task", "file"]).required(true))]
+    New {
+        /// What it is to do
+        task: Option<Prompt>,
+        /// Read the task from a file
+        #[arg(long)]
+        file: Option<PathBuf>,
     },
     /// Attach the worktree for <branch> or a GitHub PR link, creating it from a local or origin branch.
     ///
@@ -625,8 +637,18 @@ fn infer_removable(svc: Services<'_>) -> Result<Removable> {
 fn read_prompt(file: &Path) -> Result<Prompt> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    text.parse()
-        .with_context(|| format!("{} is empty", file.display()))
+    text.replace("\r\n", "\n").parse().map_err(|why| match why {
+        InvalidPrompt::Empty => anyhow!("{} is empty", file.display()),
+        InvalidPrompt::Control(_) => anyhow!("{}: {why}", file.display()),
+    })
+}
+
+fn given(text: Option<Prompt>, file: Option<&Path>) -> Result<Prompt> {
+    match (text, file) {
+        (Some(text), _) => Ok(text),
+        (None, Some(file)) => read_prompt(file),
+        (None, None) => unreachable!("clap requires text or --file"),
+    }
 }
 
 fn edit_prompt(name: &AgentName, editor: &Editor) -> Result<Option<Prompt>> {
@@ -783,6 +805,17 @@ fn attach(
     };
     let launch = ops::execute(svc, plan, task.as_ref(), harness)?;
     finish(launch, frontend)
+}
+
+fn new_command(
+    svc: Services<'_>,
+    task: Option<Prompt>,
+    file: Option<&Path>,
+    frontend: Frontend,
+    harness: &dyn Harness,
+) -> Result<()> {
+    let task = given(task, file)?;
+    finish(ops::start_no_repo(svc, &task, harness)?, frontend)
 }
 
 fn consent(force: bool) -> Consent {
@@ -1290,13 +1323,9 @@ fn prompt(
     svc: Services<'_>,
     name: &SessionName,
     text: Option<Prompt>,
-    file: Option<PathBuf>,
+    file: Option<&Path>,
 ) -> Result<()> {
-    let prompt = match (text, file) {
-        (Some(prompt), _) => prompt,
-        (None, Some(file)) => read_prompt(&file)?,
-        (None, None) => unreachable!("clap requires text or --file"),
-    };
+    let prompt = given(text, file)?;
     ops::inject(svc, name, ops::Injection::Message(&prompt))?;
     Ok(())
 }
@@ -1442,11 +1471,15 @@ fn main() -> Result<()> {
         Cmd::Exec { name } => return exec(&name),
         command => command,
     };
+    run(command, cli.harness.as_ref())
+}
+
+fn run(command: Cmd, harness: Option<&HarnessId>) -> Result<()> {
     let editor = Editor::from_env();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let backend = backend(attachment_for(&argv))?;
     let svc = backend.services();
-    let harness = chosen_harness(svc, cli.harness.as_ref())?;
+    let harness = chosen_harness(svc, harness)?;
     match command {
         Cmd::Tui => agent_tui::run(agent_tui::Options {
             config: config()?,
@@ -1484,6 +1517,13 @@ fn main() -> Result<()> {
                 harness,
             )
         }
+        Cmd::New { task, file } => new_command(
+            svc,
+            task,
+            file.as_deref(),
+            Frontend::from_flag(false),
+            harness,
+        ),
         Cmd::Checkout {
             branch,
             name,
@@ -1518,7 +1558,7 @@ fn main() -> Result<()> {
         Cmd::Merged { verbose } => merged(svc, verbose),
         Cmd::Dump { name, reading } => dump(svc, &name, &reading),
         Cmd::Plugin { command } => plugin_command(svc, command),
-        Cmd::Prompt { name, text, file } => prompt(svc, &name, text, file),
+        Cmd::Prompt { name, text, file } => prompt(svc, &name, text, file.as_deref()),
         Cmd::Pin { name } => Ok(ops::pin(svc, &infer_name(svc, name)?)?),
         Cmd::Unpin { name } => Ok(svc.store.unpin(&infer_name(svc, name)?)?),
         Cmd::Session { .. } | Cmd::Update(_) | Cmd::Exec { .. } => {
@@ -1620,6 +1660,35 @@ mod tests {
         assert!(parse(&["--seed", "f"]).is_ok());
         assert!(parse(&["--prompt", "hi"]).is_ok());
         assert!(parse(&["--prompt", "hi", "--seed", "f"]).is_err());
+    }
+
+    #[test]
+    fn a_prompt_file_with_windows_line_endings_is_read_and_only_a_blank_one_is_empty() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let file = dir.path().join("task.md");
+        let read = |text: &str| {
+            std::fs::write(&file, text).expect("writes");
+            read_prompt(&file).map_err(|why| why.to_string())
+        };
+        let lines = read("pull stats\r\nand rank them\r\n").expect("reads");
+        assert_eq!(lines.as_str(), "pull stats\nand rank them\n");
+        let at = file.display();
+        assert_eq!(read(" \r\n"), Err(format!("{at} is empty")));
+        let refused = read("a\u{1b}[201~").expect_err("refused");
+        assert_eq!(
+            refused,
+            format!("{at}: prompt contains a control character ('\\u{{1b}}')")
+        );
+    }
+
+    #[test]
+    fn new_takes_one_task_that_says_something() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["agent", "new"].iter().chain(args));
+        assert!(parse(&["pull stats", "--harness", "claude"]).is_ok());
+        assert!(parse(&["--file", "f"]).is_ok());
+        for refused in [&[][..], &[" \n"], &["a", "--file", "f"], &["--hlep"]] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

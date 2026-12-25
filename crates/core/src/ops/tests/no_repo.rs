@@ -681,7 +681,12 @@ fn the_task_outlives_every_rewrite_of_the_record() {
     kept("a failed start");
     create_fails(&w, false);
     start_fix(&w, &at, Some("second")).expect("starts");
-    assert_eq!(pending_text(&kept("a start")).as_deref(), Some("second"));
+    let sent = pending_text(&kept("a start")).expect("a prompt");
+    assert_eq!(crate::ports::UsersWords::from(&*sent), "second".into());
+    assert!(
+        sent.starts_with("You are in a folder of your own"),
+        "{sent}"
+    );
     exec_fix(&w);
     assert!(matches!(kept("a launch").launches(), Launches::Into(_)));
     let mut record = stored(&w);

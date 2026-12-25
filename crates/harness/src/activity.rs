@@ -7,16 +7,16 @@ use std::time::SystemTime;
 
 use agent_core::activity::TranscriptRef;
 use agent_core::ports::{
-    ActivityDetail, ActivityMark, Asked, Log, Outcome, Progress, ends_with_report,
+    ActivityDetail, ActivityMark, Asked, Log, Outcome, Progress, UsersWords, ends_with_report,
 };
 use serde_json::Value;
 
-use crate::{TAIL_BYTES, TAIL_BYTES_MAX, long, read_tail, text_of, transcript};
+use crate::{LONG, TAIL_BYTES, TAIL_BYTES_MAX, read_tail, text_of, transcript};
 
 /// What the user typed to start an activity.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Opening {
-    pub text: String,
+    pub text: UsersWords,
     /// The `promptId` every record of the activity's user messages shares.
     pub id: String,
     pub at: Option<SystemTime>,
@@ -135,17 +135,17 @@ pub(crate) fn cut(text: &str) -> Cut {
         if first_id.is_none() {
             first_id.clone_from(&id);
         }
-        let opening = |text: String| Opening {
-            text: long(&text),
+        let opening = |text: &str| Opening {
+            text: UsersWords::from(text).cut_to(LONG),
             id: id.clone().unwrap_or_default(),
             at: transcript::written_at(&record),
         };
         match said(&record) {
             Some(Said::Typed(text)) => {
                 command = None;
-                found = Some((start, opening(text)));
+                found = Some((start, opening(&text)));
             }
-            Some(Said::Command(text)) => command = Some((start, opening(text))),
+            Some(Said::Command(text)) => command = Some((start, opening(&text))),
             None => {
                 let own = text_of(record.pointer("/message/content").unwrap_or(&Value::Null));
                 if own.starts_with("<local-command-") {
@@ -210,7 +210,7 @@ pub(crate) fn read(path: &Path) -> io::Result<Option<ActivityDetail>> {
     };
     let truncated = parsed.dropped || cut.opening.is_none();
     let (prompt, started) = match cut.opening {
-        Some(opening) => (Some(opening.text), opening.at),
+        Some(opening) => (Some(opening.text.into()), opening.at),
         None => (None, None),
     };
     Ok(Some(ActivityDetail {
@@ -233,8 +233,8 @@ pub(crate) fn read(path: &Path) -> io::Result<Option<ActivityDetail>> {
 mod tests {
     use super::*;
     use crate::fixtures::{answer, ended, said, typed, use_of, user, write};
-    use agent_core::activity::ToolId;
-    use agent_core::ports::{CallState, LogEntry};
+    use agent_core::activity::{Event, Input, MainEvent, ToolId};
+    use agent_core::ports::{AgentRecord, CallState, LogEntry};
 
     /// An earlier activity, then every kind of user record that isn't a prompt,
     /// then the real one.
@@ -287,7 +287,7 @@ mod tests {
         let text = history().join("\n") + "\n";
         let cut = cut(&text);
         let opening = cut.opening.expect("a prompt");
-        assert_eq!(opening.text, "fix the statusline");
+        assert_eq!(opening.text, "fix the statusline".into());
         assert_eq!(opening.id, "p3");
         assert_eq!(cut.id.as_deref(), Some("p3"));
         assert!(
@@ -318,8 +318,30 @@ mod tests {
         );
         let cut = cut(&format!("{paste}\n{interrupt}\n"));
         assert_eq!(
-            cut.opening.map(|o| o.text).as_deref(),
+            cut.opening.map(|o| String::from(o.text)).as_deref(),
             Some("what is wrong here")
+        );
+    }
+
+    #[test]
+    fn a_first_prompt_is_the_users_words_without_the_intro_they_were_put_behind() {
+        let task = "pull the stats\nand rank them";
+        let record = AgentRecord::with_no_repo(
+            "claude".parse().expect("parses"),
+            task.parse().expect("parses"),
+        );
+        let sent = record.pending().expect("waits").prompt.as_str();
+        let content = serde_json::to_string(sent).expect("serializes");
+        let cut = cut(&user("p1", "2026-11-08T10:00:00.000Z", &content, ""));
+        assert_eq!(
+            cut.opening.map(|o| String::from(o.text)).as_deref(),
+            Some(task)
+        );
+        let hook = serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": sent});
+        let reported = crate::claude_event(&hook.to_string()).expect("an event");
+        assert_eq!(
+            reported.event,
+            Event::Main(MainEvent::Prompted(Input::User(task.into())))
         );
     }
 
@@ -561,7 +583,7 @@ mod tests {
         lines.extend([skill, expansion]);
         let found = cut(&(lines.join("\n") + "\n"));
         assert_eq!(
-            found.opening.map(|o| o.text).as_deref(),
+            found.opening.map(|o| String::from(o.text)).as_deref(),
             Some("/simplify the diff")
         );
 
@@ -578,7 +600,7 @@ mod tests {
         ]);
         let found = cut(&(lines.join("\n") + "\n"));
         assert_eq!(
-            found.opening.map(|o| o.text).as_deref(),
+            found.opening.map(|o| String::from(o.text)).as_deref(),
             Some("fix the statusline"),
             "printing something doesn't end the activity it came in the middle of"
         );
@@ -592,7 +614,10 @@ mod tests {
             said("2026-11-08T10:05:01.000Z", "On it."),
         ]);
         let found = cut(&(lines.join("\n") + "\n"));
-        assert_eq!(found.opening.map(|o| o.text).as_deref(), Some("/loop"));
+        assert_eq!(
+            found.opening.map(|o| String::from(o.text)).as_deref(),
+            Some("/loop")
+        );
     }
 
     #[test]

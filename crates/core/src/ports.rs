@@ -1874,20 +1874,85 @@ pub struct PendingPrompt {
     pub prompt: Prompt,
     #[serde(alias = "queued")]
     pub since: SystemTime,
-    /// Set on the first prompt for a fresh, detached worktree. An older
+    /// Set on the first prompt in a directory made for the agent. An older
     /// binary ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     opening: Option<Opening>,
 }
 
-/// What the first prompt for a fresh worktree says.
+/// What the first prompt in a directory made for the agent says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Opening {
-    /// Only how to begin in the worktree, which the user didn't write.
+    /// Only how to begin there, which the user didn't write.
     Intro,
     /// The user's task, behind the intro.
     Task,
+}
+
+/// How an agent is told to begin in the directory made for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Intro {
+    Worktree,
+    OwnFolder,
+}
+
+impl Intro {
+    const ALL: [Self; 2] = [Self::Worktree, Self::OwnFolder];
+    const LABEL: &str = "Task:";
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Worktree => {
+                "This worktree is detached at the repo's default branch. Once you understand the task, \
+                 create a branch with `git checkout -b <kebab-case-name>` named for it before making any \
+                 changes."
+            }
+            Self::OwnFolder => {
+                "You are in a folder of your own, with no repo. Keep what you make in it. Read \
+                 the user's repos where they are, and don't change them unless asked to."
+            }
+        }
+    }
+
+    fn before(self, task: Option<&Prompt>) -> Prompt {
+        let intro: Prompt = self.text().parse().expect("the intro is a valid prompt");
+        match task {
+            Some(task) => {
+                let label = Self::LABEL.parse().expect("a valid prompt");
+                intro.then(&label).then(task)
+            }
+            None => intro,
+        }
+    }
+}
+
+/// What the user wrote of a prompt an agent was sent, without the intro it was
+/// put behind. An intro sent with no task is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsersWords(String);
+
+impl From<&str> for UsersWords {
+    fn from(sent: &str) -> Self {
+        let task = Intro::ALL.iter().find_map(|intro| {
+            let labelled = sent.strip_prefix(intro.text())?.trim_start();
+            labelled.strip_prefix(Intro::LABEL)
+        });
+        Self(task.unwrap_or(sent).trim().to_owned())
+    }
+}
+
+impl UsersWords {
+    #[must_use]
+    pub fn cut_to(self, chars: usize) -> Self {
+        Self(self.0.chars().take(chars).collect())
+    }
+}
+
+impl From<UsersWords> for String {
+    fn from(words: UsersWords) -> Self {
+        words.0
+    }
 }
 
 impl PendingPrompt {
@@ -1899,22 +1964,13 @@ impl PendingPrompt {
         }
     }
 
-    fn opening(task: Option<&Prompt>) -> Self {
-        let intro: Prompt = "This worktree is detached at the repo's default branch. Once you understand the task, \
-                             create a branch with `git checkout -b <kebab-case-name>` named for it before making any \
-                             changes."
-            .parse()
-            .expect("the intro is a valid prompt");
-        let (prompt, opening) = match task {
-            Some(task) => {
-                let label = "Task:".parse().expect("a valid prompt");
-                (intro.then(&label).then(task), Opening::Task)
-            }
-            None => (intro, Opening::Intro),
-        };
+    fn opening(intro: Intro, task: Option<&Prompt>) -> Self {
         Self {
-            opening: Some(opening),
-            ..Self::now(prompt)
+            opening: Some(match task {
+                Some(_) => Opening::Task,
+                None => Opening::Intro,
+            }),
+            ..Self::now(intro.before(task))
         }
     }
 
@@ -1963,15 +2019,16 @@ impl AgentRecord {
     /// The record of an agent with no repo that was started to do `task`.
     pub fn with_no_repo(harness: HarnessId, task: Prompt) -> Self {
         Self {
-            task: Some(task.clone()),
-            ..Self::new(harness, Some(task))
+            pending: Some(PendingPrompt::opening(Intro::OwnFolder, Some(&task))),
+            task: Some(task),
+            ..Self::new(harness, None)
         }
     }
 
     /// The record of an agent whose worktree was just made.
     pub fn in_new_worktree(harness: HarnessId) -> Self {
         Self {
-            pending: Some(PendingPrompt::opening(None)),
+            pending: Some(PendingPrompt::opening(Intro::Worktree, None)),
             ..Self::new(harness, None)
         }
     }
@@ -1987,11 +2044,18 @@ impl AgentRecord {
         let opens = self.pending.as_ref().is_some_and(|p| p.opening.is_some());
         Self {
             pending: Some(if opens {
-                PendingPrompt::opening(Some(&prompt))
+                PendingPrompt::opening(self.intro(), Some(&prompt))
             } else {
                 PendingPrompt::now(prompt)
             }),
             ..self
+        }
+    }
+
+    fn intro(&self) -> Intro {
+        match self.task {
+            Some(_) => Intro::OwnFolder,
+            None => Intro::Worktree,
         }
     }
 
@@ -2307,6 +2371,26 @@ mod tests {
             Change::tracked("f", Lines::Unknown, TrackedState::Committed).count(),
             Count::Nothing
         );
+    }
+
+    #[test]
+    fn a_first_prompt_is_shown_as_the_users_words_and_any_other_as_it_is() {
+        let harness: HarnessId = "claude".parse().expect("parses");
+        let task = "Task: pull the stats\n\nTask:\n\nand rank them";
+        let prompt: Prompt = task.parse().expect("parses");
+        for record in [
+            AgentRecord::with_no_repo(harness.clone(), prompt.clone()),
+            AgentRecord::in_new_worktree(harness).relaunched(Some(prompt)),
+        ] {
+            let sent = &record.pending().expect("waits").prompt;
+            assert_ne!(sent.as_str(), task);
+            assert_eq!(String::from(UsersWords::from(sent.as_str())), task);
+        }
+        assert_eq!(String::from(UsersWords::from(task)), task);
+        for intro in Intro::ALL {
+            let alone = UsersWords::from(intro.text());
+            assert_eq!(String::from(alone), intro.text());
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::conversation::OwnConversation;
-use crate::discover;
+use crate::discover::{self, Warning};
 use crate::model::{
     Checkout, EntryKind, Head, HostedRepo, ListedSession, Presence, Running, ToStop,
 };
@@ -242,6 +242,12 @@ impl From<Home> for Site {
 }
 
 impl Site {
+    /// `None` when its name is one no session can have.
+    fn main(svc: ops::Services<'_>, root: &RepoRoot) -> Option<Self> {
+        let repo = HostedRepo::admit(svc.host.name_limit(), root.clone());
+        repo.ok().map(Self::Main)
+    }
+
     pub(crate) fn name(&self) -> SessionName {
         match self {
             Self::Main(repo) => repo.host().session().clone(),
@@ -256,6 +262,47 @@ impl Site {
             Self::Agent(worktree) => worktree.path(),
             Self::NoRepo(folder) => folder.path(),
         }
+    }
+}
+
+/// Every agent worktree, main checkout and own folder there is.
+pub(crate) struct Sites {
+    pub(crate) found: Vec<Site>,
+    pub(crate) listed: Vec<RepoRoot>,
+    /// What may keep one out of `found`.
+    pub(crate) warnings: Vec<Warning>,
+}
+
+impl Sites {
+    /// Reads the disk and asks git about every repo.
+    pub(crate) fn look(
+        svc: ops::Services<'_>,
+        sessions: &SessionListing,
+    ) -> Result<Self, ops::Error> {
+        let worktrees = svc.layout.scan_states().map_err(|source| ops::Error::Io {
+            context: format!("scanning {}", svc.layout.root().display()),
+            source,
+        })?;
+        let worktrees = worktrees.into_iter().filter_map(|(at, state)| match state {
+            WorktreeState::Ready | WorktreeState::Initialising | WorktreeState::Unlinked(_) => {
+                Some(Site::Agent(at))
+            }
+            WorktreeState::Gone => None,
+        });
+        let (folders, unread) = match discover::own_folders(svc.layout) {
+            Ok(folders) => (folders, None),
+            Err(warning) => (Vec::new(), Some(warning)),
+        };
+        let listed = svc.store.repos()?;
+        let (roots, warnings) = discover::roots(svc.vcs, sessions, svc.layout, &listed);
+        Ok(Self {
+            found: worktrees
+                .chain(roots.iter().filter_map(|root| Site::main(svc, root)))
+                .chain(folders.into_iter().map(Site::NoRepo))
+                .collect(),
+            listed,
+            warnings: unread.into_iter().chain(warnings).collect(),
+        })
     }
 }
 
@@ -746,41 +793,17 @@ impl Kept {
         is_it: impl Fn(&Site, usize) -> bool,
     ) -> Result<Self, ops::Error> {
         let has_name = |site: &Site| site.name().as_str().eq_ignore_ascii_case(name.as_str());
-        let worktrees = svc.layout.scan_states().map_err(|source| ops::Error::Io {
-            context: format!("scanning {}", svc.layout.root().display()),
-            source,
-        })?;
-        let (folders, unread) = match discover::own_folders(svc.layout) {
-            Ok(folders) => (folders, None),
-            Err(warning) => (Vec::new(), Some(warning)),
-        };
-        let worktrees = worktrees.into_iter().filter_map(|(at, state)| match state {
-            WorktreeState::Ready | WorktreeState::Initialising | WorktreeState::Unlinked(_) => {
-                Some(Site::Agent(at))
-            }
-            WorktreeState::Gone => None,
-        });
-        let main = |root: &RepoRoot| {
-            let repo = HostedRepo::admit(svc.host.name_limit(), root.clone());
-            repo.ok().map(Site::Main)
-        };
-        let listed = svc.store.repos()?;
-        let sessions = SessionListing::look(svc.host, svc.layout)?;
-        let (roots, warnings) = discover::roots(svc.vcs, &sessions, svc.layout, &listed);
-        let named: Vec<Site> = worktrees
-            .chain(roots.iter().filter_map(main))
-            .chain(folders.into_iter().map(Site::NoRepo))
-            .filter(&has_name)
-            .collect();
+        let sites = Sites::look(svc, &SessionListing::look(svc.host, svc.layout)?)?;
+        let named: Vec<&Site> = sites.found.iter().filter(|site| has_name(site)).collect();
         let other = |site: &Site| has_name(site) && !is_it(site, named.len());
         if let Some(site) = named.iter().find(|site| other(site)) {
             return Ok(Self::Shared(Keeper::Namesake(site.path().to_path_buf())));
         }
-        let wanted = |root: &RepoRoot| main(root).is_some_and(|site| other(&site));
-        Ok(unread
+        let wanted = |root: &RepoRoot| Site::main(svc, root).is_some_and(|site| other(&site));
+        Ok(sites
+            .warnings
             .iter()
-            .chain(&warnings)
-            .find(|warning| warning.may_hide(&listed, wanted))
+            .find(|warning| warning.may_hide(&sites.listed, wanted))
             .map_or(Self::Own, |warning| {
                 Self::Shared(Keeper::Unread(warning.to_string()))
             }))

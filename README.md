@@ -112,6 +112,17 @@ agent prompt fix-login "Add a test for that too"
 agent rm fix-login
 ```
 
+#### Without a repo
+`agent new` starts an agent in an empty folder of its own, for a task that doesn't need a repo. `agent rm` removes it with its folder, and refuses if there are files in it
+```sh
+agent new "Pull last week's GitHub stats and rank them"
+```
+
+These folders are in `~/worktrees/.no-repo`. Claude Code asks whether you trust a folder it hasn't seen, so do this once, accept, then exit Claude, and it won't ask for each new one. It asks again in a folder where an agent has run `git init`
+```sh
+mkdir -p ~/worktrees/.no-repo && cd ~/worktrees/.no-repo && claude
+```
+
 ### Where things live
 
 Where files are stored depends on the name you installed it as
