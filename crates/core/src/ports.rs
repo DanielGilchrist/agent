@@ -18,6 +18,7 @@ use crate::model::{self, Head, Presence, Running, Worktree};
 use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName};
 use crate::paths::{AgentWorktree, RepoRoot, Searchable};
 use crate::process::{CommandError, LaunchSpec};
+use crate::sentence::Sentence;
 use crate::size::TermSize;
 use crate::tenancy::{Deletable, DeletableSession, OwnName};
 
@@ -847,7 +848,7 @@ impl fmt::Display for ClientId {
 pub enum HostError {
     #[error("{context}: {source}")]
     Io {
-        context: String,
+        context: Sentence,
         #[source]
         source: io::Error,
     },
@@ -855,12 +856,24 @@ pub enum HostError {
     Detach { client: ClientId, reason: String },
     /// Starting a session failed and it is live: another start won, or its
     /// host came up late.
-    #[error("{0} is already running")]
+    #[error("{}", self.told())]
     Live(SessionName),
     /// The session that was to be stopped or deleted is gone, or was started
     /// again since.
-    #[error("{0} is gone or was started again since")]
+    #[error("{}", self.told())]
     Replaced(SessionName),
+}
+
+impl HostError {
+    /// What it says, with the agent it is about kept apart.
+    pub fn told(&self) -> Sentence {
+        match self {
+            Self::Io { context, source } => context.clone().then(&format!(": {source}")),
+            Self::Detach { .. } => self.to_string().into(),
+            Self::Live(name) => Sentence::opening(name, " is already running"),
+            Self::Replaced(name) => Sentence::opening(name, " is gone or was started again since"),
+        }
+    }
 }
 
 /// A terminal application, by the short name it goes by (`wezterm`, `iTerm`).
@@ -1913,6 +1926,10 @@ pub struct AgentRecord {
     /// An older binary ignores it.
     #[serde(default)]
     launches: Launches,
+    /// All that was typed to start an agent with no repo. An older binary
+    /// ignores it and drops it when it rewrites the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<Prompt>,
 }
 
 impl AgentRecord {
@@ -1921,15 +1938,23 @@ impl AgentRecord {
             harness,
             pending: prompt.map(PendingPrompt::now),
             launches: Launches::Never,
+            task: None,
+        }
+    }
+
+    /// The record of an agent with no repo that was started to do `task`.
+    pub fn with_no_repo(harness: HarnessId, task: Prompt) -> Self {
+        Self {
+            task: Some(task.clone()),
+            ..Self::new(harness, Some(task))
         }
     }
 
     /// The record of an agent whose worktree was just made.
     pub fn in_new_worktree(harness: HarnessId) -> Self {
         Self {
-            harness,
             pending: Some(PendingPrompt::opening(None)),
-            launches: Launches::Never,
+            ..Self::new(harness, None)
         }
     }
 
@@ -1941,15 +1966,14 @@ impl AgentRecord {
         let Some(prompt) = prompt else {
             return self;
         };
-        let opens = self.pending.is_some_and(|p| p.opening.is_some());
+        let opens = self.pending.as_ref().is_some_and(|p| p.opening.is_some());
         Self {
-            harness: self.harness,
             pending: Some(if opens {
                 PendingPrompt::opening(Some(&prompt))
             } else {
                 PendingPrompt::now(prompt)
             }),
-            launches: self.launches,
+            ..self
         }
     }
 
@@ -1975,6 +1999,10 @@ impl AgentRecord {
 
     pub fn harness(&self) -> &HarnessId {
         &self.harness
+    }
+
+    pub fn task(&self) -> Option<&Prompt> {
+        self.task.as_ref()
     }
 
     pub fn pending(&self) -> Option<&PendingPrompt> {

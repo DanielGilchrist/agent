@@ -623,7 +623,7 @@ fn a_restart_skipped_for_a_new_command_says_which_one() {
     batch.answer(&name("two"), Finish::Skipped(stops));
     let m = selected();
     assert_eq!(
-        batch.summary(m.clock.mono()).text,
+        batch.summary(m.clock.mono(), &m).text,
         "skipped two: started running 1 background command: npm run dev"
     );
 }

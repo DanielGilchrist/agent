@@ -60,7 +60,7 @@ pub enum End {
 
 impl End {
     /// What happened to the agent `name`, run by a harness called `label`.
-    pub fn says(self, name: &SessionName, label: &str) -> String {
+    pub fn says(self, name: &impl std::fmt::Display, label: &str) -> String {
         match self {
             Self::Started => format!("restarted {name}"),
             Self::LeftExited => format!("stopped {label} for {name} · stays exited"),

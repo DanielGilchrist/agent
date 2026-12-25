@@ -3,6 +3,7 @@ use std::time::Duration;
 use crate::names::SessionName;
 use crate::ports::{Began, Reason, Word};
 use crate::process::LaunchSpec;
+use crate::sentence::Sentence;
 
 /// How long a session's program has to hand over to the harness. Working out
 /// how to resume can mean stopping a background session first, which takes
@@ -40,7 +41,7 @@ pub enum Reached {
 /// The program of a session that was started ended without handing over to
 /// the harness.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{name} didn't start: {why}{}", self.kept())]
+#[error("{}", self.told())]
 pub struct StartFailed {
     name: SessionName,
     why: Reason,
@@ -48,11 +49,12 @@ pub struct StartFailed {
 }
 
 impl StartFailed {
-    fn kept(&self) -> &'static str {
-        match self.delivery {
+    pub fn told(&self) -> Sentence {
+        let kept = match self.delivery {
             Delivery::AtLaunch => ". Its prompt is sent when it starts",
             Delivery::Injected | Delivery::None => "",
-        }
+        };
+        Sentence::opening(&self.name, format!(" didn't start: {}{kept}", self.why))
     }
 }
 

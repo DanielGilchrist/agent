@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use agent_core::activity::{Liveness, Subagent, TaskId};
-use agent_core::model::{Entry, Head, Repo, RepoKey, Snapshot};
+use agent_core::model::{Called, Entry, EntryKind, Head, Repo, RepoKey, Snapshot};
 use agent_core::names::SessionName;
 use agent_core::ports::{Compared, DiffStat, Edit, FileState, WorktreeFacts};
 use ratatui::Frame;
@@ -27,8 +27,8 @@ use super::{
 use crate::cause::Cause;
 use crate::model::{
     ActivityHit, ActivityRow, AgentStatus, Commands, Cursor, Doing, Drawn, Extent, Failure,
-    FirstLine, Fold, ListScroll, Listed, Model, Panel as Focused, Placement, Presence, Pulse, Row,
-    Spot, Target, WorkRoom,
+    FirstLine, Fold, ListScroll, Listed, Mention, Model, Panel as Focused, Placement, Presence,
+    Pulse, Row, Spot, Target, WorkRoom,
 };
 use crate::tree::{ChangesScope, Counts, Node, TreeRow};
 
@@ -469,7 +469,8 @@ impl<'m> Deck<'m> {
     /// Glyph and name, then `↳n` while subagents run and `⌁n` while commands
     /// do, each unless line 2 says so. On the right: the repo in the Needs
     /// you and Pinned tabs, the time in state, the pin
-    /// and a shared marker. When the name would get fewer than
+    /// and a shared marker. A title is cut before the counts after it, where a
+    /// long name is cut with them. When the name would get fewer than
     /// [`NAME_MIN`] columns, the repo goes first, then a finished agent's
     /// time.
     fn line1(
@@ -488,28 +489,32 @@ impl<'m> Deck<'m> {
             Span::raw(" "),
         ];
         let fixed = line_width(&left);
+        let running: Vec<Span<'static>> = subagents
+            .map(|n| Span::styled(format!(" ↳{n}"), dim()))
+            .into_iter()
+            .chain(commands.map(|n| Span::styled(format!(" {COMMAND_GLYPH}{n}"), dim())))
+            .collect();
         let shows_pin = entry.pin().is_some() && !matches!(title, Title::Pinned(_));
         let mut repo = None;
+        let mut named = Vec::new();
         match title {
             Title::Repo(name) | Title::MainChild(name) => {
-                left.push(Span::styled(name, style));
+                named.push(Span::styled(name, style));
                 if let Some(Head::Branch(branch)) = entry.head() {
-                    left.push(Span::styled(format!(" {branch}"), dim()));
+                    named.push(Span::styled(format!(" {branch}"), dim()));
                 }
             }
             Title::Inbox(name) | Title::Pinned(name) => {
-                left.push(Span::styled(entry.label().to_string(), style));
+                named.push(Span::styled(entry.label().to_string(), style));
                 repo = match self.form {
                     Form::Long => Some(name),
                     Form::Short => None,
                 };
             }
             Title::Label | Title::Child => {
-                left.push(Span::styled(entry.label().to_string(), style));
+                named.push(Span::styled(entry.label().to_string(), style));
             }
         }
-        left.extend(subagents.map(|n| Span::styled(format!(" ↳{n}"), dim())));
-        left.extend(commands.map(|n| Span::styled(format!(" {COMMAND_GLYPH}{n}"), dim())));
         let mut time = time_in_state(status, m.clock.wall());
         let mut markers = Vec::new();
         if shows_pin {
@@ -545,7 +550,18 @@ impl<'m> Deck<'m> {
         if squeezed(&right(&repo, &time)) && matches!(status, AgentStatus::Done { .. }) {
             time.clear();
         }
-        justify(left, right(&repo, &time), self.content)
+        let right = right(&repo, &time);
+        let named = match entry.called() {
+            Called::Name(_) => named,
+            Called::Title(_) => {
+                let beside =
+                    line_width(&running) + line_width(&right) + usize::from(!right.is_empty());
+                fit(named, self.content.saturating_sub(fixed + beside))
+            }
+        };
+        left.extend(named);
+        left.extend(running);
+        justify(left, right, self.content)
     }
 
     fn repo_line(&self, repo: &Repo, fold: Fold, selected: bool) -> Line<'static> {
@@ -1182,7 +1198,13 @@ fn window(total: usize, rows: usize, cursor: Option<usize>) -> (usize, usize) {
     }
 }
 
-/// What [3]'s title says: the totals, and how many files are shared.
+enum ChangesTitle {
+    /// An agent with no repo has nothing for the tabs to list.
+    NoRepo,
+    Tabs(Changes),
+}
+
+/// The tabs, the totals, and how many files are shared.
 struct Changes {
     /// What git read, once it has been.
     counted: Option<Counted>,
@@ -1226,7 +1248,7 @@ fn list(deck: &Deck<'_>, snapshot: &Snapshot, rows: &[Row], cursor: Option<&Curs
                     continue;
                 };
                 let repo_name = repo.name().into_owned();
-                let beside = repo_name != entry.label();
+                let beside = repo_name != entry.name().as_str();
                 let title = match place {
                     Placement::Nested if entry.is_main() => Title::MainChild(repo_name),
                     _ if entry.is_main() => Title::Repo(repo_name),
@@ -1319,7 +1341,7 @@ struct Laid {
     /// Whether the column had room for [3].
     room: WorkRoom,
     /// [3], while the selected agent has changes and there's room.
-    changes: Option<(Panel, Changes)>,
+    changes: Option<(Panel, ChangesTitle)>,
 }
 
 /// Rows [2] shows at most, whatever it has.
@@ -1486,7 +1508,7 @@ impl FactRows {
     }
 }
 
-/// Why [3] has nothing to list, so its one row can say.
+/// Why [3] has nothing to list, so it can say.
 enum Vacancy<'a> {
     /// The facts were read and the tab lists nothing.
     NoChanges(&'a WorktreeFacts),
@@ -1496,18 +1518,52 @@ enum Vacancy<'a> {
     NotRead,
     /// It has no checkout to read.
     NoCheckout,
+    NoRepo,
     Unreadable(Cause),
 }
 
+/// The key that opens the folder of an agent with no repo. While that key does
+/// something else it is blank, so the panel keeps its size when the focus moves.
+fn folder_key(m: &Model) -> String {
+    let key = "e";
+    if crate::keymap::opens_folder(m, key) {
+        format!("{key} opens its folder")
+    } else {
+        String::new()
+    }
+}
+
 impl Vacancy<'_> {
-    fn text(&self) -> String {
+    fn why(&self, m: &Model) -> String {
         match self {
             Self::NoChanges(_) => "no changes".to_string(),
             Self::Reading => "reading git…".to_string(),
             Self::NotRead => "git not read yet".to_string(),
             Self::NoCheckout => "no checkout".to_string(),
-            Self::Unreadable(why) => format!("git: {}", gist_of(&why.to_string()).0),
+            Self::NoRepo => RepoKey::NoRepo.name().into_owned(),
+            Self::Unreadable(why) => format!("git: {}", gist_of(&why.says(m)).0),
         }
+    }
+
+    /// What is on the row under why.
+    fn under(&self) -> Option<fn(&Model) -> String> {
+        match self {
+            Self::NoRepo => Some(folder_key),
+            Self::NoChanges(_)
+            | Self::Reading
+            | Self::NotRead
+            | Self::NoCheckout
+            | Self::Unreadable(_) => None,
+        }
+    }
+
+    fn rows(&self) -> NonZeroUsize {
+        NonZeroUsize::MIN.saturating_add(usize::from(self.under().is_some()))
+    }
+
+    fn lines(&self, m: &Model) -> Vec<String> {
+        let under = self.under().map(|says| says(m));
+        std::iter::once(self.why(m)).chain(under).collect()
     }
 }
 
@@ -1516,7 +1572,7 @@ impl Work<'_> {
     fn rows(&self) -> NonZeroUsize {
         match self {
             Self::Facts { rows, .. } => rows.rows(),
-            Self::Vacant(_) => NonZeroUsize::MIN,
+            Self::Vacant(vacancy) => vacancy.rows(),
         }
     }
 }
@@ -1542,10 +1598,17 @@ fn work_of<'m>(m: &'m Model, entry: &Entry) -> Work<'m> {
         Some(Err(e)) => Work::Vacant(Vacancy::Unreadable(e.clone())),
         None => {
             let asked = m.tracked(entry.name()).and_then(|t| t.inspection);
-            Work::Vacant(match (entry.checkout(), asked) {
-                (None, _) => Vacancy::NoCheckout,
-                (Some(_), Some(_)) => Vacancy::Reading,
-                (Some(_), None) => Vacancy::NotRead,
+            Work::Vacant(match (entry.kind(), asked) {
+                (EntryKind::NoRepo { .. }, _) => Vacancy::NoRepo,
+                (EntryKind::Orphan { .. }, _) => Vacancy::NoCheckout,
+                (
+                    EntryKind::Main { .. } | EntryKind::Agent { .. } | EntryKind::Adopted { .. },
+                    Some(_),
+                ) => Vacancy::Reading,
+                (
+                    EntryKind::Main { .. } | EntryKind::Agent { .. } | EntryKind::Adopted { .. },
+                    None,
+                ) => Vacancy::NotRead,
             })
         }
     }
@@ -1557,7 +1620,7 @@ struct Lower {
     /// The screen row of each of [2]'s rows shown, with its index.
     agent_rows: Vec<(u16, ActivityHit)>,
     agent_first: Option<FirstLine>,
-    changes: Option<(Panel, Changes)>,
+    changes: Option<(Panel, ChangesTitle)>,
     change_rows: Vec<(u16, usize)>,
     focus: Focused,
     room: WorkRoom,
@@ -1678,7 +1741,7 @@ fn activity_panel(detail: ActivityRows, area: Rect) -> ActivityPanel {
 /// on it.
 struct ChangesPanel {
     panel: Panel,
-    title: Changes,
+    title: ChangesTitle,
     rows: Vec<(u16, usize)>,
     focus: Option<Focused>,
 }
@@ -1712,33 +1775,36 @@ fn changes_panel(
             let lines = changes(&list, &shared, head, deck.content, inside, cursor);
             ChangesPanel {
                 panel: Panel { area, lines },
-                title: summary(facts, &shared, m.changes_scope),
+                title: ChangesTitle::Tabs(summary(facts, &shared, m.changes_scope)),
                 rows,
                 focus,
             }
         }
         Work::Vacant(vacancy) => {
-            let row = worktree_row(Line::raw(vacancy.text()), deck.content);
+            let lines = vacancy
+                .lines(m)
+                .into_iter()
+                .map(|text| worktree_row(Line::raw(text), deck.content))
+                .collect();
             let title = match vacancy {
+                Vacancy::NoRepo => ChangesTitle::NoRepo,
                 Vacancy::NoChanges(facts) => {
-                    summary(facts, &deck.overlaps(repo, entry), m.changes_scope)
+                    let shared = deck.overlaps(repo, entry);
+                    ChangesTitle::Tabs(summary(facts, &shared, m.changes_scope))
                 }
                 Vacancy::Reading
                 | Vacancy::NotRead
                 | Vacancy::NoCheckout
-                | Vacancy::Unreadable(_) => Changes {
+                | Vacancy::Unreadable(_) => ChangesTitle::Tabs(Changes {
                     counted: None,
                     scope: m.changes_scope,
                     second: BRANCH_TAB,
-                },
+                }),
             };
             let focus = matches!(m.panel.list(), Listed::Changes { .. })
                 .then_some(Focused::Changes { file: 0 });
             ChangesPanel {
-                panel: Panel {
-                    area,
-                    lines: vec![row],
-                },
+                panel: Panel { area, lines },
                 title,
                 rows: Vec::new(),
                 focus,
@@ -1806,6 +1872,27 @@ fn changes_tabs(scope: ChangesScope, second: &str, width: usize) -> Vec<Span<'st
         title.push(Span::styled(name, style));
     }
     title
+}
+
+/// The tabs, then the active one's lines added and removed and how many of its
+/// files are shared, cut to `width`.
+fn counted_tabs(changes: &Changes, width: usize) -> Vec<Span<'static>> {
+    let (added, removed) = changes.counted.map_or_else(Default::default, |c| {
+        counts_text(c.diff.added, c.diff.removed)
+    });
+    let mut title = changes_tabs(changes.scope, changes.second, width);
+    for (count, colour) in [(added, palette().success), (removed, palette().error)] {
+        if !count.is_empty() {
+            title.push(Span::raw(" "));
+            title.push(Span::styled(count, Style::new().fg(colour)));
+        }
+    }
+    let shared = changes.counted.map_or(0, |c| c.shared);
+    if shared > 0 {
+        title.push(Span::raw("  "));
+        title.push(Span::styled(format!("∩ {shared}"), warning()));
+    }
+    fit(title, width)
 }
 
 /// A panel holding `lines`, each a column off the left border.
@@ -1895,10 +1982,14 @@ pub(super) fn status_line(m: &Model, entry: &Entry, width: usize) -> Vec<Span<'s
         Some(Gist::Delegating { .. }) => Vec::new(),
         _ => time_in_state(&status, m.clock.wall()),
     };
+    let name = match entry.called() {
+        Called::Name(_) => entry.label().to_string(),
+        title @ Called::Title(_) => Mention::of(title).to_string(),
+    };
     let mut spans = vec![
         glyph(&status, m.clock.wall()),
         Span::raw(" "),
-        Span::styled(entry.label().to_string(), bold()),
+        Span::styled(name, bold()),
     ];
     let room = width.saturating_sub(line_width(&spans) + line_width(&time) + 4);
     if let Some(gist) = gist
@@ -1963,38 +2054,24 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, area: Rect, border: Style, 
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
     if let Some((Panel { area, lines }, changes)) = laid.changes {
-        let (added, removed) = changes.counted.map_or_else(Default::default, |c| {
-            counts_text(c.diff.added, c.diff.removed)
+        let width = usize::from(area.width).saturating_sub(4);
+        let (title, counted) = match changes {
+            ChangesTitle::NoRepo => (
+                vec![Span::raw("[3] "), Span::styled("Changes", bold())],
+                None,
+            ),
+            ChangesTitle::Tabs(changes) => (counted_tabs(&changes, width), changes.counted),
+        };
+        let corner = counted.map_or_else(Vec::new, |Counted { diff, .. }| {
+            vec![Span::styled(
+                format!(
+                    "{} {}",
+                    diff.files,
+                    if diff.files == 1 { "file" } else { "files" }
+                ),
+                style_of(files),
+            )]
         });
-        let mut title = changes_tabs(
-            changes.scope,
-            changes.second,
-            usize::from(area.width).saturating_sub(4),
-        );
-        for (count, colour) in [(added, palette().success), (removed, palette().error)] {
-            if !count.is_empty() {
-                title.push(Span::raw(" "));
-                title.push(Span::styled(count, Style::new().fg(colour)));
-            }
-        }
-        let shared = changes.counted.map_or(0, |c| c.shared);
-        if shared > 0 {
-            title.push(Span::raw("  "));
-            title.push(Span::styled(format!("∩ {shared}"), warning()));
-        }
-        let title = fit(title, usize::from(area.width).saturating_sub(4));
-        let corner = changes
-            .counted
-            .map_or_else(Vec::new, |Counted { diff, .. }| {
-                vec![Span::styled(
-                    format!(
-                        "{} {}",
-                        diff.files,
-                        if diff.files == 1 { "file" } else { "files" }
-                    ),
-                    style_of(files),
-                )]
-            });
         let block = panel(title, corner, style_of(files), nav && files);
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
@@ -2095,6 +2172,13 @@ mod tests {
 
     fn n(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).expect("succeeds")
+    }
+
+    fn counted(title: &ChangesTitle) -> Option<Counted> {
+        match title {
+            ChangesTitle::NoRepo => None,
+            ChangesTitle::Tabs(changes) => changes.counted,
+        }
     }
 
     fn text(line: &Line<'_>) -> String {
@@ -2366,7 +2450,7 @@ mod tests {
         for _ in 0..2 {
             let laid = laid(&mut m, (200, 50));
             let (panel, changes) = laid.changes.as_ref().expect("[3] shows");
-            let diff = changes.counted.expect("git was read").diff;
+            let diff = counted(changes).expect("git was read").diff;
             shown.push((
                 texts(&panel.lines)[0].clone(),
                 diff.files,
@@ -2422,7 +2506,7 @@ mod tests {
         for pass in 0..2 {
             let laid = laid(&mut m, (200, 50));
             let (panel, changes) = laid.changes.as_ref().expect("[3] shows");
-            let diff = changes.counted.expect("git was read").diff;
+            let diff = counted(changes).expect("git was read").diff;
             let rows = texts(&panel.lines).join("\n");
             assert!(rows.contains("new +9"), "a new file's row says so\n{rows}");
             if pass == 0 {
@@ -2710,6 +2794,178 @@ mod tests {
         }
     }
 
+    const LONG: &str = "pull last week's github stats for all of our repos and tell me who \
+                        is still waiting on a review, then draft a message to each of them";
+
+    /// Beside `agents` others, `stats` was started to do `task`. It is asking,
+    /// pinned and marked, and has subagents running.
+    fn titled(agents: usize, task: &str) -> Model {
+        use agent_core::activity::{Launch, Subagent};
+        let mut m = crate::fixtures::fleet_doing(agents, &[("stats", Some(task))]);
+        let mut busy = crate::fixtures::asking("Bash", 65);
+        for n in 0..3 {
+            let subagent = Subagent::running("Explore", None, Launch::Foreground, busy.since);
+            busy.subagents
+                .insert(AgentId::new(format!("a{n}")), subagent);
+        }
+        m.activities
+            .get_or_insert_default()
+            .insert(name("stats"), busy);
+        m.track(&name("stats")).mark = crate::marks::Mark::Marked;
+        m.revalidate();
+        m
+    }
+
+    #[test]
+    fn a_long_title_is_cut_before_the_counts_time_and_marks_in_every_tab() {
+        for (size, view) in SIZES
+            .into_iter()
+            .flat_map(|size| Tab::ALL.map(|view| (size, view)))
+        {
+            for task in [LONG, &"週".repeat(200), &"❤️ ".repeat(100)] {
+                let mut m = titled(5, task);
+                m.set_cursor(Cursor::Entry(name("stats")));
+                m.show_view(view);
+                m.set_cursor(Cursor::Entry(name("stats")));
+                let laid = laid(&mut m, size);
+                let lines = texts(&laid.list.lines);
+                let context = format!("{size:?}, {view:?}: {lines:?}");
+                let start: String = task.chars().take(4).collect();
+                let row = lines.iter().find(|l| l.contains(&start));
+                let row = row.expect(&context);
+                assert!(row.contains("… ↳3 "), "{context}");
+                assert!(row.contains(" 1m "), "{context}");
+                assert!(row.trim_end().ends_with(MARKED), "{context}");
+                assert_eq!(row.contains(PINNED), view != Tab::Pinned, "{context}");
+                assert!(
+                    row.width() < usize::from(laid.list.area.width) - 1,
+                    "{context}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_title_has_no_repo_beside_it_where_others_have_their_repo() {
+        for (view, beside) in [
+            (Tab::NeedsYou, true),
+            (Tab::Pinned, true),
+            (Tab::Overview, false),
+        ] {
+            let mut m = titled(5, "pull stats\nfor every repo");
+            m.show_view(view);
+            let lines = texts(&laid(&mut m, (200, 50)).list.lines);
+            let row = lines.iter().find(|l| l.contains("pull stats"));
+            let row = row.expect("listed");
+            assert_eq!(row.contains("no repo"), beside, "{view:?}: {row}");
+            assert!(!row.contains("every"), "only the first line: {row}");
+        }
+    }
+
+    #[test]
+    fn a_title_and_a_name_are_told_apart_in_the_panes_title() {
+        for (task, shown) in [
+            (Some("pull stats"), "[0] no repo / pull stats"),
+            (None, "[0] no repo / stats"),
+        ] {
+            let mut m = crate::fixtures::fleet_doing(1, &[("stats", task)]);
+            m.set_cursor(Cursor::Entry(name("stats")));
+            let screen = screen(&render(&mut m, (100, 30)));
+            assert!(screen[0].contains(shown), "{}", screen[0]);
+        }
+    }
+
+    #[test]
+    fn changes_says_no_repo_and_the_key_that_opens_the_folder_only_where_it_does() {
+        use crate::model::{ActivityRow, Mode, Origin};
+        let document = Focused::Main(
+            Origin::Activity {
+                offset: 0,
+                row: ActivityRow::Main,
+            },
+            None,
+        );
+        let places = [
+            (Focused::Agents, None),
+            (Focused::activity(), None),
+            (Focused::Changes { file: 0 }, None),
+            (document, None),
+            (Focused::Agents, Some(Mode::Nav)),
+            (Focused::Agents, Some(Mode::Agent)),
+        ];
+        for size in SIZES {
+            let mut at_rest = None;
+            for (panel, connected) in &places {
+                let mut m = titled(1, "pull stats");
+                m.set_cursor(Cursor::Entry(name("stats")));
+                if let Some(mode) = connected {
+                    crate::fixtures::connect(&mut m, "stats", *mode);
+                }
+                m.panel = panel.clone();
+                m.settle();
+                let shown = screen(&render(&mut m, size)).join("\n");
+                assert!(shown.contains("[3] Changes"), "{shown}");
+                for git in ["Uncommitted", "Branch", "no checkout"] {
+                    assert!(!shown.contains(git), "{git}: {shown}");
+                }
+                if matches!(panel, Focused::Changes { .. }) {
+                    for key in ["tab:", "flat", "tree"] {
+                        assert!(!shown.contains(key), "{key}: {shown}");
+                    }
+                }
+                if connected.is_none() {
+                    let before = *at_rest.get_or_insert(m.areas.changes_panel);
+                    assert_eq!(m.areas.changes_panel, before, "{panel:?}");
+                }
+                let says = shown.contains("e opens its folder");
+                let footer = crate::keymap::footer(
+                    &crate::keymap::Situation::of(&m),
+                    &crate::keymap::Spelling::of(&m.keys),
+                );
+                let offered = footer
+                    .iter()
+                    .any(|hint| hint.keys == "e" && hint.label == "edit folder");
+                let effects = press(&mut m, crossterm::event::KeyCode::Char('e'));
+                let opens = effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        crate::update::Effect::Edit(crate::update::Open::Checkout(_))
+                    )
+                });
+                let context = format!("{panel:?}, {connected:?}, {size:?}\n{shown}");
+                assert_eq!(says, opens, "{context}");
+                if matches!(panel, Focused::Agent { .. } | Focused::Changes { .. }) {
+                    assert!(offered, "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_box_has_the_start_of_a_title_it_has_room_for_and_a_status_line_a_short_one() {
+        let short = "pull last week's github…";
+        let longer = "pull last week's github stats for all";
+        for size in SIZES {
+            let mut m = titled(1, LONG);
+            m.set_cursor(Cursor::Entry(name("stats")));
+            m.overlay = Overlay::Talk(name("stats"));
+            let shown = screen(&render(&mut m, size)).join("\n");
+            assert!(shown.contains(&format!("Send to {longer}")), "{shown}");
+            press(&mut m, crossterm::event::KeyCode::Esc);
+            press(&mut m, crossterm::event::KeyCode::Char('E'));
+            let said = &m.status.as_ref().expect("a status").text;
+            assert_eq!(*said, format!("reading the scrollback of {short}"));
+            assert_eq!(m.called(&name("stats")).ongoing(), short);
+            assert_eq!(m.called(&name("gone")).ongoing(), "gone…");
+        }
+        let mut m = crate::fixtures::fleet_doing(1, &[("stats", Some(LONG))]);
+        m.set_cursor(Cursor::Entry(name("stats")));
+        press(&mut m, crossterm::event::KeyCode::Char('E'));
+        let shown = screen(&render(&mut m, (200, 50)));
+        let bar = shown.last().expect("a status bar");
+        assert!(bar.contains(&format!("scrollback of {short}")), "{bar}");
+    }
+
     #[test]
     fn moving_the_selection_never_changes_a_cards_height() {
         for size in SIZES {
@@ -2940,7 +3196,7 @@ mod tests {
         m.set_cursor(Cursor::Entry(name("rate-limit-1")));
         let first = laid(&mut m, (200, 50));
         let (panel, changes) = first.changes.as_ref().expect("[3] shows");
-        assert_eq!(changes.counted.map(|c| c.shared), Some(1));
+        assert_eq!(counted(changes).map(|c| c.shared), Some(1));
         let flow = panel
             .lines
             .iter()
@@ -2996,7 +3252,7 @@ mod tests {
         );
         let first = laid(&mut m, (200, 50));
         let (panel, changes) = first.changes.as_ref().expect("[3] shows");
-        assert_eq!(changes.counted.map(|c| c.diff.files), Some(0));
+        assert_eq!(counted(changes).map(|c| c.diff.files), Some(0));
         assert_eq!(texts(&panel.lines), [" no changes"]);
         assert!(
             panel.lines[0].spans[1]
@@ -3128,7 +3384,7 @@ mod tests {
                 go: crate::marks::Several::of([busy, idle]).expect("two"),
                 skipped: vec![crate::marks::Skipped {
                     name: name("helpcentre0"),
-                    why: "this TUI runs in it".to_string(),
+                    why: Cause::message("this TUI runs in it".into()),
                 }],
             },
         )))
@@ -3191,7 +3447,7 @@ mod tests {
                 .expect("two"),
             skipped: vec![crate::marks::Skipped {
                 name: name("leave-request-7"),
-                why: "not running".to_string(),
+                why: Cause::message("not running".into()),
             }],
         }))
     }
@@ -4052,6 +4308,523 @@ mod tests {
     }
 
     #[test]
+    fn a_long_title_leaves_the_folder_of_its_agent_on_the_border_below() {
+        for size in SIZES {
+            let mut m = titled(1, LONG);
+            m.set_cursor(Cursor::Entry(name("stats")));
+            let shown = screen(&render(&mut m, size));
+            assert!(shown[0].contains("no repo / pull"), "{shown:?}");
+            let below = shown.iter().any(|row| row.contains("/w/.no-repo/stats─╯"));
+            assert!(below, "{size:?}: {shown:?}");
+        }
+    }
+
+    fn switcher_row_for(title: &str, query: &str, size: (u16, u16)) -> (String, Vec<String>) {
+        let mut m = titled(1, title);
+        let mut switcher = crate::switcher::Switcher::default();
+        switcher.query.set_text(query.into());
+        m.overlay = Overlay::Switcher(switcher);
+        let terminal = render(&mut m, size);
+        let row = screen(&terminal)
+            .iter()
+            .position(|row| row.contains("│ ▌") && row.contains("pull last"))
+            .expect("found");
+        let width = usize::from(size.0);
+        let cells = &terminal.backend().buffer().content()[row * width..][..width];
+        let bold = cells
+            .iter()
+            .filter(|cell| cell.modifier.contains(Modifier::BOLD))
+            .map(|cell| cell.symbol().to_string())
+            .collect();
+        (cells.iter().map(Cell::symbol).collect(), bold)
+    }
+
+    #[test]
+    fn the_switcher_adds_a_titled_agents_name_only_when_that_is_what_matched() {
+        for size in SIZES {
+            let (row, _) = switcher_row_for(LONG, "stats", size);
+            assert!(row.contains("… stats"), "{size:?}: {row}");
+            assert!(row.contains("no repo"), "{size:?}: {row}");
+            let (row, _) = switcher_row_for(LONG, "last week", size);
+            assert!(!row.contains("… stats"), "{size:?}: {row}");
+            assert!(row.contains('…') && row.contains("no repo"), "{row}");
+            let joined = format!("pull last 👩‍💻 ❤️ {LONG}");
+            let (row, _) = switcher_row_for(&joined, "pull", size);
+            assert!(row.contains("pull last 👩‍💻  ❤️"), "{size:?}: {row}");
+        }
+    }
+
+    const UNSAID: &str = "zebrafish";
+
+    type Build = fn() -> Model;
+    /// Readies the model and gives what a worker then answers, failing for
+    /// the reason it is given where it fails.
+    type Told = fn(&mut Model, fn() -> Cause) -> crate::worker::Msg;
+
+    /// `rows` without the paths in them, which have an agent's name.
+    fn without_paths(rows: &[String]) -> String {
+        rows.iter()
+            .flat_map(|row| row.split_whitespace())
+            .filter(|word| !word.contains('/'))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn says_no_name(m: &mut Model, context: &str) {
+        if let Some(status) = &m.status {
+            assert!(!status.text.contains(UNSAID), "{context}: {}", status.text);
+        }
+        let shown = without_paths(&screen(&render(m, (200, 50))));
+        assert!(!shown.contains(UNSAID), "{context}: {shown}");
+    }
+
+    fn unsaid() -> Model {
+        let agents = [(UNSAID, Some("pull stats")), ("other", Some("write docs"))];
+        let mut m = crate::fixtures::fleet_doing(1, &agents);
+        m.set_cursor(Cursor::Entry(name(UNSAID)));
+        m
+    }
+
+    fn unsaid_doing(activity: Activity) -> Model {
+        let mut m = unsaid();
+        let activities = m.activities.get_or_insert_default();
+        activities.insert(name(UNSAID), activity);
+        m.revalidate();
+        m
+    }
+
+    fn unsaid_restarting() -> Model {
+        let mut m = unsaid();
+        let mut batch = crate::model::Batch::default();
+        batch.add([name(UNSAID)]);
+        m.restarts = Some(batch);
+        m
+    }
+
+    #[test]
+    fn no_key_says_the_name_of_an_agent_that_has_a_title() {
+        let states: [(&str, Build); 8] = [
+            ("unreported", unsaid),
+            ("idle", || unsaid_doing(reported(State::Idle, 60))),
+            ("working", || {
+                unsaid_doing(reported(State::Working { tools: Vec::new() }, 60))
+            }),
+            ("asking", || {
+                unsaid_doing(crate::fixtures::asking("Bash", 60))
+            }),
+            ("exited", || {
+                crate::fixtures::exited_with_no_repo(UNSAID, "pull stats")
+            }),
+            ("restarting", unsaid_restarting),
+            ("asking elsewhere", || {
+                let mut m = unsaid_doing(crate::fixtures::asking("Bash", 60));
+                let activities = m.activities.get_or_insert_default();
+                activities.insert(name("helpcentre0"), reported(State::Idle, 60));
+                m.revalidate();
+                m.set_cursor(Cursor::Entry(name("other")));
+                m
+            }),
+            ("own", || {
+                let mut m = unsaid();
+                m.own_session = Some(name(UNSAID));
+                m
+            }),
+        ];
+        let panels = [
+            Focused::Agents,
+            Focused::activity(),
+            Focused::Changes { file: 0 },
+        ];
+        for (state, build) in states {
+            for panel in &panels {
+                for key in probed_keys() {
+                    let mut m = build();
+                    m.panel = panel.clone();
+                    let context = format!("{state}, {panel:?}, {}", shown_as(&key));
+                    crate::update::update(&mut m, crate::worker::Msg::Key(key));
+                    says_no_name(&mut m, &context);
+                }
+            }
+        }
+    }
+
+    /// What a box is expected to call the agent in question.
+    enum Says {
+        Title,
+        Nothing,
+    }
+
+    fn unsaid_world(doing: Doing) -> agent_core::testing::World {
+        let world = agent_core::testing::World::new();
+        world.agent(UNSAID, doing);
+        world
+    }
+
+    fn removal_of(agent: &str) -> crate::model::Proposal {
+        let world = unsaid_world(Doing::Idle);
+        if agent != UNSAID {
+            world.agent(agent, Doing::Idle);
+            world.converses(UNSAID);
+            let mut records = world.store.records.lock().expect("lock");
+            let shared = records[&name(UNSAID)].clone();
+            records.insert(name(agent), shared);
+        }
+        crate::fixtures::planned_removal(&world, agent).into()
+    }
+
+    fn restart_of_unsaid() -> crate::model::RestartAsk {
+        let world = agent_core::testing::World::new();
+        let go = crate::fixtures::restart_approval(&world, UNSAID, Doing::Working);
+        crate::model::RestartAsk { go, windows: None }
+    }
+
+    fn running_in(m: &Model, agent: &str) -> agent_core::model::Running {
+        let (_, entry) = m
+            .snapshot()
+            .and_then(|s| s.entry(&name(agent)))
+            .expect(agent);
+        entry.running(None).expect("live")
+    }
+
+    fn marked<T>(first: T) -> crate::marks::Bulk<T> {
+        crate::marks::Bulk {
+            go: crate::marks::Several::of([first]).expect("one"),
+            skipped: Vec::new(),
+        }
+    }
+
+    fn box_after_confirm(m: &mut Model, previous: &crate::model::Confirm) -> (Says, Overlay) {
+        use crate::model::{Confirm, FleetAsk, Unsent};
+        match previous {
+            Confirm::Kill(_) => {
+                let unsent = Unsent {
+                    comments: 1,
+                    messages: 1,
+                    restarts: 1,
+                };
+                (Says::Nothing, Overlay::Confirm(Confirm::Quit(unsent)))
+            }
+            Confirm::Quit(_) => {
+                let remove = Confirm::Remove(removal_of(UNSAID));
+                (Says::Title, Overlay::Confirm(remove))
+            }
+            Confirm::Remove(_) => {
+                let restart = Confirm::Restart(Box::new(restart_of_unsaid()));
+                (Says::Title, Overlay::Confirm(restart))
+            }
+            Confirm::Restart(_) => {
+                let ask = FleetAsk {
+                    fleet: crate::fixtures::restart_fleet(&unsaid_world(Doing::Working)),
+                    elsewhere: 0,
+                };
+                let restarts = Confirm::Restarts(Box::new(ask));
+                (Says::Title, Overlay::Confirm(restarts))
+            }
+            Confirm::Restarts(_) => {
+                let kills = Confirm::MarkedKills(marked(running_in(m, "other")));
+                (Says::Nothing, Overlay::Confirm(kills))
+            }
+            Confirm::MarkedKills(_) => {
+                let removals = Confirm::MarkedRemovals(Box::new(marked(removal_of("other"))));
+                (Says::Title, Overlay::Confirm(removals))
+            }
+            Confirm::MarkedRemovals(_) => {
+                let world = agent_core::testing::World::new();
+                let go = crate::fixtures::restart_approval(&world, "other", Doing::Working);
+                let ask = crate::model::RestartAsk { go, windows: None };
+                let restarts = Confirm::MarkedRestarts(Box::new(marked(ask)));
+                (Says::Nothing, Overlay::Confirm(restarts))
+            }
+            Confirm::MarkedRestarts(_) => {
+                for agent in [UNSAID, "other"] {
+                    m.track(&name(agent)).mark = crate::marks::Mark::Marked;
+                }
+                let marks = m.marks().expect("two are marked");
+                (Says::Title, Overlay::Broadcast(marks))
+            }
+        }
+    }
+
+    /// The box checked after `previous`. A new kind of box doesn't compile
+    /// until it has a place here.
+    fn box_after(m: &mut Model, previous: &Overlay) -> Option<(Says, Overlay)> {
+        use crate::marks::{Gather, Gathering};
+        use crate::model::{CommentDraft, Confirm, Planning};
+        let planning = |m: &mut Model, planning| Overlay::Planning {
+            ticket: m.ticket(),
+            planning,
+        };
+        let next = match previous {
+            Overlay::None => (Says::Title, Overlay::Talk(name(UNSAID))),
+            Overlay::Talk(_) => (Says::Title, Overlay::Actions(name(UNSAID))),
+            Overlay::Actions(_) => {
+                let draft = CommentDraft {
+                    to: name(UNSAID),
+                    lines: vec![crate::fixtures::line_info("a.rs", "let a = 1;", 1)],
+                    text: crate::typed::Message::default(),
+                    rev: None,
+                };
+                (Says::Title, Overlay::Comment(draft))
+            }
+            Overlay::Comment(_) => (Says::Title, planning(m, Planning::Removal(name(UNSAID)))),
+            Overlay::Planning {
+                planning: asked, ..
+            } => match asked {
+                Planning::Removal(_) => (Says::Title, planning(m, Planning::Restart(name(UNSAID)))),
+                Planning::Restart(_) => (Says::Nothing, planning(m, Planning::Restarts)),
+                Planning::Restarts => {
+                    let kill = Confirm::Kill(running_in(m, UNSAID));
+                    (Says::Title, Overlay::Confirm(kill))
+                }
+            },
+            Overlay::Confirm(confirm) => box_after_confirm(m, confirm),
+            Overlay::Broadcast(_) => {
+                let gather = Gathering::Restarts(Gather::new(Vec::new(), Vec::new()));
+                (Says::Nothing, Overlay::Gathering(Box::new(gather)))
+            }
+            Overlay::Gathering(gathering) => match gathering.as_ref() {
+                Gathering::Restarts(_) => {
+                    let gather = Gathering::Removals(Gather::new(Vec::new(), Vec::new()));
+                    (Says::Nothing, Overlay::Gathering(Box::new(gather)))
+                }
+                Gathering::Removals(_) => {
+                    let key = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+                    crate::update::update(m, crate::worker::Msg::Key(key));
+                    let form = std::mem::replace(&mut m.overlay, Overlay::None);
+                    assert!(matches!(form, Overlay::New(_)), "n opens the form");
+                    (Says::Nothing, form)
+                }
+            },
+            Overlay::New(_) => (
+                Says::Nothing,
+                Overlay::Switcher(crate::switcher::Switcher::default()),
+            ),
+            Overlay::Switcher(_) => (
+                Says::Nothing,
+                Overlay::Picker(crate::model::Query::default()),
+            ),
+            Overlay::Picker(_) => (
+                Says::Nothing,
+                Overlay::Help(crate::model::HelpState::default()),
+            ),
+            Overlay::Help(_) => return None,
+        };
+        Some(next)
+    }
+
+    /// The rows of the bordered box that `boxed` has and `bare` doesn't.
+    fn in_the_box(boxed: &[String], bare: &[String]) -> String {
+        let cells = |row: &String| row.chars().collect::<Vec<_>>();
+        let rows: Vec<Vec<char>> = boxed.iter().map(cells).collect();
+        let (top, left) = rows
+            .iter()
+            .zip(bare.iter().map(cells))
+            .enumerate()
+            .find_map(|(y, (new, old))| {
+                let opens = |(new, old): (&char, &char)| new != old && matches!(new, '╭' | '╔');
+                new.iter().zip(&old).position(opens).map(|x| (y, x))
+            })
+            .expect("a box");
+        let wide = rows[top][left..]
+            .iter()
+            .position(|c| matches!(c, '╮' | '╗'))
+            .expect("a top right corner");
+        let tall = rows[top..]
+            .iter()
+            .position(|row| matches!(row[left], '╰' | '╚'))
+            .expect("a bottom left corner");
+        rows[top..=top + tall]
+            .iter()
+            .map(|row| row[left..=left + wide].iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn says_the_title_and_no_name(m: &mut Model, says: &Says, context: &str) {
+        let shown = screen(&render(m, (200, 50)));
+        match says {
+            Says::Title => {
+                let (overlay, peek) = (
+                    std::mem::replace(&mut m.overlay, Overlay::None),
+                    m.peek.take(),
+                );
+                let bare = screen(&render(m, (200, 50)));
+                (m.overlay, m.peek) = (overlay, peek);
+                let drawn = in_the_box(&shown, &bare);
+                assert!(drawn.contains("pull stats"), "{context}: {drawn}");
+            }
+            Says::Nothing => {}
+        }
+        let context = format!("{context}: {}", shown.join("\n"));
+        assert!(!without_paths(&shown).contains(UNSAID), "{context}");
+    }
+
+    #[test]
+    fn no_box_says_the_name_of_an_agent_that_has_a_title() {
+        let mut previous = Overlay::None;
+        let mut checked = 0;
+        loop {
+            let mut m = unsaid();
+            let Some((says, next)) = box_after(&mut m, &previous) else {
+                break;
+            };
+            m.overlay = next;
+            checked += 1;
+            says_the_title_and_no_name(&mut m, &says, &format!("box {checked}"));
+            previous = std::mem::replace(&mut m.overlay, Overlay::None);
+        }
+    }
+
+    fn unsaid_sending(title: &str) -> Model {
+        let mut m = crate::fixtures::fleet_doing(1, &[(UNSAID, Some(title))]);
+        m.set_cursor(Cursor::Entry(name(UNSAID)));
+        let ticket = m.ticket();
+        m.track(&name(UNSAID)).compose = Some(crate::track::Compose::Sending {
+            quote: None,
+            text: crate::typed::Message::default(),
+            comments: Vec::new(),
+            ticket,
+        });
+        m.overlay = Overlay::Talk(name(UNSAID));
+        m
+    }
+
+    #[test]
+    fn nothing_shown_while_waiting_on_an_agent_says_its_name() {
+        use crate::model::{Peek, Watch, WatchView};
+        let mut sending = unsaid_sending("pull stats");
+        says_the_title_and_no_name(&mut sending, &Says::Title, "sending");
+
+        let mut watching = unsaid();
+        let view = WatchView::Watching(watching.ticket());
+        watching.peek = Some(Peek::Watch(Watch {
+            name: name(UNSAID),
+            view,
+        }));
+        says_the_title_and_no_name(&mut watching, &Says::Title, "watching");
+        let shown = screen(&render(&mut watching, (200, 50))).join("\n");
+        assert!(shown.contains("watching pull stats…"), "{shown}");
+    }
+
+    #[test]
+    fn a_cut_title_still_being_sent_to_ends_in_one_ellipsis() {
+        for size in SIZES {
+            let mut m = unsaid_sending(&LONG.repeat(3));
+            let shown = screen(&render(&mut m, size));
+            let title = shown.iter().find(|row| row.contains("Sending to"));
+            let title = title.expect("the box");
+            assert_eq!(title.matches('…').count(), 1, "{size:?}: {title}");
+        }
+    }
+
+    #[test]
+    fn no_answer_says_the_name_of_an_agent_that_has_a_title() {
+        use crate::model::Finish;
+        use crate::worker::{ImageError, Msg, Outcome};
+        use agent_core::ops::{BackgroundFate, End, Error};
+        use agent_core::ports::HostError;
+        let why = || Cause::of(&Error::Changed(name(UNSAID)));
+        let failures: [(&str, Told); 11] = [
+            ("done", |_, why| Msg::Done(Err(why()))),
+            ("host", |_, _| {
+                Msg::Done(Err(Cause::of(&HostError::Live(name(UNSAID)))))
+            }),
+            ("host in an error", |_, _| {
+                Msg::Done(Err(Cause::of(&Error::Host(HostError::Live(name(UNSAID))))))
+            }),
+            ("restart", |_, why| Msg::Restarted {
+                name: name(UNSAID),
+                finish: Finish::Failed(why()),
+            }),
+            ("restarted", |_, _| Msg::Restarted {
+                name: name(UNSAID),
+                finish: Finish::Restarted {
+                    end: End::Started,
+                    label: "claude",
+                },
+            }),
+            ("closed", |_, why| Msg::ClosedElsewhere {
+                name: name(UNSAID),
+                closed: Err(why()),
+            }),
+            ("image", |_, why| Msg::ImagePasted {
+                to: name(UNSAID),
+                result: Err(ImageError::Failed(why())),
+            }),
+            ("killed", |_, _| {
+                Msg::Done(Ok(Outcome::Killed {
+                    name: name(UNSAID),
+                    background: BackgroundFate::Stays(name(UNSAID)),
+                }))
+            }),
+            ("removed", |_, why| {
+                Msg::Done(Ok(Outcome::Removed {
+                    name: name(UNSAID),
+                    background: BackgroundFate::NoneFound,
+                    warnings: vec![why()],
+                }))
+            }),
+            ("ready", |m, _| {
+                crate::fixtures::connect(m, UNSAID, Mode::Nav);
+                let ticket = m.ticket();
+                m.track(&name(UNSAID)).starting = Some(crate::track::Starting::Created(ticket));
+                Msg::Started {
+                    name: name(UNSAID),
+                    ticket,
+                    how: Ok(agent_core::ops::Reached::Running),
+                }
+            }),
+            ("peek", |m, why| {
+                let ticket = m.ticket();
+                m.peek = Some(crate::model::Peek::Watch(crate::model::Watch {
+                    name: name(UNSAID),
+                    view: crate::model::WatchView::Watching(ticket),
+                }));
+                Msg::Observed {
+                    ticket,
+                    result: Err(why()),
+                }
+            }),
+        ];
+        for (context, failure) in failures {
+            let mut m = unsaid_restarting();
+            m.track(&name(UNSAID));
+            let answer = failure(&mut m, why);
+            crate::update::update(&mut m, answer);
+            let status = m.status.as_ref().expect(context).text.clone();
+            assert!(status.contains("pull stats"), "{context}: {status}");
+            says_no_name(&mut m, context);
+        }
+    }
+
+    #[test]
+    fn the_boxes_for_marked_agents_add_the_name_after_each_title() {
+        use crate::marks::{Bulk, Several, Skipped};
+        for size in SIZES {
+            let task = LONG.repeat(2);
+            let agents = ["one", "two", "three"].map(|agent| (agent, Some(task.as_str())));
+            let mut m = crate::fixtures::fleet_doing(1, &agents);
+            let running = |agent: &str| {
+                let (_, entry) = m.snapshot()?.entry(&name(agent))?;
+                entry.running(None)
+            };
+            let go = ["one", "two"].map(|agent| running(agent).expect("live"));
+            m.overlay = Overlay::Confirm(crate::model::Confirm::MarkedKills(Bulk {
+                go: Several::of(go).expect("two"),
+                skipped: vec![Skipped {
+                    name: name("three"),
+                    why: Cause::message("not running".into()),
+                }],
+            }));
+            let shown = screen(&render(&mut m, size));
+            for wanted in ["…  one ", "…  two ", "…  three  skipped · not running"] {
+                let context = format!("{wanted:?} at {size:?}\n{}", shown.join("\n"));
+                assert!(shown.iter().any(|row| row.contains(wanted)), "{context}");
+            }
+        }
+    }
+
+    #[test]
     fn focusing_a_lower_panel_never_moves_the_list() {
         let mut m = fleet(20);
         m.show_view(Tab::Overview);
@@ -4162,7 +4935,7 @@ mod tests {
                 .filter(|l| !l.trim_start().starts_with('+'))
                 .count();
             assert!(
-                files >= CHANGES_MIN.min(changes.counted.map_or(0, |c| c.diff.files)),
+                files >= CHANGES_MIN.min(counted(changes).map_or(0, |c| c.diff.files)),
                 "{height} rows: {files} file rows under readiness\n{}",
                 rows.join("\n")
             );
@@ -4216,7 +4989,7 @@ mod tests {
         let laid = laid(&mut m, (200, 50));
         let (panel, changes) = laid.changes.as_ref().expect("[3] shows");
         assert_eq!(texts(&panel.lines), [" git: fatal: not a repo"]);
-        assert!(changes.counted.is_none(), "nothing was counted");
+        assert!(counted(changes).is_none(), "nothing was counted");
     }
 
     #[test]

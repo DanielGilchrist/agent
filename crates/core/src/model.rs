@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
-use crate::names::{BranchName, HostName, NameError, NameLimit, SessionName};
+use crate::names::{BranchName, HostName, NameError, NameLimit, SessionName, Title};
 use crate::paths::{AgentDir, AgentWorktree, OwnFolder, RepoRoot};
 use crate::ports::{Identity, SessionInfo};
 
@@ -84,6 +84,8 @@ pub enum EntryKind {
     /// An agent with no repo, named after the folder it works in.
     NoRepo {
         folder: Hosting<OwnFolder>,
+        /// `None` when its record is lost or has no task.
+        title: Option<Title>,
         session: Option<SessionInfo>,
     },
 }
@@ -317,6 +319,23 @@ impl Pin {
     }
 }
 
+/// What the user knows an entry by. Commands take its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Called<'a> {
+    Name(&'a SessionName),
+    /// Anything typed, so it can be far longer than a name.
+    Title(&'a Title),
+}
+
+impl<'a> Called<'a> {
+    pub fn as_str(self) -> &'a str {
+        match self {
+            Self::Name(name) => name.as_str(),
+            Self::Title(title) => title.as_str(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     name: SessionName,
@@ -498,14 +517,24 @@ impl Entry {
         }
     }
 
-    /// The main checkout reads best as its branch. Everything else by name.
-    pub fn label(&self) -> &str {
+    pub fn called(&self) -> Called<'_> {
         match &self.kind {
-            EntryKind::Main {
-                head: Head::Branch(branch),
-                ..
-            } => branch.as_str(),
-            _ => self.name.as_str(),
+            EntryKind::NoRepo {
+                title: Some(title), ..
+            } => Called::Title(title),
+            EntryKind::NoRepo { title: None, .. }
+            | EntryKind::Main { .. }
+            | EntryKind::Agent { .. }
+            | EntryKind::Adopted { .. }
+            | EntryKind::Orphan { .. } => Called::Name(&self.name),
+        }
+    }
+
+    /// The main checkout reads best as its branch.
+    pub fn label(&self) -> &str {
+        match self.head() {
+            Some(Head::Branch(branch)) if self.is_main() => branch.as_str(),
+            Some(Head::Branch(_) | Head::Detached) | None => self.called().as_str(),
         }
     }
 

@@ -365,7 +365,7 @@ fn diff_body(m: &Model, hover: &DiffKey, columns: usize, budget: usize) -> Body 
             Rows::Doc(m.docs.laid(&key, columns, || match loaded.as_ref() {
                 Ok(Doc::Diff(diff)) => diff_rows_info(&hover.change.path, Ok(diff), columns, 0),
                 Ok(Doc::Branch(_) | Doc::Folder(_)) => (Vec::new(), Vec::new()),
-                Err(e) => diff_rows_info(&hover.change.path, Err(e), columns, 0),
+                Err(e) => diff_rows_info(&hover.change.path, Err(e.first_line(m)), columns, 0),
             }))
         }
         Resolved::Missing => Rows::Built(Vec::new()),
@@ -412,14 +412,16 @@ fn folder_body(m: &Model, hover: &FolderKey, columns: usize, budget: usize) -> B
                 m.docs
                     .laid(&key, columns, || match (&key, loaded.as_ref()) {
                         (Key::Folder(folder), Ok(Doc::Folder(docs))) => {
-                            folder_rows(folder, Some(Ok(docs)), columns)
+                            folder_rows(m, folder, Some(Ok(docs)), columns)
                         }
-                        (Key::Folder(folder), Err(e)) => folder_rows(folder, Some(Err(e)), columns),
+                        (Key::Folder(folder), Err(e)) => {
+                            folder_rows(m, folder, Some(Err(e)), columns)
+                        }
                         _ => (Vec::new(), Vec::new()),
                     }),
             )
         }
-        Resolved::Missing => Rows::Built(folder_rows(hover, None, columns).0),
+        Resolved::Missing => Rows::Built(folder_rows(m, hover, None, columns).0),
     };
     let (mut added, mut removed) = (0, 0);
     for change in &hover.files {
@@ -488,16 +490,18 @@ pub(super) fn count_spans(count: Count) -> Vec<Span<'static>> {
 
 /// The folder's file list, then a section per file read so far.
 fn folder_rows(
+    m: &Model,
     folder: &FolderKey,
     docs: Option<Result<&FolderDocs, &Cause>>,
     columns: usize,
 ) -> (Vec<Line<'static>>, Vec<LineInfo>) {
-    section_rows(&folder.files, &folder.path, docs, columns)
+    section_rows(m, &folder.files, &folder.path, docs, columns)
 }
 
 /// `files` listed, then a section per file of `docs`. Paths in the list are
 /// shown relative to `base`.
 fn section_rows(
+    m: &Model,
     files: &[Change],
     base: &Path,
     docs: Option<Result<&FolderDocs, &Cause>>,
@@ -522,7 +526,7 @@ fn section_rows(
         Some(Ok(docs)) => docs,
         Some(Err(e)) => {
             rows.push(Line::raw(""));
-            rows.extend(diff_rows(Err(e), columns));
+            rows.extend(diff_rows(Err(e.first_line(m)), columns));
             return (rows, infos);
         }
         None => return (rows, infos),
@@ -543,8 +547,12 @@ fn section_rows(
             head.extend(counts);
         }
         rows.push(Line::from(head));
-        let (diff, lines) =
-            diff_rows_info(&file.change.path, file.diff.as_ref(), columns, rows.len());
+        let (diff, lines) = diff_rows_info(
+            &file.change.path,
+            file.diff.as_ref().map_err(|e| e.first_line(m)),
+            columns,
+            rows.len(),
+        );
         rows.extend(diff);
         infos.extend(lines);
     }
@@ -567,9 +575,9 @@ fn commit_body(m: &Model, hover: &CommitKey, columns: usize) -> Body {
             Rows::Doc(m.docs.laid(&key, columns, || match loaded.as_ref() {
                 Ok(Doc::Folder(docs)) => {
                     let files: Vec<Change> = docs.files.iter().map(|f| f.change.clone()).collect();
-                    section_rows(&files, Path::new(""), Some(Ok(docs)), columns)
+                    section_rows(m, &files, Path::new(""), Some(Ok(docs)), columns)
                 }
-                Err(e) => section_rows(&[], Path::new(""), Some(Err(e)), columns),
+                Err(e) => section_rows(m, &[], Path::new(""), Some(Err(e)), columns),
                 Ok(_) => (Vec::new(), Vec::new()),
             }))
         }
@@ -604,7 +612,7 @@ fn branch_body(m: &Model, key: &BranchKey, columns: usize) -> Body {
             Rows::Doc(m.docs.laid(&key, columns, || match loaded.as_ref() {
                 Ok(Doc::Branch(log)) => branch_rows(log, &compared, behind, columns),
                 Ok(Doc::Diff(_) | Doc::Folder(_)) => (Vec::new(), Vec::new()),
-                Err(e) => (vec![Line::styled(e.first_line(), error())], Vec::new()),
+                Err(e) => (vec![Line::styled(e.first_line(m), error())], Vec::new()),
             }))
         }
         Resolved::Missing => Rows::Built(Vec::new()),
@@ -774,7 +782,7 @@ fn activity_body(m: &Model, name: &SessionName, columns: usize, height: usize) -
     let watch = m.tracked(name).map(|t| &t.activity_view);
     let Some(detail) = m.activity_detail(name) else {
         let failed = match watch.and_then(|w| w.watch.log.as_ref()) {
-            Some(Err(e)) => Some(e.first_line()).filter(|line| !line.is_empty()),
+            Some(Err(e)) => Some(e.first_line(m)).filter(|line| !line.is_empty()),
             _ => None,
         };
         return Some(plain_activity_body(
@@ -1023,7 +1031,7 @@ fn output_rows(m: &Model, name: &SessionName, id: &TaskId, columns: usize) -> Ou
     let mut rows = vec![Line::styled("Output", dim())];
     let watch = m.command_output(name, id);
     if let Some(cause) = watch.and_then(OutputWatch::failure) {
-        let told = format!("couldn't read it · {}", cause.first_line());
+        let told = format!("couldn't read it · {}", cause.first_line(m));
         rows.push(Line::styled(truncate_end(&told, columns), error()));
     }
     let Some((watch, last)) = watch.and_then(|watch| Some((watch, watch.last()?))) else {
@@ -1119,7 +1127,7 @@ fn log_body(m: &Model, name: &SessionName, id: &AgentId, columns: usize, budget:
                 ..note(String::new(), dim())
             };
         }
-        Some(Err(e)) => return note(e.first_line(), error()),
+        Some(Err(e)) => return note(e.first_line(m), error()),
         Some(Ok(None)) => return note("no transcript for this subagent".into(), dim()),
         Some(Ok(Some(detail))) => detail,
     };
@@ -1154,7 +1162,7 @@ fn log_body(m: &Model, name: &SessionName, id: &AgentId, columns: usize, budget:
     }
 }
 
-fn diff_rows(loaded: Result<&FileDiff, &Cause>, width: usize) -> Vec<Line<'static>> {
+fn diff_rows(loaded: Result<&FileDiff, String>, width: usize) -> Vec<Line<'static>> {
     diff_rows_info(Path::new(""), loaded, width, 0).0
 }
 
@@ -1162,7 +1170,7 @@ fn diff_rows(loaded: Result<&FileDiff, &Cause>, width: usize) -> Vec<Line<'stati
 /// each of its lines is. `offset` is the document row the first one lands on.
 fn diff_rows_info(
     path: &Path,
-    loaded: Result<&FileDiff, &Cause>,
+    loaded: Result<&FileDiff, String>,
     width: usize,
     offset: usize,
 ) -> (Vec<Line<'static>>, Vec<LineInfo>) {
@@ -1175,7 +1183,7 @@ fn diff_rows_info(
     };
     let width = width.saturating_sub(1).max(1);
     match loaded {
-        Err(e) => note(e.first_line(), error()),
+        Err(e) => note(e, error()),
         Ok(FileDiff::Binary { bytes }) => note(
             match bytes {
                 Some(bytes) => format!("binary · {}", size(*bytes)),

@@ -366,7 +366,7 @@ impl Runtime {
         let size = area_size(m.areas.terminal).context("the terminal pane has no size")?;
         let term = self
             .start_terminal(spec, size)
-            .with_context(|| format!("attaching to {name}"))?;
+            .with_context(|| format!("attaching to {}", m.called(name)))?;
         let arrival = m.arrival(ticket);
         m.set_pane(Pane::Connected(Connection {
             name: name.clone(),
@@ -586,16 +586,7 @@ impl Runtime {
                         m.error(format!("copying: {e}"));
                     }
                 }
-                Effect::Pty { to, bytes } => {
-                    let sent = m
-                        .pane
-                        .connection()
-                        .filter(|c| c.name == to)
-                        .map(|c| c.term.send(bytes));
-                    if let Some(Err(closed)) = sent {
-                        m.error(format!("couldn't type into {to}: {closed}, input lost"));
-                    }
-                }
+                Effect::Pty { to, bytes } => type_into(m, &to, bytes),
                 Effect::Bell => {
                     use std::io::Write;
                     let _ = terminal
@@ -703,11 +694,13 @@ impl Runtime {
         };
         match write_transcript(&format!("{to}-message"), &lost, Document::Markdown) {
             Ok(path) => m.error(format!(
-                "the edited message was dropped: {to} is gone · kept in {}",
+                "the edited message was dropped: {} is gone · kept in {}",
+                m.called(to),
                 path.display()
             )),
             Err(e) => m.error(format!(
-                "the edited message was dropped: {to} is gone · {e:#}"
+                "the edited message was dropped: {} is gone · {e:#}",
+                m.called(to)
             )),
         }
     }
@@ -763,6 +756,20 @@ pub fn run(options: Options) -> Result<()> {
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
     event_loop(&mut terminal, options, label, palette, guard.keys)
+}
+
+fn type_into(m: &mut Model, to: &SessionName, bytes: Vec<u8>) {
+    let sent = m
+        .pane
+        .connection()
+        .filter(|c| c.name == *to)
+        .map(|c| c.term.send(bytes));
+    if let Some(Err(closed)) = sent {
+        m.error(format!(
+            "couldn't type into {}: {closed}, input lost",
+            m.called(to)
+        ));
+    }
 }
 
 fn use_keys(m: &mut Model, keyboard: Keyboard, configured: agent_core::config::Keys) {
@@ -850,7 +857,8 @@ fn event_loop(
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if let Flow::Quit = rt.apply(&mut m, terminal, effects)? {
-            if let Some(finishing) = m.restarts.as_ref().and_then(model::Batch::finishing) {
+            let batch = m.restarts.as_ref();
+            if let Some(finishing) = batch.and_then(|batch| batch.finishing(&m)) {
                 m.info(finishing);
                 view::paint(terminal, &mut m)?;
             }

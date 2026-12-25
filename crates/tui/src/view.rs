@@ -2,14 +2,13 @@ use agent_core::activity::Hold;
 use agent_core::brand::{Symbol, says, symbol};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use agent_core::actions::Kind;
 use agent_core::config::KeyField;
-use agent_core::model::{Entry, Head, Repo, Running};
+use agent_core::model::{Called, Entry, Head, Repo, Running};
 use agent_core::names::{Checkout, NameLimit, SessionName};
 use agent_core::ops::{BackgroundFate, Deletes, DoomedBranch};
 use agent_core::ports::{BranchPullRequest, PullRequestState, SurvivorState};
@@ -28,18 +27,18 @@ use agent_core::activity::{BackgroundCommands, Busy, counted_commands};
 use agent_core::ops::{End, Fleet, Interrupts, Restart, Stops, WouldStop};
 use agent_term::{CommandsShown, Remainder, truncate_end};
 
-use crate::cause::Cause;
 use crate::keymap::{self, Priority, Situation, Spelling};
 use crate::marks::{Broadcast, Bulk, Marks};
 use crate::model::{
-    AgentStatus, Areas, Blocked, Confirm, Derived, Drawn, Enter, Field, FleetAsk, Focus, FormKind,
-    HelpState, Launchable, Load, Model, NameCheck, NameSource, NamingState, NewAgent, OfferEffect,
-    Overlay, Pane, Peek, Phase, PrBranch, Proposal, Pulse, Query, Reach, RepoInput, RestartAsk,
-    Screen, StatusKind, Submission, Tab, Unsent, View, Waiting, Watch, WatchView, Windows,
-    WorkRoom, elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
+    AgentStatus, Areas, Blocked, CommentDraft, Confirm, Derived, Drawn, Enter, Field, FleetAsk,
+    Focus, FormKind, HelpState, Launchable, Load, Mention, Model, NameCheck, NameSource,
+    NamingState, NewAgent, OfferEffect, Overlay, Pane, Peek, Phase, Planning, PrBranch, Proposal,
+    Pulse, Query, Reach, RepoInput, RestartAsk, Screen, StatusKind, Submission, TITLE_MENTIONED,
+    Tab, Unsent, View, Waiting, Watch, WatchView, Windows, WorkRoom, elsewhere_banner,
+    elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
 };
 use crate::palette::Palette;
-use crate::switcher::{self, SearchField, Searchable, SwitchRow, Switcher};
+use crate::switcher::{self, SearchField, Searchable, SwitchRow, Switcher, found_in};
 use crate::track::Compose;
 use crate::typed::{Columns, Message, Room, Wrapped, scrolled};
 use crate::update::{Pick, Picks, Untypeable, Unusable, picker_matches, untypeable};
@@ -419,24 +418,18 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
         Overlay::New(form) => draw_new(frame, m, form),
         Overlay::Switcher(switcher) => drawn.overlay_offset = draw_switcher(frame, m, switcher),
         Overlay::Picker(query) => drawn.overlay_offset = Some(draw_picker(frame, m, query)),
-        Overlay::Confirm(confirm) => draw_confirm(frame, confirm, m.clock.wall()),
+        Overlay::Confirm(confirm) => draw_confirm(frame, m, confirm),
         Overlay::Help(help) => drawn.overlay_offset = Some(draw_help(frame, m, help)),
         Overlay::Actions(target) => draw_actions(frame, m, target),
         Overlay::Talk(to) => draw_talk(frame, m, to),
         Overlay::Comment(draft) => {
-            draw_comment(
-                frame,
-                &draft.to,
-                &draft.lines,
-                &draft.text,
-                draft.rev.as_ref(),
-            );
+            draw_comment(frame, m, draft);
         }
         Overlay::Planning { planning, .. } => {
             draw_checking(
                 frame,
                 m.clock.wall(),
-                &planning.title(),
+                &checking_title(m, planning),
                 planning.checking(),
             );
         }
@@ -444,7 +437,7 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
             draw_checking(
                 frame,
                 m.clock.wall(),
-                &gathering.title(),
+                &Heading::Plain(gathering.title()),
                 gathering.checking(),
             );
         }
@@ -609,7 +602,7 @@ fn pane_title(m: &Model, width: usize) -> (Vec<Span<'static>>, Vec<Span<'static>
         Some(e) if e.name().as_str() != repo_name => {
             title.push(Span::styled(repo_name, dim()));
             title.push(Span::styled(" / ", dim()));
-            title.push(Span::styled(e.name().to_string(), identifier));
+            title.push(Span::styled(e.called().as_str().to_owned(), identifier));
             branch_extra = e
                 .head()
                 .and_then(Head::branch)
@@ -716,7 +709,7 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
     };
     let line = match (&m.load, &m.pane, m.selected()) {
         (_, Pane::Connecting { name, .. } | Pane::Checking { name, .. }, _) => {
-            Line::styled(format!("attaching to {name}…"), dim())
+            Line::styled(format!("attaching to {}", m.called(name).ongoing()), dim())
         }
         (_, Pane::Elsewhere { name }, _) => m
             .company(name)
@@ -730,19 +723,28 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
         (_, _, Some((repo, None))) => action("⏎", format!("focus {}", repo.name())),
         (_, _, Some((_, Some(entry)))) => match m.reach(entry) {
             Reach::Own => Line::styled("this TUI runs here", dim()),
-            Reach::Restarting => Line::styled(format!("restarting {}…", entry.name()), dim()),
+            Reach::Restarting => Line::styled(
+                format!("restarting {}", m.called(entry.name()).ongoing()),
+                dim(),
+            ),
             Reach::Other {
                 enter: Enter::Attach,
                 ..
-            } => Line::styled(format!("attaching to {}…", entry.name()), dim()),
+            } => Line::styled(
+                format!("attaching to {}", m.called(entry.name()).ongoing()),
+                dim(),
+            ),
             Reach::Other {
                 enter: Enter::Await(_),
                 ..
-            } => Line::styled(format!("starting {}…", entry.name()), dim()),
+            } => Line::styled(
+                format!("starting {}", m.called(entry.name()).ongoing()),
+                dim(),
+            ),
             Reach::Other {
                 enter: Enter::Resurrect | Enter::Restart(_),
                 ..
-            } => action("⏎", format!("resurrect {}", entry.name())),
+            } => action("⏎", format!("resurrect {}", m.called(entry.name()))),
             Reach::Other {
                 enter: Enter::Start(_),
                 ..
@@ -1007,18 +1009,25 @@ fn overlay_block<'a>(title: &str, mut hints: Vec<Span<'a>>, border: Style) -> Bl
         .title_bottom(Line::from(hints).right_aligned())
 }
 
-fn highlighted<'a>(text: &'a str, query: &str, base: Style) -> Vec<Span<'a>> {
-    let matched = fuzzy_match(query, text).unwrap_or_default();
-    text.char_indices()
-        .map(|(i, c)| {
-            let style = if matched.contains(&i) {
-                base.add_modifier(Modifier::BOLD).fg(palette().accent)
-            } else {
-                base
-            };
-            Span::styled(c.to_string(), style)
-        })
-        .collect()
+fn highlighted(text: &str, query: &str, base: Style) -> Vec<Span<'static>> {
+    marked(text, &fuzzy_match(query, text).unwrap_or_default(), base)
+}
+
+/// `text` with the characters at the byte offsets in `matched` marked.
+fn marked(text: &str, matched: &[usize], base: Style) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (i, c) in text.char_indices() {
+        let style = if matched.contains(&i) {
+            base.add_modifier(Modifier::BOLD).fg(palette().accent)
+        } else {
+            base
+        };
+        match spans.last_mut() {
+            Some(span) if span.style == style => span.content.to_mut().push(c),
+            _ => spans.push(Span::styled(c.to_string(), style)),
+        }
+    }
+    spans
 }
 
 type Item<'a> = (Vec<Span<'a>>, Vec<Span<'a>>);
@@ -1087,12 +1096,13 @@ fn draw_query_list(
     offset
 }
 
-/// An agent's row: its name, then its branch and pull request number DIM
+/// An agent's row: its name or title, then its branch and pull request number DIM
 /// (with `merged` or `closed` when it isn't open),
 /// and its repo on the right when the name isn't the repo's. The branch
 /// yields first when the row is short. The field the query matched is
-/// marked: the name's or branch's matched characters, or the number for a
-/// match on the pull request.
+/// marked: the matched characters of the name, title or branch, or the number for a
+/// match on the pull request. A match on the name of an agent shown by its
+/// title adds the name, DIM.
 fn draw_switcher(frame: &mut Frame<'_>, m: &Model, switcher: &Switcher) -> Option<usize> {
     let snapshot = m.snapshot()?;
     let query = &switcher.query;
@@ -1134,13 +1144,9 @@ fn switcher_row<'a>(
     let status = m.status(entry);
     let name_style = name_style(&status, false);
     let mut left = vec![glyph(&status, m.clock.wall()), Span::raw(" ")];
-    left.extend(match field {
-        SearchField::Name => highlighted(entry.name().as_str(), query, name_style),
-        _ => vec![Span::styled(entry.name().as_str(), name_style)],
-    });
     let number: Vec<Span<'a>> = found.pull.map_or_else(Vec::new, |p| {
         let style = match field {
-            SearchField::Number | SearchField::Title | SearchField::Url => {
+            SearchField::Number | SearchField::PullTitle | SearchField::Url => {
                 accent().add_modifier(Modifier::BOLD)
             }
             _ => dim(),
@@ -1151,16 +1157,36 @@ fn switcher_row<'a>(
         .then(|| Span::styled(repo.name().into_owned(), dim()))
         .into_iter()
         .collect();
+    let beside = line_width(&number) + line_width(&right) + usize::from(!right.is_empty());
+    match (entry.called(), field) {
+        (Called::Name(name), SearchField::Name) => {
+            left.extend(highlighted(name.as_str(), query, name_style));
+        }
+        (Called::Name(name), _) => left.push(Span::styled(name.as_str(), name_style)),
+        (Called::Title(title), _) => {
+            let name = match field {
+                SearchField::Name if !query.is_empty() => {
+                    highlighted(&format!(" {}", entry.name()), query, dim())
+                }
+                _ => Vec::new(),
+            };
+            let taken = line_width(&left) + line_width(&name) + beside;
+            let shown = truncate_end(title.as_str(), width.saturating_sub(taken));
+            let matched = match field {
+                SearchField::Title => found_in(query, &shown),
+                _ => Vec::new(),
+            };
+            left.extend(marked(&shown, &matched, name_style));
+            left.extend(name);
+        }
+    }
     if let Some(branch) = found.branch {
-        let room = width
-            .saturating_sub(line_width(&left) + 1)
-            .saturating_sub(line_width(&number))
-            .saturating_sub(line_width(&right) + usize::from(!right.is_empty()));
+        let room = width.saturating_sub(line_width(&left) + 1 + beside);
         let branch = truncate_end(branch.as_str(), room);
         if room >= BRANCH_MIN {
             left.push(Span::raw(" "));
             left.extend(match field {
-                SearchField::Branch => highlighted_owned(&branch, query)
+                SearchField::Branch => highlighted(&branch, query, Style::new())
                     .into_iter()
                     .map(|s| s.patch_style(dim()))
                     .collect(),
@@ -1210,10 +1236,10 @@ fn draw_picker(frame: &mut Frame<'_>, m: &Model, query: &Query) -> usize {
                             .unwrap_or_default(),
                         dim(),
                     ));
-                    (highlighted_owned(&repo.name(), &query.text), right)
+                    (highlighted(&repo.name(), &query.text, Style::new()), right)
                 }
                 Pick::Found(root) => (
-                    highlighted_owned(&root.name(), &query.text),
+                    highlighted(&root.name(), &query.text, Style::new()),
                     vec![Span::styled(place(root.path()), dim())],
                 ),
                 Pick::Path(path) => {
@@ -1242,13 +1268,6 @@ fn draw_picker(frame: &mut Frame<'_>, m: &Model, query: &Query) -> usize {
         }
     }
     draw_query_list(frame, "Repos", verb, query, items)
-}
-
-fn highlighted_owned(text: &str, query: &str) -> Vec<Span<'static>> {
-    highlighted(text, query, Style::new())
-        .into_iter()
-        .map(|s| Span::styled(s.content.into_owned(), s.style))
-        .collect()
 }
 
 /// `text` split into rows of at most `width` columns, breaking at spaces
@@ -1297,7 +1316,8 @@ fn draw_new(frame: &mut Frame<'_>, m: &Model, form: &NewAgent) {
     let failure = form
         .error
         .as_ref()
-        .filter(|e| problem.as_deref() != Some(e.to_string().as_str()));
+        .map(|e| e.says(m))
+        .filter(|e| problem.as_ref() != Some(e));
 
     lines.push(name_line(m, form, &derived, &fields, inner));
     let message = name_message(form, &derived, failure);
@@ -1353,7 +1373,7 @@ fn name_line(
                                 format!("{} looking up the PR's branch", spinner(m.clock.wall()))
                             }
                             PrBranch::Found => "from the PR's branch".to_string(),
-                            PrBranch::Failed(why) => format!("no PR branch: {}", why.first_line()),
+                            PrBranch::Failed(why) => format!("no PR branch: {}", why.first_line(m)),
                         };
                         if form.kind == FormKind::New
                             && matches!(derived.target, Some(Checkout::PullRequest(_)))
@@ -1404,12 +1424,12 @@ fn name_line(
 fn name_message(
     form: &NewAgent,
     derived: &Derived,
-    failure: Option<&Cause>,
+    failure: Option<String>,
 ) -> Option<(String, Style)> {
     let (red, yellow) = (error(), warning());
     match (&form.phase, failure, &derived.check) {
         (Phase::Submitting { .. }, ..) | (_, None, NameCheck::Empty | NameCheck::Free(_)) => None,
-        (_, Some(failure), _) => Some((failure.to_string(), red)),
+        (_, Some(failure), _) => Some((failure, red)),
         (_, None, NameCheck::TooLong { over, .. }) => Some((
             format!(
                 "{over} {} over the session host's limit",
@@ -1763,16 +1783,75 @@ fn form_keys<'a>(
     hints.into_iter().flat_map(|h| h.spans).collect()
 }
 
+/// The title of a box. An agent's own title is cut to the room the box has.
+enum Heading {
+    Plain(String),
+    Agent {
+        before: String,
+        called: Mention,
+        after: After,
+    },
+}
+
+/// What follows an agent's name in a title.
+#[derive(Clone, Copy)]
+enum After {
+    Nothing,
+    Question,
+    Ongoing,
+}
+
+impl Heading {
+    fn about(before: &str, called: Mention) -> Self {
+        Self::Agent {
+            before: format!("{before} "),
+            called,
+            after: After::Nothing,
+        }
+    }
+
+    fn within(&self, room: usize) -> String {
+        match self {
+            Self::Plain(text) => text.clone(),
+            Self::Agent {
+                before,
+                called,
+                after,
+            } => {
+                let left = |after: &str| room.saturating_sub(before.width() + after.width());
+                match after {
+                    After::Nothing => format!("{before}{}", called.within(left(""))),
+                    After::Question => format!("{before}{}?", called.within(left("?"))),
+                    After::Ongoing => format!("{before}{}", called.ongoing_within(left("…"))),
+                }
+            }
+        }
+    }
+}
+
+/// Columns of a box's title row that aren't the title's: the corners and a
+/// blank each side of it, and one more column each side.
+const HEADING_INSET: usize = 6;
+
+fn heading_room(area: Rect) -> usize {
+    usize::from(area.width).saturating_sub(HEADING_INSET)
+}
+
+/// Columns of a confirmation's width that aren't a row's.
+const CONFIRM_INSET: usize = 6;
+
 /// What a confirmation says: its title, the lines under it, the keys on
 /// its border and the colour of that border.
 struct ConfirmCard {
-    title: String,
+    title: Heading,
     body: Vec<Line<'static>>,
     keys: Vec<Span<'static>>,
     border: Style,
 }
 
-fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
+/// `room` is the most columns a row can have.
+fn confirm_card(m: &Model, confirm: &Confirm, room: usize) -> ConfirmCard {
+    let now = m.clock.wall();
     let warn = warning();
     let danger = error();
     let destructive = |key: &'static str, desc: &'static str| {
@@ -1784,7 +1863,7 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
     };
     let (title, body, keys, border) = match confirm {
         Confirm::Kill(running) => (
-            format!("Kill {}", running.name()),
+            Heading::about("Kill", m.called(running.name())),
             vec![
                 Line::raw("Stops the session and any background session known to be its own."),
                 Line::raw("The checkout and branch stay."),
@@ -1794,7 +1873,7 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
             warn,
         ),
         Confirm::Quit(unsent) => (
-            "Quit with unsent work".to_string(),
+            Heading::Plain("Quit with unsent work".to_string()),
             vec![
                 Line::raw(format!(
                     "{} would be lost. {}",
@@ -1806,11 +1885,11 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
             [destructive("y/⏎", "quit"), hints(&[("n/Esc", "stay")])].concat(),
             warn,
         ),
-        Confirm::Restart(ask) => restart_card(ask, now),
-        Confirm::Restarts(ask) => restarts_card(ask, now),
-        Confirm::MarkedKills(bulk) => marked_kills_card(bulk),
-        Confirm::MarkedRemovals(bulk) => marked_removals_card(bulk),
-        Confirm::MarkedRestarts(bulk) => marked_restarts_card(bulk, now),
+        Confirm::Restart(ask) => restart_card(m, ask, now),
+        Confirm::Restarts(ask) => restarts_card(m, ask, now, room),
+        Confirm::MarkedKills(bulk) => marked_kills_card(m, bulk, room),
+        Confirm::MarkedRemovals(bulk) => marked_removals_card(m, bulk, room),
+        Confirm::MarkedRestarts(bulk) => marked_restarts_card(m, bulk, now, room),
         Confirm::Remove(proposal) => {
             let plan = proposal.plan();
             let mut body = match plan.deletes() {
@@ -1821,7 +1900,7 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
                 } => agent_removal_lines(session, branches),
                 Deletes::Session { scratch } => session_removal_lines(scratch),
             };
-            body.extend(background_line(plan.background()).map(Line::raw));
+            body.extend(background_line(m, plan.background()).map(Line::raw));
             body.extend(
                 plan.worktree_hazards()
                     .iter()
@@ -1849,7 +1928,12 @@ fn confirm_card(confirm: &Confirm, now: SystemTime) -> ConfirmCard {
                 Proposal::Clean(_) => warn,
                 Proposal::Hazardous(_) => danger,
             };
-            (format!("Remove {}", plan.name()), body, keys, border)
+            (
+                Heading::about("Remove", m.called(&plan.name())),
+                body,
+                keys,
+                border,
+            )
         }
     };
     ConfirmCard {
@@ -1874,7 +1958,7 @@ fn interrupt_glyph(stops: &Stops, now: SystemTime) -> Span<'static> {
     }
 }
 
-type Card = (String, Vec<Line<'static>>, Vec<Span<'static>>, Style);
+type Card = (Heading, Vec<Line<'static>>, Vec<Span<'static>>, Style);
 
 /// The key that goes ahead with something that interrupts or destroys, which
 /// is BOLD Red so it differs from the border.
@@ -1909,7 +1993,7 @@ fn may_stop_lines(commands: &BackgroundCommands) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn restart_card(ask: &RestartAsk, now: SystemTime) -> Card {
+fn restart_card(m: &Model, ask: &RestartAsk, now: SystemTime) -> Card {
     let plan = ask.plan();
     let stops = ask.stops();
     let mut body = Vec::new();
@@ -1936,13 +2020,40 @@ fn restart_card(ask: &RestartAsk, now: SystemTime) -> Card {
         ));
     }
     let keys = [go_ahead("y/⏎", "restart"), hints(&[("n/Esc", "cancel")])].concat();
-    (format!("Restart {}?", plan.name()), body, keys, warning())
+    (
+        Heading::Agent {
+            before: "Restart ".to_string(),
+            called: m.called(&plan.name()),
+            after: After::Question,
+        },
+        body,
+        keys,
+        warning(),
+    )
+}
+
+/// What a title gets of a row of `room` columns with `beside` others. One that
+/// would get less than elsewhere wraps instead.
+fn title_room(room: usize, beside: usize) -> usize {
+    room.saturating_sub(beside).max(TITLE_MENTIONED)
+}
+
+/// A marked agent in a row of `room` columns with `beside` others. Two titles
+/// can start the same, so one has its agent's name after it, DIM.
+fn marked_agent(m: &Model, name: &SessionName, room: usize, beside: usize) -> Vec<Span<'static>> {
+    let called = m.called(name);
+    let beside = beside + name.as_str().width() + 2;
+    let mut spans = vec![Span::raw(called.within(title_room(room, beside)))];
+    if let Mention::Title(_) = called {
+        spans.push(Span::styled(format!("  {name}"), dim()));
+    }
+    spans
 }
 
 const BUSY_LISTED: usize = 5;
 
 /// One row per busy agent, up to [`BUSY_LISTED`].
-fn busy_rows(fleet: &Fleet, now: SystemTime) -> Vec<Line<'static>> {
+fn busy_rows(m: &Model, fleet: &Fleet, now: SystemTime, room: usize) -> Vec<Line<'static>> {
     let mut rows: Vec<Line<'static>> = fleet
         .would_stop()
         .iter()
@@ -1959,7 +2070,11 @@ fn busy_rows(fleet: &Fleet, now: SystemTime) -> Vec<Line<'static>> {
             };
             Line::from(vec![
                 interrupt_glyph(b.stops(), now),
-                Span::raw(format!(" {}  {what}", plan.name())),
+                Span::raw(format!(
+                    " {}  {what}",
+                    m.called(&plan.name())
+                        .within(title_room(room, what.width() + 4))
+                )),
             ])
         })
         .collect();
@@ -2028,9 +2143,9 @@ fn fleet_warning(fleet: &Fleet) -> &'static str {
     }
 }
 
-fn restarts_card(ask: &FleetAsk, now: SystemTime) -> Card {
+fn restarts_card(m: &Model, ask: &FleetAsk, now: SystemTime, room: usize) -> Card {
     let fleet = &ask.fleet;
-    let mut body = busy_rows(fleet, now);
+    let mut body = busy_rows(m, fleet, now, room);
     body.extend(fleet_summary(ask).map(Line::raw));
     body.push(Line::styled(fleet_warning(fleet), dim()));
     let mut keys = go_ahead("y", &format!("restart {}", fleet.total()));
@@ -2043,7 +2158,7 @@ fn restarts_card(ask: &FleetAsk, now: SystemTime) -> Card {
         keys.push(Span::raw("  "));
     }
     keys.extend(hints(&[("n/Esc", "cancel")]));
-    (fleet.title(), body, keys, warning())
+    (Heading::Plain(fleet.title()), body, keys, warning())
 }
 
 /// The most marked agents a bulk confirmation lists one by one.
@@ -2073,7 +2188,7 @@ fn branch_rows(branches: &Several<DoomedBranch>, danger: Style) -> Vec<Line<'sta
         .collect()
 }
 
-fn background_line(background: &BackgroundFate) -> Option<String> {
+fn background_line(m: &Model, background: &BackgroundFate) -> Option<String> {
     match background {
         BackgroundFate::Stops(SurvivorState::Busy) => {
             Some("Stops its background session, which is working.".to_string())
@@ -2082,7 +2197,8 @@ fn background_line(background: &BackgroundFate) -> Option<String> {
             Some("Stops its background session.".to_string())
         }
         BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => {
-            background.staying().map(|why| format!("Any {why}."))
+            let why = background.staying()?;
+            Some(format!("Any {}.", m.sentence(&why)))
         }
     }
 }
@@ -2145,8 +2261,10 @@ fn agent_removal_lines(
 }
 
 fn marked_rows<T>(
+    m: &Model,
     bulk: &Bulk<T>,
-    lead: &str,
+    lead: &'static str,
+    room: usize,
     rows: impl Fn(&T) -> Vec<Line<'static>>,
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = bulk.go.iter().take(MARKED_LISTED).flat_map(rows).collect();
@@ -2155,18 +2273,17 @@ fn marked_rows<T>(
         lines.push(Line::styled(format!("+{more} more"), dim()));
     }
     lines.extend(bulk.skipped.iter().map(|skipped| {
-        Line::styled(
-            format!("{lead}{}  skipped · {}", skipped.name, skipped.why),
-            dim(),
-        )
+        let why = format!("  skipped · {}", skipped.why.first_line(m));
+        let agent = marked_agent(m, &skipped.name, room, lead.width() + why.width());
+        Line::from([vec![Span::raw(lead)], agent, vec![Span::raw(why)]].concat()).style(dim())
     }));
     lines
 }
 
-fn marked_kills_card(bulk: &Bulk<Running>) -> Card {
+fn marked_kills_card(m: &Model, bulk: &Bulk<Running>, room: usize) -> Card {
     let n = bulk.go.count();
-    let mut body = marked_rows(bulk, "", |running| {
-        vec![Line::raw(running.name().to_string())]
+    let mut body = marked_rows(m, bulk, "", room, |running| {
+        vec![Line::from(marked_agent(m, running.name(), room, 0))]
     });
     body.push(Line::styled(
         "Stops the sessions and any background sessions known to be their own.",
@@ -2178,7 +2295,12 @@ fn marked_kills_card(bulk: &Bulk<Running>) -> Card {
         hints(&[("n/Esc", "cancel")]),
     ]
     .concat();
-    (format!("Kill {n} marked"), body, keys, warning())
+    (
+        Heading::Plain(format!("Kill {n} marked")),
+        body,
+        keys,
+        warning(),
+    )
 }
 
 fn marked_removals_summary(bulk: &Bulk<Proposal>) -> &'static str {
@@ -2215,10 +2337,10 @@ fn marked_removals_summary(bulk: &Bulk<Proposal>) -> &'static str {
     }
 }
 
-fn marked_removals_card(bulk: &Bulk<Proposal>) -> Card {
+fn marked_removals_card(m: &Model, bulk: &Bulk<Proposal>, room: usize) -> Card {
     let n = bulk.go.count();
     let danger = error().add_modifier(Modifier::BOLD);
-    let mut body = marked_rows(bulk, "", |proposal| {
+    let mut body = marked_rows(m, bulk, "", room, |proposal| {
         let plan = proposal.plan();
         let (deletes, branches) = match plan.deletes() {
             Deletes::Agent {
@@ -2262,17 +2384,17 @@ fn marked_removals_card(bulk: &Bulk<Proposal>) -> Card {
                 " · stops its background session".to_string()
             }
             BackgroundFate::Stays(other) => {
-                format!(" · any background session stays for {other}")
+                format!(" · any background session stays for {}", m.called(other))
             }
             BackgroundFate::Unknown => {
                 " · any background session stays, since its conversation isn't known".to_string()
             }
             BackgroundFate::NoneFound => String::new(),
         };
-        let mut rows = vec![Line::from(vec![
-            Span::raw(plan.name().to_string()),
-            Span::styled(format!("  {deletes}{background}"), dim()),
-        ])];
+        let what = format!("  {deletes}{background}");
+        let mut row = marked_agent(m, &plan.name(), room, what.width());
+        row.push(Span::styled(what, dim()));
+        let mut rows = vec![Line::from(row)];
         rows.extend(branches);
         rows.extend(
             plan.worktree_hazards()
@@ -2288,30 +2410,35 @@ fn marked_removals_card(bulk: &Bulk<Proposal>) -> Card {
         ("y", format!("remove {n}"), warning())
     };
     let keys = [go_ahead(key, &label), hints(&[("n/Esc", "cancel")])].concat();
-    (format!("Remove {n} marked"), body, keys, border)
+    (
+        Heading::Plain(format!("Remove {n} marked")),
+        body,
+        keys,
+        border,
+    )
 }
 
-fn marked_restarts_card(bulk: &Bulk<RestartAsk>, now: SystemTime) -> Card {
+fn marked_restarts_card(m: &Model, bulk: &Bulk<RestartAsk>, now: SystemTime, room: usize) -> Card {
     let n = bulk.go.count();
-    let mut body = marked_rows(bulk, "  ", |ask| {
+    let mut body = marked_rows(m, bulk, "  ", room, |ask| {
         let plan = ask.plan();
-        let mut spans = match ask.stops() {
-            Some(stops) => vec![
-                interrupt_glyph(stops, now),
-                Span::raw(format!(" {}  {}", plan.name(), stops.label())),
-            ],
-            None => vec![
-                Span::raw(format!("  {}", plan.name())),
-                Span::styled("  idle", dim()),
-            ],
+        let (lead, doing) = match ask.stops() {
+            Some(stops) => (
+                vec![interrupt_glyph(stops, now), Span::raw(" ")],
+                Span::raw(format!("  {}", stops.label())),
+            ),
+            None => (vec![Span::raw("  ")], Span::styled("  idle", dim())),
         };
+        let mut after = vec![doing];
         if let Some(windows) = &ask.windows {
-            spans.push(Span::styled(
+            after.push(Span::styled(
                 format!("  {} · its window disconnects", elsewhere_note(windows)),
                 warning(),
             ));
         }
-        vec![Line::from(spans)]
+        let beside = line_width(&lead) + line_width(&after);
+        let agent = marked_agent(m, &plan.name(), room, beside);
+        vec![Line::from([lead, agent, after].concat())]
     });
     body.push(Line::styled("Conversations resume.", dim()));
     let keys = [
@@ -2319,7 +2446,12 @@ fn marked_restarts_card(bulk: &Bulk<RestartAsk>, now: SystemTime) -> Card {
         hints(&[("n/Esc", "cancel")]),
     ]
     .concat();
-    (format!("Restart {n} marked?"), body, keys, warning())
+    (
+        Heading::Plain(format!("Restart {n} marked?")),
+        body,
+        keys,
+        warning(),
+    )
 }
 
 fn unsent_words(unsent: Unsent) -> String {
@@ -2341,13 +2473,17 @@ fn unsent_words(unsent: Unsent) -> String {
     parts.join(" and ")
 }
 
-fn draw_confirm(frame: &mut Frame<'_>, confirm: &Confirm, now: SystemTime) {
+fn draw_confirm(frame: &mut Frame<'_>, m: &Model, confirm: &Confirm) {
     let ConfirmCard {
         title,
         body,
         keys,
         border,
-    } = confirm_card(confirm, now);
+    } = confirm_card(
+        m,
+        confirm,
+        usize::from(box_width(frame.area().width, u16::MAX)).saturating_sub(CONFIRM_INSET),
+    );
     let content = body
         .iter()
         .map(Line::width)
@@ -2356,10 +2492,10 @@ fn draw_confirm(frame: &mut Frame<'_>, confirm: &Confirm, now: SystemTime) {
         .max(line_width(&keys) + 4);
     let area = overlay_area(
         frame,
-        u16::try_from(content + 6).unwrap_or(u16::MAX),
+        u16::try_from(content + CONFIRM_INSET).unwrap_or(u16::MAX),
         u16::MAX,
     );
-    let inner_width = usize::from(area.width).saturating_sub(6).max(1);
+    let inner_width = usize::from(area.width).saturating_sub(CONFIRM_INSET).max(1);
     let wrapped: usize = body
         .iter()
         .map(|l| l.width().div_ceil(inner_width).max(1))
@@ -2373,10 +2509,19 @@ fn draw_confirm(frame: &mut Frame<'_>, confirm: &Confirm, now: SystemTime) {
         l
     }));
     let paragraph = Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false });
+    let title = title.within(heading_room(area));
     frame.render_widget(paragraph.block(overlay_block(&title, keys, border)), area);
 }
 
-fn draw_checking(frame: &mut Frame<'_>, now: SystemTime, title: &str, checking: &str) {
+fn checking_title(m: &Model, planning: &Planning) -> Heading {
+    match planning {
+        Planning::Removal(name) => Heading::about("Remove", m.called(name)),
+        Planning::Restart(name) => Heading::about("Restart", m.called(name)),
+        Planning::Restarts => Heading::Plain(says("Restart every agent").into_owned()),
+    }
+}
+
+fn draw_checking(frame: &mut Frame<'_>, now: SystemTime, title: &Heading, checking: &str) {
     let line = Line::from(vec![
         Span::raw(" "),
         Span::styled(format!("{} {checking}", spinner(now)), dim()),
@@ -2384,7 +2529,8 @@ fn draw_checking(frame: &mut Frame<'_>, now: SystemTime, title: &str, checking: 
     let width = u16::try_from(line.width() + 6).unwrap_or(u16::MAX);
     let area = centred(frame, width.max(30), 3);
     clear_around(frame, area);
-    let block = overlay_block(title, hints(&[("Esc", "cancel")]), warning());
+    let title = title.within(heading_room(area));
+    let block = overlay_block(&title, hints(&[("Esc", "cancel")]), warning());
     frame.render_widget(Paragraph::new(line).block(block), area);
 }
 
@@ -2410,13 +2556,14 @@ fn draw_actions(frame: &mut Frame<'_>, m: &Model, target: &SessionName) {
         })
         .collect();
     let width = lines.iter().map(Line::width).max().unwrap_or(0) + 3;
-    let title = format!("Run on {target}");
-    let width = width.max(title.width() + 6);
+    let called = m.called(target);
+    let width = width.max(format!("Run on {called}").width() + HEADING_INSET);
     let height = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
         .saturating_add(2);
     let area = centred(frame, u16::try_from(width).unwrap_or(u16::MAX), height);
     clear_around(frame, area);
+    let title = Heading::about("Run on", called).within(heading_room(area));
     let block = overlay_block(&title, hints(&[("Esc", "close")]), dim());
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -2455,7 +2602,7 @@ fn draw_talk(frame: &mut Frame<'_>, m: &Model, to: &SessionName) {
     .unwrap_or(u16::MAX);
     let area = centred(frame, TALK_WIDTH, height);
     clear_around(frame, area);
-    let title_room = usize::from(area.width).saturating_sub(6);
+    let title_room = heading_room(area);
     let inner_height = area.height.saturating_sub(2);
     let input_height = u16::try_from(input_rows)
         .unwrap_or(u16::MAX)
@@ -2463,10 +2610,18 @@ fn draw_talk(frame: &mut Frame<'_>, m: &Model, to: &SessionName) {
     let rows_above = inner_height - input_height;
     let quote_in_title = quote.is_some() && rows_above == 0;
     let (title, keys) = if sending {
-        (format!("Sending to {to}…"), hints(&[("Esc", "close")]))
+        (
+            Heading::Agent {
+                before: "Sending to ".to_string(),
+                called: m.called(to),
+                after: After::Ongoing,
+            }
+            .within(title_room),
+            hints(&[("Esc", "close")]),
+        )
     } else {
         (
-            talk_title(m, to, quote, quote_in_title.then_some(title_room)),
+            talk_title(m, to, quote, quote_in_title, title_room),
             hints(&[
                 ("⏎", "send"),
                 ("alt-⏎", "newline"),
@@ -2497,8 +2652,8 @@ fn draw_talk(frame: &mut Frame<'_>, m: &Model, to: &SessionName) {
 }
 
 /// `Send to 3 · a, b, c`, the names cut to `room` columns.
-fn broadcast_title(to: &Marks, room: usize) -> String {
-    let names: Vec<String> = to.iter().map(ToString::to_string).collect();
+fn broadcast_title(m: &Model, to: &Marks, room: usize) -> String {
+    let names: Vec<String> = to.iter().map(|name| m.called(name).to_string()).collect();
     truncate_end(
         &format!("Send to {} · {}", to.count(), names.join(", ")),
         room,
@@ -2521,7 +2676,7 @@ fn draw_broadcast(frame: &mut Frame<'_>, m: &Model, to: &Marks) {
     let height = u16::try_from(2 + input_rows + skips.len()).unwrap_or(u16::MAX);
     let area = centred(frame, TALK_WIDTH, height);
     clear_around(frame, area);
-    let title = broadcast_title(to, usize::from(area.width).saturating_sub(6));
+    let title = broadcast_title(m, to, heading_room(area));
     let keys = hints(&[("⏎", "send"), ("alt-⏎", "newline"), ("Esc", "close")]);
     let block = overlay_block(&title, keys, dim());
     let inner = block.inner(area);
@@ -2545,18 +2700,20 @@ fn skips(m: &Model, to: &Marks, room: usize) -> Vec<Line<'static>> {
         .filter_map(|name| Some((name, untypeable(m, name)?)))
         .collect();
     let more = why.len().saturating_sub(SKIPS_SHOWN);
-    let row = |agent: &str, why: Untypeable| format!(" {} · skipped", why.says(&agent));
+    let row = |called: &Mention, why: Untypeable| format!(" {} · skipped", why.says(called));
     why.into_iter()
         .take(SKIPS_SHOWN)
         .map(|(name, why)| {
-            let left = room.saturating_sub(row("", why).width());
+            let called = m.called(name).to_string();
+            let beside = row(&Mention::Name(String::new()), why).width();
+            let left = room.saturating_sub(beside);
             let style = match why {
                 Untypeable::Held(Hold::Asking) => warning(),
                 Untypeable::Held(Hold::Booting | Hold::Ended)
                 | Untypeable::Gone
                 | Untypeable::Unreachable(_) => dim(),
             };
-            Line::styled(row(&truncate_end(name.as_str(), left), why), style)
+            Line::styled(row(&Mention::Name(truncate_end(&called, left)), why), style)
         })
         .chain((more > 0).then(|| Line::styled(format!(" +{more} more skipped"), dim())))
         .collect()
@@ -2627,22 +2784,25 @@ fn talk_title(
     m: &Model,
     to: &SessionName,
     quote: Option<&crate::log::Quote>,
-    quote_room: Option<usize>,
+    quote_in_title: bool,
+    room: usize,
 ) -> String {
     let what = match (m.draft(to).is_empty(), quote) {
         (false, _) => "Send review",
         (true, Some(_)) => "Reply",
         (true, None) => "Send",
     };
-    let mut title = format!("{what} to {to}");
-    if let Some(hold) = m.hold(to) {
-        let _ = write!(title, " · {}", hold.label());
-    }
-    if let (Some(quote), Some(room)) = (quote, quote_room) {
-        let left = room.saturating_sub(title.width() + 5);
-        let _ = write!(title, " · > {}", truncate_end(quote.as_str(), left));
-    }
-    title
+    let called = m.called(to);
+    let hold = m
+        .hold(to)
+        .map_or_else(String::new, |hold| format!(" · {}", hold.label()));
+    let Some(quote) = quote.filter(|_| quote_in_title) else {
+        let left = room.saturating_sub(what.width() + 4 + hold.width());
+        return format!("{what} to {}{hold}", called.within(left));
+    };
+    let title = format!("{what} to {called}{hold}");
+    let left = room.saturating_sub(title.width() + 5);
+    format!("{title} · > {}", truncate_end(quote.as_str(), left))
 }
 
 fn talk_rows(
@@ -2687,13 +2847,13 @@ fn talk_rows(
 
 /// The box that takes a comment on lines of a diff: the quoted lines DIM,
 /// then the input.
-fn draw_comment(
-    frame: &mut Frame<'_>,
-    to: &SessionName,
-    selected: &[crate::review::LineInfo],
-    text: &Message,
-    rev: Option<&crate::review::Rev>,
-) {
+fn draw_comment(frame: &mut Frame<'_>, m: &Model, draft: &CommentDraft) {
+    let CommentDraft {
+        to,
+        lines: selected,
+        text,
+        rev,
+    } = draft;
     let shown = selected.len().min(3);
     let height = u16::try_from(3 + shown + usize::from(selected.len() > shown)).unwrap_or(3);
     let area = centred(frame, 72, height);
@@ -2701,10 +2861,11 @@ fn draw_comment(
     let refs: Vec<&crate::review::LineInfo> = selected.iter().collect();
     let place = selected
         .first()
-        .map(|l| crate::review::label(&l.path, rev, &refs))
+        .map(|l| crate::review::label(&l.path, rev.as_ref(), &refs))
         .unwrap_or_default();
+    let title = Heading::about(&format!("Comment · {place} · for"), m.called(to));
     let block = overlay_block(
-        &format!("Comment · {place} · for {to}"),
+        &title.within(heading_room(area)),
         hints(&[("⏎", "add"), ("Esc", "cancel")]),
         dim(),
     );
@@ -2793,12 +2954,18 @@ fn draw_peek(frame: &mut Frame<'_>, m: &Model, terminal: Rect) {
         Shown::Watching => centered(
             frame,
             inner,
-            vec![Line::styled(format!("watching {name}…"), dim())],
+            vec![Line::styled(
+                format!("watching {}", m.called(name).ongoing()),
+                dim(),
+            )],
         ),
         Shown::Attaching => centered(
             frame,
             inner,
-            vec![Line::styled(format!("attaching to {name}…"), dim())],
+            vec![Line::styled(
+                format!("attaching to {}", m.called(name).ongoing()),
+                dim(),
+            )],
         ),
     }
 }
@@ -3117,13 +3284,17 @@ mod tests {
         lines.iter().map(ToString::to_string).collect()
     }
 
+    fn card(confirm: &Confirm) -> ConfirmCard {
+        confirm_card(&crate::fixtures::model("/w"), confirm, 140)
+    }
+
     #[test]
     fn the_removal_confirmation_lists_every_branch_it_deletes_with_what_each_loses() {
         let world = agent_core::testing::World::new();
-        let card = confirm_card(
-            &Confirm::Remove(removal_with_branches(&world, "payroll-fix")),
-            SystemTime::UNIX_EPOCH,
-        );
+        let card = card(&Confirm::Remove(removal_with_branches(
+            &world,
+            "payroll-fix",
+        )));
         assert_eq!(
             texts(&card.body),
             [
@@ -3148,10 +3319,7 @@ mod tests {
             .expect("two"),
             skipped: Vec::new(),
         };
-        let card = confirm_card(
-            &Confirm::MarkedRemovals(Box::new(bulk)),
-            SystemTime::UNIX_EPOCH,
-        );
+        let card = card(&Confirm::MarkedRemovals(Box::new(bulk)));
         let body = texts(&card.body);
         for agent in ["payroll-fix", "auth-refresh"] {
             let at = body
@@ -3197,7 +3365,7 @@ mod tests {
         ] {
             let proposal = removal_leaving_a_session(&world, "payroll-fix", launched);
             assert_eq!(proposal.offers().len(), 1);
-            let card = confirm_card(&Confirm::Remove(proposal), SystemTime::UNIX_EPOCH);
+            let card = card(&Confirm::Remove(proposal));
             assert_eq!(
                 texts(&card.body),
                 [
@@ -3233,7 +3401,7 @@ mod tests {
         let one = Confirm::Remove(Proposal::from(plan));
         let marked = Confirm::MarkedRemovals(Box::new(bulk));
         assert_eq!(
-            texts(&confirm_card(&one, SystemTime::UNIX_EPOCH).body),
+            texts(&card(&one).body),
             [
                 "Deletes any session it has, the worktree and 2 branches:",
                 "  first-try  2 unmerged commits",
@@ -3246,7 +3414,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            texts(&confirm_card(&marked, SystemTime::UNIX_EPOCH).body)[0],
+            texts(&card(&marked).body)[0],
             "payroll-fix  worktree and 2 branches · any scratch directory stays"
         );
     }
@@ -3260,7 +3428,7 @@ mod tests {
         let mut terminal =
             Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("a terminal");
         terminal
-            .draw(|frame| draw_confirm(frame, &confirm, SystemTime::UNIX_EPOCH))
+            .draw(|frame| draw_confirm(frame, &crate::fixtures::model("/w"), &confirm))
             .expect("draws");
         let shown: String = terminal
             .backend()
@@ -3311,7 +3479,7 @@ mod tests {
             let world = agent_core::testing::World::new();
             let one = Confirm::Remove(removal_with_a_background_session(&world, state));
             assert_eq!(
-                texts(&confirm_card(&one, SystemTime::UNIX_EPOCH).body),
+                texts(&card(&one).body),
                 [
                     "Deletes the session and its scratch directory.",
                     "No other files or branches are touched.",
@@ -3324,7 +3492,7 @@ mod tests {
                 skipped: Vec::new(),
             }));
             assert_eq!(
-                texts(&confirm_card(&marked, SystemTime::UNIX_EPOCH).body),
+                texts(&card(&marked).body),
                 [
                     row,
                     "Deletes the sessions and the scratch directories listed. No branches are touched.",
@@ -3346,7 +3514,7 @@ mod tests {
                 go: Several::of([planned()]).expect("one"),
                 skipped: Vec::new(),
             }));
-            let body = |confirm| texts(&confirm_card(&confirm, SystemTime::UNIX_EPOCH).body);
+            let body = |confirm| texts(&card(&confirm).body);
             (
                 body(Confirm::Remove(planned()))[2].clone(),
                 body(marked)[0].clone(),
@@ -3367,7 +3535,7 @@ mod tests {
         records().insert("api".parse().expect("parses"), older);
         let body = Proposal::from(crate::fixtures::planned_removal(&world, "api"));
         assert_eq!(
-            texts(&confirm_card(&Confirm::Remove(body), SystemTime::UNIX_EPOCH).body),
+            texts(&card(&Confirm::Remove(body)).body),
             [
                 "Deletes the session. No files or branches are touched.",
                 "Its scratch directory stays, since a background session may still be using it.",
@@ -3417,10 +3585,7 @@ mod tests {
                 go: Several::of(named.map(|(agent, row)| rows[row].0(&world, agent))).expect("two"),
                 skipped: Vec::new(),
             };
-            let card = confirm_card(
-                &Confirm::MarkedRemovals(Box::new(bulk)),
-                SystemTime::UNIX_EPOCH,
-            );
+            let card = card(&Confirm::MarkedRemovals(Box::new(bulk)));
             let body = texts(&card.body);
             for (agent, row) in named {
                 let line = format!("{agent}  {}", rows[row].1);

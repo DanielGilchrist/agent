@@ -7,6 +7,7 @@ use crate::conversation::{OwnConversation, also_in};
 use crate::model::{Presence, Running};
 use crate::names::SessionName;
 use crate::ports::{Harness, Lookup, SurvivorState};
+use crate::sentence::Sentence;
 use crate::tenancy::Conversant;
 
 /// What stopping an agent does to the background session of its
@@ -31,13 +32,15 @@ impl BackgroundFate {
     }
 
     /// Why one may be left running, to follow `any`.
-    pub fn staying(&self) -> Option<String> {
+    pub fn staying(&self) -> Option<Sentence> {
         match self {
-            Self::Stays(other) => Some(format!(
-                "background session stays for {other}, which is in the same conversation"
+            Self::Stays(other) => Some(Sentence::naming(
+                "background session stays for ",
+                other,
+                ", which is in the same conversation",
             )),
             Self::Unknown => {
-                Some("background session stays, since its conversation isn't known".to_string())
+                Some("background session stays, since its conversation isn't known".into())
             }
             Self::NoneFound | Self::Stops(_) => None,
         }

@@ -503,6 +503,33 @@ mod tests {
     }
 
     #[test]
+    fn a_record_without_a_task_loads_and_one_with_a_task_keeps_all_of_it() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = FsStore::new(dir.path().to_path_buf());
+        let harness: agent_core::ports::HarnessId = "claude".parse().expect("parses");
+        put(&store, "old", &AgentRecord::new(harness.clone(), None));
+        let path = dir.path().join("records/old.json");
+        let written = std::fs::read_to_string(&path).expect("reads");
+        assert!(!written.contains("task"), "{written}");
+        std::fs::write(&path, r#"{"harness":"claude"}"#).expect("writes");
+        let old = store.record(&name("old")).expect("loads").expect("kept");
+        assert_eq!(old.task(), None);
+
+        let task: agent_core::names::Prompt =
+            "pull the stats\n\tand rank them".parse().expect("parses");
+        let record = AgentRecord::with_no_repo(harness, task.clone());
+        put(&store, "stats", &record);
+        let again = record
+            .clone()
+            .relaunched(Some("go on".parse().expect("parses")));
+        let replaced = store.replace_record(&name("stats"), Some(&record), &again);
+        assert_eq!(replaced.expect("writes"), Replaced::Done);
+        let read = store.record(&name("stats")).expect("loads").expect("kept");
+        assert_eq!(read, again);
+        assert_eq!(read.task(), Some(&task));
+    }
+
+    #[test]
     fn pins_keep_their_order_and_round_trip() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let store = FsStore::new(dir.path().to_path_buf());

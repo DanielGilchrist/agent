@@ -15,6 +15,7 @@ pub mod ops;
 pub mod paths;
 pub mod ports;
 pub mod process;
+pub mod sentence;
 pub mod several;
 pub mod size;
 pub mod tenancy;

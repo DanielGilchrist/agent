@@ -27,6 +27,7 @@ use crate::ports::{
     WhenDown, Word, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec, can_run};
+use crate::sentence::Sentence;
 use crate::tenancy::{self, Named, Occupant, SessionListing, Site, Tenancy};
 
 #[derive(Debug, thiserror::Error)]
@@ -56,9 +57,9 @@ pub enum Error {
         name: AgentName,
         paths: Vec<PathBuf>,
     },
-    #[error("{none} named {0}", none = says("no agent or session"))]
+    #[error("{}", self.told())]
     NotFound(SessionName),
-    #[error("{0} {NOT_REMOVABLE_YET}")]
+    #[error("{}", self.told())]
     NotRemovableYet(SessionName),
     #[error("{0} is still being created. Try again in a moment")]
     Creating(AgentName),
@@ -70,55 +71,55 @@ pub enum Error {
     Unstorable(PathBuf),
     #[error("{0} already exists. Move it aside first")]
     Occupied(PathBuf),
-    #[error("{name}'s worktree {} is gone. Run this from its repo to recreate it", .path.display())]
+    #[error("{}", self.told())]
     WorktreeGone { name: SessionName, path: PathBuf },
-    #[error("{0} isn't running, so the prompt can't be delivered. Attach first, then send it")]
+    #[error("{}", self.told())]
     NotRunning(SessionName),
-    #[error("nothing sent: {} · {}", .hold.says(.name), .hold.hint())]
+    #[error("{}", self.told())]
     Held { name: SessionName, hold: Hold },
-    #[error("{0}'s harness has no way to paste an image")]
+    #[error("{}", self.told())]
     NoImagePaste(SessionName),
     #[error("would lose work: {}", removal::describe_hazards(.0))]
     Hazards(Vec<Hazard>),
-    #[error("{0} changed while it was starting. Try again")]
+    #[error("{}", self.told())]
     ChangedWhileStarting(SessionName),
-    #[error("{0} is the session this runs in. Remove it from somewhere else")]
+    #[error("{}", self.told())]
     OwnSession(SessionName),
-    #[error("{0} changed since it was shown. Check it again")]
+    #[error("{}", self.told())]
     Changed(SessionName),
-    #[error("the session {0} that was listed is gone. Check it again")]
+    #[error("{}", self.told())]
     SessionGone(SessionName),
-    #[error("{name} {}", .stops.became())]
+    #[error("{}", self.told())]
     WouldStop {
         name: SessionName,
         stops: Box<Stops>,
     },
-    #[error("{label} is still running for {name} after it was stopped")]
+    #[error("{}", self.told())]
     Survives {
         name: SessionName,
         label: &'static str,
     },
-    #[error("{label} for {name} is still in a terminal")]
+    #[error("{}", self.told())]
     StillInTerminal {
         name: SessionName,
         label: &'static str,
     },
-    #[error("{label} for {name} is open in another terminal")]
+    #[error("{}", self.told())]
     OpenElsewhere {
         name: SessionName,
         label: &'static str,
     },
-    #[error("{0} is still running after it was killed")]
+    #[error("{}", self.told())]
     Lingers(SessionName),
-    #[error("{0} didn't start")]
+    #[error("{}", self.told())]
     NotStarted(SessionName),
     #[error(transparent)]
     StartFailed(#[from] StartFailed),
-    #[error("{0} hasn't started yet. Attach to see what it's waiting for")]
+    #[error("{}", self.told())]
     NotStartedYet(SessionName),
-    #[error("{name} is already the session for {}", .path.display())]
+    #[error("{}", self.told())]
     SessionElsewhere { name: SessionName, path: PathBuf },
-    #[error("{name} is already the session for {}", .folder.path().display())]
+    #[error("{}", self.told())]
     InOwnFolder {
         name: SessionName,
         folder: OwnFolder,
@@ -134,7 +135,7 @@ pub enum Error {
         name: AgentName,
         on: Option<BranchName>,
     },
-    #[error("{none} for {0}, so {me} didn't start it", none = says("no agent record"), me = crate::command::name())]
+    #[error("{}", self.told())]
     NoRecord(SessionName),
     #[error("unknown harness {0}")]
     UnknownHarness(HarnessId),
@@ -203,6 +204,107 @@ impl Backend {
 }
 
 impl Error {
+    /// What it says, with the agent it is about kept apart.
+    pub fn told(&self) -> Sentence {
+        match self {
+            Self::NotFound(name) => {
+                Sentence::ending(format!("{} named ", says("no agent or session")), name)
+            }
+            Self::NotRemovableYet(name) => Sentence::opening(name, format!(" {NOT_REMOVABLE_YET}")),
+            Self::WorktreeGone { name, path } => Sentence::opening(
+                name,
+                format!(
+                    "'s worktree {} is gone. Run this from its repo to recreate it",
+                    path.display()
+                ),
+            ),
+            Self::NotRunning(name) => Sentence::opening(
+                name,
+                " isn't running, so the prompt can't be delivered. Attach first, then send it",
+            ),
+            Self::Held { name, hold } => Sentence::naming(
+                "nothing sent: ",
+                name,
+                format!("{} · {}", hold.says(&""), hold.hint()),
+            ),
+            Self::NoImagePaste(name) => {
+                Sentence::opening(name, "'s harness has no way to paste an image")
+            }
+            Self::ChangedWhileStarting(name) => {
+                Sentence::opening(name, " changed while it was starting. Try again")
+            }
+            Self::OwnSession(name) => Sentence::opening(
+                name,
+                " is the session this runs in. Remove it from somewhere else",
+            ),
+            Self::Changed(name) => {
+                Sentence::opening(name, " changed since it was shown. Check it again")
+            }
+            Self::SessionGone(name) => Sentence::naming(
+                "the session ",
+                name,
+                " that was listed is gone. Check it again",
+            ),
+            Self::WouldStop { name, stops } => {
+                Sentence::opening(name, format!(" {}", stops.became()))
+            }
+            Self::Survives { name, label } => Sentence::naming(
+                format!("{label} is still running for "),
+                name,
+                " after it was stopped",
+            ),
+            Self::StillInTerminal { name, label } => {
+                Sentence::naming(format!("{label} for "), name, " is still in a terminal")
+            }
+            Self::OpenElsewhere { name, label } => Sentence::naming(
+                format!("{label} for "),
+                name,
+                " is open in another terminal",
+            ),
+            Self::Lingers(name) => Sentence::opening(name, " is still running after it was killed"),
+            Self::NotStarted(name) => Sentence::opening(name, " didn't start"),
+            Self::NotStartedYet(name) => Sentence::opening(
+                name,
+                " hasn't started yet. Attach to see what it's waiting for",
+            ),
+            Self::SessionElsewhere { name, path } => Sentence::opening(
+                name,
+                format!(" is already the session for {}", path.display()),
+            ),
+            Self::InOwnFolder { name, folder } => Sentence::opening(
+                name,
+                format!(" is already the session for {}", folder.path().display()),
+            ),
+            Self::NoRecord(name) => Sentence::naming(
+                format!("{} for ", says("no agent record")),
+                name,
+                format!(", so {} didn't start it", crate::command::name()),
+            ),
+            Self::Host(error) => error.told(),
+            Self::StartFailed(error) => error.told(),
+            Self::Name(_)
+            | Self::Prompt(_)
+            | Self::Path(_)
+            | Self::Command(_)
+            | Self::Store(_)
+            | Self::Harness(_)
+            | Self::Io { .. }
+            | Self::Hazards(_)
+            | Self::Ambiguous { .. }
+            | Self::Creating(_)
+            | Self::NoRepo
+            | Self::NotARepo(_)
+            | Self::Unstorable(_)
+            | Self::Occupied(_)
+            | Self::Appeared(_)
+            | Self::CheckedOutElsewhere { .. }
+            | Self::BranchNotFound(_)
+            | Self::NameTaken { .. }
+            | Self::UnknownHarness(_)
+            | Self::NotInstalled { .. } => self.to_string().into(),
+        }
+    }
+
     /// Why `name` wasn't removed.
     pub fn unremovable(name: SessionName, why: Unremovable) -> Self {
         match why {
@@ -270,7 +372,7 @@ pub struct Refreshed {
 pub fn refresh(svc: Services<'_>, catalogue: &discover::Catalogue) -> Result<Refreshed> {
     let listed = svc.store.repos()?;
     let pins = svc.store.pinned()?;
-    let mut obs = discover::observe(svc.vcs, svc.host, svc.layout, &listed)?;
+    let mut obs = discover::observe(svc.vcs, svc.host, svc.store, svc.layout, &listed)?;
     let assembled =
         discover::assemble_checked(&obs, svc.layout, &pins, catalogue, svc.host.name_limit());
     let mut warnings = assembled.warnings;
@@ -474,8 +576,7 @@ fn find_home(
 /// every repo.
 fn holder(svc: Services<'_>, name: &SessionName) -> Result<Option<PathBuf>> {
     let listed = svc.store.repos()?;
-    let seen = discover::observe(svc.vcs, svc.host, svc.layout, &listed)?;
-    Ok(seen.checkout_named(name, svc.layout, svc.host.name_limit()))
+    Ok(discover::checkout_named(svc, &listed, name)?)
 }
 
 /// The one agent worktree named `name`, if any.

@@ -6,8 +6,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use agent_core::model::{Entry, Repo};
-use agent_core::names::{BranchName, Checkout, PullRequest, SessionName};
+use agent_core::model::{Called, Entry, Repo};
+use agent_core::names::{BranchName, Checkout, PullRequest, SessionName, Title};
 use agent_core::paths::RepoRoot;
 use agent_core::ports::{BranchPullRequest, Unlisted};
 
@@ -25,11 +25,13 @@ pub const PULLS_REFRESH: Duration = Duration::from_mins(5);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchField {
     Name,
+    /// What an agent with no repo was started to do.
+    Title,
     Repo,
     Branch,
     /// The number of the pull request from its branch, `#` optional.
     Number,
-    Title,
+    PullTitle,
     /// Also how a pasted link to the pull request matches.
     Url,
 }
@@ -54,20 +56,21 @@ enum Matcher {
 }
 
 impl SearchField {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Name,
+        Self::Title,
         Self::Repo,
         Self::Branch,
         Self::Number,
-        Self::Title,
+        Self::PullTitle,
         Self::Url,
     ];
 
     fn rank(self) -> Rank {
         match self {
-            Self::Name | Self::Repo => Rank::Identity,
+            Self::Name | Self::Title | Self::Repo => Rank::Identity,
             Self::Branch | Self::Number => Rank::Work,
-            Self::Title | Self::Url => Rank::Detail,
+            Self::PullTitle | Self::Url => Rank::Detail,
         }
     }
 
@@ -75,7 +78,7 @@ impl SearchField {
         match self {
             Self::Name | Self::Repo | Self::Branch => Matcher::Fuzzy,
             Self::Number => Matcher::Number,
-            Self::Title | Self::Url => Matcher::Contains,
+            Self::Title | Self::PullTitle | Self::Url => Matcher::Contains,
         }
     }
 
@@ -85,7 +88,8 @@ impl SearchField {
             Self::Repo => Some(of.repo.clone()),
             Self::Branch => of.branch.map(|b| Cow::Borrowed(b.as_str())),
             Self::Number => of.pull.map(|p| Cow::Owned(p.pr.number.to_string())),
-            Self::Title => of.pull.map(|p| Cow::Borrowed(p.title.as_str())),
+            Self::Title => of.title.map(|t| Cow::Borrowed(t.as_str())),
+            Self::PullTitle => of.pull.map(|p| Cow::Borrowed(p.title.as_str())),
             Self::Url => of.pull.map(|p| Cow::Borrowed(p.url.as_str())),
         }
     }
@@ -101,14 +105,30 @@ impl Matcher {
                     && digits.chars().all(|c| c.is_ascii_digit())
                     && text.starts_with(digits)
             }
-            Self::Contains => text.to_lowercase().contains(&query.to_lowercase()),
+            Self::Contains => query.is_empty() || !found_in(query, text).is_empty(),
         }
     }
+}
+
+/// The byte offsets of the characters in `text` that `query` is, ignoring
+/// case. Empty when it isn't there whole.
+pub fn found_in(query: &str, text: &str) -> Vec<usize> {
+    let wanted: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let folded: Vec<(usize, char)> = text
+        .char_indices()
+        .flat_map(|(at, c)| c.to_lowercase().map(move |c| (at, c)))
+        .collect();
+    (0..folded.len())
+        .filter_map(|from| folded.get(from..from + wanted.len()))
+        .find(|found| found.iter().map(|(_, c)| c).eq(&wanted))
+        .map(|found| found.iter().map(|(at, _)| *at).collect())
+        .unwrap_or_default()
 }
 
 /// Everything an agent is found by.
 pub struct Searchable<'a> {
     pub name: &'a str,
+    pub title: Option<&'a Title>,
     pub repo: Cow<'a, str>,
     pub branch: Option<&'a BranchName>,
     pub pull: Option<&'a BranchPullRequest>,
@@ -119,6 +139,10 @@ impl<'a> Searchable<'a> {
         let branch = entry.head().and_then(|h| h.branch());
         Self {
             name: entry.name().as_str(),
+            title: match entry.called() {
+                Called::Title(title) => Some(title),
+                Called::Name(_) => None,
+            },
             repo: repo.name(),
             branch,
             pull: repo
@@ -456,6 +480,7 @@ mod tests {
     ) -> Searchable<'a> {
         Searchable {
             name,
+            title: None,
             repo: Cow::Borrowed("api"),
             branch,
             pull,
@@ -487,8 +512,8 @@ mod tests {
         assert_eq!(s.best("auth"), Some(SearchField::Name));
         assert_eq!(s.best("api"), Some(SearchField::Repo));
         assert_eq!(s.best("login"), Some(SearchField::Branch));
-        assert_eq!(s.best("tokens on"), Some(SearchField::Title));
-        assert_eq!(s.best("refresh"), Some(SearchField::Title));
+        assert_eq!(s.best("tokens on"), Some(SearchField::PullTitle));
+        assert_eq!(s.best("refresh"), Some(SearchField::PullTitle));
         assert_eq!(s.best("zzz"), None);
     }
 
@@ -508,5 +533,26 @@ mod tests {
         let s = searchable("auth", None, None);
         assert_eq!(s.best("69181"), None);
         assert_eq!(s.best("au"), Some(SearchField::Name));
+    }
+
+    #[test]
+    fn an_agent_with_no_repo_is_found_by_its_name_its_title_and_no_repo() {
+        let m = crate::fixtures::fleet_doing(1, &[("stats", Some("Pull last week's PRs"))]);
+        let (repo, entry) = m
+            .snapshot()
+            .and_then(|s| s.entry(&crate::fixtures::name("stats")))
+            .expect("listed");
+        let s = Searchable::of(&m, repo, entry);
+        assert_eq!(s.best("stats"), Some(SearchField::Name));
+        assert_eq!(s.best("LAST week"), Some(SearchField::Title));
+        assert_eq!(s.best("no repo"), Some(SearchField::Repo));
+        assert_eq!(s.best("plwk"), None, "a title matches whole words");
+    }
+
+    #[test]
+    fn what_is_found_is_marked_where_it_is_whole_whatever_its_case_or_width() {
+        assert_eq!(found_in("last", "Pull LAST"), [5, 6, 7, 8]);
+        assert_eq!(found_in("x", "週İx"), [5]);
+        assert_eq!(found_in("last", "l a s t"), [0; 0]);
     }
 }

@@ -572,7 +572,7 @@ impl FakeHost {
     fn refuse_reserved(&self, name: &SessionName) -> Result<(), HostError> {
         if self.is_reserved(name) {
             return Err(HostError::Io {
-                context: format!("starting {name}"),
+                context: format!("starting {name}").into(),
                 source: std::io::Error::other("the session is being removed"),
             });
         }
@@ -693,7 +693,7 @@ impl SessionHost for FakeHost {
         self.journal.push(Step::Detach(name.clone()));
         if *self.start_fails.lock().expect("lock") {
             return Err(HostError::Io {
-                context: format!("starting {name} detached"),
+                context: format!("starting {name} detached").into(),
                 source: std::io::Error::other("no host"),
             });
         }
@@ -714,7 +714,7 @@ impl SessionHost for FakeHost {
                 (SessionStatus::Exited { .. }, _) => return Ok(()),
                 (SessionStatus::Live { .. }, Identity::Unreadable) => {
                     return Err(HostError::Io {
-                        context: format!("reading the record of {name}"),
+                        context: format!("reading the record of {name}").into(),
                         source: std::io::Error::other("not a record"),
                     });
                 }
@@ -729,7 +729,7 @@ impl SessionHost for FakeHost {
         self.journal.push(Step::Kill(name.clone()));
         if *self.kill_fails.lock().expect("lock") {
             return Err(HostError::Io {
-                context: format!("killing {name}"),
+                context: format!("killing {name}").into(),
                 source: std::io::Error::other("no host"),
             });
         }
@@ -885,6 +885,8 @@ pub fn another_start_is_left_alone(host: &dyn SessionHost, name: &SessionName) {
 pub struct MemStore {
     pub pins: Mutex<Vec<SessionName>>,
     pub records: Records,
+    /// Whose records were read, in order.
+    pub record_reads: Mutex<Vec<SessionName>>,
     /// Reading a record fails, as when it is damaged.
     pub record_fails: AtomicBool,
     /// Another writer's record for the same agent, which lands just before
@@ -954,6 +956,7 @@ impl Store for MemStore {
     }
 
     fn record(&self, name: &SessionName) -> Result<Option<AgentRecord>, StoreError> {
+        self.record_reads.lock().expect("lock").push(name.clone());
         if self.record_fails.load(Ordering::SeqCst) {
             return Err(StoreError::Corrupt {
                 path: name.as_str().into(),

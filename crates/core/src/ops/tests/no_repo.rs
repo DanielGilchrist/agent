@@ -657,3 +657,65 @@ fn removing_a_checkouts_agent_leaves_what_is_kept_under_the_name_to_the_folder()
             .is_some()
     );
 }
+
+fn does(w: &World, name: &str, task: &str) {
+    let record = AgentRecord::with_no_repo(w.harness().id().clone(), prompt(task));
+    let mut records = w.store.records.lock().expect("lock");
+    records.insert(session(name), record);
+}
+
+#[test]
+fn an_agent_is_called_by_its_task_and_by_its_name_without_a_readable_one() {
+    let w = World::new();
+    w.own_folder("stats");
+    assert_eq!(entry(&w, "stats").called().as_str(), "stats");
+    w.records("stats");
+    assert_eq!(entry(&w, "stats").called().as_str(), "stats");
+    does(&w, "stats", "pull the stats\nand rank them");
+    let stats = entry(&w, "stats");
+    assert_eq!(stats.called().as_str(), "pull the stats");
+    assert_eq!(stats.label(), "pull the stats");
+    assert_eq!(stats.name(), &session("stats"));
+    w.store.record_fails.store(true, Ordering::SeqCst);
+    assert_eq!(entry(&w, "stats").called().as_str(), "stats");
+}
+
+#[test]
+fn the_task_outlives_every_rewrite_of_the_record() {
+    let w = World::new();
+    let folder = w.own_folder("fix");
+    let task = "pull the stats\nand rank them";
+    does(&w, "fix", task);
+    let at = Hosting::admit(crate::testing::NAME_LIMIT, folder)
+        .startable()
+        .expect("admitted");
+    let kept = |after: &str| {
+        let record = stored(&w);
+        assert_eq!(record.task().map(Prompt::as_str), Some(task), "{after}");
+        record
+    };
+    create_fails(&w, true);
+    assert!(start_fix(&w, &at, Some("first")).is_err());
+    kept("a failed start");
+    create_fails(&w, false);
+    start_fix(&w, &at, Some("second")).expect("starts");
+    assert_eq!(pending_text(&kept("a start")).as_deref(), Some("second"));
+    exec_fix(&w);
+    assert!(matches!(kept("a launch").launches(), Launches::Into(_)));
+    let mut record = stored(&w);
+    record.acknowledge(crate::ports::Seen::at(std::time::SystemTime::now()));
+    assert_eq!(record.pending(), None);
+    assert_eq!(record.task().map(Prompt::as_str), Some(task));
+}
+
+#[test]
+fn finding_an_agents_home_by_name_reads_no_record() {
+    let w = World::new();
+    w.own_folder("stats");
+    w.records("stats");
+    let home = find_home(w.svc(), &agent("stats"), None).expect("finds");
+    assert!(matches!(home, Some(Home::Folder(_))));
+    let holder = holder(w.svc(), &session("stats")).expect("finds");
+    assert_eq!(holder, None);
+    assert_eq!(*w.store.record_reads.lock().expect("lock"), []);
+}

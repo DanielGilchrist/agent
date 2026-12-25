@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use crate::model::{
     Checkout, Entry, EntryKind, Head, HostedRepo, Hosting, Repo, RepoKey, Snapshot, Worktree,
 };
-use crate::names::{NameError, NameLimit, SessionName};
+use crate::names::{NameError, NameLimit, SessionName, Title};
+use crate::ops::Services;
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Unlink, WorktreeState};
-use crate::ports::{HostError, RepoWorktrees, SessionHost, SessionInfo, Vcs};
+use crate::ports::{AgentRecord, HostError, RepoWorktrees, SessionHost, SessionInfo, Store, Vcs};
 use crate::process::{CommandError, parallel_map};
 use crate::tenancy::{Named, Occupant, SessionListing, Site, Stray, Tenancy};
 
@@ -123,13 +124,32 @@ impl fmt::Display for Warning {
     }
 }
 
+/// The folder of an agent with no repo, and what its record says it is for
+#[derive(Debug, Clone)]
+pub struct SeenFolder {
+    pub folder: OwnFolder,
+    pub title: Option<Title>,
+}
+
+impl SeenFolder {
+    /// A record that can't be read costs the agent only its title.
+    fn look(store: &dyn Store, folder: OwnFolder) -> Self {
+        let record = store.record(&folder.name().session()).ok().flatten();
+        let title = record
+            .as_ref()
+            .and_then(AgentRecord::task)
+            .and_then(Title::of);
+        Self { folder, title }
+    }
+}
+
 /// Everything discovery saw, before it's joined into a [`Snapshot`].
 #[derive(Debug)]
 #[cfg_attr(any(test, feature = "testing"), derive(Default))]
 pub struct Observation {
     pub sessions: SessionListing,
     pub repos: Vec<(RepoRoot, RepoWorktrees)>,
-    pub folders: Vec<OwnFolder>,
+    pub folders: Vec<SeenFolder>,
     pub warnings: Vec<Warning>,
 }
 
@@ -146,20 +166,24 @@ impl Observation {
             .flat_map(|(root, worktrees)| in_repo(layout, limit, root, worktrees, warnings))
             .collect()
     }
+}
 
-    /// The path of the first checkout that wants `name`.
-    pub(crate) fn checkout_named(
-        &self,
-        name: &SessionName,
-        layout: &Layout,
-        limit: NameLimit,
-    ) -> Option<PathBuf> {
-        self.in_repos(layout, limit, &mut Vec::new())
-            .iter()
-            .map(Found::site)
-            .find(|site| site.name() == *name)
-            .map(|site| site.path().to_path_buf())
-    }
+/// The path of the first checkout that wants `name`. Asks git about every
+/// repo, and reads no agent's record.
+pub(crate) fn checkout_named(
+    svc: Services<'_>,
+    listed: &[RepoRoot],
+    name: &SessionName,
+) -> Result<Option<PathBuf>, HostError> {
+    let seen = observe_repos(svc.vcs, svc.host, svc.layout, listed)?;
+    let limit = svc.host.name_limit();
+    let found = seen
+        .repos
+        .iter()
+        .flat_map(|(root, worktrees)| in_repo(svc.layout, limit, root, worktrees, &mut Vec::new()))
+        .map(|found| found.site())
+        .find(|site| site.name() == *name);
+    Ok(found.map(|site| site.path().to_path_buf()))
 }
 
 /// Where a candidate path came from, which decides what not being in a
@@ -180,9 +204,42 @@ enum Candidate {
 pub fn observe(
     vcs: &dyn Vcs,
     host: &dyn SessionHost,
+    store: &dyn Store,
     layout: &Layout,
     listed: &[RepoRoot],
 ) -> Result<Observation, HostError> {
+    let ObservedRepos {
+        sessions,
+        repos,
+        mut warnings,
+    } = observe_repos(vcs, host, layout, listed)?;
+    let folders = own_folders(layout).unwrap_or_else(|warning| {
+        warnings.push(warning);
+        Vec::new()
+    });
+    Ok(Observation {
+        sessions,
+        repos,
+        folders: folders
+            .into_iter()
+            .map(|folder| SeenFolder::look(store, folder))
+            .collect(),
+        warnings,
+    })
+}
+
+struct ObservedRepos {
+    sessions: SessionListing,
+    repos: Vec<(RepoRoot, RepoWorktrees)>,
+    warnings: Vec<Warning>,
+}
+
+fn observe_repos(
+    vcs: &dyn Vcs,
+    host: &dyn SessionHost,
+    layout: &Layout,
+    listed: &[RepoRoot],
+) -> Result<ObservedRepos, HostError> {
     let sessions = SessionListing::look(host, layout)?;
     let (roots, mut warnings) = roots(vcs, &sessions, layout, listed);
     let mut repos = Vec::new();
@@ -195,14 +252,9 @@ pub fn observe(
             }),
         }
     }
-    let folders = own_folders(layout).unwrap_or_else(|warning| {
-        warnings.push(warning);
-        Vec::new()
-    });
-    Ok(Observation {
+    Ok(ObservedRepos {
         sessions,
         repos,
-        folders,
         warnings,
     })
 }
@@ -385,8 +437,8 @@ pub fn assemble(
     for (found, occupant) in unproven {
         claims.claim(found, &occupant);
     }
-    for folder in &obs.folders {
-        let found = Found::NoRepo(folder.clone());
+    for seen in &obs.folders {
+        let found = Found::NoRepo(seen.clone());
         let site = found.site();
         let holder = || Ok::<_, Infallible>(claims.holders.get(&site.name()).cloned());
         let Ok(named) = obs.sessions.tenancy(&site).in_folder(holder);
@@ -497,7 +549,7 @@ enum Found<'a> {
         worktree: AgentWorktree,
         head: &'a Head,
     },
-    NoRepo(OwnFolder),
+    NoRepo(SeenFolder),
 }
 
 impl Found<'_> {
@@ -505,7 +557,7 @@ impl Found<'_> {
         match self {
             Self::Main { repo, .. } => Site::Main(repo.clone()),
             Self::Agent { worktree, .. } => Site::Agent(worktree.clone()),
-            Self::NoRepo(folder) => Site::NoRepo(folder.clone()),
+            Self::NoRepo(seen) => Site::NoRepo(seen.folder.clone()),
         }
     }
 
@@ -531,10 +583,11 @@ impl Found<'_> {
                     session,
                 },
             ),
-            Self::NoRepo(folder) => (
+            Self::NoRepo(SeenFolder { folder, title }) => (
                 RepoKey::NoRepo,
                 EntryKind::NoRepo {
                     folder: Hosting::admit(limit, folder),
+                    title,
                     session,
                 },
             ),
@@ -1270,7 +1323,10 @@ mod tests {
         let mut obs = api_with(&[]);
         let found = checked(&obs, &[name("gone")], &Catalogue::default());
         assert_eq!(vanished(&found), [] as [&str; 0]);
-        obs.folders = vec![layout().own_folder("stats".parse().expect("parses"))];
+        obs.folders = vec![SeenFolder {
+            folder: layout().own_folder("stats".parse().expect("parses")),
+            title: None,
+        }];
         let found = checked(&obs, &[name("gone"), name("stats")], &Catalogue::default());
         assert_eq!(vanished(&found), ["gone"]);
     }

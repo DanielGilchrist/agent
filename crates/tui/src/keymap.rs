@@ -14,10 +14,12 @@ use std::num::NonZeroUsize;
 use crate::document::Hover;
 use crate::keyspec::Sendable;
 use crate::marks::Mark;
-use crate::model::{LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab, View, Visibility};
+use crate::model::{
+    ChangesList, Focus, LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab, View, Visibility,
+};
 use crate::tree::{ChangesScope, ChangesView, Node};
 use agent_core::config::KeyField;
-use agent_core::model::Entry;
+use agent_core::model::{Entry, EntryKind};
 use agent_core::ports::Compared;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +121,7 @@ pub struct Situation {
     /// How many agents are marked, which `s`, `r`, `d` and `D` then act on
     /// outside the peek.
     pub marked: Option<NonZeroUsize>,
+    pub changes_list: ChangesList,
 }
 
 #[derive(Debug, Clone)]
@@ -175,8 +178,16 @@ pub enum Draft {
     Empty,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkPlace {
+    Checkout,
+    /// The folder of an agent with no repo, which git reads nothing in.
+    OwnFolder,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentKeys {
+    pub place: WorkPlace,
     pub enter: Option<&'static str>,
     pub kill: Avail,
     pub remove: Avail,
@@ -295,6 +306,10 @@ impl Situation {
         self.agent().is_some()
     }
 
+    fn lists_changes(&self) -> bool {
+        self.changes_list == ChangesList::Files
+    }
+
     fn can(&self, key: impl Fn(&AgentKeys) -> Avail) -> Avail {
         self.agent().map_or(Avail::Absent, key)
     }
@@ -382,6 +397,7 @@ impl Situation {
             reading,
             changes_row: Self::changes_row(m),
             changes_view: m.changes_view,
+            changes_list: m.changes_list(),
             feed: if m.docs.paused() {
                 Feed::Paused
             } else {
@@ -486,6 +502,13 @@ impl Situation {
             peek,
         } = reach_keys(&reach, moves_here);
         AgentKeys {
+            place: match entry.kind() {
+                EntryKind::NoRepo { .. } => WorkPlace::OwnFolder,
+                EntryKind::Main { .. }
+                | EntryKind::Agent { .. }
+                | EntryKind::Adopted { .. }
+                | EntryKind::Orphan { .. } => WorkPlace::Checkout,
+            },
             enter,
             kill,
             remove,
@@ -698,6 +721,8 @@ const fn at(rank: u8) -> Rank {
     Rank::Fixed(Priority::Ranked(rank))
 }
 
+const EDIT_FOLDER: &str = "edit folder";
+
 pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["⏎"],
@@ -780,7 +805,7 @@ pub const BINDINGS: &[Binding] = &[
         RankBy(|s| (s.file_row() || s.folder().is_some()).then_some(7)),
         By(|s| match (s.file_row(), s.folder()) {
             (true, _) => Some("edit file"),
-            (_, Some(_)) => Some("edit folder"),
+            (_, Some(_)) => Some(EDIT_FOLDER),
             _ => None,
         }),
         "Open the file under the cursor in $EDITOR, or on a folder the editor with that folder as its directory.",
@@ -788,15 +813,15 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["`"],
         Ctxs::of(&[Ctx::Changes]),
-        RankBy(|_| Some(3)),
-        By(|s| Some(if s.changes_view == ChangesView::Tree { "flat" } else { "tree" })),
+        RankBy(|s| s.lists_changes().then_some(3)),
+        By(|s| s.lists_changes().then_some(if s.changes_view == ChangesView::Tree { "flat" } else { "tree" })),
         "Switch [3] between the directory tree and the flat list of files. The choice lasts for the session.",
     ),
     Binding::new(
         &["-", "="],
         Ctxs::of(&[Ctx::Changes]),
         Hidden,
-        By(|s| (s.changes_view == ChangesView::Tree).then_some("fold all / unfold all")),
+        By(|s| (s.lists_changes() && s.changes_view == ChangesView::Tree).then_some("fold all / unfold all")),
         "Collapse every folder in [3], or expand them all.",
     ),
     Binding::new(
@@ -872,10 +897,29 @@ pub const BINDINGS: &[Binding] = &[
     ),
     Binding::new(
         &["e"],
-        Ctxs::of(&[Ctx::Agents, Ctx::Main]),
-        RankBy(|s| (s.ctx == Ctx::Agents).then_some(0)),
-        By(|s| (!matches!(s.selected, Selected::Nothing) && !(s.ctx == Ctx::Main && (s.subagent_row() || s.diff() || s.reads_activity()))).then_some("edit checkout")),
-        "Open the agent's checkout (or the repo's) in $EDITOR.",
+        Ctxs::of(&[Ctx::Agents, Ctx::Activity, Ctx::Changes, Ctx::Main]),
+        RankBy(|s| match s.ctx {
+            Ctx::Agents => Some(0),
+            Ctx::Activity | Ctx::Changes => Some(7),
+            Ctx::Main | Ctx::Peek => None,
+        }),
+        By(|s| {
+            let place = s.agent().map(|a| a.place);
+            let anything = !matches!(s.selected, Selected::Nothing);
+            let offered = match s.ctx {
+                Ctx::Agents => anything,
+                Ctx::Activity | Ctx::Changes => {
+                    place == Some(WorkPlace::OwnFolder) && !s.subagent_row()
+                }
+                Ctx::Main => anything && !s.subagent_row() && !s.diff() && !s.reads_activity(),
+                Ctx::Peek => false,
+            };
+            offered.then_some(match place {
+                Some(WorkPlace::OwnFolder) => EDIT_FOLDER,
+                Some(WorkPlace::Checkout) | None => "edit checkout",
+            })
+        }),
+        "Open the agent's checkout (or the repo's) in $EDITOR, or the folder of an agent with no repo.",
     ),
     Binding::new(
         &["E"],
@@ -894,8 +938,8 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["[", "]"],
         Ctxs::of(&[Ctx::Changes]),
-        RankBy(|_| Some(4)),
-        By(|s| Some(s.next_changes_tab)),
+        RankBy(|s| s.lists_changes().then_some(4)),
+        By(|s| s.lists_changes().then_some(s.next_changes_tab)),
         "Cycle [3]'s tabs: Uncommitted, the files not yet committed, counted against the last commit, and the second tab: Branch, what this branch changes compared with where it left origin's default branch, like a PR plus your uncommitted work, or Unpushed on the trunk, the commits not yet on origin plus uncommitted work. The choice lasts for the session.",
     ),
     Binding::new(
@@ -1218,6 +1262,18 @@ pub fn keys_in(ctx: Ctx) -> Vec<&'static str> {
         .collect()
 }
 
+/// Whether `key` opens an agent's own folder now. Nothing in the table does
+/// anything while an agent's terminal or a box has the keys.
+pub fn opens_folder(m: &Model, key: &str) -> bool {
+    let s = Situation::of(m);
+    matches!(m.focus(), Focus::Nav(_))
+        && BINDINGS.iter().any(|b| {
+            b.contexts.has(s.ctx)
+                && b.keys.contains(&key)
+                && b.label_in(&s).is_some_and(|label| label == EDIT_FOLDER)
+        })
+}
+
 pub struct FooterHint {
     pub keys: String,
     pub label: Cow<'static, str>,
@@ -1299,6 +1355,7 @@ mod tests {
 
     fn agent_keys() -> AgentKeys {
         AgentKeys {
+            place: WorkPlace::Checkout,
             enter: Some("enter"),
             kill: Avail::Offered,
             remove: Avail::Offered,
@@ -1327,6 +1384,7 @@ mod tests {
             reading: Reading::Subagent,
             changes_row: ChangesRow::File,
             changes_view: ChangesView::Tree,
+            changes_list: ChangesList::Files,
             feed: Feed::Following,
             toggle: Toggle::Worth("show all"),
             jump: None,
@@ -1628,5 +1686,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn changes_offers_no_tab_tree_or_folds_for_an_agent_with_no_repo() {
+        let mut m = crate::fixtures::fleet_beside(5, &["stats"]);
+        m.panel = crate::model::Panel::Changes { file: 0 };
+        let offered = |m: &mut Model, agent: &str| {
+            m.set_cursor(crate::model::Cursor::Entry(crate::fixtures::name(agent)));
+            m.panel = crate::model::Panel::Changes { file: 0 };
+            m.changes_view = ChangesView::Tree;
+            let s = Situation::of(m);
+            let labels = BINDINGS.iter().filter_map(|b| b.label_in(&s));
+            labels.map(Cow::into_owned).collect::<Vec<_>>()
+        };
+        let kept = ["tab: branch", "flat", "fold all / unfold all"];
+        let ordinary = offered(&mut m, "auth-refresh-2");
+        for label in kept {
+            assert!(ordinary.iter().any(|l| l == label), "{label}: {ordinary:?}");
+        }
+        let folder = offered(&mut m, "stats");
+        for label in kept {
+            assert!(!folder.iter().any(|l| l == label), "{label}: {folder:?}");
+        }
+        let edits = |m: &mut Model, agent: &str| {
+            m.set_cursor(crate::model::Cursor::Entry(crate::fixtures::name(agent)));
+            m.panel = crate::model::Panel::Agents;
+            let s = Situation::of(m);
+            let labels = BINDINGS.iter().filter_map(|b| b.label_in(&s));
+            labels
+                .filter(|l| l.starts_with("edit"))
+                .map(Cow::into_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(edits(&mut m, "auth-refresh-2"), ["edit checkout"]);
+        assert_eq!(edits(&mut m, "stats"), ["edit folder"]);
     }
 }

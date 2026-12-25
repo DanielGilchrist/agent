@@ -4,6 +4,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::visible::{has_visible, is_hidden};
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NameError {
     #[error("name is empty")]
@@ -316,6 +318,26 @@ impl Prompt {
     }
 }
 
+/// What an agent with no repo is shown as: the first line of its task that has
+/// anything to see on it, on one line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Title(String);
+
+impl Title {
+    /// `None` when nothing in the task can be seen.
+    pub fn of(task: &Prompt) -> Option<Self> {
+        task.as_str()
+            .split(['\n', '\u{2028}', '\u{2029}'])
+            .map(|line| line.replace('\t', " ").replace(is_hidden, ""))
+            .find(|line| has_visible(line))
+            .map(|line| Self(line.trim().to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// A pull request on GitHub, by its link.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PullRequest {
@@ -555,5 +577,22 @@ mod tests {
         assert_eq!(clean("a\r\nb\x07", Drop, None), "a\nb");
         assert_eq!(first_control("a\r"), Some('\r'));
         assert_eq!(first_control("a\n\tb"), None);
+    }
+
+    #[test]
+    fn a_title_is_the_first_line_of_the_task_with_anything_to_see_on_it() {
+        let of = |task: &str| Title::of(&task.parse().expect("parses"));
+        let title = |task| of(task).map(|title| title.as_str().to_owned());
+        for (task, shown) in [
+            ("pull the stats\nthen tell me", "pull the stats"),
+            ("\n \u{200b}\n  \tpull\tthem  \nmore", "pull them"),
+            ("one\u{2028}two", "one"),
+            ("safe\u{202e}txt.exe", "safetxt.exe"),
+            ("先週の統計を集める\n二", "先週の統計を集める"),
+        ] {
+            assert_eq!(title(task).as_deref(), Some(shown), "{task:?}");
+        }
+        assert_eq!(of("\u{200b}"), None);
+        assert!("a\u{1b}[31mb".parse::<Prompt>().is_err());
     }
 }

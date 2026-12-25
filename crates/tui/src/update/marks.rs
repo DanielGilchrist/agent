@@ -9,8 +9,8 @@ use super::{Effect, Job, ctrl, edit, let_go_of, restart, unreachable_state};
 use crate::cause::Cause;
 use crate::marks::{Broadcast, Bulk, Gather, Gathering, Marks, Sending, Several, Skipped};
 use crate::model::{
-    Confirm, Cursor, Model, Overlay, Proposal, Reach, RestartAsk, Status, Ticket, Unreachable,
-    Unrestartable,
+    Confirm, Cursor, Mention, Model, Overlay, Proposal, Reach, RestartAsk, Status, Ticket,
+    Unreachable, Unrestartable,
 };
 use crate::worker::SendError;
 use agent_core::model::{NOT_REMOVABLE_YET, Unremovable, Unstartable};
@@ -71,7 +71,7 @@ fn marked_entries(m: &Model, marks: &Marks) -> Vec<Entry> {
 fn skipped(name: &SessionName, why: impl Into<String>) -> Skipped {
     Skipped {
         name: name.clone(),
-        why: why.into(),
+        why: Cause::message(why.into()),
     }
 }
 
@@ -156,7 +156,7 @@ fn send(m: &mut Model, to: Marks) -> Vec<Effect> {
     let mut effects = Vec::new();
     for name in to.iter() {
         if let Some(why) = untypeable(m, name) {
-            refused.push(skipped(name, why.says(name)));
+            refused.push((name.clone(), why));
             continue;
         }
         let ticket = m.ticket();
@@ -193,11 +193,11 @@ pub(crate) enum Untypeable {
 
 impl Untypeable {
     /// As a sentence, without what to do about it.
-    pub fn says(self, agent: &impl std::fmt::Display) -> String {
+    pub fn says(self, called: &Mention) -> String {
         match self {
-            Self::Gone => format!("{agent} is gone"),
-            Self::Unreachable(why) => unreachable_state(agent, why),
-            Self::Held(hold) => hold.says(agent),
+            Self::Gone => format!("{called} is gone"),
+            Self::Unreachable(why) => unreachable_state(called, why),
+            Self::Held(hold) => hold.says(called),
         }
     }
 }
@@ -235,7 +235,7 @@ fn finish_if_done(m: &mut Model) {
         return;
     };
     m.unmark(&sending.sent);
-    let (text, kind) = sending.summary();
+    let (text, kind) = sending.summary(m);
     m.status = Some(Status {
         text,
         kind,
@@ -265,7 +265,7 @@ fn request_kills(m: &mut Model, marks: &Marks) {
         Some(go) => {
             m.overlay = Overlay::Confirm(Confirm::MarkedKills(Bulk { go, skipped: left }));
         }
-        None => m.error(crate::marks::nothing_to_do("kill", &left)),
+        None => m.error(crate::marks::nothing_to_do(m, "kill", &left)),
     }
 }
 
@@ -300,7 +300,7 @@ fn request_removals(m: &mut Model, marks: &Marks) -> Vec<Effect> {
         }
     }
     if asked.is_empty() {
-        m.error(crate::marks::nothing_to_do("remove", &left));
+        m.error(crate::marks::nothing_to_do(m, "remove", &left));
         return Vec::new();
     }
     m.overlay = Overlay::Gathering(Box::new(Gathering::Removals(Gather::new(asked, left))));
@@ -333,7 +333,7 @@ fn request_restarts(m: &mut Model, marks: &Marks) -> Vec<Effect> {
         }
     }
     if asked.is_empty() {
-        m.error(crate::marks::nothing_to_do("restart", &left));
+        m.error(crate::marks::nothing_to_do(m, "restart", &left));
         return Vec::new();
     }
     m.overlay = Overlay::Gathering(Box::new(Gathering::Restarts(Gather::new(asked, left))));
@@ -368,7 +368,7 @@ pub(super) fn on_removal_planned(
     if let Overlay::Gathering(g) = &mut m.overlay
         && let Gathering::Removals(gather) = g.as_mut()
     {
-        gather.answer(ticket, result.map_err(|e| e.first_line()));
+        gather.answer(ticket, result);
     }
     confirm_if_gathered(m);
     Vec::new()
@@ -382,7 +382,7 @@ pub(super) fn on_restart_planned(
     if let Overlay::Gathering(g) = &mut m.overlay
         && let Gathering::Restarts(gather) = g.as_mut()
     {
-        gather.answer(ticket, result.map_err(|e| e.first_line()));
+        gather.answer(ticket, result);
     }
     confirm_if_gathered(m);
     Vec::new()
@@ -417,7 +417,7 @@ fn confirm_if_gathered(m: &mut Model) {
                         skipped: gather.skipped,
                     })));
                 }
-                None => m.error(crate::marks::nothing_to_do("restart", &gather.skipped)),
+                None => m.error(crate::marks::nothing_to_do(m, "restart", &gather.skipped)),
             }
         }
         Gathering::Removals(gather) => {
@@ -428,7 +428,7 @@ fn confirm_if_gathered(m: &mut Model) {
                         skipped: gather.skipped,
                     })));
                 }
-                None => m.error(crate::marks::nothing_to_do("remove", &gather.skipped)),
+                None => m.error(crate::marks::nothing_to_do(m, "remove", &gather.skipped)),
             }
         }
     }

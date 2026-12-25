@@ -44,27 +44,22 @@ pub fn printable_id(id: &TaskId) -> Option<String> {
 }
 
 /// `text` cut to `width` display columns, keeping its start and ending in
-/// `…` when something was cut.
+/// `…` when something was cut. It is cut between graphemes, since a variation
+/// selector or a joiner changes the width of the character before it.
 pub fn truncate_end(text: &str, width: usize) -> String {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
     if text.width() <= width {
         return text.to_string();
     }
-    if width == 0 {
+    let Some(room) = width.checked_sub(1) else {
         return String::new();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for c in text.chars() {
-        let w = c.width().unwrap_or(0);
-        if used + w + 1 > width {
-            break;
-        }
-        used += w;
-        out.push(c);
-    }
-    out.push('…');
-    out
+    };
+    let kept = text.graphemes(true).scan(0, |used, grapheme| {
+        *used += grapheme.width();
+        (*used <= room).then_some(grapheme)
+    });
+    kept.chain(["…"]).collect()
 }
 
 /// Why a restart that was agreed was skipped: what `unseen` would stop that
@@ -231,6 +226,32 @@ mod tests {
         let label = shown.named[0].label();
         assert_eq!(label.chars().count(), CommandsShown::NAME_COLUMNS);
         assert!(label.ends_with('…'));
+    }
+
+    #[test]
+    fn cut_text_is_never_wider_than_asked_even_where_a_selector_widens_an_emoji() {
+        use unicode_width::UnicodeWidthStr;
+        let text = "❤️".repeat(20);
+        for width in 1..30 {
+            let cut = truncate_end(&text, width);
+            assert!(cut.width() <= width, "{cut:?} in {width}");
+        }
+        assert_eq!(truncate_end("❤️❤️", 4), "❤️❤️");
+    }
+
+    #[test]
+    fn a_long_run_of_zero_width_characters_is_kept_whole_before_the_cut() {
+        let accents = "\u{301}".repeat(20_000);
+        let text = format!("a{accents}bcdefgh");
+        assert_eq!(truncate_end(&text, 4), format!("a{accents}bc…"));
+        assert_eq!(truncate_end(&text, 1), "…");
+    }
+
+    #[test]
+    fn text_is_never_cut_inside_a_character_made_of_several() {
+        assert_eq!(truncate_end("⌚\u{fe0e}abc", 2), "⌚\u{fe0e}…");
+        assert_eq!(truncate_end("👩‍💻abc", 2), "…");
+        assert_eq!(truncate_end("👩‍💻abc", 3), "👩‍💻…");
     }
 
     fn commands_of(commands: &[ListedCommand]) -> BackgroundCommands {

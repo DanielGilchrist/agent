@@ -1,4 +1,4 @@
-use agent_core::brand::{Symbol, brand, says, symbol};
+use agent_core::brand::{Symbol, brand, symbol};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -10,8 +10,8 @@ use agent_core::activity::{
     Running as RunningCommand, State, Subagent, TaskId, ToolId,
 };
 use agent_core::model::{
-    Entry, EntryKind, EntryState, Removable, Repo, RepoKey, Revival, Running, Snapshot, Startable,
-    Unremovable, Unstartable,
+    Called, Entry, EntryKind, EntryState, Removable, Repo, RepoKey, Revival, Running, Snapshot,
+    Startable, Unremovable, Unstartable,
 };
 use agent_core::names::{
     AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName,
@@ -25,7 +25,8 @@ use agent_core::ports::{
     ActivityDetail, CallKind, Change, ClientId, FileState, HarnessId, Observation, Place, Progress,
     Readiness, Uncommitted, WorktreeFacts,
 };
-use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal};
+use agent_core::sentence::Sentence;
+use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal, truncate_end};
 use ratatui::layout::Rect;
 
 use crate::cause::Cause;
@@ -1624,34 +1625,35 @@ impl Batch {
     }
 
     /// What to say while quitting waits for the restart in flight.
-    pub fn finishing(&self) -> Option<String> {
+    pub fn finishing(&self, m: &Model) -> Option<String> {
         self.pending
             .first()
-            .map(|name| format!("finishing restart of {name}…"))
+            .map(|name| format!("finishing restart of {}", m.called(name).ongoing()))
     }
 
-    pub fn progress(&self) -> String {
+    pub fn progress(&self, m: &Model) -> String {
         let total = self.pending.len() + self.finished.len();
         match self.pending.first() {
-            Some(name) if total == 1 => format!("restarting {name}…"),
+            Some(name) if total == 1 => format!("restarting {}", m.called(name).ongoing()),
             _ => format!("restarting {} of {total}…", self.finished.len() + 1),
         }
     }
 
     /// What the status bar says once every restart has answered. It is an
     /// error when any failed.
-    pub fn summary(&self, at: Instant) -> Status {
-        let (text, kind) = self.said();
+    pub fn summary(&self, at: Instant, m: &Model) -> Status {
+        let (text, kind) = self.said(m);
         Status { text, kind, at }
     }
 
-    fn said(&self) -> (String, StatusKind) {
+    fn said(&self, m: &Model) -> (String, StatusKind) {
         if let [(name, Finish::Restarted { end, label })] = self.finished.as_slice() {
-            return (end.says(name, label), StatusKind::Info);
+            return (end.says(&m.called(name), label), StatusKind::Info);
         }
         let (mut started, mut stopped) = (0, 0);
         let (mut skipped, mut failures) = (Vec::new(), Vec::new());
         for (name, finish) in &self.finished {
+            let called = m.called(name);
             match finish {
                 Finish::Restarted {
                     end: End::Started, ..
@@ -1662,11 +1664,13 @@ impl Batch {
                 } => stopped += 1,
                 Finish::Skipped(stops) => {
                     skipped.push(format!(
-                        "skipped {name}: {}",
+                        "skipped {called}: {}",
                         agent_term::skipped_because(stops)
                     ));
                 }
-                Finish::Failed(cause) => failures.push(format!("{name}: {}", cause.first_line())),
+                Finish::Failed(cause) => {
+                    failures.push(format!("{called}: {}", cause.first_line(m)));
+                }
             }
         }
         let mut parts = Vec::new();
@@ -1854,6 +1858,57 @@ pub enum Overlay {
     },
 }
 
+/// What the user is told an agent is called. Shown as it is, a title is cut so
+/// that what is said about its agent still shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mention {
+    Name(String),
+    Title(String),
+}
+
+/// Columns a title gets where something is said about its agent.
+pub const TITLE_MENTIONED: usize = 24;
+
+impl Mention {
+    pub fn of(called: Called<'_>) -> Self {
+        match called {
+            Called::Name(name) => Self::Name(name.to_string()),
+            Called::Title(title) => Self::Title(title.as_str().to_owned()),
+        }
+    }
+
+    /// Its title cut to `columns`, for a box, which has more room than a line.
+    /// A name is left whole.
+    pub fn within(&self, columns: usize) -> String {
+        match self {
+            Self::Name(name) => name.clone(),
+            Self::Title(title) => truncate_end(title, columns),
+        }
+    }
+
+    /// The end of a line about something still happening, with one `…` even
+    /// after a cut title.
+    pub fn ongoing(&self) -> String {
+        self.ongoing_within(TITLE_MENTIONED)
+    }
+
+    pub fn ongoing_within(&self, columns: usize) -> String {
+        format!("{}…", self.within(columns).trim_end_matches('…'))
+    }
+}
+
+impl std::fmt::Display for Mention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.within(TITLE_MENTIONED))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangesList {
+    Files,
+    Nothing,
+}
+
 /// What a plan is being made for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Planning {
@@ -1863,14 +1918,6 @@ pub enum Planning {
 }
 
 impl Planning {
-    pub fn title(&self) -> String {
-        match self {
-            Self::Removal(name) => format!("Remove {name}"),
-            Self::Restart(name) => format!("Restart {name}"),
-            Self::Restarts => says("Restart every agent").into_owned(),
-        }
-    }
-
     pub fn checking(&self) -> &'static str {
         match self {
             Self::Removal(_) => "checking what would be lost…",
@@ -3268,6 +3315,9 @@ impl Model {
     /// Switches [3] between the tree and the flat list, keeping the cursor
     /// on the same file.
     pub fn toggle_changes_view(&mut self) {
+        if self.changes_list() == ChangesList::Nothing {
+            return;
+        }
         let was = self.changes_cursor_path();
         self.changes_view = self.changes_view.toggled();
         if let Some(path) = was {
@@ -3275,12 +3325,36 @@ impl Model {
         }
     }
 
+    /// Whether [3] has anything to list, and so tabs, a tree and folds.
+    pub fn changes_list(&self) -> ChangesList {
+        match self.selected_entry().map(Entry::kind) {
+            Some(EntryKind::NoRepo { .. }) => ChangesList::Nothing,
+            Some(
+                EntryKind::Main { .. }
+                | EntryKind::Agent { .. }
+                | EntryKind::Adopted { .. }
+                | EntryKind::Orphan { .. },
+            )
+            | None => ChangesList::Files,
+        }
+    }
+
+    pub fn next_changes_scope(&self) -> Option<ChangesScope> {
+        match self.changes_list() {
+            ChangesList::Files => Some(self.changes_scope.toggled()),
+            ChangesList::Nothing => None,
+        }
+    }
+
     /// Switches [3] between the uncommitted files and everything since the
     /// fork. The cursor stays on the same row when the other view has it,
     /// else on the branch row.
     pub fn toggle_changes_scope(&mut self) {
+        let Some(next) = self.next_changes_scope() else {
+            return;
+        };
         let was = self.changes_cursor_path();
-        self.changes_scope = self.changes_scope.toggled();
+        self.changes_scope = next;
         if !was.is_some_and(|path| self.point_changes_at(&path)) {
             self.set_changes_file(0);
         }
@@ -3307,6 +3381,9 @@ impl Model {
     /// Closes every folder of the selected agent, or opens them all, and
     /// keeps the cursor on the row it was on, or the folder that holds it.
     pub fn fold_all(&mut self, close: bool) {
+        if self.changes_list() == ChangesList::Nothing {
+            return;
+        }
         let Some(name) = self.selected_entry().map(|e| e.name().clone()) else {
             return;
         };
@@ -4618,9 +4695,21 @@ impl Model {
     pub fn shown_status(&self) -> Option<(String, StatusKind)> {
         match (&self.status, &self.restarts) {
             (Some(status), _) => Some((status.text.clone(), status.kind)),
-            (None, Some(batch)) if !batch.is_done() => Some((batch.progress(), StatusKind::Info)),
+            (None, Some(batch)) if !batch.is_done() => {
+                Some((batch.progress(self), StatusKind::Info))
+            }
             (None, _) => None,
         }
+    }
+
+    /// How to name an agent to the user, by its name once it isn't listed.
+    pub fn called(&self, name: &SessionName) -> Mention {
+        let listed = self.snapshot().and_then(|s| s.entry(name));
+        Mention::of(listed.map_or(Called::Name(name), |(_, entry)| entry.called()))
+    }
+
+    pub fn sentence(&self, sentence: &Sentence) -> String {
+        sentence.says(|name| self.called(name).to_string())
     }
 
     pub fn restarting(&self, name: &SessionName) -> bool {
@@ -4643,6 +4732,10 @@ impl Model {
             kind: StatusKind::Warning,
             at: self.clock.mono(),
         });
+    }
+
+    pub fn failed(&mut self, why: &Cause) {
+        self.error(why.says(self));
     }
 
     pub fn error(&mut self, text: impl std::fmt::Display) {

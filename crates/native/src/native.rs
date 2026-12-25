@@ -20,6 +20,7 @@ use agent_core::ports::{
     Window, WindowHandle, Word,
 };
 use agent_core::process::{LaunchSpec, parallel_map};
+use agent_core::sentence::Sentence;
 use agent_core::tenancy::DeletableSession;
 use agent_host::{ClientInfo, ClientRef, Purpose, Scrollback, Style};
 use agent_places::Processes;
@@ -85,14 +86,17 @@ impl Native {
         let runtime = self
             .runtime
             .open(Creation::Existing)
-            .map_err(failed(format!("opening the runtime directory for {name}")))?;
+            .map_err(failed(Sentence::ending(
+                "opening the runtime directory for ",
+                name,
+            )))?;
         runtime
             .socket(name)
-            .map_err(failed(format!("finding the socket of {name}")))
+            .map_err(failed(Sentence::ending("finding the socket of ", name)))
     }
 
     fn control(&self, name: &SessionName) -> Result<Control, HostError> {
-        Control::connect(&self.socket(name)?).map_err(failed(format!("reaching {name}")))
+        Control::connect(&self.socket(name)?).map_err(failed(Sentence::ending("reaching ", name)))
     }
 
     fn live(&self) -> Result<Vec<SessionName>, HostError> {
@@ -104,10 +108,10 @@ impl Native {
 
     fn clients_of(&self, name: &SessionName) -> Result<Vec<ClientInfo>, HostError> {
         let mut control = Control::connect_within(&self.socket(name)?, LOOK_WITHIN)
-            .map_err(failed(format!("reaching {name}")))?;
+            .map_err(failed(Sentence::ending("reaching ", name)))?;
         let list = control
             .clients()
-            .map_err(failed(format!("listing the clients of {name}")))?;
+            .map_err(failed(Sentence::ending("listing the clients of ", name)))?;
         Ok(list.as_slice().to_vec())
     }
 
@@ -124,7 +128,7 @@ impl Native {
         let within = Timing::default().longest_kill() + KILL_SLACK;
         let deadline = Instant::now() + within;
         loop {
-            match probe(&record).map_err(failed(format!("probing {name}")))? {
+            match probe(&record).map_err(failed(Sentence::ending("probing ", name)))? {
                 agent_session::Liveness::Live => {
                     let now = listed(name, HostRecord::read(&record));
                     if now.identity != Identity::Unreadable && now != *meant {
@@ -137,7 +141,7 @@ impl Native {
             }
             if Instant::now() >= deadline {
                 return Err(HostError::Io {
-                    context: format!("stopping {name}"),
+                    context: Sentence::ending("stopping ", name),
                     source: io::Error::other(format!("still running after {within:?}")),
                 });
             }
@@ -150,7 +154,7 @@ impl Native {
     fn stop(&self, meant: &ListedSession) -> Result<(), HostError> {
         let name = &meant.name;
         let record = self.files.record(name);
-        if probe(&record).map_err(failed(format!("probing {name}")))?
+        if probe(&record).map_err(failed(Sentence::ending("probing ", name)))?
             != agent_session::Liveness::Live
         {
             return Ok(());
@@ -159,11 +163,14 @@ impl Native {
             Ok(mut control) => {
                 // A host writes its record before it listens, so the record
                 // is of the host that was reached or of one after it.
-                let now = HostRecord::read(&record).map_err(failed(format!("stopping {name}")))?;
+                let now = HostRecord::read(&record)
+                    .map_err(failed(Sentence::ending("stopping ", name)))?;
                 if listed(name, Ok(now)) != *meant {
                     return Err(HostError::Replaced(name.clone()));
                 }
-                control.kill().map_err(failed(format!("stopping {name}")))?;
+                control
+                    .kill()
+                    .map_err(failed(Sentence::ending("stopping ", name)))?;
             }
             Err(error) => {
                 if self.ended(name) {
@@ -231,10 +238,13 @@ impl Native {
         let runtime = self
             .runtime
             .open(Creation::Create)
-            .map_err(failed(format!("opening the runtime directory for {name}")))?;
+            .map_err(failed(Sentence::ending(
+                "opening the runtime directory for ",
+                name,
+            )))?;
         runtime
             .socket(name)
-            .map_err(failed(format!("finding the socket of {name}")))?;
+            .map_err(failed(Sentence::ending("finding the socket of ", name)))?;
         self.files
             .create_dir()
             .map_err(failed("creating the host directory"))?;
@@ -251,7 +261,7 @@ impl Native {
         };
         let output = host
             .output()
-            .map_err(failed(format!("starting the host of {name}")))?;
+            .map_err(failed(Sentence::ending("starting the host of ", name)))?;
         if output.status.success() {
             return Ok(match starter {
                 Some(starter) => Word::Awaited(Box::new(starter)),
@@ -260,7 +270,7 @@ impl Native {
         }
         let said = String::from_utf8_lossy(&output.stderr);
         let error = HostError::Io {
-            context: format!("starting the host of {name}"),
+            context: Sentence::ending("starting the host of ", name),
             source: io::Error::other(said.trim().to_owned()),
         };
         Err(match probe(&self.files.record(name)) {
@@ -309,7 +319,7 @@ fn recorded(dir: &Path) -> Result<Vec<(SessionName, Liveness)>, HostError> {
         let Some(name) = record_name(&path) else {
             continue;
         };
-        let liveness = match probe(&path).map_err(failed(format!("probing {name}")))? {
+        let liveness = match probe(&path).map_err(failed(Sentence::ending("probing ", &name)))? {
             agent_session::Liveness::Live => Liveness::Live,
             agent_session::Liveness::Dead => Liveness::Exited,
             agent_session::Liveness::Unrecorded => continue,
@@ -320,7 +330,7 @@ fn recorded(dir: &Path) -> Result<Vec<(SessionName, Liveness)>, HostError> {
     Ok(found)
 }
 
-fn failed<E: std::fmt::Display>(context: impl Into<String>) -> impl FnOnce(E) -> HostError {
+fn failed<E: std::fmt::Display>(context: impl Into<Sentence>) -> impl FnOnce(E) -> HostError {
     let context = context.into();
     move |error| HostError::Io {
         context,
@@ -355,7 +365,7 @@ struct Held {
 impl Reserved for Held {
     fn delete(self: Box<Self>) -> Result<(), HostError> {
         let deleted = self.reservation.delete();
-        deleted.map_err(failed(format!("forgetting {}", self.name)))
+        deleted.map_err(failed(Sentence::ending("forgetting ", &self.name)))
     }
 }
 
@@ -439,17 +449,20 @@ impl SessionHost for Native {
     fn start_detached(&self, name: &SessionName) -> Result<Word, HostError> {
         let path = self.files.record(name);
         let missing = || HostError::Io {
-            context: format!("starting {name} detached"),
+            context: Sentence::naming("starting ", name, " detached"),
             source: io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("no record at {}", path.display()),
             ),
         };
-        match probe(&path).map_err(failed(format!("probing {name}")))? {
+        match probe(&path).map_err(failed(Sentence::ending("probing ", name)))? {
             agent_session::Liveness::Live => Ok(Word::Never),
             agent_session::Liveness::Dead => {
-                let record =
-                    HostRecord::read(&path).map_err(failed(format!("starting {name} detached")))?;
+                let record = HostRecord::read(&path).map_err(failed(Sentence::naming(
+                    "starting ",
+                    name,
+                    " detached",
+                )))?;
                 match self.spawn(name, record.command.program.as_ref(), Vec::new()) {
                     Err(HostError::Live(_)) => Ok(Word::Never),
                     spawned => spawned,
@@ -471,7 +484,7 @@ impl SessionHost for Native {
             LockError::Held | LockError::Reserved | LockError::Missing => {
                 HostError::Replaced(name.clone())
             }
-            error @ LockError::Io { .. } => failed(format!("forgetting {name}"))(error),
+            error @ LockError::Io { .. } => failed(Sentence::ending("forgetting ", name))(error),
         })?;
         if listed(name, reservation.record()) != *meant {
             return Err(HostError::Replaced(name.clone()));
@@ -485,7 +498,7 @@ impl SessionHost for Native {
     fn write(&self, name: &SessionName, bytes: &[u8]) -> Result<(), HostError> {
         self.control(name)?
             .inject(bytes)
-            .map_err(failed(format!("typing into {name}")))
+            .map_err(failed(Sentence::ending("typing into ", name)))
     }
 
     fn screen(
@@ -506,7 +519,7 @@ impl SessionHost for Native {
                     Rendering::Plain => Style::Plain,
                 },
             )
-            .map_err(failed(format!("reading the screen of {name}")))?;
+            .map_err(failed(Sentence::ending("reading the screen of ", name)))?;
         Ok(String::from_utf8_lossy(&text).into_owned())
     }
 

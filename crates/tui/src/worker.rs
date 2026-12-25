@@ -207,7 +207,7 @@ pub enum Outcome {
     Removed {
         name: SessionName,
         background: BackgroundFate,
-        warnings: Vec<String>,
+        warnings: Vec<Cause>,
     },
     Pinned(SessionName),
     Unpinned(SessionName),
@@ -1382,12 +1382,13 @@ fn remove(svc: ops::Services<'_>, approved: Approved) -> Result<Outcome, Cause> 
         Removed::Agent {
             worktree,
             background,
-            mut warnings,
+            warnings,
             ..
         } => {
+            let mut warnings: Vec<_> = warnings.into_iter().map(Cause::message).collect();
             let name = worktree.name().session();
             if let Err(e) = ops::spawn_sweep(svc, &[worktree]) {
-                warnings.push(Cause::of(&e).to_string());
+                warnings.push(Cause::of(&e));
             }
             Ok(Outcome::Removed {
                 name,

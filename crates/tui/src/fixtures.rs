@@ -7,9 +7,9 @@ use agent_core::activity::{
     About, Activity, AgentId, Common, InterruptSignal, Join, Launch, ListedCommand, Reported,
     Session, State, Subagent, Tool, ToolId, TranscriptRef,
 };
-use agent_core::discover::{Observation, assemble};
+use agent_core::discover::{Observation, SeenFolder, assemble};
 use agent_core::model::{Head, Worktree};
-use agent_core::names::SessionName;
+use agent_core::names::{SessionName, Title};
 use agent_core::paths::{Layout, RepoRoot};
 use agent_core::ports::{
     Added, CallSeen, CallsSeen, Change, Checkout, Compared, Identity, Lines, Place, Probe,
@@ -588,6 +588,13 @@ pub fn fleet(n: usize) -> Model {
 
 /// A [`fleet`] and live agents with no repo called `folders`.
 pub fn fleet_beside(n: usize, folders: &[&str]) -> Model {
+    let untitled: Vec<_> = folders.iter().map(|folder| (*folder, None)).collect();
+    fleet_doing(n, &untitled)
+}
+
+/// A [`fleet`] and live agents with no repo, each with the task it was started
+/// with. Those with one are pinned.
+pub fn fleet_doing(n: usize, folders: &[(&str, Option<&str>)]) -> Model {
     let layout = Layout::new("/w".into()).expect("absolute");
     let mut sessions = Vec::new();
     let mut repos = Vec::new();
@@ -628,17 +635,25 @@ pub fn fleet_beside(n: usize, folders: &[&str]) -> Model {
             },
         ));
     }
+    pins.extend(
+        folders
+            .iter()
+            .filter_map(|(folder, task)| task.map(|_| name(folder))),
+    );
     sessions.extend(
         folders
             .iter()
-            .map(|folder| live(folder, &format!("/w/.no-repo/{folder}"))),
+            .map(|(folder, _)| live(folder, &format!("/w/.no-repo/{folder}"))),
     );
     let observation = Observation {
         sessions: agent_core::testing::standing(sessions),
         repos,
         folders: folders
             .iter()
-            .map(|folder| layout.own_folder(folder.parse().expect("parses")))
+            .map(|(folder, task)| SeenFolder {
+                folder: layout.own_folder(folder.parse().expect("parses")),
+                title: task.and_then(|task| Title::of(&task.parse().expect("parses"))),
+            })
             .collect(),
         warnings: Vec::new(),
     };
@@ -658,6 +673,31 @@ pub fn fleet_beside(n: usize, folders: &[&str]) -> Model {
     }
     m.revalidate();
     m.changes_view = crate::tree::ChangesView::Flat;
+    m
+}
+
+/// An agent with no repo that was started to do `task` and isn't running, with
+/// the cursor on it.
+pub fn exited_with_no_repo(agent: &str, task: &str) -> Model {
+    let layout = Layout::new("/w".into()).expect("absolute");
+    let observation = Observation {
+        folders: vec![SeenFolder {
+            folder: layout.own_folder(agent.parse().expect("parses")),
+            title: Title::of(&task.parse().expect("parses")),
+        }],
+        sessions: agent_core::testing::standing(vec![SessionInfo {
+            status: SessionStatus::Exited {
+                cwd: Some(format!("/w/.no-repo/{agent}").into()),
+            },
+            ..live(agent, "/")
+        }]),
+        ..Observation::default()
+    };
+    let limit = agent_core::testing::NAME_LIMIT;
+    let snapshot = assemble(&observation, &layout, &[], limit).0;
+    let mut m = model("/elsewhere");
+    update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+    m.set_cursor(crate::model::Cursor::Entry(name(agent)));
     m
 }
 

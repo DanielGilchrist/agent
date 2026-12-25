@@ -4,7 +4,7 @@ The rules a change to the TUI has to follow. What each key does is in `crates/tu
 
 ## Principles
 
-1. **Agents never move because of their state.** An agent stays in its repo, and its card shows that it needs you. Only the inbox lists agents by who needs you, and its rows hold still while you are in it.
+1. **Agents never move because of their state.** An agent stays in its repo, or under "no repo", and its card shows that it needs you. Only the inbox lists agents by who needs you, and its rows hold still while you are in it.
 2. **Only the user's keys move the cursor, change the tab or change what has the keys.** Nothing an agent does takes a diff away from someone reading it.
 3. **Typing into an agent is always deliberate.** `⏎`, `i`, the nav key and `focus_right` enter an agent. Everything else that goes to one (`0`, `a`, the switcher, a click, a finished launch) only shows it. The switcher starts one that isn't running and then shows it. If you move away while a session is starting, it is shown and not entered.
 4. **Leaving is free.** The key that leaves an agent enters it again.
@@ -22,7 +22,7 @@ Three panels are stacked on the left and one fills the right.
 |---|---|
 | [1] | The agents, in four tabs: inbox, all agents by repo, one repo, pinned |
 | [2] | The selected agent's activity, subagents and background commands |
-| [3] | Its changes in git, in two tabs: uncommitted, and everything on the branch |
+| [3] | Its changes in git, in two tabs: uncommitted, and everything on the branch. An agent with no repo has none |
 | [0] | What the cursor in the focused panel is on: a terminal, an activity, a transcript or a diff |
 
 - The left panels are lists that pick what [0] shows. Anything long to read goes in [0].
@@ -40,6 +40,8 @@ One row: the mode, the key hints, then the status message, then how many agents 
 ### Truncation
 
 Names keep their start and paths keep their end. Times, counts and marks on the right are never cut, so names give way first.
+
+An agent with no repo is named by what was typed to start it, cut at the end: short in a status line, and to the room it has in a box. Its real name is for commands. The switcher adds it when that is what matched, and a box about several marked agents always does, since two can start the same.
 
 ## Colour
 

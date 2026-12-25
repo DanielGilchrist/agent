@@ -14,17 +14,17 @@ pub(super) fn request_restart(m: &mut Model) -> Vec<Effect> {
     let Some(entry) = m.selected_entry().cloned() else {
         return Vec::new();
     };
-    let name = entry.name().clone();
+    let called = m.called(entry.name());
     match m.reach(&entry) {
-        Reach::Own => m.error(format!("can't restart {name}: this TUI runs in it")),
-        Reach::Restarting => m.info(format!("{name} is already restarting")),
+        Reach::Own => m.error(format!("can't restart {called}: this TUI runs in it")),
+        Reach::Restarting => m.info(format!("{called} is already restarting")),
         Reach::Other {
             restart: Ok(at), ..
         } => {
             let ticket = m.ticket();
             m.overlay = Overlay::Planning {
                 ticket,
-                planning: Planning::Restart(name),
+                planning: Planning::Restart(entry.name().clone()),
             };
             return vec![Effect::Job(Job::PlanRestart {
                 at: *at,
@@ -35,18 +35,18 @@ pub(super) fn request_restart(m: &mut Model) -> Vec<Effect> {
         Reach::Other {
             restart: Err(Unrestartable::NoSession),
             ..
-        } => m.info(format!("{name} has no session to restart")),
+        } => m.info(format!("{called} has no session to restart")),
         Reach::Other {
             restart: Err(Unrestartable::Nowhere(Unstartable::NotOurs)),
             ..
         } => m.error(format!(
-            "can't restart {name}: {me} didn't start it",
+            "can't restart {called}: {me} didn't start it",
             me = agent_core::command::name()
         )),
         Reach::Other {
             restart: Err(Unrestartable::Nowhere(Unstartable::Unhosted(why))),
             ..
-        } => m.error(format!("can't restart {name}: {why}")),
+        } => m.error(format!("can't restart {called}: {why}")),
     }
     Vec::new()
 }
@@ -77,7 +77,7 @@ pub(super) fn on_restart_planned(
     let approval = match result {
         Ok(approval) => approval,
         Err(e) => {
-            m.error(e);
+            m.failed(&e);
             return Vec::new();
         }
     };
@@ -103,13 +103,17 @@ pub(super) fn on_fleet_planned(
     let fleet = match result {
         Ok(fleet) => fleet,
         Err(e) => {
-            m.error(e);
+            m.failed(&e);
             return Vec::new();
         }
     };
     if fleet.is_empty() {
         match fleet.unplanned().first() {
-            Some((name, why)) => m.error(format!("can't restart {name}: {why}")),
+            Some((name, why)) => {
+                let called = m.called(name);
+                let why = m.sentence(&why.told());
+                m.error(format!("can't restart {called}: {why}"));
+            }
             None => m.info("nothing to restart"),
         }
         return Vec::new();
@@ -172,9 +176,8 @@ pub(super) fn on_restarted(m: &mut Model, name: &SessionName, finish: Finish) ->
         return Vec::new();
     };
     batch.answer(name, finish);
-    if batch.is_done() {
-        m.status = Some(batch.summary(m.clock.mono()));
-        m.restarts = None;
+    if let Some(done) = m.restarts.take_if(|batch| batch.is_done()) {
+        m.status = Some(done.summary(m.clock.mono(), m));
     }
     if m.selected_entry().is_some_and(|e| e.name() == name) {
         m.schedule_preview();

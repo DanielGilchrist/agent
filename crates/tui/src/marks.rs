@@ -5,8 +5,10 @@ use agent_core::names::SessionName;
 use agent_core::ops::{RemovalPlan, RestartApproval};
 pub use agent_core::several::Several;
 
-use crate::model::{Proposal, StatusKind, Ticket};
+use crate::cause::Cause;
+use crate::model::{Model, Proposal, StatusKind, Ticket};
 use crate::typed::Message;
+use crate::update::Untypeable;
 use crate::worker::SendError;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -28,12 +30,11 @@ impl Mark {
 /// The marked agents, in the order the snapshot lists them.
 pub type Marks = Several<SessionName>;
 
-/// An agent a bulk action leaves alone, and why, as a status line or a
-/// confirmation row says it.
+/// An agent a bulk action leaves alone, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
     pub name: SessionName,
-    pub why: String,
+    pub why: Cause,
 }
 
 /// The message written for every marked agent. Each agent's own box and
@@ -73,8 +74,8 @@ pub struct Sending {
     pub text: Message,
     pub waiting: Vec<(SessionName, Ticket)>,
     pub sent: Vec<SessionName>,
-    pub refused: Vec<Skipped>,
-    pub failed: Vec<Skipped>,
+    pub refused: Vec<(SessionName, Untypeable)>,
+    pub failed: Vec<(SessionName, Cause)>,
 }
 
 impl Sending {
@@ -87,18 +88,11 @@ impl Sending {
         else {
             return;
         };
-        self.waiting.remove(at);
-        let name = to.clone();
+        let (name, _) = self.waiting.remove(at);
         match result {
             Ok(()) => self.sent.push(name),
-            Err(SendError::Held(hold)) => self.refused.push(Skipped {
-                why: hold.says(&name),
-                name,
-            }),
-            Err(SendError::Failed(e)) => self.failed.push(Skipped {
-                why: format!("couldn't send to {name}: {e}"),
-                name,
-            }),
+            Err(SendError::Held(hold)) => self.refused.push((name, Untypeable::Held(hold))),
+            Err(SendError::Failed(e)) => self.failed.push((name, e)),
         }
     }
 
@@ -108,13 +102,21 @@ impl Sending {
 
     /// `sent 2 · x is asking (not sent)`, an error when any failed and a
     /// warning when any refused.
-    pub fn summary(&self) -> (String, StatusKind) {
+    pub fn summary(&self, m: &Model) -> (String, StatusKind) {
         let mut parts = Vec::new();
         if !self.sent.is_empty() {
             parts.push(format!("sent {}", self.sent.len()));
         }
-        parts.extend(self.refused.iter().map(|r| format!("{} (not sent)", r.why)));
-        parts.extend(self.failed.iter().map(|f| f.why.clone()));
+        parts.extend(
+            self.refused
+                .iter()
+                .map(|(name, why)| format!("{} (not sent)", why.says(&m.called(name)))),
+        );
+        parts.extend(
+            self.failed
+                .iter()
+                .map(|(name, why)| format!("couldn't send to {}: {}", m.called(name), why.says(m))),
+        );
         let kind = match (self.failed.is_empty(), self.refused.is_empty()) {
             (false, _) => StatusKind::Error,
             (true, false) => StatusKind::Warning,
@@ -173,7 +175,7 @@ impl<T> Gather<T> {
 
     /// Records the plan `ticket` asked for, or why it couldn't be made. An
     /// answer nothing waits on is ignored.
-    pub fn answer(&mut self, ticket: Ticket, result: Result<T, String>) {
+    pub fn answer(&mut self, ticket: Ticket, result: Result<T, Cause>) {
         let Some(at) = self.waiting.iter().position(|(t, _)| *t == ticket) else {
             return;
         };
@@ -208,10 +210,10 @@ impl Bulk<Proposal> {
 }
 
 /// `can't kill a: why · b: why`, for a bulk action nothing was left to do.
-pub fn nothing_to_do(verb: &str, skipped: &[Skipped]) -> String {
+pub fn nothing_to_do(m: &Model, verb: &str, skipped: &[Skipped]) -> String {
     let reasons: Vec<String> = skipped
         .iter()
-        .map(|s| format!("{}: {}", s.name, s.why))
+        .map(|s| format!("{}: {}", m.called(&s.name), s.why.first_line(m)))
         .collect();
     format!("can't {verb} {}", reasons.join(" · "))
 }

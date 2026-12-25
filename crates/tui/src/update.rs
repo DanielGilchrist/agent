@@ -28,13 +28,13 @@ use crate::keymap::Situation;
 use crate::keyspec::Sendable;
 use crate::log::{EntryKey, Nav};
 use crate::model::{
-    ActivityRow, Answer, Areas, Arrival, CheckHealth, Checked, CommentDraft, Company, Confirm,
-    Cursor, DirCheck, Direction, Drawn, Edge, Enter, Entering, Field, FirstLine, Focus, Follow,
-    FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing, Listed, LogKey,
-    Look, Missing, Mode, Model, Moment, NamingState, Need, NewAgent, Overlay, Pane, Panel, Peek,
-    Phase, Planning, PromptEdit, Query, Reach, Reply, ReplyTo, RepoInput, Screen, StatusKind,
-    Submission, TerminalFocus, Ticket, Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom,
-    elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
+    ActivityRow, Answer, Areas, Arrival, ChangesList, CheckHealth, Checked, CommentDraft, Company,
+    Confirm, Cursor, DirCheck, Direction, Drawn, Edge, Enter, Entering, Field, FirstLine, Focus,
+    Follow, FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing, Listed,
+    LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState, Need, NewAgent, Overlay,
+    Pane, Panel, Peek, Phase, Planning, PromptEdit, Query, Reach, Reply, ReplyTo, RepoInput,
+    Screen, StatusKind, Submission, TerminalFocus, Ticket, Unreachable, View, WARNING_TTL, Watch,
+    WatchView, WorkRoom, elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
 };
 pub(crate) use marks::{Untypeable, untypeable};
 
@@ -268,7 +268,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::Snapshot(Err(e)) | Msg::Done(Err(e)) => {
-            m.error(e);
+            m.failed(&e);
             Vec::new()
         }
         Msg::RemovalPlanned { ticket, result } => on_removal_planned(m, ticket, result),
@@ -396,10 +396,8 @@ fn on_command_output(m: &mut Model, read: OutputRead) {
         m.docs.scroll = heard.moved.scroll(m.docs.scroll);
     }
     if let Some(cause) = heard.new_failure {
-        m.error(format!(
-            "couldn't read a command's output · {}",
-            cause.first_line()
-        ));
+        let why = cause.first_line(m);
+        m.error(format!("couldn't read a command's output · {why}"));
     }
 }
 
@@ -428,7 +426,9 @@ fn on_probed(m: &mut Model, name: &SessionName, standing: &Standing, result: Res
         Ok(Probe::NoTranscript) => Found::NoTranscript,
         Err(why) => {
             if !told {
-                m.error(format!("couldn't read {name}'s transcript: {why}"));
+                let called = m.called(name);
+                let why = why.says(m);
+                m.error(format!("couldn't read {called}'s transcript: {why}"));
             }
             Found::Failed
         }
@@ -569,7 +569,8 @@ fn paste_in_nav(m: &mut Model, text: &str) {
         Some(Opened::Editing) => paste_into_talk(m, &name, &pasted),
         Some(Opened::Sending) => {
             m.overlay = Overlay::None;
-            m.info(format!("paste not taken: still sending to {name}"));
+            let called = m.called(&name);
+            m.info(format!("paste not taken: still sending to {called}"));
         }
     }
 }
@@ -610,7 +611,7 @@ fn on_removal_planned(
     m.overlay = Overlay::None;
     match result {
         Ok(plan) => m.overlay = Overlay::Confirm(Confirm::Remove(plan.into())),
-        Err(e) => m.error(e),
+        Err(e) => m.failed(&e),
     }
     Vec::new()
 }
@@ -666,10 +667,11 @@ fn on_closed_elsewhere(
         Ok(n) => {
             m.record_company(name, Company::Alone);
             if n > 0 {
-                m.info(format!("closed {n} other window(s) on {name}"));
+                let called = m.called(name);
+                m.info(format!("closed {n} other window(s) on {called}"));
             }
         }
-        Err(e) => m.error(e),
+        Err(e) => m.failed(&e),
     }
     vec![Effect::CheckElsewhere(looking(m, Need::Decision))]
 }
@@ -929,12 +931,15 @@ fn read_scrollback(m: &mut Model, selected: Option<&Entry>) -> Vec<Effect> {
         return Vec::new();
     };
     let name = entry.name().clone();
+    let called = m.called(&name);
     let Some(root) = entry.path().map(Path::to_path_buf) else {
-        m.info(format!("{name} has no checkout to open its scrollback in"));
+        m.info(format!(
+            "{called} has no checkout to open its scrollback in"
+        ));
         return Vec::new();
     };
     let ticket = m.start_scrollback();
-    m.info(format!("reading the scrollback of {name}"));
+    m.info(format!("reading the scrollback of {called}"));
     vec![Effect::Job(Job::ReadScrollback { name, root, ticket })]
 }
 
@@ -962,7 +967,9 @@ fn on_scrollback_read(m: &mut Model, read: ScrollbackRead) -> Vec<Effect> {
             })]
         }
         Err(why) => {
-            m.error(format!("couldn't read the scrollback of {name}: {why}"));
+            let called = m.called(&name);
+            let why = why.says(m);
+            m.error(format!("couldn't read the scrollback of {called}: {why}"));
             Vec::new()
         }
     }
@@ -1017,7 +1024,9 @@ pub fn on_observed(
         }],
         Reply::Failed(why) => {
             if let Some(name) = m.peek_name().cloned() {
-                m.error(format!("couldn't peek at {name}: {why}"));
+                let called = m.called(&name);
+                let why = why.says(m);
+                m.error(format!("couldn't peek at {called}: {why}"));
             }
             m.peek = None;
             Vec::new()
@@ -1037,8 +1046,8 @@ pub fn watcher_ended(m: &mut Model) {
         return;
     };
     m.info(match watcher.term.exit_reason() {
-        Some(reason) => format!("peek at {name} ended: {reason}"),
-        None => format!("peek at {name} ended"),
+        Some(reason) => format!("peek at {} ended: {reason}", m.called(&name)),
+        None => format!("peek at {} ended", m.called(&name)),
     });
 }
 
@@ -1051,9 +1060,9 @@ pub fn connection_ended(m: &mut Model) {
     let peeked = matches!(m.peek, Some(Peek::Pane));
     m.set_pane(Pane::Empty);
     m.info(if peeked {
-        format!("peek at {name} ended")
+        format!("peek at {} ended", m.called(&name))
     } else {
-        format!("detached from {name}")
+        format!("detached from {}", m.called(&name))
     });
 }
 
@@ -1108,7 +1117,11 @@ fn on_elsewhere(m: &mut Model, ticket: Ticket, found: Sightings) -> Vec<Effect> 
             Some(Ok(company)) => m.record_company(&name, company.clone()),
             Some(Err(why)) => {
                 if m.look_failed(&name) == CheckHealth::Working {
-                    failures.push(format!("couldn't tell if {name} is open elsewhere: {why}"));
+                    let called = m.called(&name);
+                    let why = why.says(m);
+                    failures.push(format!(
+                        "couldn't tell if {called} is open elsewhere: {why}"
+                    ));
                 }
             }
         }
@@ -1146,6 +1159,7 @@ fn pane_looked(m: &mut Model) -> Vec<Effect> {
 /// the answer attach without it.
 fn check_failed(m: &mut Model, why: &Cause) -> Vec<Effect> {
     if m.check_health == CheckHealth::Working {
+        let why = why.says(m);
         m.error(format!("couldn't look for other windows: {why}"));
     }
     m.check_health = CheckHealth::Failing;
@@ -1209,7 +1223,7 @@ fn stay_elsewhere(m: &mut Model, name: &SessionName) -> Vec<Effect> {
     m.preview_at = None;
     m.peek = None;
     if let Some(windows) = m.company(name).windows() {
-        let said = format!("{name}: {}", elsewhere_banner(windows));
+        let said = format!("{}: {}", m.called(name), elsewhere_banner(windows));
         m.info(said);
     }
     Vec::new()
@@ -1331,7 +1345,7 @@ fn on_launched(m: &mut Model, ticket: Ticket, result: Result<Arrived, Cause>) ->
                 form.error = Some(e);
                 return Vec::new();
             }
-            m.error(e);
+            m.failed(&e);
             Vec::new()
         }
     }
@@ -1363,26 +1377,29 @@ fn on_started(
             false
         }
     };
+    let called = m.called(name);
     match how {
-        Ok(Reached::Running) if previewed => m.info(format!("{name} is ready · ⏎ enters")),
+        Ok(Reached::Running) if previewed => {
+            m.info(format!("{called} is ready · ⏎ enters"));
+        }
         Ok(Reached::Running) => {}
-        Ok(Reached::Late) => m.warn(format!("{name} hasn't started yet")),
+        Ok(Reached::Late) => m.warn(format!("{called} hasn't started yet")),
         Err(why) => {
             m.abandon(ticket);
             if m.pane.connection().is_some_and(|c| &c.name == name) {
                 m.set_pane(Pane::Empty);
             }
-            m.error(why);
+            m.failed(&Cause::of(&why));
         }
     }
     Vec::new()
 }
 
 /// ` · any background session stays for …`, when one may.
-fn and_staying(background: &BackgroundFate) -> String {
+fn and_staying(m: &Model, background: &BackgroundFate) -> String {
     background
         .staying()
-        .map(|why| format!(" · any {why}"))
+        .map(|why| format!(" · any {}", m.sentence(&why)))
         .unwrap_or_default()
 }
 
@@ -1390,28 +1407,38 @@ fn and_staying(background: &BackgroundFate) -> String {
 fn report(m: &mut Model, outcome: Outcome) {
     match outcome {
         Outcome::Killed { name, background } => m.info(format!(
-            "killed {name}{} · ⏎ resurrects",
-            and_staying(&background)
+            "killed {}{} · ⏎ resurrects",
+            m.called(&name),
+            and_staying(m, &background)
         )),
         Outcome::Removed {
             name,
             background,
             warnings,
         } if warnings.is_empty() => {
-            m.info(format!("removed {name}{}", and_staying(&background)));
+            m.info(format!(
+                "removed {}{}",
+                m.called(&name),
+                and_staying(m, &background)
+            ));
         }
         Outcome::Removed {
             name,
             background,
             warnings,
         } => {
-            let staying = and_staying(&background);
+            let staying = and_staying(m, &background);
             m.error(format!(
-                "removed {name}{staying}, but {}",
-                warnings.join(", ")
+                "removed {}{staying}, but {}",
+                m.called(&name),
+                warnings
+                    .iter()
+                    .map(|why| why.says(m))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
-        Outcome::Pinned(name) => m.info(format!("pinned {name}")),
+        Outcome::Pinned(name) => m.info(format!("pinned {}", m.called(&name))),
         Outcome::Listed(listed) => {
             let name = listed.repo.name().into_owned();
             match listed.listing {
@@ -1429,7 +1456,7 @@ fn report(m: &mut Model, outcome: Outcome) {
                 });
             }
         }
-        Outcome::Unpinned(name) => m.info(format!("unpinned {name}")),
+        Outcome::Unpinned(name) => m.info(format!("unpinned {}", m.called(&name))),
         Outcome::Started(label) => m.info(format!("started {label}")),
         Outcome::Finished(label) => m.info(format!("{label} finished")),
     }
@@ -1731,7 +1758,7 @@ fn forget_gone(m: &mut Model) {
     };
     if let Some(name) = ended {
         m.peek = None;
-        m.info(format!("peek at {name} ended"));
+        m.info(format!("peek at {} ended", m.called(&name)));
     }
     if m.pane
         .held_elsewhere()
@@ -1912,11 +1939,12 @@ enum Refusal {
 
 impl Refusal {
     fn say(&self, m: &mut Model, name: &SessionName) {
+        let called = m.called(name);
         match self {
             Self::Gone => {}
-            Self::Starting => m.info(format!("{name} is still starting")),
-            Self::Own => m.error(format!("this TUI is running inside {name}")),
-            Self::Restarting => m.info(format!("{name} is restarting")),
+            Self::Starting => m.info(format!("{called} is still starting")),
+            Self::Own => m.error(format!("this TUI is running inside {called}")),
+            Self::Restarting => m.info(format!("{called} is restarting")),
         }
     }
 }
@@ -2044,7 +2072,7 @@ fn open(m: &mut Model, name: &SessionName, enter: Enter, then: Checked) -> Vec<E
         }
         Enter::Start(at) => {
             let ticket = starting(m, name, then.into());
-            m.info(format!("starting {name}…"));
+            m.info(format!("starting {}", m.called(name).ongoing()));
             vec![Effect::Job(Job::Start {
                 at,
                 harness: m.harness.clone(),
@@ -2058,7 +2086,7 @@ fn open(m: &mut Model, name: &SessionName, enter: Enter, then: Checked) -> Vec<E
         }
         Enter::Restart(at) => {
             let ticket = starting(m, name, then.into());
-            m.info(format!("resurrecting {name}…"));
+            m.info(format!("resurrecting {}", m.called(name).ongoing()));
             vec![Effect::Job(Job::Start {
                 at,
                 harness: m.harness.clone(),
@@ -2202,8 +2230,9 @@ fn add_comment(
     m.diff_view.anchor = None;
     let n = m.draft(to).len();
     m.info(format!(
-        "{n} comment{} drafted for {to} · s sends them",
-        if n == 1 { "" } else { "s" }
+        "{n} comment{} drafted for {} · s sends them",
+        if n == 1 { "" } else { "s" },
+        m.called(to)
     ));
 }
 
@@ -2462,7 +2491,7 @@ fn transcript_target(m: &Model, key: &LogKey) -> Option<(PathBuf, String, String
         }
         LogKey::Activity(name) => (
             root,
-            format!("Activity · {name}"),
+            format!("Activity · {}", m.called(name)),
             format!("{}-activity", name.as_str()),
         ),
     })
@@ -2673,7 +2702,8 @@ fn on_document_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
             .selected_entry()
             .and_then(|e| crate::view::activity_message(m, e));
         let Some(text) = message else {
-            m.info(format!("{name} has no message to copy"));
+            let called = m.called(&name);
+            m.info(format!("{called} has no message to copy"));
             return Some(Vec::new());
         };
         return Some(copy(m, text));
@@ -2799,7 +2829,9 @@ fn changes_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
     match code {
         KeyCode::Enter if m.folder_under_cursor().is_some() => m.toggle_folder(),
         KeyCode::Char('`') => m.toggle_changes_view(),
-        KeyCode::Char('-' | '=') if m.changes_view == ChangesView::Flat => {
+        KeyCode::Char('-' | '=')
+            if m.changes_view == ChangesView::Flat && m.changes_list() == ChangesList::Files =>
+        {
             m.info("the flat list has no folders · ` shows the tree");
         }
         KeyCode::Char(c @ ('-' | '=')) => m.fold_all(c == '-'),
@@ -3050,7 +3082,7 @@ fn overlay_key(m: &mut Model, key: &KeyEvent, selected: Option<&Entry>) -> Optio
 fn open_actions(m: &mut Model, target: Option<&Entry>) {
     match target {
         Some(entry) if matches!(m.reach(entry), Reach::Restarting) => {
-            m.info(format!("{} is restarting", entry.name()));
+            m.info(format!("{} is restarting", m.called(entry.name())));
         }
         _ if m.actions.is_empty() => m.info(format!(
             "no actions · add [[action]] to {}",
@@ -3194,7 +3226,8 @@ fn action_key(m: &mut Model, key: &KeyEvent, selected: Option<Entry>) -> Option<
             match next {
                 Some(name) => {
                     m.show_needs_you();
-                    m.info(format!("{name} needs you · ⏎ enters"));
+                    let called = m.called(&name);
+                    m.info(format!("{called} needs you · ⏎ enters"));
                     return Some(select(m, &name));
                 }
                 None => m.info("Nothing needs you"),
@@ -3215,16 +3248,30 @@ fn kill_selected(m: &mut Model, selected: Option<Entry>) {
             _,
         )) => m.overlay = Overlay::Confirm(Confirm::Kill(running)),
         Some((Reach::Own, entry)) => {
-            m.error(format!("can't kill {}: this TUI runs in it", entry.name()));
+            m.error(format!(
+                "can't kill {}: this TUI runs in it",
+                m.called(entry.name())
+            ));
         }
-        Some((Reach::Restarting, entry)) => m.info(format!("{} is restarting", entry.name())),
+        Some((Reach::Restarting, entry)) => {
+            m.info(format!("{} is restarting", m.called(entry.name())));
+        }
         Some((
             Reach::Other {
                 enter: Enter::Resurrect | Enter::Restart(_),
+                remove,
                 ..
             },
             entry,
-        )) => m.info(format!("{} isn't running. D removes it", entry.name())),
+        )) => {
+            let called = m.called(entry.name());
+            m.info(match remove {
+                Err(Unremovable::NoRepo) => format!("{called} isn't running"),
+                Ok(_) | Err(Unremovable::NothingThere) => {
+                    format!("{called} isn't running. D removes it")
+                }
+            });
+        }
         Some((Reach::Other { .. }, _)) | None => m.info("no session to kill"),
     }
 }
@@ -3236,6 +3283,7 @@ fn run_action(m: &mut Model, target: &SessionName, action: &Action) -> Vec<Effec
         m.error(format!("{target} is gone"));
         return Vec::new();
     };
+    let called = m.called(target);
     // A checkout git can't read is as good as gone, which only the worker
     // may check for.
     let readable = !matches!(m.facts(entry.name()), Some(Err(_)));
@@ -3248,7 +3296,7 @@ fn run_action(m: &mut Model, target: &SessionName, action: &Action) -> Vec<Effec
         Ok(Invocation::Run(launch)) => {
             m.elsewhere_due = Some(m.clock.mono() + ELSEWHERE_RECHECK_AFTER);
             vec![Effect::Job(Job::Run {
-                label: format!("{} on {target}", action.label),
+                label: format!("{} on {called}", action.label),
                 launch,
             })]
         }
@@ -3257,12 +3305,12 @@ fn run_action(m: &mut Model, target: &SessionName, action: &Action) -> Vec<Effec
             launch,
         }],
         Ok(Invocation::TerminalEvent { name, value }) => {
-            m.info(format!("sent {} for {target}", action.label));
+            m.info(format!("sent {} for {called}", action.label));
             m.elsewhere_due = Some(m.clock.mono() + ELSEWHERE_RECHECK_AFTER);
             vec![Effect::TerminalEvent { name, value }]
         }
         Err(missing) => {
-            m.error(format!("{}: {target} has no {}", action.label, missing.0));
+            m.error(format!("{}: {called} has no {}", action.label, missing.0));
             Vec::new()
         }
     }
@@ -3289,7 +3337,7 @@ fn request_removal(m: &mut Model) -> Vec<Effect> {
     match m.reach(&entry) {
         Reach::Own => m.error(format!(
             "can't remove {}: this TUI runs in it",
-            entry.name()
+            m.called(entry.name())
         )),
         Reach::Other {
             remove: Ok(target), ..
@@ -3307,10 +3355,12 @@ fn request_removal(m: &mut Model) -> Vec<Effect> {
         Reach::Other {
             remove: Err(why), ..
         } => m.info(match why {
-            Unremovable::NothingThere => format!("{} has nothing to remove", entry.name()),
-            Unremovable::NoRepo => format!("{} {NOT_REMOVABLE_YET}", entry.name()),
+            Unremovable::NothingThere => {
+                format!("{} has nothing to remove", m.called(entry.name()))
+            }
+            Unremovable::NoRepo => format!("{} {NOT_REMOVABLE_YET}", m.called(entry.name())),
         }),
-        Reach::Restarting => m.info(format!("{} is restarting", entry.name())),
+        Reach::Restarting => m.info(format!("{} is restarting", m.called(entry.name()))),
     }
     Vec::new()
 }
@@ -3334,7 +3384,7 @@ fn open_talk(
     let to = match m.reachable(entry) {
         Ok(to) => to.name().clone(),
         Err(why) => {
-            m.info(unreachable_says(name, why));
+            m.info(unreachable_says(&m.called(name), why));
             return None;
         }
     };
@@ -3366,6 +3416,7 @@ fn open_peek(m: &mut Model) -> Vec<Effect> {
         return Vec::new();
     };
     let name = entry.name().clone();
+    let called = m.called(&name);
     match m.reach(entry) {
         reach if reach.is_attach() => {
             let mut effects = Vec::new();
@@ -3378,22 +3429,22 @@ fn open_peek(m: &mut Model) -> Vec<Effect> {
             effects
         }
         Reach::Own => {
-            m.info(format!("{name} is where this TUI runs"));
+            m.info(format!("{called} is where this TUI runs"));
             Vec::new()
         }
         Reach::Restarting => {
-            m.info(format!("{name} is restarting"));
+            m.info(format!("{called} is restarting"));
             Vec::new()
         }
         Reach::Other {
             enter: Enter::Await(_),
             ..
         } => {
-            m.info(format!("{name} is still starting"));
+            m.info(format!("{called} is still starting"));
             Vec::new()
         }
         Reach::Other { .. } => {
-            m.info(format!("{name} isn't running · ⏎ starts it"));
+            m.info(format!("{called} isn't running · ⏎ starts it"));
             Vec::new()
         }
     }
@@ -3447,18 +3498,21 @@ fn talk(m: &mut Model, to: SessionName) -> Vec<Effect> {
 
 /// What stops text being typed into `name` now, as a status line.
 fn typeable(m: &Model, name: &SessionName) -> Result<(), String> {
+    let called = m.called(name);
     let entry = m
         .snapshot()
         .and_then(|s| s.entry(name))
         .map(|(_, e)| e)
-        .ok_or_else(|| format!("{name} is gone"))?;
-    let to = m.reachable(entry).map_err(|e| unreachable_says(name, e))?;
+        .ok_or_else(|| format!("{called} is gone"))?;
+    let to = m
+        .reachable(entry)
+        .map_err(|e| unreachable_says(&called, e))?;
     m.hold(to.name())
-        .map_or(Ok(()), |hold| Err(refusal(name, hold)))
+        .map_or(Ok(()), |hold| Err(refusal(&called, hold)))
 }
 
-fn unreachable_says(name: &SessionName, why: Unreachable) -> String {
-    let state = unreachable_state(name, why);
+fn unreachable_says(called: &Mention, why: Unreachable) -> String {
+    let state = unreachable_state(called, why);
     match why {
         Unreachable::NotRunning => format!("{state} · ⏎ starts it"),
         Unreachable::Own | Unreachable::Restarting => state,
@@ -3468,17 +3522,17 @@ fn unreachable_says(name: &SessionName, why: Unreachable) -> String {
     }
 }
 
-fn unreachable_state(name: &impl std::fmt::Display, why: Unreachable) -> String {
+fn unreachable_state(called: &Mention, why: Unreachable) -> String {
     match why {
-        Unreachable::NotRunning => format!("{name} isn't running"),
-        Unreachable::Own => format!("{name} is where this TUI runs"),
-        Unreachable::Restarting => format!("{name} is restarting"),
-        Unreachable::Unreported => format!("{name} hasn't reported through hooks"),
+        Unreachable::NotRunning => format!("{called} isn't running"),
+        Unreachable::Own => format!("{called} is where this TUI runs"),
+        Unreachable::Restarting => format!("{called} is restarting"),
+        Unreachable::Unreported => format!("{called} hasn't reported through hooks"),
     }
 }
 
-fn refusal(name: &SessionName, hold: Hold) -> String {
-    format!("{} · {}", hold.says(name), hold.hint())
+fn refusal(called: &Mention, hold: Hold) -> String {
+    format!("{} · {}", hold.says(called), hold.hint())
 }
 
 /// The worker typed the message sent under `ticket`, or didn't. What was
@@ -3487,6 +3541,7 @@ fn on_sent(m: &mut Model, to: &SessionName, ticket: Ticket, result: Result<(), S
     if m.broadcast.awaits(to, ticket) {
         return marks::on_sent(m, to, ticket, result);
     }
+    let called = m.called(to);
     let Some(tracked) = m.agents.get_mut(to) else {
         return;
     };
@@ -3511,8 +3566,8 @@ fn on_sent(m: &mut Model, to: &SessionName, ticket: Ticket, result: Result<(), S
                 m.overlay = Overlay::None;
             }
             match unpasted {
-                Some(reason) => m.warn(format!("sent to {to} · image not pasted: {reason}")),
-                None => m.info(format!("sent to {to}")),
+                Some(reason) => m.warn(format!("sent to {called} · image not pasted: {reason}")),
+                None => m.info(format!("sent to {called}")),
             }
         }
         Err(e) => {
@@ -3520,10 +3575,13 @@ fn on_sent(m: &mut Model, to: &SessionName, ticket: Ticket, result: Result<(), S
             tracked.compose = Some(Compose::Editing { quote, text });
             match e {
                 SendError::Held(hold) => {
-                    m.info(format!("{} · not sent, s to edit", hold.says(to)));
+                    m.info(format!("{} · not sent, s to edit", hold.says(&called)));
                 }
                 SendError::Failed(e) => {
-                    m.error(format!("couldn't send to {to}: {e} · not sent, s to edit"));
+                    let e = e.says(m);
+                    m.error(format!(
+                        "couldn't send to {called}: {e} · not sent, s to edit"
+                    ));
                 }
             }
         }
@@ -3827,17 +3885,19 @@ fn paste_image(m: &mut Model, to: SessionName) -> Vec<Effect> {
 /// The worker had `to` attach the clipboard's image, or couldn't. A failure
 /// is an error and is kept for the status of the message that follows it.
 fn on_image_pasted(m: &mut Model, to: &SessionName, result: Result<(), ImageError>) {
+    let called = m.called(to);
+    let failed = match result {
+        Ok(()) => None,
+        Err(ImageError::Held(hold)) => Some(hold.says(&called)),
+        Err(ImageError::NoKey) => Some("this harness can't".to_string()),
+        Err(ImageError::Failed(e)) => Some(format!("couldn't paste into {called}: {}", e.says(m))),
+    };
     let Some(tracked) = m.agents.get_mut(to) else {
         return;
     };
-    let reason = match result {
-        Ok(()) => {
-            tracked.image = ImagePaste::Idle;
-            return m.info(format!("image paste sent to {to}"));
-        }
-        Err(ImageError::Held(hold)) => hold.says(to),
-        Err(ImageError::NoKey) => "this harness can't".to_string(),
-        Err(ImageError::Failed(e)) => format!("couldn't paste into {to}: {e}"),
+    let Some(reason) = failed else {
+        tracked.image = ImagePaste::Idle;
+        return m.info(format!("image paste sent to {called}"));
     };
     tracked.image = ImagePaste::Failed(reason.clone());
     m.error(format!("image not pasted: {reason}"));
@@ -3871,7 +3931,8 @@ pub fn message_edited(
         if edited.trim().is_empty() {
             return None;
         }
-        m.error(format!("the edited message was dropped: {to} is gone"));
+        let called = m.called(to);
+        m.error(format!("the edited message was dropped: {called} is gone"));
         return Some(edited);
     };
     *text = Message::from(edited.as_str());
@@ -3960,7 +4021,7 @@ fn on_pull_requests(
     {
         m.info(format!(
             "no pull requests for {name}: {}",
-            failed.cause.first_line()
+            failed.cause.first_line(m)
         ));
     }
 }
@@ -4431,6 +4492,24 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_for_the_tree_change_nothing_in_changes_for_an_agent_with_no_repo() {
+        for view in [ChangesView::Tree, ChangesView::Flat] {
+            for pressed in ['`', '-', '='] {
+                let mut m = crate::fixtures::exited_with_no_repo("stats", "pull stats");
+                m.panel = Panel::Changes { file: 0 };
+                m.changes_view = view;
+                let folded = HashSet::from([PathBuf::from("src")]);
+                m.track(&name("stats")).collapsed = folded.clone();
+                update(&mut m, key(KeyCode::Char(pressed)));
+                let context = format!("{view:?} {pressed}");
+                assert_eq!(m.changes_view, view, "{context}");
+                assert_eq!(m.track(&name("stats")).collapsed, folded, "{context}");
+                assert!(m.status.is_none(), "{context}");
+            }
+        }
+    }
+
+    #[test]
     fn removing_an_agent_with_no_repo_is_refused_and_asks_for_nothing() {
         let mut m = crate::fixtures::fleet_beside(1, &["stats"]);
         m.set_cursor(Cursor::Entry(name("stats")));
@@ -4442,11 +4521,22 @@ mod tests {
     }
 
     #[test]
+    fn killing_an_exited_agent_with_no_repo_offers_no_key_that_would_remove_it() {
+        let mut m = crate::fixtures::exited_with_no_repo("stats", "pull stats");
+        assert!(update(&mut m, key(KeyCode::Char('d'))).is_empty());
+        let status = m.status.expect("says why");
+        assert_eq!(status.text, "pull stats isn't running");
+    }
+
+    #[test]
     fn typing_the_name_of_an_idle_agent_with_no_repo_starts_it_in_its_folder() {
         let layout = Layout::new("/w".into()).expect("absolute");
         let folder = layout.own_folder("stats".parse().expect("parses"));
         let obs = Observation {
-            folders: vec![folder.clone()],
+            folders: vec![agent_core::discover::SeenFolder {
+                folder: folder.clone(),
+                title: None,
+            }],
             ..Observation::default()
         };
         let snapshot = assemble(&obs, &layout, &[], agent_core::testing::NAME_LIMIT).0;
@@ -6232,7 +6322,7 @@ mod tests {
         );
         assert!(matches!(form(&m).phase, Phase::Editing));
         assert_eq!(
-            form(&m).error.as_ref().map(ToString::to_string).as_deref(),
+            form(&m).error.as_ref().map(|e| e.says(&m)).as_deref(),
             Some("branch fix-ci not found locally or on origin")
         );
     }
@@ -6858,7 +6948,7 @@ mod tests {
             },
         );
         assert_eq!(
-            form(&m).error.as_ref().map(ToString::to_string).as_deref(),
+            form(&m).error.as_ref().map(|e| e.says(&m)).as_deref(),
             Some("boom")
         );
         assert_eq!(

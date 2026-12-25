@@ -119,6 +119,7 @@ The TUI:
 
 - Only a `Connection` takes keys. A read-only view is a `Watcher`, owned by the peek that shows it.
 - Only `⏎`, `i`, the nav key and the `focus_right` chord enter an agent. Everything else that targets one previews it. What the user asked for waits in the `Pane`, and becomes a preview if they have moved on by the time the client arrives.
+- `Entry::called` is the one answer to what an agent is called, and a sentence, a box or a status line names it through `Model::called`. An error about an agent keeps its name apart in a `Sentence`, and a `Cause` is only said with a `Model`, so the TUI names the agent and the CLI prints its session name. A `SessionName` is for commands, keys of state and files.
 - `Model.clock` is the one clock. Nothing calls `Instant::now` or `SystemTime::now` outside `Moment::now` and tests.
 - `update` can't create a resource, such as a `Terminal`. `Runtime` makes it and hands it back through an update function.
 
