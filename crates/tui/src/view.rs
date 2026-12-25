@@ -34,10 +34,10 @@ use crate::keymap::{self, Priority, Situation, Spelling};
 use crate::marks::{Broadcast, Bulk, Marks, Skipped};
 use crate::model::{
     AgentStatus, Areas, Blocked, CommentDraft, Confirm, Derived, Drawn, Enter, Errand, Field,
-    FleetAsk, Focus, FormKind, HelpState, Launchable, Load, Mention, Model, NameCheck, NameSource,
-    NamingState, NewAgent, OfferEffect, Overlay, Pane, Peek, Phase, Planning, PrBranch, Proposal,
-    Pulse, Query, Reach, Recipient, RepoInput, RestartAsk, Screen, StatusKind, Submission,
-    TITLE_MENTIONED, Tab, Unsent, View, Waiting, Watch, WatchView, Windows, WorkRoom,
+    FirstField, FleetAsk, Focus, FormKind, HelpState, Launchable, Load, Mention, Model, NameCheck,
+    NameSource, NamingState, NewAgent, OfferEffect, Overlay, Pane, Peek, Phase, Planning, PrBranch,
+    Proposal, Pulse, Query, Reach, Recipient, RepoInput, RestartAsk, Screen, StatusKind,
+    Submission, TITLE_MENTIONED, Tab, Unsent, View, Waiting, Watch, WatchView, Windows, WorkRoom,
     elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
 };
 use crate::palette::Palette;
@@ -1362,7 +1362,7 @@ fn draw_new(frame: &mut Frame<'_>, m: &Model, form: &NewAgent) {
     lines.push(Line::raw(""));
 
     lines.push(repo_line(m, form, &derived, &fields, inner));
-    finish_form(frame, form, &derived, m.clock.wall(), lines, width);
+    finish_form(frame, m, form, &derived, lines, width);
 }
 
 fn form_indent() -> Span<'static> {
@@ -1372,7 +1372,7 @@ fn form_indent() -> Span<'static> {
 /// What's wrong with the branch sits under it, live for a pasted link and
 /// after ⏎ for anything else, since a branch is invalid mid-word.
 fn target_problem(form: &NewAgent, derived: &Derived) -> Option<String> {
-    match (form.kind, &derived.submission) {
+    match (&form.kind, &derived.submission) {
         (FormKind::Checkout, Submission::Blocked(Blocked::Target(why)))
             if derived.link_pasted || form.error.is_some() =>
         {
@@ -1417,6 +1417,8 @@ fn name_line(
                     }
                     NameSource::Link => "from the link".to_string(),
                     NameSource::Words => "from the prompt".to_string(),
+                    NameSource::Task => "from its task".to_string(),
+                    NameSource::Made => "already made".to_string(),
                     NameSource::Branch => "from the branch".to_string(),
                     NameSource::Model => format!("named by {}", m.harness_label),
                 };
@@ -1425,6 +1427,7 @@ fn name_line(
             None => name.push(Span::styled(
                 match form.kind {
                     FormKind::New => "from the prompt, or type one",
+                    FormKind::Continue { .. } => "type one",
                     FormKind::Checkout => "from the branch, or type one",
                 },
                 dim(),
@@ -1480,7 +1483,9 @@ fn name_message(
                 FormKind::New => {
                     format!("{repo}'s main checkout: select it in the list and press ⏎")
                 }
-                FormKind::Checkout => format!("{repo}'s main checkout: pick another name"),
+                FormKind::Continue { .. } | FormKind::Checkout => {
+                    format!("{repo}'s main checkout: pick another name")
+                }
             },
             yellow,
         )),
@@ -1500,6 +1505,10 @@ fn name_message(
                 Submission::Blocked(Blocked::InAnotherRepo(repo)) => {
                     (format!("{} {repo}", says("already an agent in")), red)
                 }
+                Submission::Blocked(Blocked::NotNew) => (
+                    says("already an agent: pick another name").into_owned(),
+                    red,
+                ),
                 Submission::Blocked(Blocked::OnAnotherBranch(Some(on))) => {
                     (format!("{} {on}", says("already an agent on")), red)
                 }
@@ -1524,9 +1533,8 @@ fn name_message(
                 Submission::Ready(Launchable::Start { .. }) => {
                     ("idle · ⏎ starts it".to_string(), yellow)
                 }
-                Submission::Ready(Launchable::Create { .. }) | Submission::Blocked(_) => {
-                    (String::new(), yellow)
-                }
+                Submission::Ready(Launchable::Create { .. } | Launchable::Continue { .. })
+                | Submission::Blocked(_) => (String::new(), yellow),
             };
             Some((text, style))
         }
@@ -1563,20 +1571,24 @@ fn name_note(
 /// Draws the assembled form, sized to its lines.
 fn finish_form(
     frame: &mut Frame<'_>,
+    m: &Model,
     form: &NewAgent,
     derived: &Derived,
-    now: SystemTime,
     lines: Vec<Line<'static>>,
     width: u16,
 ) {
-    let keys = form_keys(form, derived, now, usize::from(width).saturating_sub(4));
+    let room = usize::from(width).saturating_sub(4);
+    let keys = form_keys(form, derived, m.clock.wall(), room);
     let height = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
         .saturating_add(2);
     let area = overlay_area(frame, width, height);
     clear_around(frame, area);
-    let title = match form.kind {
+    let title = match &form.kind {
         FormKind::New => says("New agent"),
+        FormKind::Continue { from, .. } => Heading::about("Continue", m.called(&from.name()))
+            .within(heading_room(area))
+            .into(),
         FormKind::Checkout => "Check out for review".into(),
     };
     let block = overlay_block(&title, keys, dim()).padding(Padding::horizontal(1));
@@ -1638,11 +1650,12 @@ fn task_lines(
     }
     let hidden = rows.len().saturating_sub(task_rows);
     rows.drain(..hidden);
-    let (label, placeholder) = match form.kind {
+    let (label, placeholder) = match &form.kind {
         FormKind::New => (
             "prompt",
             format!("first message for {harness_label} (optional)"),
         ),
+        FormKind::Continue { .. } => ("prompt", "what to do in the repo (optional)".to_string()),
         FormKind::Checkout => ("branch", "a branch, or a GitHub PR link".to_string()),
     };
     if rows.is_empty() {
@@ -1796,7 +1809,7 @@ fn form_keys<'a>(
             None => ranked("Tab", "next", 4),
         },
     );
-    if form.kind == FormKind::New {
+    if form.kind.first_field() == FirstField::Prompt {
         if form.focus == Field::Task {
             hints.push(ranked("⌃J", "newline", 5));
         }

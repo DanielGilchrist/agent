@@ -738,6 +738,15 @@ pub fn planned_removal(
         .expect("not own")
 }
 
+/// The agent with no repo `agent` as something goes on from it.
+pub fn before(agent: &str) -> agent_core::predecessor::Predecessor {
+    let layout = Layout::new("/w".into()).expect("absolute");
+    agent_core::predecessor::Predecessor {
+        folder: layout.own_folder(agent.parse().expect("parses")),
+        title: None,
+    }
+}
+
 /// The plan for moving the agent with no repo `agent` to `repos/<to>`, whose
 /// folder in `world` holds what the test put there. It was started and is as
 /// `status` says.

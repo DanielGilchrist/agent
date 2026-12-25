@@ -27,6 +27,7 @@ use crate::ports::{
     Listing, Log, Probe, SessionHost, SessionInfo, SessionStatus, Store, StoreError,
     TranscriptStamp, Unlisting, Vcs, WhenDown, Word, WorktreeStart,
 };
+use crate::predecessor::{Inheritance, Predecessor};
 use crate::process::{CommandError, LaunchSpec, can_run};
 use crate::sentence::Sentence;
 use crate::tenancy::{self, Named, Occupant, SessionListing, Site, Tenancy};
@@ -1126,18 +1127,102 @@ pub fn create(
     task: Option<&Prompt>,
     harness: &dyn Harness,
 ) -> Result<Launch> {
-    let plan = plan(svc, name, Some(repo))?;
-    match plan.new_worktree() {
-        Some(_) => {
-            // The worktree makes the repo show either way, so one that can't
-            // be listed just doesn't stay once the agent is gone.
-            if listable(svc, repo).is_ok() {
-                svc.store.list_repo(repo)?;
-            }
-            execute(svc, plan, task, harness)
-        }
-        None => Err(Error::Appeared(name.clone())),
+    let (worktree, repo) = new_worktree(svc, name, repo)?;
+    list_new(svc, &repo)?;
+    Ok(start_new(svc, &worktree, &repo, task, None, harness)?)
+}
+
+/// [`create`], for an agent that is told what there is of `from`.
+pub fn continue_in(
+    svc: Services<'_>,
+    name: &AgentName,
+    repo: &RepoRoot,
+    task: Option<&Prompt>,
+    from: &Predecessor,
+    harness: &dyn Harness,
+) -> Result<Launch, Unfinished> {
+    let (worktree, repo) = new_worktree(svc, name, repo)?;
+    let inheritance = continuing::inheritance(svc, from)?;
+    list_new(svc, &repo)?;
+    start_new(svc, &worktree, &repo, task, Some(inheritance), harness)
+}
+
+/// How far a new agent got before it failed.
+#[derive(Debug)]
+pub enum Unfinished {
+    /// It isn't known to have been made.
+    Failed(Error),
+    /// Its worktree and record are there, so it can be started again.
+    AgentMade {
+        worktree: Box<AgentWorktree>,
+        why: Error,
+    },
+}
+
+impl From<Error> for Unfinished {
+    fn from(why: Error) -> Self {
+        Self::Failed(why)
     }
+}
+
+impl From<Unfinished> for Error {
+    fn from(unfinished: Unfinished) -> Self {
+        match unfinished {
+            Unfinished::Failed(why) | Unfinished::AgentMade { why, .. } => why,
+        }
+    }
+}
+
+fn new_worktree(
+    svc: Services<'_>,
+    name: &AgentName,
+    repo: &RepoRoot,
+) -> Result<(HostedWorktree, RepoRoot)> {
+    let Plan::Start(Start::New { worktree, repo }) = plan(svc, name, Some(repo))?.0 else {
+        return Err(Error::Appeared(name.clone()));
+    };
+    Ok((worktree, repo))
+}
+
+/// The worktree makes the repo show either way, so one that can't be listed
+/// just doesn't stay once the agent is gone.
+fn list_new(svc: Services<'_>, repo: &RepoRoot) -> Result<()> {
+    if listable(svc, repo).is_ok() {
+        svc.store.list_repo(repo)?;
+    }
+    Ok(())
+}
+
+fn start_new(
+    svc: Services<'_>,
+    worktree: &HostedWorktree,
+    repo: &RepoRoot,
+    task: Option<&Prompt>,
+    inheritance: Option<Inheritance>,
+    harness: &dyn Harness,
+) -> Result<Launch, Unfinished> {
+    let (at, installed) = make_new(svc, worktree, repo, inheritance, harness)?;
+    start_found(svc, &at, installed, task.cloned()).map_err(|why| Unfinished::AgentMade {
+        worktree: Box::new(worktree.at().clone()),
+        why,
+    })
+}
+
+fn make_new<'a>(
+    svc: Services<'a>,
+    worktree: &HostedWorktree,
+    repo: &RepoRoot,
+    inheritance: Option<Inheritance>,
+    harness: &'a dyn Harness,
+) -> Result<(Settled, Installed<'a>)> {
+    let at = settle(svc, worktree.clone().into())?;
+    let session = at.at().name();
+    let installed = Installed::for_agent(svc, &session, harness)?;
+    create_worktree(svc, repo, worktree, &WorktreeStart::DefaultBase)?;
+    let before = svc.store.record(&session)?;
+    let opened = AgentRecord::in_new_worktree(installed.0.id().clone(), inheritance);
+    recorded::replace(svc, &session, before.as_ref(), &opened)?;
+    Ok((at, installed))
 }
 
 /// Carries out an [`AttachPlan`]. `task` is typed into a running agent or
@@ -1181,13 +1266,7 @@ pub fn execute(
             Ok(launch_to(svc, &session, cwd, Word::Never, delivery))
         }
         Plan::Start(Start::New { worktree, repo }) => {
-            let at = settle(svc, worktree.clone().into())?;
-            let installed = Installed::for_agent(svc, &session, harness)?;
-            create_worktree(svc, &repo, &worktree, &WorktreeStart::DefaultBase)?;
-            let before = svc.store.record(&session)?;
-            let opened = AgentRecord::in_new_worktree(installed.0.id().clone());
-            recorded::replace(svc, &session, before.as_ref(), &opened)?;
-            start_found(svc, &at, installed, task.cloned())
+            Ok(start_new(svc, &worktree, &repo, task, None, harness)?)
         }
         Plan::Start(Start::Existing(at)) => start(svc, &at, harness, task.cloned()),
         Plan::FinishMove(landed) => {
@@ -1629,6 +1708,7 @@ pub fn spawn_sweep(svc: Services<'_>, removed: &[AgentWorktree]) -> Result<()> {
 
 mod background;
 pub use background::{BackgroundFate, Kill, kill};
+mod continuing;
 mod launch;
 pub use launch::{Delivery, Launch, Reached, StartFailed};
 mod moving;

@@ -20,6 +20,7 @@ use crate::conversation::OwnConversation;
 use crate::model::{self, Head, Presence, Running, Worktree};
 use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName};
 use crate::paths::{AgentWorktree, OwnFolder, RepoRoot, Searchable};
+use crate::predecessor::Inheritance;
 use crate::process::{CommandError, LaunchSpec};
 use crate::sentence::Sentence;
 use crate::size::TermSize;
@@ -1919,13 +1920,17 @@ pub struct PendingPrompt {
 }
 
 /// What the first prompt in a directory made for the agent says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Opening {
     /// Only how to begin there, which the user didn't write.
     Intro,
     /// The user's task, behind the intro.
     Task,
+    /// What the agent this continues was asked and left, behind the intro and
+    /// the user's words or what stands in for them. It is already in the prompt,
+    /// and kept for one that replaces it. An older binary can't read the record.
+    Continuing(Inheritance),
     /// All an agent was asked before it was moved, which its new conversation
     /// hasn't seen. Another prompt joins it. An older binary can't read the
     /// record.
@@ -1941,57 +1946,66 @@ enum Intro {
 
 impl Intro {
     const ALL: [Self; 2] = [Self::Worktree, Self::OwnFolder];
+    /// Goes before the user's words. It and [`Inheritance::LABEL`] start with
+    /// `Task`, which is how [`UsersWords`] finds either.
     const LABEL: &str = "Task:";
 
-    fn text(self) -> &'static str {
+    /// Never changes, since stored prompts are told by it.
+    fn opening(self) -> &'static str {
         match self {
-            Self::Worktree => {
-                "This worktree is detached at the repo's default branch. Once you understand the task, \
-                 create a branch with `git checkout -b <kebab-case-name>` named for it before making any \
-                 changes."
-            }
-            Self::OwnFolder => {
-                "You are in a folder of your own, with no repo. Keep what you make in it. Read \
-                 the user's repos where they are, and don't change them unless asked to."
-            }
+            Self::Worktree => "This worktree is detached at the repo's default branch.",
+            Self::OwnFolder => "You are in a folder of your own, with no repo.",
         }
     }
 
     fn sent(self) -> String {
+        let opening = self.opening();
         match self {
-            Self::Worktree => self.text().to_owned(),
+            Self::Worktree => format!(
+                "{opening} Once you understand the task, create a branch with \
+                 `git checkout -b <kebab-case-name>` named for it before making any changes."
+            ),
             Self::OwnFolder => format!(
-                "{} When the user wants this to be a repo, run `{} move <path>`, which ends this \
-                 session and carries you on there.",
-                self.text(),
-                command::name()
+                "{opening} Keep what you make in it. Read the user's repos where they are, and don't \
+                 change them unless asked to. When the user wants this to be a repo, run \
+                 `{me} move <path>`, which ends this session and carries you on there. When they \
+                 want it carried on in a repo they have, write a summary to a file, with the path \
+                 of anything it needs from here, and run \
+                 `{me} attach <new-name> --seed <file> --repo <path>`, which starts another agent \
+                 there.",
+                me = command::name()
             ),
         }
     }
 
-    fn before(self, task: Option<&Prompt>) -> Prompt {
-        let intro: Prompt = self.sent().parse().expect("the intro is a valid prompt");
-        match task {
-            Some(task) => {
-                let label = Self::LABEL.parse().expect("a valid prompt");
-                intro.then(&label).then(task)
-            }
-            None => intro,
+    fn before(self, task: Option<&Prompt>, inheritance: Option<&Inheritance>) -> Prompt {
+        let valid = |text: &str| text.parse::<Prompt>().expect("a valid prompt");
+        let intro = valid(&self.sent());
+        match (task, inheritance) {
+            (_, Some(inheritance)) => intro
+                .then(&valid(Inheritance::LABEL))
+                .then(&inheritance.after(task)),
+            (Some(task), None) => intro.then(&valid(Self::LABEL)).then(task),
+            (None, None) => intro,
         }
     }
 }
 
 /// What the user wrote of a prompt an agent was sent, without the intro it was
-/// put behind. An intro sent with no task is kept.
+/// put behind and what it was told of the agent it continues. An intro sent
+/// with no task is kept, and so is what stood in for words to continue with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsersWords(String);
 
 impl From<&str> for UsersWords {
     fn from(sent: &str) -> Self {
         let task = Intro::ALL.iter().find_map(|intro| {
-            let rest = sent.strip_prefix(intro.text())?;
-            let (_, task) = rest.split_once(&format!("\n\n{}", Intro::LABEL))?;
-            Some(task)
+            let rest = sent.strip_prefix(intro.opening())?;
+            let (_, labelled) = rest.split_once("\n\nTask")?;
+            Some(match labelled.split_once(':')? {
+                ("", task) => task,
+                (_, continued) => Inheritance::words(continued),
+            })
         });
         Self(task.unwrap_or(sent).trim().to_owned())
     }
@@ -2019,13 +2033,15 @@ impl PendingPrompt {
         }
     }
 
-    fn opening(intro: Intro, task: Option<&Prompt>) -> Self {
+    fn opening(intro: Intro, task: Option<&Prompt>, inheritance: Option<Inheritance>) -> Self {
+        let prompt = intro.before(task, inheritance.as_ref());
         Self {
-            opening: Some(match task {
-                Some(_) => Opening::Task,
-                None => Opening::Intro,
+            opening: Some(match (task, inheritance) {
+                (_, Some(inheritance)) => Opening::Continuing(inheritance),
+                (Some(_), None) => Opening::Task,
+                (None, None) => Opening::Intro,
             }),
-            ..Self::now(intro.before(task))
+            ..Self::now(prompt)
         }
     }
 
@@ -2038,11 +2054,11 @@ impl PendingPrompt {
                 None => self.prompt.clone(),
             },
             since: self.since,
-            opening: self.opening.map(|_| Opening::Moved),
+            opening: self.opening.as_ref().map(|_| Opening::Moved),
         }
     }
 
-    /// Whether any of it is the user's.
+    /// Whether it says more than how to begin.
     pub fn has_a_task(&self) -> bool {
         self.opening != Some(Opening::Intro)
     }
@@ -2211,36 +2227,41 @@ impl AgentRecord {
     /// The record of an agent with no repo that was started to do `task`.
     pub fn with_no_repo(harness: HarnessId, task: Prompt) -> Self {
         Self {
-            pending: Some(PendingPrompt::opening(Intro::OwnFolder, Some(&task))),
+            pending: Some(PendingPrompt::opening(Intro::OwnFolder, Some(&task), None)),
             task: Some(task),
             ..Self::new(harness, None)
         }
     }
 
-    /// The record of an agent whose worktree was just made.
-    pub fn in_new_worktree(harness: HarnessId) -> Self {
+    /// The record of an agent whose worktree was just made, to go on from the
+    /// one of `inheritance`.
+    pub(crate) fn in_new_worktree(harness: HarnessId, inheritance: Option<Inheritance>) -> Self {
         Self {
-            pending: Some(PendingPrompt::opening(Intro::Worktree, None)),
+            pending: Some(PendingPrompt::opening(Intro::Worktree, None, inheritance)),
             ..Self::new(harness, None)
         }
     }
 
     /// This agent's record for another launch. A new prompt replaces the
-    /// pending one, behind the intro while that is still pending, and joins one
-    /// that was moved. Without one the pending prompt stays.
+    /// pending one, with the intro and inheritance that one has while it is still
+    /// pending, and joins one that was moved. Without one the pending prompt
+    /// stays.
     #[must_use]
     pub fn relaunched(self, prompt: Option<Prompt>) -> Self {
         let Some(prompt) = prompt else {
             return self;
         };
-        let waiting = self.pending.as_ref().map(|p| (&p.prompt, p.opening));
+        let waiting = self.pending.as_ref().map(|p| (p, p.opening.clone()));
         let pending = match waiting {
             Some((_, Some(Opening::Intro | Opening::Task))) => {
-                PendingPrompt::opening(self.intro(), Some(&prompt))
+                PendingPrompt::opening(self.intro(), Some(&prompt), None)
+            }
+            Some((_, Some(Opening::Continuing(inheritance)))) => {
+                PendingPrompt::opening(self.intro(), Some(&prompt), Some(inheritance))
             }
             Some((moved, Some(Opening::Moved))) => PendingPrompt {
                 opening: Some(Opening::Moved),
-                ..PendingPrompt::now(moved.clone().then(&prompt))
+                ..PendingPrompt::now(moved.prompt.clone().then(&prompt))
             },
             Some((_, None)) | None => PendingPrompt::now(prompt),
         };
@@ -2591,7 +2612,7 @@ mod tests {
         let prompt: Prompt = task.parse().expect("parses");
         for record in [
             AgentRecord::with_no_repo(harness.clone(), prompt.clone()),
-            AgentRecord::in_new_worktree(harness).relaunched(Some(prompt)),
+            AgentRecord::in_new_worktree(harness, None).relaunched(Some(prompt)),
         ] {
             let sent = &record.pending().expect("waits").prompt;
             assert_ne!(sent.as_str(), task);
@@ -2599,18 +2620,52 @@ mod tests {
         }
         assert_eq!(String::from(UsersWords::from(task)), task);
         for sent in [
-            Intro::OwnFolder.text().to_owned(),
+            Intro::OwnFolder.opening().to_owned(),
             Intro::OwnFolder.sent().replace("`agent ", "`intern "),
-            format!("{} Worded another way.", Intro::OwnFolder.text()),
+            format!("{} Worded another way.", Intro::Worktree.opening()),
         ] {
             let labelled = format!("{sent}\n\nTask:\n\n{task}");
             assert_eq!(String::from(UsersWords::from(labelled.as_str())), task);
         }
-        let moving = "run `agent move <path>`, which ends this session";
-        assert!(Intro::OwnFolder.sent().contains(moving));
+        for command in [
+            "run `agent move <path>`, which ends this session",
+            "run `agent attach <new-name> --seed <file> --repo <path>`",
+        ] {
+            assert!(Intro::OwnFolder.sent().contains(command), "{command}");
+        }
         for intro in Intro::ALL {
-            let alone = UsersWords::from(intro.text());
-            assert_eq!(String::from(alone), intro.text());
+            let alone = UsersWords::from(intro.sent().as_str());
+            assert_eq!(String::from(alone), intro.sent());
+        }
+    }
+
+    #[test]
+    fn prompts_stored_as_these_show_only_what_the_user_typed() {
+        for (stored, typed) in [
+            (
+                "This worktree is detached at the repo's default branch. Once you understand the \
+                 task, create a branch with `git checkout -b <kebab-case-name>` named for it before \
+                 making any changes.\n\nTask:\n\nfix the flaky test",
+                "fix the flaky test",
+            ),
+            (
+                "You are in a folder of your own, with no repo. Keep what you make in it. Read the \
+                 user's repos where they are, and don't change them unless asked to. When the user \
+                 wants this to be a repo, run `agent move <path>`, which ends this session and \
+                 carries you on there.\n\nTask:\n\npull the stats",
+                "pull the stats",
+            ),
+            (
+                "This worktree is detached at the repo's default branch. Once you understand the \
+                 task, create a branch with `git checkout -b <kebab-case-name>` named for it before \
+                 making any changes.\n\nTask, continuing from another agent:\n\nmake it a rake \
+                 task\n\nThe agent it continues from:\nIt had no repo, and may still be running. \
+                 Read what it left and copy what you need, but don't change any of it.\n\nIt was \
+                 asked:\n> pull the stats\n\nIt left:\n- its folder: \"/w/.no-repo/stats\"",
+                "make it a rake task",
+            ),
+        ] {
+            assert_eq!(String::from(UsersWords::from(stored)), typed, "{stored}");
         }
     }
 

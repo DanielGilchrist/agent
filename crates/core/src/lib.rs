@@ -15,6 +15,7 @@ pub mod naming;
 pub mod ops;
 pub mod paths;
 pub mod ports;
+pub mod predecessor;
 pub mod process;
 pub mod sentence;
 pub mod several;

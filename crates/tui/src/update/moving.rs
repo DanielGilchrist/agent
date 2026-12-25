@@ -1,34 +1,38 @@
 use agent_core::model::{Entry, EntryKind};
-use agent_core::ops::{Error, MovePlan};
+use agent_core::ops::MovePlan;
+use agent_core::predecessor::Predecessor;
 use crossterm::event::{KeyCode, KeyEvent};
 
 use super::{Effect, Job, and_staying, edit, let_go_of, start_reached};
 use crate::cause::Cause;
-use crate::model::{Follow, Model, Overlay, Reach, Ticket};
-use crate::moving::{MoveBox, Moving, Stage};
+use crate::model::{Follow, Model, NewAgent, Overlay, Reach, Ticket};
+use crate::moving::{MoveBox, Moving, Stage, To};
 use crate::track::Starting;
 use crate::worker::{Move, Moved};
 
-/// `M`: asks where to move the selected agent, if it has no repo and none are
-/// marked.
+/// `M`: asks which repo the selected agent is to go on in, if it has none and
+/// no agents are marked.
 pub(super) fn open(m: &mut Model) {
     let Some(entry) = m.selected_entry().filter(|_| m.marks().is_none()) else {
         return;
     };
-    let EntryKind::NoRepo { .. } = entry.kind() else {
+    let EntryKind::NoRepo { folder, title, .. } = entry.kind() else {
         return;
+    };
+    let from = Predecessor {
+        folder: folder.at().clone(),
+        title: title.clone(),
     };
     let name = entry.name().clone();
     if m.removals.as_ref().is_some_and(|r| r.removing(&name)) {
         let called = m.called(&name);
         return m.info(format!("{called} is being removed"));
     }
-    let refused = match m.reach(entry) {
-        Reach::Own => Some(Cause::of(&Error::OwnSession(name.clone()))),
+    match m.reach(entry) {
         Reach::Busy(underway) => return m.say_busy(&name, underway),
-        Reach::Other { .. } => None,
-    };
-    m.overlay = Overlay::Move(Box::new(MoveBox::new(m, name, refused)));
+        Reach::Own | Reach::Other { .. } => {}
+    }
+    m.overlay = Overlay::Move(Box::new(MoveBox::new(m, from)));
 }
 
 pub(super) fn on_key(m: &mut Model, mut open: Box<MoveBox>, key: &KeyEvent) -> Vec<Effect> {
@@ -39,16 +43,29 @@ pub(super) fn on_key(m: &mut Model, mut open: Box<MoveBox>, key: &KeyEvent) -> V
             match key.code {
                 KeyCode::Esc => return effects,
                 KeyCode::Enter => {
-                    if let Ok(to) = open.destination(m) {
-                        let ticket = m.ticket();
-                        effects.push(Effect::Job(Job::PlanMove {
-                            name: open.name.clone(),
-                            to: to.clone(),
-                            ticket,
-                        }));
-                        open.stage = Stage::Checking { to, ticket };
+                    let rows = open.rows(m);
+                    let at = open.index(&rows);
+                    match rows.into_iter().nth(at) {
+                        Some(To::NewRepo(to)) if open.never_new(m).is_none() => {
+                            let ticket = m.ticket();
+                            effects.push(Effect::Job(Job::PlanMove {
+                                name: open.from.name(),
+                                to: to.clone(),
+                                ticket,
+                            }));
+                            open.stage = Stage::Checking { to, ticket };
+                        }
+                        Some(To::Repo(repo)) => {
+                            let now = m.clock.mono();
+                            let form = NewAgent::continuing(open.from, repo, now, m.name_limit);
+                            m.overlay = Overlay::New(Box::new(form));
+                            return effects;
+                        }
+                        Some(To::NewRepo(_)) | None => {}
                     }
                 }
+                KeyCode::Down => open.step(m, 1),
+                KeyCode::Up => open.step(m, -1),
                 _ => open.write(|text| edit(text, key, None)),
             }
         }
@@ -61,11 +78,12 @@ pub(super) fn on_key(m: &mut Model, mut open: Box<MoveBox>, key: &KeyEvent) -> V
             KeyCode::Esc => {}
             KeyCode::Enter => {
                 let ticket = m.ticket();
-                let_go_of(m, &open.name);
+                let name = open.from.name();
+                let_go_of(m, &name);
                 m.status = None;
                 m.moves.add(Moving {
-                    called: m.called(&open.name),
-                    from: open.name,
+                    called: m.called(&name),
+                    from: name,
                     to: plan.session().clone(),
                     ticket,
                 });

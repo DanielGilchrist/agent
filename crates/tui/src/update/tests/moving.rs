@@ -133,7 +133,7 @@ fn it_opens_only_on_an_agent_with_no_repo_while_none_are_marked() {
         let mut m = selected();
         m.panel = panel;
         press(&mut m, KeyCode::Char('M'));
-        assert_eq!(open_box(&m).name, name(OLD));
+        assert_eq!(open_box(&m).from.name(), name(OLD));
     }
     let mut m = selected();
     m.track(&name("payroll-fix-3")).mark = crate::marks::Mark::Marked;
@@ -223,15 +223,6 @@ fn escape_goes_back_a_stage_with_the_text_and_a_late_plan_is_dropped() {
     assert!(matches!(m.overlay, Overlay::None));
     planned(&mut m, ticket);
     assert!(matches!(m.overlay, Overlay::None) && m.moves.all().is_empty());
-}
-
-#[test]
-fn the_agent_this_runs_in_is_refused_in_the_box() {
-    let mut m = selected();
-    m.own_session = Some(name(OLD));
-    press(&mut m, KeyCode::Char('M'));
-    let why = "pull stats is the session this runs in. Do it from somewhere else";
-    assert_eq!(refusal(&m).as_deref(), Some(why));
 }
 
 #[test]

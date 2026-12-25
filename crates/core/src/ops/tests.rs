@@ -2498,6 +2498,7 @@ fn a_start_found_after_the_command_asked_again_leaves_the_newer_question_open() 
     );
 }
 
+mod continuing;
 mod folder;
 mod launch;
 mod moving;

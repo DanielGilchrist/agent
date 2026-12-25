@@ -4223,7 +4223,7 @@ mod tests {
         let palette = SENTINEL;
         let ours = [1, 2, 3, 4, 5].map(|n| Some(Color::Rgb(n, n, n)));
         for size in SIZES {
-            let cases: [Surface; 16] = [
+            let cases: [Surface; 18] = [
                 (Focused::Agents, |_| Overlay::None),
                 (Focused::Agents, |_| {
                     removal_box(&stats_world(&["a", "site/b"], &[("site", work(1, 1))]))
@@ -4248,6 +4248,8 @@ mod tests {
                 }),
                 (Focused::Agents, |_| Overlay::Talk(Recipient::NoRepo)),
                 (Focused::Agents, move_that_cannot_be),
+                (Focused::Agents, move_with_repos_to_choose_from),
+                (Focused::Agents, continuing_form),
                 (Focused::Agents, move_being_checked),
                 (Focused::Agents, move_that_leaves_something_out),
             ];
@@ -5123,7 +5125,7 @@ mod tests {
     }
 
     fn move_box(m: &Model, agent: &str, typed: &str, stage: Stage) -> Overlay {
-        let mut open = crate::moving::MoveBox::new(m, name(agent), None);
+        let mut open = crate::moving::MoveBox::new(m, crate::fixtures::before(agent));
         open.text = typed.into();
         open.stage = stage;
         Overlay::Move(Box::new(open))
@@ -5135,6 +5137,19 @@ mod tests {
 
     fn move_that_cannot_be(m: &Model) -> Overlay {
         move_field(m, "docs-sweep-6", "~bob/x")
+    }
+
+    fn move_with_repos_to_choose_from(m: &Model) -> Overlay {
+        move_field(m, "docs-sweep-6", "a")
+    }
+
+    fn continuing_form(m: &Model) -> Overlay {
+        let repo = crate::model::repo_matches(m.snapshot(), &m.catalogue, "").swap_remove(0);
+        let mut from = crate::fixtures::before("stats");
+        from.title = agent_core::names::Title::of(&"pull the stats".parse().expect("a prompt"));
+        let now = m.clock.mono();
+        let form = crate::model::NewAgent::continuing(from, repo, now, m.name_limit);
+        Overlay::New(Box::new(form))
     }
 
     fn move_being_checked(m: &Model) -> Overlay {
@@ -5195,6 +5210,73 @@ mod tests {
         m.overlay = move_field(&m, "stats", "");
         let shown = screen(&render(&mut m, (80, 24))).join("\n");
         assert_says(&shown, &["type a path"], "no repos");
+    }
+
+    #[test]
+    fn the_field_of_a_move_lists_the_repos_that_match_and_counts_them_at_every_size() {
+        for size in SIZES {
+            let context = format!("{size:?}");
+            let screen_with = |typed: &str, more: usize, down: isize| {
+                move_screen("pull stats", size, |m| {
+                    let path = |n| format!("/found/{}zoo{n}", "deep/".repeat(20));
+                    let found = (0..more).map(|n| agent_core::paths::RepoRoot::new(path(n).into()));
+                    m.catalogue = found.collect::<Result<_, _>>().expect("absolute");
+                    let Overlay::Move(mut open) = move_field(m, "stats", typed) else {
+                        panic!("the box");
+                    };
+                    open.step(m, down);
+                    Overlay::Move(open)
+                })
+            };
+            let shown = screen_with("zoo", 2, 0);
+            let rows = ["▌new repo  /src/zoo", " zoo0  …", "deep/zoo1"];
+            assert_says(&shown, &rows, &context);
+            let keys = ["⏎ check", "↑↓ choose", "Esc close"];
+            assert_says(&shown, &keys, &context);
+            assert!(!shown.contains(" of 3"), "{shown}");
+            let shown = screen_with("zoo", 2, 2);
+            assert_says(&shown, &[" new repo", "▌zoo1", "⏎ continue"], &context);
+            let shown = screen_with("zoo", 20, 20);
+            assert_says(&shown, &["▌zoo19", "21 of 21", "⏎ continue"], &context);
+            let shown = screen_with("ideas", 0, 0);
+            assert_says(&shown, &["▌new repo  /src/ideas"], &context);
+            assert!(!shown.contains("choose"), "{shown}");
+            let shown = screen_with("", 0, 0);
+            assert_says(&shown, &["type the name of a repo you have"], &context);
+        }
+    }
+
+    #[test]
+    fn the_form_for_continuing_names_the_agent_and_the_repo_at_every_size() {
+        for size in SIZES {
+            let context = format!("{size:?}");
+            let mut repo = String::new();
+            let shown = move_screen("pull the stats", size, |m| {
+                let overlay = continuing_form(m);
+                if let Overlay::New(form) = &overlay {
+                    repo = form.default_repo.as_ref().expect("a repo").name().into();
+                }
+                overlay
+            });
+            let says = [
+                "Continue pull the stats",
+                "what to do in the repo (optional)",
+                "pull-stats",
+                "from its task",
+                "⏎ create",
+                &repo,
+            ];
+            assert_says(&shown, &says, &context);
+            let shown = move_screen("pull the stats", size, |m| {
+                let mut overlay = continuing_form(m);
+                if let Overlay::New(form) = &mut overlay {
+                    form.name = "stats".into();
+                }
+                overlay
+            });
+            assert_says(&shown, &["already an agent: pick another name"], &context);
+            assert!(!shown.contains("⏎ create"), "{shown}");
+        }
     }
 
     #[test]
@@ -5290,14 +5372,33 @@ mod tests {
     }
 
     #[test]
-    fn a_key_that_would_check_nothing_is_not_offered_under_a_refusal() {
-        for (typed, offered) in [("", false), ("~bob/x", false), ("ideas", true)] {
-            let shown = move_screen("pull stats", (80, 24), |m| {
-                let refused = Some(Cause::message("this runs in it".into()));
-                move_box(m, "stats", typed, Stage::Typing { refused })
-            });
-            assert_says(&shown, &["this runs in it", "Esc close"], typed);
-            assert_eq!(shown.contains("⏎ check"), offered, "{shown}");
+    fn the_agent_this_runs_in_is_refused_only_on_the_row_of_a_new_repo() {
+        let refused = "session this runs in";
+        for size in SIZES {
+            let listed = {
+                let m = crate::fixtures::fleet(8);
+                let repos = crate::model::repo_matches(m.snapshot(), &m.catalogue, "");
+                repos[0].path().display().to_string()
+            };
+            let shown = |typed: &str| {
+                move_screen("pull stats", size, |m| {
+                    m.own_session = Some(name("stats"));
+                    move_field(m, "stats", typed)
+                })
+            };
+            let context = format!("{size:?}");
+            let empty = shown("");
+            let says = ["or type the name of a repo you have", "Esc close"];
+            assert_says(&empty, &says, &context);
+            let new = shown("ideas");
+            assert_says(&new, &[refused, "new repo", "Esc close"], &context);
+            let repo = shown(&listed);
+            assert_says(&repo, &["⏎ continue"], &context);
+            assert!(!repo.contains(refused), "{repo}");
+            assert!(!repo.contains("⏎ check"), "{repo}");
+            for screen in [empty, new] {
+                assert!(!screen.contains("⏎"), "{screen}");
+            }
         }
     }
 
@@ -5374,7 +5475,7 @@ mod tests {
         assert!(!offered(&mut m), "marked");
         m.track(&name("payroll-fix-3")).mark = crate::marks::Mark::Unmarked;
         m.own_session = Some(name("stats"));
-        assert!(!offered(&mut m), "its own");
+        assert!(offered(&mut m), "its own can still be continued");
         m.own_session = None;
         m.set_cursor(Cursor::Entry(name("payroll-fix-3")));
         assert!(!offered(&mut m), "has a repo");

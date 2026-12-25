@@ -4,18 +4,30 @@ use std::path::{Path, PathBuf};
 
 use agent_core::model::Snapshot;
 use agent_core::names::SessionName;
-use agent_core::ops::{DestinationError, MovePlan, typed_destination};
+use agent_core::ops::{DestinationError, Error, MovePlan, typed_destination};
+use agent_core::paths::RepoRoot;
+use agent_core::predecessor::Predecessor;
 
 use crate::cause::Cause;
-use crate::model::{Mention, Model, Ticket};
+use crate::model::{Mention, Model, Ticket, repo_matches};
 use crate::typed::Message;
 
 pub struct MoveBox {
-    pub name: SessionName,
+    pub from: Predecessor,
     pub text: Message,
+    /// The row last moved to since the text changed.
+    chosen: Option<To>,
     /// Where a name alone goes, as of when it opened.
     pub usual: Option<PathBuf>,
     pub stage: Stage,
+}
+
+/// A row under the field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum To {
+    NewRepo(PathBuf),
+    /// A repo the user has, where another agent goes on from this one.
+    Repo(RepoRoot),
 }
 
 pub enum Stage {
@@ -32,15 +44,16 @@ pub enum Stage {
 }
 
 impl MoveBox {
-    pub fn new(m: &Model, name: SessionName, refused: Option<Cause>) -> Self {
+    pub fn new(m: &Model, from: Predecessor) -> Self {
         Self {
-            name,
+            from,
             text: Message::default(),
+            chosen: None,
             usual: m
                 .snapshot()
                 .and_then(Snapshot::usual_parent)
                 .map(Path::to_path_buf),
-            stage: Stage::Typing { refused },
+            stage: Stage::Typing { refused: None },
         }
     }
 
@@ -53,14 +66,61 @@ impl MoveBox {
         )
     }
 
+    /// What the text can mean, the new repo first. There is none where the user
+    /// has a repo already.
+    pub fn rows(&self, m: &Model) -> Vec<To> {
+        let typed = self.text.as_str().trim();
+        if typed.is_empty() {
+            return Vec::new();
+        }
+        let repos = |query| repo_matches(m.snapshot(), &m.catalogue, query).into_iter();
+        let to = self.destination(m).ok();
+        let there = repos("").find(|repo| Some(repo.path()) == to.as_deref());
+        let first = there.clone().map(To::Repo).or(to.map(To::NewRepo));
+        let others = repos(typed).filter(|repo| Some(repo) != there.as_ref());
+        first.into_iter().chain(others.map(To::Repo)).collect()
+    }
+
+    /// Why no new repo can be made of this agent, whatever is typed.
+    pub fn never_new(&self, m: &Model) -> Option<Cause> {
+        let name = self.from.name();
+        (m.own_session.as_ref() == Some(&name)).then(|| Cause::of(&Error::OwnSession(name)))
+    }
+
+    /// Why the chosen `row` was or would be refused. Only a new repo is.
+    pub fn refusal(&self, m: &Model, row: Option<&To>) -> Option<Cause> {
+        match row {
+            Some(To::NewRepo(_)) => self.never_new(m).or_else(|| match &self.stage {
+                Stage::Typing { refused } => refused.clone(),
+                Stage::Checking { .. } | Stage::Planned(_) => None,
+            }),
+            Some(To::Repo(_)) | None => None,
+        }
+    }
+
+    /// Which of `rows` `⏎` takes.
+    pub fn index(&self, rows: &[To]) -> usize {
+        let chosen = self.chosen.as_ref();
+        let at = rows.iter().position(|row| Some(row) == chosen);
+        at.unwrap_or(0)
+    }
+
+    pub fn step(&mut self, m: &Model, by: isize) {
+        let mut rows = self.rows(m);
+        let last = rows.len().saturating_sub(1);
+        let to = self.index(&rows).saturating_add_signed(by).min(last);
+        self.chosen = (!rows.is_empty()).then(|| rows.swap_remove(to));
+    }
+
     /// Does nothing while the text is being checked or is planned. A change
-    /// drops the refusal of what it was.
+    /// drops the refusal of what it was, and the row chosen.
     pub fn write(&mut self, change: impl FnOnce(&mut Message)) {
         let Stage::Typing { refused } = &mut self.stage else {
             return;
         };
         if self.text.changed_by(change) {
             *refused = None;
+            self.chosen = None;
         }
     }
 

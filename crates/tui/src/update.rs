@@ -11,7 +11,7 @@ use agent_core::config::KeyField;
 use agent_core::model::{Checkout, Entry, EntryState, RepoKey, Snapshot, Startable, Unremovable};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
 use agent_core::ops::{Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed};
-use agent_core::paths::{RepoRoot, Typed, typed_path};
+use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path};
 use agent_core::ports::{
     ActivityDetail, ClientId, Listing, Observation, Probe, TranscriptStamp, Unlisted,
 };
@@ -27,13 +27,13 @@ use crate::keyspec::Sendable;
 use crate::log::{EntryKey, Nav};
 use crate::model::{
     ActivityRow, Answer, Areas, Arrival, ChangesList, CheckHealth, Checked, CommentDraft, Company,
-    Confirm, Cursor, DirCheck, Direction, Drawn, Edge, Enter, Entering, Errand, Field, FirstLine,
-    Focus, Follow, FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing,
-    Listed, LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState, Need, NewAgent,
-    Overlay, Pane, Panel, Peek, Phase, Planning, PromptEdit, Query, Reach, Recipient, Reply,
-    ReplyTo, RepoInput, Screen, StatusKind, Submission, TerminalFocus, Ticket, Underway,
-    Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom, Written, elsewhere_banner,
-    fuzzy_match, match_rank, repo_matches, unlisted,
+    Confirm, Cursor, DirCheck, Direction, Drawn, Edge, Enter, Entering, Errand, Field, FirstField,
+    FirstLine, Focus, Follow, FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection,
+    Landing, Launchable, Listed, LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState,
+    Need, NewAgent, Overlay, Pane, Panel, Peek, Phase, Planning, PromptEdit, Query, Reach,
+    Recipient, Reply, ReplyTo, RepoInput, Screen, StatusKind, Submission, TerminalFocus, Ticket,
+    Underway, Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom, Written,
+    elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
 };
 pub(crate) use marks::{Untypeable, untypeable};
 
@@ -281,6 +281,11 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         Msg::FleetPlanned { ticket, result } => restart::on_fleet_planned(m, ticket, result),
         Msg::Restarted { name, finish } => restart::on_restarted(m, &name, finish),
         Msg::Launched { ticket, result } => on_launched(m, ticket, result),
+        Msg::MadeNotStarted {
+            ticket,
+            worktree,
+            why,
+        } => on_made_not_started(m, ticket, worktree, why),
         Msg::Made { ticket, result } => no_repo::on_made(m, ticket, result),
         Msg::MovePlanned { ticket, result } => moving::on_planned(m, ticket, result),
         Msg::Moved { ticket, result } => moving::on_moved(m, ticket, result),
@@ -306,14 +311,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::ClosedElsewhere { name, closed } => on_closed_elsewhere(m, &name, closed),
-        Msg::DirChecked { path, found } => {
-            if let Overlay::New(form) = &mut m.overlay
-                && form.dir.awaits(&path)
-            {
-                form.dir = DirCheck::Answered { path, found };
-            }
-            Vec::new()
-        }
+        Msg::DirChecked { path, found } => on_dir_checked(m, path, found),
         Msg::NameSuggested { edit, name } => in_form(m, |form| form.model_named(edit, name)),
         Msg::PullRequestBranch { ticket, result } => on_pull_request_branch(m, ticket, result),
         Msg::PullRequests { repo, result } => {
@@ -719,7 +717,8 @@ fn ask_for_name(m: &mut Model) -> Option<Effect> {
         return None;
     }
     form.naming.state = NamingState::Idle;
-    let prompt = form.task.parse::<agent_core::names::Prompt>().ok()?;
+    let (text, _) = form.named_after();
+    let prompt = text.parse::<agent_core::names::Prompt>().ok()?;
     form.naming.state = NamingState::Asking;
     let edit = form.naming.edit;
     Some(Effect::SuggestName {
@@ -1396,6 +1395,36 @@ fn on_launched(m: &mut Model, ticket: Ticket, result: Result<Arrived, Cause>) ->
             Vec::new()
         }
     }
+}
+
+fn on_dir_checked(m: &mut Model, path: PathBuf, found: crate::model::Found) -> Vec<Effect> {
+    if let Overlay::New(form) = &mut m.overlay
+        && form.dir.awaits(&path)
+    {
+        form.dir = DirCheck::Answered { path, found };
+    }
+    Vec::new()
+}
+
+/// A form that continues an agent keeps the one it made, to start that one
+/// when submitted again.
+fn on_made_not_started(
+    m: &mut Model,
+    ticket: Ticket,
+    worktree: AgentWorktree,
+    why: Cause,
+) -> Vec<Effect> {
+    if let Overlay::New(form) = &mut m.overlay
+        && let Phase::Submitting {
+            ticket: asked,
+            launch: Launchable::Continue { .. },
+        } = &form.phase
+        && *asked == ticket
+        && let FormKind::Continue { made, .. } = &mut form.kind
+    {
+        *made = Some(worktree);
+    }
+    on_launched(m, ticket, Err(why))
 }
 
 /// Says how the start shown for `ticket` got on, unless the agent was stopped,
@@ -4256,7 +4285,7 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
     match key.code {
         KeyCode::Esc => m.overlay = Overlay::None,
         KeyCode::Enter if !alt => return submit(m),
-        _ if ctrl(key, 'e') && form.kind == FormKind::New => {
+        _ if ctrl(key, 'e') && form.kind.first_field() == FirstField::Prompt => {
             let Overlay::New(form) = &mut m.overlay else {
                 return Vec::new();
             };
@@ -4264,10 +4293,15 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
             return vec![Effect::EditTask(form.task.clone())];
         }
         _ => edit_form(m, |form| match key.code {
-            KeyCode::Enter if form.focus == Field::Task && form.kind == FormKind::New => {
+            KeyCode::Enter
+                if form.focus == Field::Task && form.kind.first_field() == FirstField::Prompt =>
+            {
                 form.task.push('\n');
             }
-            _ if ctrl(key, 'j') && form.focus == Field::Task && form.kind == FormKind::New => {
+            _ if ctrl(key, 'j')
+                && form.focus == Field::Task
+                && form.kind.first_field() == FirstField::Prompt =>
+            {
                 form.task.push('\n');
             }
             _ if ctrl(key, 'r') => form.name.clear(),
@@ -11362,6 +11396,7 @@ mod tests {
     }
     mod actions_chord;
     mod command_output;
+    mod continuing;
     mod elsewhere;
     mod entering;
     mod focus_chords;

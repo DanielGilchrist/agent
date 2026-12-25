@@ -14,17 +14,18 @@ use agent_core::model::{
     Startable, Unremovable, Unstartable,
 };
 use agent_core::names::{
-    AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName,
+    AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName, Title,
 };
 use agent_core::ops::{
     Approved, End, Fleet, Hazardous, Kill, RemovalPlan, Restart, RestartApproval, RestartPlan,
     Stops,
 };
-use agent_core::paths::{RepoRoot, Typed, typed_path};
+use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path};
 use agent_core::ports::{
     ActivityDetail, CallKind, Change, ClientId, FileState, HarnessId, Observation, Place, Progress,
     Readiness, Uncommitted, WorktreeFacts,
 };
+use agent_core::predecessor::Predecessor;
 use agent_core::sentence::Sentence;
 use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal, truncate_end};
 use ratatui::layout::Rect;
@@ -5190,6 +5191,13 @@ pub enum Launchable {
         repo: RepoChoice,
         task: Option<Prompt>,
     },
+    /// [`Self::Create`], for an agent that goes on from `from`.
+    Continue {
+        name: AgentName,
+        repo: RepoChoice,
+        task: Option<Prompt>,
+        from: Predecessor,
+    },
     /// Running: attach, typing the prompt in if there is one.
     Attach {
         name: AgentName,
@@ -5223,6 +5231,7 @@ impl Launchable {
     pub fn session(&self) -> SessionName {
         match self {
             Self::Create { name, .. }
+            | Self::Continue { name, .. }
             | Self::Attach { name, .. }
             | Self::Resurrect(name)
             | Self::Checkout { name, .. } => name.session(),
@@ -5233,7 +5242,7 @@ impl Launchable {
     /// What ⏎ does, as a verb.
     pub fn verb(&self) -> &'static str {
         match self {
-            Self::Create { .. } => "create",
+            Self::Create { .. } | Self::Continue { .. } => "create",
             Self::Attach { task: Some(_), .. } => "attach + send",
             Self::Attach { task: None, .. } => "attach",
             Self::Resurrect(_) => "resurrect",
@@ -5245,7 +5254,7 @@ impl Launchable {
     /// What's happening while it runs.
     pub fn progress(&self) -> &'static str {
         match self {
-            Self::Create { .. } => "creating",
+            Self::Create { .. } | Self::Continue { .. } => "creating",
             Self::Attach { .. } => "attaching to",
             Self::Resurrect(_) => "resurrecting",
             Self::Start { .. } => "starting",
@@ -5271,13 +5280,15 @@ pub enum Blocked {
     Checking,
     /// Exited, with a prompt that couldn't be delivered.
     ExitedWithPrompt,
+    /// The name is an agent's, and only a new one can continue another.
+    NotNew,
 }
 
 impl Blocked {
     /// Why ⏎ did nothing, unless the form already shows it.
     pub fn reason(&self) -> Option<String> {
         match self {
-            Self::Name | Self::OnAnotherBranch(_) | Self::InAnotherRepo(_) => None,
+            Self::Name | Self::OnAnotherBranch(_) | Self::InAnotherRepo(_) | Self::NotNew => None,
             Self::Prompt(why) => Some(format!("prompt: {why}")),
             Self::Target(why) => Some(why.clone()),
             Self::NoRepo => Some("pick a repo: type its name, or a path".into()),
@@ -5351,12 +5362,42 @@ impl Submission {
         }
     }
 
-    fn of(check: &NameCheck, task: &str, repo: &RepoInput) -> Self {
-        let task = match task.trim() {
+    fn typed_prompt(task: &str) -> Result<Option<Prompt>, String> {
+        match task.trim() {
             "" => Ok(None),
             _ => task.parse::<Prompt>().map(Some).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// A new agent that goes on from `from`, under a name no agent has.
+    fn continuing(check: &NameCheck, task: &str, repo: &RepoInput, from: &Predecessor) -> Self {
+        let task = match Self::typed_prompt(task) {
+            Ok(task) => task,
+            Err(why) => return Self::Blocked(Blocked::Prompt(why)),
         };
-        match (check, task) {
+        match check {
+            NameCheck::Free(name) => match repo.choice() {
+                Some(repo) => Self::Ready(Launchable::Continue {
+                    name: name.clone(),
+                    repo,
+                    task,
+                    from: from.clone(),
+                }),
+                None => Self::Blocked(repo.blocked()),
+            },
+            NameCheck::Live { .. } | NameCheck::Exited { .. } | NameCheck::Idle { .. } => {
+                Self::Blocked(Blocked::NotNew)
+            }
+            NameCheck::Empty
+            | NameCheck::TooLong { .. }
+            | NameCheck::Invalid(_)
+            | NameCheck::Own
+            | NameCheck::MainCheckout { .. } => Self::Blocked(Blocked::Name),
+        }
+    }
+
+    fn of(check: &NameCheck, task: &str, repo: &RepoInput) -> Self {
+        match (check, Self::typed_prompt(task)) {
             (_, Err(why)) => Self::Blocked(Blocked::Prompt(why)),
             (NameCheck::Free(name), Ok(task)) => match repo.choice() {
                 Some(repo) => Self::Ready(Launchable::Create {
@@ -5396,8 +5437,12 @@ pub enum NameSource {
     Link,
     PullRequest(PrBranch),
     Words,
+    /// The words of the task of the agent it continues.
+    Task,
     Model,
     Branch,
+    /// The agent a submit of the form made and couldn't start.
+    Made,
 }
 
 /// The name used when none is typed.
@@ -5517,12 +5562,33 @@ pub enum NamingState {
     },
 }
 
-/// What the form's first field is: a first prompt for a new agent, or
-/// what to check out for review.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the form's first field is: a first prompt for a new agent, which can
+/// continue one with no repo, or what to check out for review.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormKind {
     New,
+    Continue {
+        from: Predecessor,
+        /// The agent a submit of this form made and couldn't start.
+        made: Option<AgentWorktree>,
+    },
     Checkout,
+}
+
+/// What is typed in the form's first field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstField {
+    Prompt,
+    Target,
+}
+
+impl FormKind {
+    pub fn first_field(&self) -> FirstField {
+        match self {
+            Self::New | Self::Continue { .. } => FirstField::Prompt,
+            Self::Checkout => FirstField::Target,
+        }
+    }
 }
 
 /// The new-agent form. `name` is what the user typed. When it's empty the
@@ -5610,13 +5676,40 @@ impl NewAgent {
         }
     }
 
-    /// The prompt changed: drop any model answer for the old one and, if
-    /// the prompt is prose worth naming, ask again once typing pauses.
+    /// The form for continuing `from` in `repo`.
+    pub fn continuing(from: Predecessor, repo: RepoRoot, now: Instant, limit: NameLimit) -> Self {
+        let mut form = Self::new(FormKind::Continue { from, made: None }, Some(repo));
+        form.name_from_text(now, limit);
+        form
+    }
+
+    /// The text the agent is named after, and where a name from its words is
+    /// said to come from.
+    pub fn named_after(&self) -> (&str, NameSource) {
+        match &self.kind {
+            FormKind::New | FormKind::Checkout => (&self.task, NameSource::Words),
+            FormKind::Continue { from, .. } => (
+                from.title.as_ref().map_or("", Title::as_str),
+                NameSource::Task,
+            ),
+        }
+    }
+
     pub fn prompt_changed(&mut self, now: Instant, limit: NameLimit) {
+        match self.kind {
+            FormKind::New | FormKind::Checkout => self.name_from_text(now, limit),
+            FormKind::Continue { .. } => {}
+        }
+    }
+
+    /// Drops any model answer for the text it was named after before and, if
+    /// that is prose worth naming, asks again once typing pauses.
+    fn name_from_text(&mut self, now: Instant, limit: NameLimit) {
         self.naming.edit = self.naming.edit.next();
-        let source = agent_core::naming::suggest(&self.task, limit).map(|s| s.source);
-        let words = self.task.split_whitespace().count();
-        self.naming.state = match (self.kind, source) {
+        let (text, _) = self.named_after();
+        let source = agent_core::naming::suggest(text, limit).map(|s| s.source);
+        let words = text.split_whitespace().count();
+        self.naming.state = match (&self.kind, source) {
             (FormKind::Checkout, _)
             | (
                 _,
@@ -5635,7 +5728,7 @@ impl NewAgent {
         }
         self.naming.state = match name {
             Some(name) => NamingState::Answered {
-                prompt: self.task.clone(),
+                prompt: self.named_after().0.to_owned(),
                 name,
             },
             None => NamingState::Idle,
@@ -5646,15 +5739,17 @@ impl NewAgent {
     /// links one and nothing else names it first.
     pub fn linked_pull_request(&self, limit: NameLimit) -> Option<PullRequest> {
         use agent_core::naming::Source;
-        match self.kind {
+        match &self.kind {
             FormKind::Checkout => match self.task.trim().parse() {
                 Ok(Checkout::PullRequest(pr)) => Some(pr),
                 Ok(Checkout::Branch(_)) | Err(_) => None,
             },
-            FormKind::New => match agent_core::naming::suggest(&self.task, limit)?.source {
-                Source::PullRequest(pr) => Some(pr),
-                Source::Link | Source::Words => None,
-            },
+            FormKind::New | FormKind::Continue { .. } => {
+                match agent_core::naming::suggest(self.named_after().0, limit)?.source {
+                    Source::PullRequest(pr) => Some(pr),
+                    Source::Link | Source::Words => None,
+                }
+            }
         }
     }
 
@@ -5667,9 +5762,9 @@ impl NewAgent {
         home: Option<&Path>,
         limit: NameLimit,
     ) -> Derived {
-        use agent_core::naming::{Source, Suggestion, for_checkout, suggest};
+        use agent_core::naming::for_checkout;
         let target = self.task.trim().parse::<Checkout>().ok();
-        let suggestion = match self.kind {
+        let suggestion = match &self.kind {
             FormKind::Checkout => target.as_ref().and_then(|target| {
                 let stub = for_checkout(target, limit)?;
                 let (name, source) = match target {
@@ -5684,38 +5779,14 @@ impl NewAgent {
                     source,
                 })
             }),
-            FormKind::New => {
-                let local = suggest(&self.task, limit);
-                let answer = match &self.naming.state {
-                    NamingState::Answered { prompt, name } if *prompt == self.task => Some(name),
-                    _ => None,
-                };
-                match (local, answer) {
-                    (
-                        Some(Suggestion {
-                            name,
-                            source: Source::Link,
-                        }),
-                        _,
-                    ) => Some((name, NameSource::Link)),
-                    (
-                        Some(Suggestion {
-                            name,
-                            source: Source::PullRequest(pr),
-                        }),
-                        _,
-                    ) => {
-                        let (name, found) = self.head.name(&pr, name, limit);
-                        Some((name, NameSource::PullRequest(found)))
-                    }
-                    (_, Some(name)) => Some((name.clone(), NameSource::Model)),
-                    (Some(words), None) => Some((words.name, NameSource::Words)),
-                    (None, None) => None,
-                }
-                .map(|(name, source)| NameSuggestion {
-                    name: free_name(&name, limit, snapshot, own),
-                    source,
-                })
+            FormKind::Continue {
+                made: Some(made), ..
+            } => Some(NameSuggestion {
+                name: made.name().to_string(),
+                source: NameSource::Made,
+            }),
+            FormKind::New | FormKind::Continue { made: None, .. } => {
+                self.suggest_from_text(snapshot, own, limit)
             }
         };
         let name = match (self.name.as_str(), &suggestion) {
@@ -5726,7 +5797,7 @@ impl NewAgent {
         let mut repo_input = self.parse_repo(snapshot, catalogue, start_dir, home);
         // A pull request link names its repo, which wins over the selected
         // one while nothing is typed and exactly one repo has that name.
-        if let (FormKind::Checkout, RepoInput::Default(_)) = (self.kind, &repo_input)
+        if let (FormKind::Checkout, RepoInput::Default(_)) = (&self.kind, &repo_input)
             && let Some(Checkout::PullRequest(pr)) = &target
             && let Some(root) = named_repo(snapshot, catalogue, &pr.repo)
         {
@@ -5736,8 +5807,17 @@ impl NewAgent {
             RepoInput::Search(Some(root)) => completes(&root.name(), self.repo.text.trim()),
             _ => None,
         };
-        let submission = match self.kind {
+        let submission = match &self.kind {
             FormKind::New => Submission::of(&check, &self.task, &repo_input),
+            // The agent this form made is started as any other that exists.
+            FormKind::Continue {
+                made: Some(made), ..
+            } if name == made.name().as_str() && is_listed(snapshot, made) => {
+                Submission::of(&check, &self.task, &repo_input)
+            }
+            FormKind::Continue { from, .. } => {
+                Submission::continuing(&check, &self.task, &repo_input, from)
+            }
             FormKind::Checkout => {
                 let naming = match (self.name.as_str(), &suggestion) {
                     (
@@ -5762,6 +5842,47 @@ impl NewAgent {
             completion,
             submission,
         }
+    }
+
+    fn suggest_from_text(
+        &self,
+        snapshot: Option<&Snapshot>,
+        own: Option<&SessionName>,
+        limit: NameLimit,
+    ) -> Option<NameSuggestion> {
+        use agent_core::naming::{Source, Suggestion, suggest};
+        let (text, words_of) = self.named_after();
+        let local = suggest(text, limit);
+        let answer = match &self.naming.state {
+            NamingState::Answered { prompt, name } if prompt == text => Some(name),
+            _ => None,
+        };
+        match (local, answer) {
+            (
+                Some(Suggestion {
+                    name,
+                    source: Source::Link,
+                }),
+                _,
+            ) => Some((name, NameSource::Link)),
+            (
+                Some(Suggestion {
+                    name,
+                    source: Source::PullRequest(pr),
+                }),
+                _,
+            ) => {
+                let (name, found) = self.head.name(&pr, name, limit);
+                Some((name, NameSource::PullRequest(found)))
+            }
+            (_, Some(name)) => Some((name.clone(), NameSource::Model)),
+            (Some(words), None) => Some((words.name, words_of)),
+            (None, None) => None,
+        }
+        .map(|(name, source)| NameSuggestion {
+            name: free_name(&name, limit, snapshot, own),
+            source,
+        })
     }
 
     fn parse_repo(
@@ -5825,6 +5946,16 @@ fn free_name(
         })
         .find(|candidate| !taken(candidate))
         .unwrap_or_else(|| base.to_string())
+}
+
+/// Whether the agent of that name is the one in `made`.
+fn is_listed(snapshot: Option<&Snapshot>, made: &AgentWorktree) -> bool {
+    snapshot
+        .and_then(|snapshot| snapshot.entry(&made.name().session()))
+        .is_some_and(|(_, entry)| match entry.kind() {
+            EntryKind::Agent { worktree, .. } => worktree.at() == made,
+            _ => false,
+        })
 }
 
 /// The one repo, listed or in the catalogue, called exactly `name`.

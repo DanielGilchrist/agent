@@ -195,6 +195,7 @@ pub struct AgentKeys {
     pub kill: Avail,
     pub remove: Avail,
     pub restart: Avail,
+    pub moves: Avail,
     pub send: Avail,
     pub peek: Avail,
     pub actions: Avail,
@@ -267,6 +268,7 @@ struct ReachKeys {
     kill: Avail,
     remove: Avail,
     restart: Avail,
+    moves: Avail,
     peek: Avail,
 }
 
@@ -285,6 +287,7 @@ fn reach_keys(reach: &Reach, moves_here: bool) -> ReachKeys {
             kill: Avail::of(kill.as_ref()),
             remove: Avail::from(remove.is_ok()),
             restart: Avail::from(restart.is_ok()),
+            moves: Avail::from(remove.is_ok()),
             peek,
         },
         Reach::Own | Reach::Busy(_) => ReachKeys {
@@ -292,6 +295,8 @@ fn reach_keys(reach: &Reach, moves_here: bool) -> ReachKeys {
             kill: Avail::Absent,
             remove: Avail::Absent,
             restart: Avail::Absent,
+            // It can be continued, though not moved.
+            moves: Avail::from(matches!(reach, Reach::Own)),
             peek,
         },
     }
@@ -391,7 +396,7 @@ impl Situation {
         self.marked.is_none()
             && self
                 .agent()
-                .is_some_and(|a| a.place == WorkPlace::OwnFolder && a.remove == Avail::Offered)
+                .is_some_and(|a| a.place == WorkPlace::OwnFolder && a.moves == Avail::Offered)
     }
 
     pub fn of(m: &Model) -> Self {
@@ -518,6 +523,7 @@ impl Situation {
             kill,
             remove,
             restart,
+            moves,
             peek,
         } = reach_keys(&reach, moves_here);
         AgentKeys {
@@ -532,6 +538,7 @@ impl Situation {
             kill,
             remove,
             restart,
+            moves,
             send: Avail::from(m.reachable(entry).is_ok()),
             peek,
             actions: Avail::from(!m.actions.is_empty()),
@@ -1179,7 +1186,7 @@ pub const BINDINGS: &[Binding] = &[
         PANELS,
         RankBy(|s| s.moves().then_some(1)),
         By(|s| s.moves().then_some("move")),
-        "Turn the folder of an agent with no repo into a new repo at the path you type. A name alone goes beside your other repos. It shows what is committed, left out and stopped, and asks first.",
+        "Turn the folder of an agent with no repo into a new repo at the path or name you type, after showing what is committed, left out and stopped. Or pick a repo you have: another agent starts there, told what this one was asked and where what it left is. This one stays as it is.",
     ),
     Binding::new(
         &["r"],
@@ -1395,6 +1402,7 @@ mod tests {
             kill: Avail::Offered,
             remove: Avail::Offered,
             restart: Avail::Offered,
+            moves: Avail::Offered,
             send: Avail::Offered,
             peek: Avail::Offered,
             actions: Avail::Offered,

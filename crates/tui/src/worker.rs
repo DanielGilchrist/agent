@@ -62,6 +62,13 @@ pub enum Msg {
         ticket: Ticket,
         result: Result<Arrived, Cause>,
     },
+    /// The launch asked for under `ticket` made its agent, which then didn't
+    /// start.
+    MadeNotStarted {
+        ticket: Ticket,
+        worktree: AgentWorktree,
+        why: Cause,
+    },
     /// What came of making the agent with no repo asked for under `ticket`. It
     /// follows a snapshot that lists the agent. An error left no agent.
     Made {
@@ -1417,8 +1424,7 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
             harness,
             ticket,
         } => {
-            let result = launch_session(svc, launch, &harness).map_err(err);
-            return launched(ticket, result, msgs);
+            return run_launch(svc, launch, &harness, ticket, msgs);
         }
         Job::Reply { to, prompt, ticket } => {
             let result = send_error(ops::inject(svc, &to, ops::Injection::Message(&prompt)));
@@ -1530,24 +1536,57 @@ fn report_failure<E: std::error::Error + 'static>(result: Result<(), E>) -> Opti
     result.err().map(|e| Msg::Done(Err(Cause::of(&e))))
 }
 
+fn run_launch(
+    svc: ops::Services<'_>,
+    launch: Launchable,
+    harness: &HarnessId,
+    ticket: Ticket,
+    msgs: &Sender<Msg>,
+) -> Option<Msg> {
+    let result = match launch_session(svc, launch, harness) {
+        Err(ops::Unfinished::AgentMade { worktree, why }) => {
+            return Some(Msg::MadeNotStarted {
+                ticket,
+                worktree: *worktree,
+                why: Cause::of(&why),
+            });
+        }
+        result => result.map_err(|e| Cause::of(&ops::Error::from(e))),
+    };
+    launched(ticket, result, msgs)
+}
+
 fn launch_session(
     svc: ops::Services<'_>,
     launch: Launchable,
     harness: &HarnessId,
-) -> Result<ops::Launch, ops::Error> {
+) -> Result<ops::Launch, ops::Unfinished> {
     let repo_of = |choice: RepoChoice| match choice {
         RepoChoice::Known(root) => Ok(root),
         RepoChoice::Path(path) => ops::repo_for(svc, &path)?.ok_or(ops::Error::NotARepo(path)),
     };
-    match launch {
+    Ok(match launch {
         Launchable::Create { name, repo, task } => ops::create(
             svc,
             &name,
             &repo_of(repo)?,
             task.as_ref(),
             svc.harness(harness)?,
-        ),
-        Launchable::Attach { name, task } => ops::join(svc, &name.session(), task.as_ref()),
+        )?,
+        Launchable::Continue {
+            name,
+            repo,
+            task,
+            from,
+        } => ops::continue_in(
+            svc,
+            &name,
+            &repo_of(repo)?,
+            task.as_ref(),
+            &from,
+            svc.harness(harness)?,
+        )?,
+        Launchable::Attach { name, task } => ops::join(svc, &name.session(), task.as_ref())?,
         Launchable::Checkout {
             name,
             naming,
@@ -1562,10 +1601,10 @@ fn launch_session(
                 CheckoutNaming::Branch => None,
             },
             svc.harness(harness)?,
-        ),
-        Launchable::Resurrect(name) => ops::resurrect(svc, &name.session()),
-        Launchable::Start { at, task } => ops::start(svc, &at, svc.harness(harness)?, task),
-    }
+        )?,
+        Launchable::Resurrect(name) => ops::resurrect(svc, &name.session())?,
+        Launchable::Start { at, task } => ops::start(svc, &at, svc.harness(harness)?, task)?,
+    })
 }
 
 fn stop(svc: ops::Services<'_>, kill: &Kill) -> ops::Result<Outcome> {
@@ -1791,6 +1830,34 @@ mod tests {
             attachment: agent_core::ports::Attachment::Window,
         };
         (Arc::new(backend), repo)
+    }
+
+    #[test]
+    fn a_launch_that_made_its_agent_and_didnt_start_it_says_so() {
+        use agent_core::testing::{FakeHost, Journal};
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let host = Arc::new(FakeHost::with(Journal::default()));
+        *host.create_fails.lock().expect("lock") = true;
+        let (backend, repo) = backend_in(dir.path(), SharedHost(Arc::clone(&host)));
+        let harness = backend.services().harnesses.default_harness().id().clone();
+        let folder = backend.layout.own_folder("stats".parse().expect("parses"));
+        std::fs::create_dir_all(folder.path()).expect("creates");
+        let (msgs, _replies) = mpsc::channel();
+        let job = Job::Launch {
+            launch: Launchable::Continue {
+                name: "fix".parse().expect("parses"),
+                repo: RepoChoice::Known(repo),
+                task: None,
+                from: agent_core::predecessor::Predecessor {
+                    folder,
+                    title: None,
+                },
+            },
+            harness,
+            ticket: crate::fixtures::fleet(1).ticket(),
+        };
+        let answer = run(&backend, job, &msgs);
+        assert!(matches!(answer, Some(Msg::MadeNotStarted { .. })));
     }
 
     #[test]

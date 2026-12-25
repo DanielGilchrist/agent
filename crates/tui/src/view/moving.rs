@@ -9,17 +9,19 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    CardRoom, ConfirmCard, Heading, TALK_WIDTH, accent, background_line, box_width, capitalised,
-    centred, clear_around, cut_to_fit, dim, disconnects, draw_card, error, heading_room, hints,
-    input_row, overlay_block, shown_path, spinner, truncate_start, warning, windowed, wrapped,
+    CardRoom, ConfirmCard, Heading, TALK_WIDTH, accent, background_line, bold, box_width,
+    capitalised, centred, clear_around, cut_to_fit, dim, disconnects, draw_card, error,
+    heading_room, hints, input_row, overlay_block, shown_path, spinner, truncate_end,
+    truncate_start, warning, windowed, wrapped,
 };
-use crate::cause::Cause;
 use crate::model::Model;
-use crate::moving::{MoveBox, Stage};
+use crate::moving::{MoveBox, Stage, To};
 
 const PROMPT: &str = " to › ";
 /// The most of what is left out that is listed.
 const LEFT_OUT_ROWS: usize = 10;
+/// The most rows to choose from that are shown.
+const CHOICES: usize = 8;
 
 pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, open: &MoveBox) {
     let inner = usize::from(box_width(frame.area().width, TALK_WIDTH).saturating_sub(2));
@@ -29,7 +31,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, open: &MoveBox) {
             let card = plan_card(m, open, plan, CardRoom::on(frame.area()));
             return draw_card(frame, card);
         }
-        Stage::Typing { refused } => typing(m, open, refused.as_ref(), room),
+        Stage::Typing { .. } => typing(m, open, room),
         Stage::Checking { to, .. } => checking(m, to, room),
     };
     draw_field(frame, m, open, room, field);
@@ -38,7 +40,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, open: &MoveBox) {
 /// What the field has under it, and what can be done with it.
 struct Field {
     under: Vec<Line<'static>>,
-    keys: &'static [(&'static str, &'static str)],
+    keys: Vec<(&'static str, &'static str)>,
     text: Text,
 }
 
@@ -48,39 +50,74 @@ enum Text {
     Held,
 }
 
-fn typing(m: &Model, open: &MoveBox, refused: Option<&Cause>, room: usize) -> Field {
-    let home = m.home.as_deref();
-    let refusal = |why: &str| wrapped(why, error(), room);
-    let destination = open.destination(m);
-    let keys: &[_] = match destination {
-        Ok(_) => &[("⏎", "check"), ("Esc", "close")],
-        Err(_) => &[("Esc", "close")],
+fn typing(m: &Model, open: &MoveBox, room: usize) -> Field {
+    let rows = open.rows(m);
+    let at = open.index(&rows);
+    let choose = (rows.len() > 1).then_some(("↑↓", "choose"));
+    let enter = rows.get(at).and_then(|row| match row {
+        To::NewRepo(_) => open.never_new(m).is_none().then_some(("⏎", "check")),
+        To::Repo(_) => Some(("⏎", "continue")),
+    });
+    let mut under = match (open.refusal(m, rows.get(at)), open.destination(m)) {
+        (Some(why), _) => wrapped(&why.says(m), error(), room),
+        (None, Err(DestinationError::Empty)) => empty_hint(m, open, room),
+        (None, Err(why)) if rows.is_empty() => wrapped(&why.to_string(), error(), room),
+        (None, Ok(_) | Err(_)) => Vec::new(),
     };
-    let under = match (refused, destination) {
-        (Some(why), _) => refusal(&why.says(m)),
-        (None, Ok(to)) => {
-            let to = truncate_start(&shown_path(&to, home), room);
-            vec![Line::styled(to, dim())]
-        }
-        (None, Err(DestinationError::Empty)) => {
-            let hint = match &open.usual {
-                Some(usual) => {
-                    let lead = "a name goes in ";
-                    let usual = shown_path(usual, home);
-                    let usual = truncate_start(&usual, room.saturating_sub(lead.width()));
-                    format!("{lead}{usual}")
-                }
-                None => "type a path".to_string(),
-            };
-            vec![Line::styled(hint, dim())]
-        }
-        (None, Err(why)) => refusal(&why.to_string()),
-    };
+    under.extend(choices(m, &rows, at, room));
     Field {
         under,
-        keys,
+        keys: enter
+            .into_iter()
+            .chain(choose)
+            .chain([("Esc", "close")])
+            .collect(),
         text: Text::Editable,
     }
+}
+
+fn empty_hint(m: &Model, open: &MoveBox, room: usize) -> Vec<Line<'static>> {
+    let place = match &open.usual {
+        Some(usual) => {
+            let lead = "a name goes in ";
+            let usual = shown_path(usual, m.home.as_deref());
+            let usual = truncate_start(&usual, room.saturating_sub(lead.width()));
+            format!("{lead}{usual}")
+        }
+        None => "type a path".to_string(),
+    };
+    [place, "or type the name of a repo you have".to_string()]
+        .map(|hint| Line::styled(truncate_end(&hint, room), dim()))
+        .into()
+}
+
+/// [`CHOICES`] of `rows` at most, with the one at `at` among them, then how
+/// many there are.
+fn choices(m: &Model, rows: &[To], at: usize, room: usize) -> Vec<Line<'static>> {
+    let skipped = (at + 1).saturating_sub(CHOICES);
+    let shown = rows.iter().enumerate().skip(skipped).take(CHOICES);
+    let row = |(i, row): (usize, &To)| {
+        let (gutter, style) = if i == at {
+            (Span::styled("▌", accent()), bold())
+        } else {
+            (Span::raw(" "), Style::new())
+        };
+        let (name, path) = match row {
+            To::NewRepo(path) => ("new repo".to_string(), path.as_path()),
+            To::Repo(repo) => (repo.name().into_owned(), repo.path()),
+        };
+        let name = truncate_end(&name, room / 2);
+        let left = room.saturating_sub(name.width() + 3);
+        let path = truncate_start(&shown_path(path, m.home.as_deref()), left);
+        Line::from(vec![
+            gutter,
+            Span::styled(name, style),
+            Span::styled(format!("  {path}"), dim()),
+        ])
+    };
+    let count = (rows.len() > CHOICES)
+        .then(|| Line::styled(format!(" {} of {}", at + 1, rows.len()), dim()));
+    shown.map(row).chain(count).collect()
 }
 
 fn checking(m: &Model, to: &Path, room: usize) -> Field {
@@ -89,7 +126,7 @@ fn checking(m: &Model, to: &Path, room: usize) -> Field {
     let to = truncate_start(&to, room.saturating_sub(lead.width() + 1));
     Field {
         under: vec![Line::styled(format!("{lead}{to}…"), dim())],
-        keys: &[("Esc", "cancel")],
+        keys: vec![("Esc", "cancel")],
         text: Text::Held,
     }
 }
@@ -110,12 +147,12 @@ fn draw_field(frame: &mut Frame<'_>, m: &Model, open: &MoveBox, room: usize, fie
     let area = centred(frame, TALK_WIDTH, height);
     clear_around(frame, area);
     let title = heading(m, open).within(heading_room(area));
-    let block = overlay_block(&title, hints(field.keys), dim());
+    let block = overlay_block(&title, hints(&field.keys), dim());
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn heading(m: &Model, open: &MoveBox) -> Heading {
-    Heading::about("Move", m.called(&open.name))
+    Heading::about("Move", m.called(&open.from.name()))
 }
 
 /// Only what is left out gives way when `room` is short.
@@ -143,7 +180,7 @@ fn plan_card(m: &Model, open: &MoveBox, plan: &MovePlan, room: CardRoom) -> Conf
                 let style = stops.map_or_else(Style::new, |_| warning());
                 after.extend(wrapped(format!("{}.", capitalised(&said)), style));
             }
-            after.extend(m.company(&open.name).windows().map(disconnects));
+            after.extend(m.company(&open.from.name()).windows().map(disconnects));
             let background = background_line(m, background).into_iter();
             after.extend(background.flat_map(|text| wrapped(text, Style::new())));
             let new = plan.session();
