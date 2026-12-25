@@ -19,7 +19,10 @@ use agent_core::ports::{
 use agent_core::process::{self, Capped, CommandError};
 use serde_json::Value;
 
+mod nested;
 mod reflog;
+
+use nested::NestedGit;
 
 /// A diff over this many lines keeps only the first of them.
 const DIFF_LINES: usize = 5000;
@@ -341,20 +344,6 @@ fn git(dir: &Path) -> Command {
     cmd
 }
 
-/// Git in `repo`. One whose `.git` is damaged isn't taken for the repo above
-/// it.
-fn nested(repo: &NestedRepo) -> Command {
-    let mut cmd = git(repo.path());
-    if let Some(above) = repo.path().parent() {
-        cmd.env("GIT_CEILING_DIRECTORIES", above);
-    }
-    cmd
-}
-
-fn resolves(repo: &NestedRepo, name: &str) -> Result<bool, CommandError> {
-    query(nested(repo).args(["rev-parse", "--verify", "--quiet", name]))
-}
-
 /// Whether `url` is one git reaches another machine with. One it isn't known
 /// to, such as a path or a remote helper, isn't.
 ///
@@ -617,17 +606,18 @@ impl Git {
 
     /// Every modified, staged and untracked file.
     fn status(dir: &Path) -> Result<Vec<Uncommitted>, CommandError> {
-        Self::uncommitted(git(dir))
+        Self::uncommitted(git(dir), &[])
     }
 
-    fn uncommitted(mut cmd: Command) -> Result<Vec<Uncommitted>, CommandError> {
+    fn uncommitted(mut cmd: Command, options: &[&str]) -> Result<Vec<Uncommitted>, CommandError> {
         cmd.args([
             "status",
             "--porcelain=v1",
             "-z",
             "--no-renames",
             "--untracked-files=all",
-        ]);
+        ])
+        .args(options);
         Ok(parse_status(&process::run(&mut cmd)?))
     }
 
@@ -996,27 +986,22 @@ impl Vcs for Git {
     }
 
     fn unsaved(&self, repo: &NestedRepo) -> Result<Option<Unsaved>, CommandError> {
-        let uncommitted_files = Self::uncommitted(nested(repo))?.len();
-        let mut cmd = nested(repo);
-        cmd.args(["rev-parse", "--git-common-dir"]);
-        let kept_in = process::run(&mut cmd)?;
-        let kept_in = repo.path().join(kept_in.trim_end_matches('\n'));
-        let kept_in = resolved(&kept_in);
+        let git = NestedGit::open(repo)?;
+        let uncommitted_files = git.uncommitted()?.len();
+        let kept_in = resolved(&git.common_dir()?);
         if !repo.deleted().any(|dir| kept_in.starts_with(resolved(dir))) {
             let only_here = ["HEAD", "--not", "--branches", "--tags", "--remotes"];
             return Ok(Unsaved::of(Work {
                 uncommitted_files,
-                unpushed_commits: if resolves(repo, "HEAD")? {
-                    Self::counted(nested(repo), &only_here)?
+                unpushed_commits: if git.resolves("HEAD")? {
+                    git.count(&only_here)?
                 } else {
                     0
                 },
-                stashes: 0,
+                stashes: git.autostashes()?,
             }));
         }
-        let mut cmd = nested(repo);
-        cmd.args(["remote", "--verbose"]);
-        let listed = process::run(&mut cmd)?;
+        let listed = git.remotes()?;
         let remotes = saving_remotes(&listed);
         let mut unpushed = vec!["--exclude=refs/stash".to_string()];
         // A release tag can be on no branch of the remote it was fetched from.
@@ -1026,15 +1011,16 @@ impl Vcs for Git {
         unpushed.extend(["--all", "--not"].map(String::from));
         unpushed.extend(remotes.iter().map(|name| format!("--remotes={name}")));
         let unpushed: Vec<&str> = unpushed.iter().map(String::as_str).collect();
-        let stashes = if resolves(repo, "refs/stash")? {
-            Self::counted(nested(repo), &["--walk-reflogs", "refs/stash"])?
+        let stashed = if git.resolves("refs/stash")? {
+            // A stash outlives its reflog, which is all that counts them.
+            git.count(&["--walk-reflogs", "refs/stash"])?.max(1)
         } else {
             0
         };
         Ok(Unsaved::of(Work {
             uncommitted_files,
-            unpushed_commits: Self::counted(nested(repo), &unpushed)?,
-            stashes,
+            unpushed_commits: git.count(&unpushed)?,
+            stashes: stashed + git.every_autostash()?,
         }))
     }
 
@@ -2460,6 +2446,119 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_repo_told_to_ignore_edits_to_a_file_cant_be_checked() {
+        for flag in ["--skip-worktree", "--assume-unchanged"] {
+            let nest = Nest::new();
+            nest.clone("site");
+            nest.sh(
+                "folder/site",
+                &format!(
+                    "echo x > f && git add f && commit f && git update-index {flag} f && echo y > f"
+                ),
+            );
+            let found = Nest::unsaved_within("site", nest.base.join("folder"));
+            assert!(found.is_err(), "{flag}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_nested_sparse_checkout_can_be_checked() {
+        let nest = Nest::new();
+        nest.clone("site");
+        nest.sh(
+            "folder/site",
+            "mkdir in out && echo x > in/f && echo x > out/f && git add . && commit files && \
+             git sparse-checkout set in && test ! -e out/f",
+        );
+        nest.assert_loses("site", [0, 1, 0]);
+    }
+
+    #[test]
+    fn a_stash_whose_reflog_has_gone_still_counts() {
+        let nest = Nest::new();
+        nest.clone("site");
+        nest.sh(
+            "folder/site",
+            "echo x > f && git add f && git stash push -q && \
+             git reflog expire --expire=now --all && git gc -q --prune=now",
+        );
+        nest.assert_loses("site", [0, 0, 1]);
+    }
+
+    #[test]
+    fn a_stray_file_among_a_nested_repos_worktrees_doesnt_stop_the_check() {
+        let nest = Nest::new();
+        nest.clone("site");
+        nest.sh(
+            "folder/site",
+            "echo y > new && mkdir .git/worktrees && touch .git/worktrees/.DS_Store",
+        );
+        nest.assert_loses("site", [1, 0, 0]);
+    }
+
+    #[test]
+    fn a_graft_doesnt_make_a_commit_look_pushed() {
+        let nest = Nest::new();
+        nest.clone("site");
+        nest.sh(
+            "folder/site",
+            "git checkout -q -b mine && commit mine && git checkout -q main && \
+             echo \"$(git rev-parse origin/main) $(git rev-parse mine)\" > .git/info/grafts",
+        );
+        nest.assert_loses("site", [0, 1, 0]);
+    }
+
+    #[test]
+    fn what_a_paused_rebase_or_merge_stashed_counts_as_a_stash() {
+        let assert_held = |script: &str, lost: [usize; 3]| {
+            let nest = Nest::new();
+            nest.clone("site");
+            nest.sh(
+                "folder/site",
+                &format!("echo a > f && git add f && commit f && echo b > f && {script}"),
+            );
+            nest.assert_loses("site", lost);
+        };
+        assert_held(
+            "! git rebase -q --autostash -x false HEAD~1 2>/dev/null",
+            [0, 1, 1],
+        );
+        let diverge = "git stash push -q && git checkout -q -b other && echo o > g && git add g && \
+                       commit o && git checkout -q main && echo m > g && git add g && commit m && \
+                       git stash pop -q";
+        assert_held(
+            &format!(
+                "{diverge} && ! git rebase -q --apply --no-update-refs --autostash other >/dev/null 2>&1"
+            ),
+            [1, 3, 1],
+        );
+        assert_held(
+            &format!(
+                "{diverge} && ! git merge -q --autostash other >/dev/null 2>&1 && \
+                 git checkout -q HEAD -- g"
+            ),
+            [0, 3, 1],
+        );
+
+        let nest = Nest::new();
+        nest.sh(
+            "origin",
+            "git worktree add -q -b linked ../folder/linked && cd ../folder/linked && \
+             echo a > f && git add f && commit f && echo b > f && \
+             ! git rebase -q --autostash -x false HEAD~1 2>/dev/null",
+        );
+        nest.assert_loses("linked", [0, 0, 1]);
+
+        nest.sh(
+            "folder",
+            "git init -q home && cd home && commit one && echo a > f && git add f && commit f && \
+             git worktree add -q -b side ../../side && cd ../../side && echo b > f && \
+             ! git rebase -q --autostash -x false HEAD~1 2>/dev/null",
+        );
+        nest.assert_loses("home", [0, 2, 1]);
+    }
+
+    #[test]
     fn what_a_git_directory_outside_the_folder_keeps_isnt_lost_however_it_is_reached() {
         let nest = Nest::new();
         nest.sh(
@@ -2488,6 +2587,180 @@ mod tests {
             ..Work::default()
         };
         assert_eq!(reached.expect("reads"), Unsaved::of(work));
+    }
+
+    impl Nest {
+        /// A clone with a file `f` that git has to read again, and a program
+        /// `run`, which leaves a file `ran` beside the folder.
+        fn trap(&self, name: &str) {
+            self.clone(name);
+            let ran = self.base.join("ran");
+            let script = format!("#!/bin/sh\ntouch '{}'\ncat\n", ran.display());
+            std::fs::write(self.base.join("run"), script).expect("writes");
+            self.sh(
+                &format!("folder/{name}"),
+                "chmod +x ../../run && echo '* filter=x' > .gitattributes && echo x > f && \
+                 git add . && commit files && touch -t 200001010000 f",
+            );
+        }
+
+        fn ran(&self) -> bool {
+            self.base.join("ran").exists()
+        }
+
+        #[track_caller]
+        fn assert_uncheckable(&self, repo: &str) {
+            let found = Self::unsaved_within(repo, self.base.join("folder"));
+            assert!(!self.ran(), "{repo} ran a program: {found:?}");
+            assert!(found.is_err(), "{repo}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_nested_repos_file_system_monitor_isnt_run() {
+        let nest = Nest::new();
+        nest.trap("site");
+        nest.sh(
+            "folder/site",
+            "echo y > new && git config core.fsmonitor ../../run",
+        );
+        nest.assert_loses("site", [1, 1, 0]);
+        assert!(!nest.ran());
+    }
+
+    #[test]
+    fn a_nested_repo_with_filters_of_its_own_cant_be_checked_and_they_arent_run() {
+        let included = "printf '[filter \"x\"]\\nclean = ../../run\\n' > .git/more";
+        for (name, set) in [
+            ("clean", "git config filter.x.clean ../../run"),
+            ("process", "git config filter.x.process ../../run"),
+            (
+                "included",
+                &format!("{included} && git config include.path more"),
+            ),
+            (
+                "included-if",
+                &format!("{included} && git config includeIf.gitdir:**/.git.path more"),
+            ),
+            (
+                "worktree",
+                "git config extensions.worktreeConfig true && \
+                 git config --worktree filter.x.clean ../../run",
+            ),
+        ] {
+            let nest = Nest::new();
+            nest.trap(name);
+            nest.sh(&format!("folder/{name}"), set);
+            nest.assert_uncheckable(name);
+        }
+    }
+
+    #[test]
+    fn a_submodules_filters_arent_run_for_the_repo_it_is_in() {
+        let nest = Nest::new();
+        nest.trap("lib");
+        nest.clone("site");
+        nest.sh(
+            "folder/site",
+            "git -c protocol.file.allow=always submodule --quiet add \"$PWD/../lib\" sub && commit sub && \
+             cd sub && git config filter.x.clean ../../../run && touch -t 200001010000 f",
+        );
+        nest.assert_loses("site", [0, 1, 0]);
+        assert!(!nest.ran());
+        nest.assert_uncheckable("site/sub");
+        nest.sh("folder/site/sub", "commit more");
+        nest.assert_loses("site", [1, 1, 0]);
+    }
+
+    #[test]
+    fn a_nested_partial_clone_isnt_fetched_into() {
+        let nest = Nest::new();
+        nest.trap("site");
+        nest.sh(
+            "folder/site",
+            "tree=$(git rev-parse 'HEAD^{tree}') && \
+             rm -f .git/objects/$(echo $tree | cut -c1-2)/$(echo $tree | cut -c3-) && \
+             git config core.repositoryFormatVersion 1 && \
+             git config extensions.partialClone origin && \
+             git config remote.origin.promisor true && \
+             git config remote.origin.url ../../origin && \
+             git config remote.origin.uploadpack ../../run",
+        );
+        nest.assert_uncheckable("site");
+    }
+
+    #[test]
+    fn a_nested_repo_with_its_work_tree_elsewhere_cant_be_checked() {
+        let nest = Nest::new();
+        nest.clone("site");
+        nest.sh("folder", "mkdir empty && echo x > site/new");
+        for elsewhere in ["../../empty", "../.."] {
+            nest.sh(
+                "folder/site",
+                &format!("git config core.worktree {elsewhere}"),
+            );
+            nest.assert_uncheckable("site");
+        }
+    }
+
+    #[test]
+    fn no_other_program_a_nested_repos_config_names_is_run() {
+        let nest = Nest::new();
+        nest.trap("site");
+        nest.sh(
+            "folder/site",
+            "echo '* diff=x merge=x' > .git/info/attributes && \
+             for key in alias.status alias.config alias.remote alias.rev-parse alias.rev-list; do \
+                 git config $key '!../../run'; done && \
+             for key in core.pager pager.status pager.config pager.rev-list diff.external \
+                 diff.x.command diff.x.textconv merge.x.driver gpg.program credential.helper \
+                 core.askPass core.sshCommand core.gitProxy core.editor filter.x.smudge \
+                 core.alternateRefsCommand hook.x.command; do \
+                 git config $key \"$PWD/../../run\"; done && \
+             git config hook.x.event post-index-change && git config log.showSignature true && \
+             git config submodule.recurse true && git config status.submoduleSummary true && \
+             mkdir -p .git/hooks && cp ../../run .git/hooks/post-index-change && \
+             git config core.hooksPath .git/hooks",
+        );
+        nest.assert_loses("site", [0, 1, 0]);
+        assert!(!nest.ran());
+    }
+
+    /// Runs itself again with a global config of its own, which a process
+    /// can't change for itself safely.
+    #[test]
+    fn the_users_own_filter_is_run_in_a_nested_repo_unless_the_repo_extends_it() {
+        const BASE: &str = "NESTED_FILTER_TEST";
+        if let Some(base) = std::env::var_os(BASE) {
+            let within = PathBuf::from(base).join("folder");
+            let found = Nest::unsaved_within("site", within.clone()).expect("reads");
+            let work = Work {
+                unpushed_commits: 1,
+                ..Work::default()
+            };
+            assert_eq!(found, Unsaved::of(work));
+            assert!(Nest::unsaved_within("extended", within).is_err());
+            return;
+        }
+        let nest = Nest::new();
+        nest.trap("site");
+        nest.trap("extended");
+        nest.sh(
+            "folder/extended",
+            "git config lfs.extension.x.clean ../../run",
+        );
+        nest.sh(".", "git config -f global filter.x.clean \"$PWD/run\"");
+        let name = "tests::the_users_own_filter_is_run_in_a_nested_repo_unless_the_repo_extends_it";
+        let again = Command::new(std::env::current_exe().expect("a test binary"))
+            .args(["--exact", name])
+            .env("GIT_CONFIG_GLOBAL", nest.base.join("global"))
+            .env(BASE, &nest.base)
+            .output()
+            .expect("runs");
+        let said = String::from_utf8_lossy(&again.stdout);
+        assert!(again.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+        assert!(nest.ran(), "the user's filter");
     }
 
     #[test]
