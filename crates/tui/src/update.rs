@@ -28,11 +28,11 @@ use crate::log::{EntryKey, Nav};
 use crate::model::{
     ActivityRow, Answer, Areas, Arrival, ChangesList, CheckHealth, Checked, CommentDraft, Company,
     Confirm, Cursor, DirCheck, Direction, Drawn, Edge, Enter, Entering, Errand, Field, FirstField,
-    FirstLine, Focus, Follow, FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection,
-    Landing, Launchable, Listed, LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState,
-    Need, NewAgent, Overlay, Pane, Panel, Peek, Phase, Planning, PromptEdit, Query, Reach,
-    Recipient, Reply, ReplyTo, RepoInput, Screen, StatusKind, Submission, TerminalFocus, Ticket,
-    Underway, Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom, Written,
+    FirstLine, Focus, Fold, Follow, FormKind, HeadLookup, HelpState, INFO_TTL, Inspected,
+    Inspection, Landing, Launchable, Listed, LogKey, Look, Mention, Missing, Mode, Model, Moment,
+    NamingState, Need, NewAgent, Overlay, Pane, Panel, Peek, Phase, Planning, PromptEdit, Query,
+    Reach, Recipient, Reply, ReplyTo, RepoInput, Screen, StatusKind, Submission, TerminalFocus,
+    Ticket, Underway, Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom, Written,
     elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
 };
 pub(crate) use marks::{Untypeable, untypeable};
@@ -2966,12 +2966,39 @@ fn agents_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
             marks::toggle(m);
             Some(Vec::new())
         }
+        KeyCode::Char('-') => Some(set_group(m, Fold::Closed)),
+        KeyCode::Char('=') => Some(set_group(m, Fold::Open)),
         KeyCode::Esc => {
             marks::clear(m);
             Some(Vec::new())
         }
         _ => None,
     }
+}
+
+fn set_group(m: &mut Model, to: Fold) -> Vec<Effect> {
+    let Some((group, fold)) = m.selected_group() else {
+        match m.view {
+            View::Overview if m.cursor().is_some() => m.info("one row has nothing to collapse"),
+            View::Overview => {}
+            View::NeedsYou(_) | View::Focus | View::Pinned => {
+                m.info("only the agents tab collapses");
+            }
+        }
+        return Vec::new();
+    };
+    let job = match (fold, to) {
+        (Fold::Open, Fold::Closed) => {
+            m.closed.insert(group.clone());
+            Job::CloseGroup(group)
+        }
+        (Fold::Closed, Fold::Open) => {
+            m.closed.remove(&group);
+            Job::OpenGroup(group)
+        }
+        (Fold::Open, Fold::Open) | (Fold::Closed, Fold::Closed) => return Vec::new(),
+    };
+    vec![Effect::Job(job)]
 }
 
 fn activity_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
@@ -8311,11 +8338,15 @@ mod tests {
     /// Agents with `web`'s main checkout live beside an idle `demo`, and
     /// `api`'s idle beside a live `fix`.
     fn beside_hidden_checkouts() -> Model {
+        web_and_api(vec![
+            crate::fixtures::live("web", "/src/web"),
+            crate::fixtures::live("fix", "/w/api/fix"),
+        ])
+    }
+
+    fn web_and_api(sessions: Vec<agent_core::ports::SessionInfo>) -> Model {
         let observation = Observation {
-            sessions: agent_core::testing::standing(vec![
-                crate::fixtures::live("web", "/src/web"),
-                crate::fixtures::live("fix", "/w/api/fix"),
-            ]),
+            sessions: agent_core::testing::standing(sessions),
             repos: [("/src/web", "/w/web/demo"), ("/src/api", "/w/api/fix")]
                 .map(|(main, linked)| {
                     (
@@ -11477,6 +11508,7 @@ mod tests {
         }
     }
     mod actions_chord;
+    mod closing;
     mod command_output;
     mod continuing;
     mod elsewhere;

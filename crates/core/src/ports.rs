@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -17,7 +17,7 @@ use crate::command;
 use crate::contents::first_commit::{FirstCommitError, Listed};
 use crate::contents::{FileNumber, NestedRepo, Unsaved};
 use crate::conversation::OwnConversation;
-use crate::model::{self, Head, Presence, Running, Worktree};
+use crate::model::{self, Group, Head, Presence, Running, Worktree};
 use crate::names::{
     BranchName, GivenTitle, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName,
 };
@@ -2466,6 +2466,14 @@ pub trait Store: Send + Sync {
     /// Lists `repo` last.
     fn list_repo(&self, repo: &RepoRoot) -> Result<Listing, StoreError>;
     fn unlist_repo(&self, repo: &RepoRoot) -> Result<Unlisting, StoreError>;
+    /// The groups the user closed in the TUI, listed or not. What isn't
+    /// understood is left out, and every write keeps it for the version that
+    /// wrote it.
+    fn closed_groups(&self) -> Result<HashSet<Group>, StoreError>;
+    /// Closed already is fine.
+    fn close_group(&self, group: &Group) -> Result<(), StoreError>;
+    /// Open already is fine.
+    fn open_group(&self, group: &Group) -> Result<(), StoreError>;
 }
 
 /// What replacing or forgetting a record did.

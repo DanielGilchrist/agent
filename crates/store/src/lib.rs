@@ -1,11 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use agent_core::activity::{Activity, Move, Reported, TranscriptRef};
+use agent_core::model::Group;
 use agent_core::names::{GivenTitle, SessionName};
 use agent_core::paths::{PathError, RepoRoot, home};
 use agent_core::ports::{AgentRecord, Hint, Listing, Replaced, Store, StoreError, Unlisting};
@@ -61,6 +64,10 @@ impl FsStore {
 
     fn repos_path(&self) -> PathBuf {
         self.dir.join("repos")
+    }
+
+    fn closed_path(&self) -> PathBuf {
+        self.dir.join("closed")
     }
 
     fn hint_path(&self, hint: Hint) -> PathBuf {
@@ -154,7 +161,7 @@ impl FsStore {
 
     fn read_pins(&self) -> Result<Vec<SessionName>, StoreError> {
         let path = self.pins_path();
-        let Some(contents) = read_optional(&path)? else {
+        let Some(contents) = read_optional(&path, std::fs::read_to_string)? else {
             return Ok(Vec::new());
         };
         contents
@@ -173,7 +180,7 @@ impl FsStore {
 impl FsStore {
     fn read_repos(&self) -> Result<Vec<RepoRoot>, StoreError> {
         let path = self.repos_path();
-        let Some(contents) = read_optional(&path)? else {
+        let Some(contents) = read_optional(&path, std::fs::read_to_string)? else {
             return Ok(Vec::new());
         };
         contents
@@ -222,6 +229,31 @@ impl FsStore {
     }
 }
 
+const ONE_OFFS: &[u8] = b"one-offs";
+
+fn line_of(group: &Group) -> &[u8] {
+    match group {
+        Group::Repo(root) => root.path().as_os_str().as_bytes(),
+        Group::OneOffs => ONE_OFFS,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Stays {
+    Closed,
+    Open,
+}
+
+/// The group a line of `closed` names, or `None` for one this version can't
+/// read.
+fn closed_group(line: &[u8]) -> Option<Group> {
+    if line == ONE_OFFS {
+        return Some(Group::OneOffs);
+    }
+    let root = RepoRoot::new(PathBuf::from(OsStr::from_bytes(line))).ok()?;
+    Some(Group::Repo(root))
+}
+
 /// How large `errors.log` grows before it is set aside.
 const LOG_BYTES: u64 = 64 * 1024;
 
@@ -238,8 +270,11 @@ fn io_err(path: &Path) -> impl FnOnce(io::Error) -> StoreError + '_ {
     }
 }
 
-fn read_optional(path: &Path) -> Result<Option<String>, StoreError> {
-    match std::fs::read_to_string(path) {
+fn read_optional<'p, T>(
+    path: &'p Path,
+    read: impl FnOnce(&'p Path) -> io::Result<T>,
+) -> Result<Option<T>, StoreError> {
+    match read(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_err(path)(e)),
@@ -273,7 +308,54 @@ impl FsStore {
     }
 }
 
+impl FsStore {
+    fn read_closed(&self) -> Result<Vec<Vec<u8>>, StoreError> {
+        let path = self.closed_path();
+        let contents = read_optional(&path, std::fs::read)?.unwrap_or_default();
+        Ok(contents
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect())
+    }
+
+    fn rewrite_closed(&self, group: &Group, stays: Stays) -> Result<(), StoreError> {
+        let added = match stays {
+            Stays::Closed if line_of(group).contains(&b'\n') => {
+                let why = "a repo path with a newline can't be saved";
+                let why = io::Error::new(io::ErrorKind::InvalidInput, why);
+                return Err(io_err(&self.closed_path())(why));
+            }
+            Stays::Closed => Some(line_of(group).to_vec()),
+            Stays::Open => None,
+        };
+        let _lock = self.lock()?;
+        let mut lines = self.read_closed()?;
+        lines.retain(|line| closed_group(line).as_ref() != Some(group));
+        lines.extend(added);
+        let contents: Vec<u8> = lines
+            .into_iter()
+            .flat_map(|line| [line, vec![b'\n']])
+            .flatten()
+            .collect();
+        write_atomic(&self.closed_path(), &contents)
+    }
+}
+
 impl Store for FsStore {
+    fn closed_groups(&self) -> Result<HashSet<Group>, StoreError> {
+        let lines = self.read_closed()?;
+        Ok(lines.iter().filter_map(|line| closed_group(line)).collect())
+    }
+
+    fn close_group(&self, group: &Group) -> Result<(), StoreError> {
+        self.rewrite_closed(group, Stays::Closed)
+    }
+
+    fn open_group(&self, group: &Group) -> Result<(), StoreError> {
+        self.rewrite_closed(group, Stays::Open)
+    }
+
     fn hint_shown(&self, hint: Hint) -> Result<bool, StoreError> {
         let path = self.hint_path(hint);
         path.try_exists().map_err(io_err(&path))
@@ -331,7 +413,7 @@ impl Store for FsStore {
 
     fn record(&self, name: &SessionName) -> Result<Option<AgentRecord>, StoreError> {
         let path = self.record_path(name);
-        let Some(contents) = read_optional(&path)? else {
+        let Some(contents) = read_optional(&path, std::fs::read_to_string)? else {
             return Ok(None);
         };
         serde_json::from_str(&contents)
@@ -389,7 +471,7 @@ impl Store for FsStore {
 
     fn last_selected(&self) -> Result<Option<SessionName>, StoreError> {
         let path = self.selection_path();
-        let Some(contents) = read_optional(&path)? else {
+        let Some(contents) = read_optional(&path, std::fs::read_to_string)? else {
             return Ok(None);
         };
         serde_json::from_str(&contents)
@@ -1038,6 +1120,62 @@ mod tests {
         let log = std::fs::read_to_string(dir.path().join("errors.log")).expect("reads");
         assert_eq!(log.lines().count(), 1);
         assert!(dir.path().join("errors.log.old").exists());
+    }
+
+    #[test]
+    fn closing_and_opening_a_group_leaves_what_another_writer_closed() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let [one, other] = [(); 2].map(|()| FsStore::new(dir.path().to_path_buf()));
+        let odd = PathBuf::from(OsStr::from_bytes(b"/src/\xff"));
+        let [web, odd] = [PathBuf::from("/src/web"), odd]
+            .map(|path| Group::Repo(RepoRoot::new(path).expect("absolute")));
+        assert_eq!(one.closed_groups().expect("reads"), HashSet::new());
+
+        one.close_group(&Group::OneOffs).expect("writes");
+        other.close_group(&web).expect("writes");
+        other.close_group(&web).expect("writes");
+        one.close_group(&odd).expect("writes");
+        let all = HashSet::from([Group::OneOffs, web.clone(), odd.clone()]);
+        assert_eq!(one.closed_groups().expect("reads"), all);
+
+        one.open_group(&web).expect("writes");
+        other.open_group(&web).expect("writes");
+        let left = HashSet::from([Group::OneOffs, odd]);
+        assert_eq!(other.closed_groups().expect("reads"), left);
+    }
+
+    #[test]
+    fn a_repo_path_with_a_newline_is_refused_and_not_saved_as_another() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = FsStore::new(dir.path().to_path_buf());
+        let split = RepoRoot::new("/src/a\n/src/web".into()).expect("absolute");
+        let split = Group::Repo(split);
+        assert!(store.close_group(&split).is_err());
+        assert_eq!(store.closed_groups().expect("reads"), HashSet::new());
+        store.open_group(&split).expect("nothing to open");
+    }
+
+    #[test]
+    fn a_line_of_closed_that_cant_be_read_is_kept_and_closes_nothing() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let closed = dir.path().join("closed");
+        std::fs::write(&closed, b"tag:later\n\xff\0\none-offs").expect("writes");
+        let store = FsStore::new(dir.path().to_path_buf());
+        let read = || store.closed_groups().expect("reads");
+        assert_eq!(read(), HashSet::from([Group::OneOffs]));
+        store.open_group(&Group::OneOffs).expect("writes");
+        assert_eq!(read(), HashSet::new());
+        let left = std::fs::read(&closed).expect("reads");
+        assert_eq!(left, b"tag:later\n\xff\0\n");
+    }
+
+    #[test]
+    fn a_closed_file_that_cant_be_opened_is_an_error() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::create_dir(dir.path().join("closed")).expect("creates");
+        let store = FsStore::new(dir.path().to_path_buf());
+        assert!(store.closed_groups().is_err());
+        assert!(store.close_group(&Group::OneOffs).is_err());
     }
 
     #[test]

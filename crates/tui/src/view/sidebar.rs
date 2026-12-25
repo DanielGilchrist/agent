@@ -394,6 +394,7 @@ struct Deck<'m> {
     form: Form,
     /// Columns between the gutter and the right pad.
     content: usize,
+    /// Those in a group the user closed come last, since most have no row.
     needs_you: Vec<SessionName>,
     /// Who changed each file, by repo, for overlaps.
     changed_by: HashMap<(&'m RepoKey, &'m Path), Vec<&'m Entry>>,
@@ -413,12 +414,14 @@ impl<'m> Deck<'m> {
                 }
             }
         }
+        let mut needs_you = m.needs_you();
+        needs_you.sort_by_key(|name| snapshot.entry(name).is_some_and(|(r, _)| m.put_away(r)));
         Self {
             m,
             tier: tier(m.extent(), rows),
             form: Form::of(inner),
             content: inner.saturating_sub(2),
-            needs_you: m.needs_you(),
+            needs_you,
             changed_by,
         }
     }
@@ -2818,6 +2821,76 @@ mod tests {
                 let tabs = &screen(&render(&mut m, (200, 50)))[0];
                 assert!(tabs.contains(&format!(" · {says} · ")), "{tabs}");
             }
+        }
+    }
+
+    #[test]
+    fn a_closed_heading_counts_what_is_in_it_at_every_size() {
+        for size in SIZES {
+            let mut m = fleet_beside(1, &["a", "b", "c"]);
+            m.show_view(Tab::Overview);
+            crate::fixtures::ask(&mut m, "b");
+            m.set_cursor(Cursor::Entry(name("a")));
+            press(&mut m, crossterm::event::KeyCode::Char('-'));
+            let listed = |m: &mut Model| texts(&laid(m, size).list.lines);
+            let shown = listed(&mut m);
+            let at = shown.iter().position(|row| row.contains("▸ 3 one-offs"));
+            let at = at.expect("the heading");
+            assert!(shown[at].ends_with("◆ 1  ● 2"), "{size:?}: {shown:?}");
+            assert!(shown[at + 1].starts_with("▌  ● a"), "{size:?}: {shown:?}");
+            assert_eq!(shown.len(), at + 2, "{size:?}: {shown:?}");
+            assert_eq!(m.attention().asking, 2, "with helpcentre0");
+
+            m.set_cursor(Cursor::Entry(name("helpcentre0")));
+            let left = listed(&mut m);
+            assert_eq!(left.len(), at + 1, "{size:?}: {left:?}");
+            assert!(left[at].ends_with("◆ 1  ● 2"), "{size:?}: {left:?}");
+        }
+    }
+
+    #[test]
+    fn agents_in_a_closed_group_take_no_second_line_from_the_ones_listed() {
+        let mut m = fleet_beside(5, &["a", "b", "c"]);
+        m.show_view(Tab::Overview);
+        for one_off in ["a", "b", "c"] {
+            crate::fixtures::ask(&mut m, one_off);
+        }
+        m.set_cursor(Cursor::Entry(name("a")));
+        press(&mut m, crossterm::event::KeyCode::Char('-'));
+        m.set_cursor(Cursor::Entry(name("payroll-fix-3")));
+        let rows = m.extent().rows + 3;
+        let tall = |m: &Model| {
+            let snapshot = m.snapshot().expect("loaded");
+            let deck = Deck::new(m, snapshot, 40, rows);
+            assert_eq!(deck.tier, Tier::Waiting { spare: 3 });
+            deck.has_line2(&name("auth-refresh-2"))
+        };
+        assert!(tall(&m), "it finished, which comes after those asking");
+        m.set_cursor(Cursor::Entry(name("a")));
+        assert!(tall(&m), "nor when the cursor is on one");
+    }
+
+    #[test]
+    fn the_footer_offers_to_collapse_an_open_group_and_expand_a_closed_one_and_only_there() {
+        let offered = |m: &mut Model| {
+            let wide = screen(&render(m, (300, 50))).pop().expect("a footer");
+            (wide.contains("- collapse"), wide.contains("= expand"))
+        };
+        let mut m = fleet_beside(6, &["a", "b"]);
+        m.show_view(Tab::Overview);
+        m.set_cursor(Cursor::Entry(name("a")));
+        assert_eq!(offered(&mut m), (true, false));
+        press(&mut m, crossterm::event::KeyCode::Char('-'));
+        assert_eq!(offered(&mut m), (false, true));
+        m.set_cursor(Cursor::Repo(RepoKey::NoRepo));
+        let narrow = screen(&render(&mut m, (80, 24))).pop().expect("a footer");
+        assert!(narrow.contains("= expand"), "{narrow}");
+        m.set_cursor(Cursor::Entry(name("agent-tui0")));
+        assert_eq!(offered(&mut m), (false, false), "one row");
+        m.set_cursor(Cursor::Entry(name("a")));
+        for tab in [Tab::NeedsYou, Tab::Focus, Tab::Pinned] {
+            m.show_view(tab);
+            assert_eq!(offered(&mut m), (false, false), "{tab:?}");
         }
     }
 

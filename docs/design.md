@@ -29,6 +29,7 @@ Three panels are stacked on the left and one fills the right.
 - Panel sizes depend on content and selection, never on focus, so nothing jumps when you change panel.
 - The panel that has the keys has the accent border. All are dim while an overlay is open.
 - A panel with nothing to list stays, with one line saying why.
+- A group in [1] that doesn't fit folds until the cursor enters it. One collapsed with `-` stays collapsed until `=` expands it, across restarts of the TUI, and only the row the cursor is on shows in it.
 - The agent's terminal keeps its size whatever [0] shows. Only the window size and the full width keys resize it.
 - The sidebar hides on a narrow screen so the agent gets the width. Everything has to work at 80x24.
 - Boxes are for panels and overlays. Inside them, use space and single rules.
@@ -92,7 +93,7 @@ These sit beside a state and never replace it:
 - An agent with several questions open shows the one that has waited longest, then `+n more`. It is still one agent that needs you, in one row.
 - Finished clears once its terminal or its activity has been in front of you for a few seconds. Reading its diff doesn't clear it.
 - The bell rings once when an agent you aren't typing into starts to need you, and not for very short activities.
-- A folded repo still counts its waiting agents.
+- A folded group still counts its waiting agents.
 
 ## Other windows
 
@@ -121,5 +122,6 @@ A session has one size, so one window owns it at a time. While another window ha
 
 - Panels have borders. Free-floating rules, and titles set into rules, were considered and rejected.
 - There is one key to leave an agent. A one-shot mode with a second Ctrl key was tried and dropped, because no second Ctrl key was easier to reach.
-- Agents can't be hidden. `.` shows or leaves out the ones with no session, which is enough. It never leaves out a one-off, since no repo is there to find it under.
+- A single agent can't be hidden. `.` leaves out repo agents with no session, and never a one-off, since no repo is there to find it under. `-` collapses a group.
+- `z` is free, kept for undo.
 - Sending a message can't tell that a `/` or `!` command has a menu open, or that a permission prompt hasn't been reported yet, so a message sent then can pick an option. This is a known risk, not a new bug.

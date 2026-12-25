@@ -15,7 +15,8 @@ use crate::document::Hover;
 use crate::keyspec::Sendable;
 use crate::marks::Mark;
 use crate::model::{
-    ChangesList, Focus, LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab, Underway, Visibility,
+    ChangesList, Focus, Fold, LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab, Underway,
+    Visibility,
 };
 use crate::tree::{ChangesScope, ChangesView, Node};
 use agent_core::config::KeyField;
@@ -122,6 +123,8 @@ pub struct Situation {
     /// outside the peek.
     pub marked: Option<NonZeroUsize>,
     pub changes_list: ChangesList,
+    /// The group in [1] the cursor's row is in, where there is one to close.
+    pub group: Option<Fold>,
 }
 
 #[derive(Debug, Clone)]
@@ -237,12 +240,6 @@ pub enum ChangesRow {
     Other,
     File,
     Folder(Fold),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fold {
-    Open,
-    Closed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,6 +418,7 @@ impl Situation {
             changes_row: Self::changes_row(m),
             changes_view: m.changes_view,
             changes_list: m.changes_list(),
+            group: m.selected_group().map(|(_, fold)| fold),
             feed: if m.docs.paused() {
                 Feed::Paused
             } else {
@@ -781,6 +779,20 @@ pub const BINDINGS: &[Binding] = &[
             })
         }),
         "Mark the agent under the cursor, or unmark it. While any agent is marked, s, r, d and D act on every marked agent instead of the selected one, in any tab and across repos. Marks live until Esc in [1] clears them, the agent leaves the list, or an action acts on it.",
+    ),
+    Binding::new(
+        &["-"],
+        AGENTS,
+        at(2),
+        By(|s| (s.group == Some(Fold::Open)).then_some("collapse")),
+        "Collapse the repo or the one-offs you are in to its heading, which counts what is in it. It stays collapsed, after a restart too, until = expands it. The row you are on shows until you leave it.",
+    ),
+    Binding::new(
+        &["="],
+        AGENTS,
+        RankBy(|s| Some(if s.on_agent() { 5 } else { 7 })),
+        By(|s| (s.group == Some(Fold::Closed)).then_some("expand")),
+        "Expand the collapsed repo or one-offs you are in.",
     ),
     Binding::new(
         &["Esc"],
@@ -1427,6 +1439,7 @@ mod tests {
             changes_row: ChangesRow::File,
             changes_view: ChangesView::Tree,
             changes_list: ChangesList::Files,
+            group: None,
             feed: Feed::Following,
             toggle: Toggle::Worth("show all"),
             jump: None,

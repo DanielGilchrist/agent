@@ -596,7 +596,23 @@ pub enum RepoKey {
     NoRepo,
 }
 
+/// What a TUI can close to its heading. A session in no repo we know of is
+/// always a row of its own, so it is never one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Group {
+    Repo(RepoRoot),
+    OneOffs,
+}
+
 impl RepoKey {
+    pub fn group(&self) -> Option<Group> {
+        match self {
+            Self::Root(root) => Some(Group::Repo(root.clone())),
+            Self::NoRepo => Some(Group::OneOffs),
+            Self::Orphan(_) => None,
+        }
+    }
+
     /// `None` for the agents with no repo.
     pub fn name(&self) -> Option<Cow<'_, str>> {
         match self {

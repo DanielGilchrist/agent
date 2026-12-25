@@ -11,7 +11,7 @@ use agent_core::actions::CommandLine;
 use agent_core::activity::{Activity, AgentId, Hold, Standing, TaskId, TranscriptRef};
 use agent_core::config::Sources;
 use agent_core::discover;
-use agent_core::model::{Checkout, Removable, Snapshot, Startable};
+use agent_core::model::{Checkout, Group, Removable, Snapshot, Startable};
 use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
 use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, Fleet, Kill, Launch, MovePlan, Reached, RemovalPlan,
@@ -21,7 +21,7 @@ use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
     ActivityDetail, BranchPullRequest, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint,
     HostError, Log, Observation, Place, Probe, PullRequestHead, ReadTo, Rendering, SessionInfo,
-    Sighting, TranscriptStamp,
+    Sighting, StoreError, TranscriptStamp,
 };
 use agent_core::process::LaunchSpec;
 use crossterm::event::{KeyEvent, MouseEvent};
@@ -390,6 +390,9 @@ pub enum Job {
     },
     /// The user saw an agent's finished activity.
     Acknowledge(SessionName),
+    /// Keep a group closed for the next start.
+    CloseGroup(Group),
+    OpenGroup(Group),
     /// Start a configured action's process. A failure is reported when it exits.
     Run {
         label: String,
@@ -420,6 +423,8 @@ impl Job {
             | Self::Observe { .. }
             | Self::ReadScrollback { .. }
             | Self::Acknowledge(_)
+            | Self::CloseGroup(_)
+            | Self::OpenGroup(_)
             | Self::Reply { .. }
             | Self::PasteImage { .. }
             | Self::Run { .. } => false,
@@ -1504,6 +1509,8 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
         },
         Job::Acknowledge(name) => return report_failure(svc.store.acknowledge(&name)),
         Job::Select(name) => return report_failure(svc.store.set_last_selected(&name)),
+        Job::CloseGroup(group) => return unsaved(svc.store.close_group(&group)),
+        Job::OpenGroup(group) => return unsaved(svc.store.open_group(&group)),
         Job::MarkHint(hint) => return report_failure(svc.store.mark_hint_shown(hint)),
         Job::Pin(name) => Msg::Done(
             svc.store
@@ -1571,6 +1578,12 @@ fn follow_up(launch: Launch, ticket: Ticket, msgs: &Sender<Msg>) {
 /// What a job with nothing to report unless it failed replies.
 fn report_failure<E: std::error::Error + 'static>(result: Result<(), E>) -> Option<Msg> {
     result.err().map(|e| Msg::Done(Err(Cause::of(&e))))
+}
+
+/// A group that couldn't be saved is still as the user put it until they quit.
+fn unsaved(result: Result<(), StoreError>) -> Option<Msg> {
+    let said = |e| Cause::message(format!("couldn't save what is collapsed: {e}"));
+    result.err().map(|e| Msg::Done(Err(said(e))))
 }
 
 fn run_launch(
@@ -2098,6 +2111,39 @@ mod tests {
         workers.makings.send(making(&backend)).expect("sent");
         drop(workers);
         assert!(replies.try_iter().any(made), "before quitting returns");
+    }
+
+    #[test]
+    fn quitting_keeps_what_was_just_closed_and_a_failure_is_said() {
+        let world = agent_core::testing::World::new();
+        let journal = world.journal().clone();
+        let (backend, _dir) = world.into_backend();
+        let backend = Arc::new(backend);
+        let (msgs, _replies) = mpsc::channel();
+        let workers = spawn(Arc::clone(&backend), Sources::default(), msgs);
+        let close = Job::CloseGroup(Group::OneOffs);
+        workers.jobs.send(close).expect("sent");
+        drop(workers);
+        let closed = || backend.store.closed_groups().expect("reads");
+        assert_eq!(closed(), HashSet::from([Group::OneOffs]));
+
+        let helpcentre = RepoRoot::new("/src/helpcentre".into()).expect("absolute");
+        let helpcentre = Group::Repo(helpcentre);
+        journal.goes_wrong_after(0, agent_core::testing::Mishap::Fails);
+        let (msgs, _) = mpsc::channel();
+        let said = run(&backend, Job::OpenGroup(Group::OneOffs), &msgs);
+        let Some(Msg::Done(Err(why))) = said else {
+            panic!("the failure is answered");
+        };
+        let why = why.says(&crate::fixtures::fleet(0));
+        assert_eq!(why, "couldn't save what is collapsed: /state: a mishap");
+        assert_eq!(closed().len(), 1);
+
+        journal.goes_wrong_after(0, agent_core::testing::Mishap::Fails);
+        let close = Job::CloseGroup(helpcentre);
+        let said = run(&backend, close, &msgs);
+        assert!(matches!(said, Some(Msg::Done(Err(_)))), "closing too");
+        assert_eq!(closed().len(), 1);
     }
 
     /// A move of `stats`, which is running, to `ideas`, and what carries it out.

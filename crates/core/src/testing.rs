@@ -1,6 +1,6 @@
 //! In-memory ports for exercising use cases without git, a session host or a disk store.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,9 @@ use crate::activity::{
 use crate::contents::first_commit::{FirstCommitError, Listed};
 use crate::contents::{NestedRepo, Unsaved, Work};
 use crate::conversation::OwnConversation;
-use crate::model::{self, Head, HostedWorktree, ListedSession, Running, Startable, Worktree};
+use crate::model::{
+    self, Group, Head, HostedWorktree, ListedSession, Running, Startable, Worktree,
+};
 use crate::names::{BranchName, GivenTitle, HostName, NameLimit, Prompt, PullRequest, SessionName};
 use crate::ops::{Backend, Services};
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Searchable};
@@ -1114,6 +1116,7 @@ pub struct MemStore {
     pub last_selected: Mutex<Option<SessionName>>,
     pub activities: Mutex<HashMap<SessionName, Activity>>,
     pub repos: Mutex<Vec<RepoRoot>>,
+    pub closed: Mutex<HashSet<Group>>,
     pub hints_shown: Mutex<Vec<Hint>>,
     /// Applying a report fails, as when the state directory can't be written.
     pub report_fails: Mutex<bool>,
@@ -1146,6 +1149,22 @@ impl MemStore {
 }
 
 impl Store for MemStore {
+    fn closed_groups(&self) -> Result<HashSet<Group>, StoreError> {
+        Ok(self.closed.lock().expect("lock").clone())
+    }
+
+    fn close_group(&self, group: &Group) -> Result<(), StoreError> {
+        self.journal.change_store()?;
+        self.closed.lock().expect("lock").insert(group.clone());
+        Ok(())
+    }
+
+    fn open_group(&self, group: &Group) -> Result<(), StoreError> {
+        self.journal.change_store()?;
+        self.closed.lock().expect("lock").remove(group);
+        Ok(())
+    }
+
     fn hint_shown(&self, hint: Hint) -> Result<bool, StoreError> {
         Ok(self.hints_shown.lock().expect("lock").contains(&hint))
     }

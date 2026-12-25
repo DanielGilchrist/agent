@@ -35,7 +35,7 @@ use agent_core::config::{Config, Sources};
 use agent_core::editor::{Editor, EditorError, Target};
 use agent_core::names::{CarriageReturn, SessionName, clean};
 use agent_core::ops::Backend;
-use agent_core::ports::{ClientId, HarnessId, Observation};
+use agent_core::ports::{ClientId, HarnessId, Observation, Store};
 use agent_core::process::LaunchSpec;
 use agent_term::{
     ClipboardWrite, Emulator, EmulatorFactory, Ended, Liveness, Selections, TermSize, Terminal,
@@ -787,6 +787,13 @@ fn use_keys(m: &mut Model, keyboard: Keyboard, configured: agent_core::config::K
     }
 }
 
+fn load_closed(m: &mut Model, store: &dyn Store) {
+    match store.closed_groups() {
+        Ok(closed) => m.closed = closed,
+        Err(e) => m.failed(&Cause::of(&e)),
+    }
+}
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     options: Options,
@@ -819,6 +826,7 @@ fn event_loop(
         .flatten()
         .map(model::Follow::Restored);
     rt.start_keys(&mut m, keys, &options.config)?;
+    load_closed(&mut m, rt.backend.store.as_ref());
     m.actions = options.config.actions;
     m.palette = palette;
     let mut last_refresh = m.clock.mono();
@@ -963,9 +971,21 @@ fn write_transcript(name: &str, text: &str, kind: Document) -> Result<std::path:
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use agent_core::actions::CommandLine;
+    use agent_core::model::Group;
 
     use super::*;
+
+    #[test]
+    fn what_was_closed_is_loaded_at_startup() {
+        let store = agent_core::testing::MemStore::default();
+        store.close_group(&Group::OneOffs).expect("writes");
+        let mut m = fixtures::model("/elsewhere");
+        load_closed(&mut m, &store);
+        assert_eq!(m.closed, HashSet::from([Group::OneOffs]));
+    }
 
     #[test]
     fn running_in_a_folder_that_is_gone_is_refused_with_its_name() {

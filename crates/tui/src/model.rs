@@ -10,8 +10,8 @@ use agent_core::activity::{
     Running as RunningCommand, State, Subagent, TaskId, ToolId,
 };
 use agent_core::model::{
-    Called, Entry, EntryKind, EntryState, Removable, Repo, RepoKey, Revival, Running, Snapshot,
-    Startable, Unremovable, Unstartable,
+    Called, Entry, EntryKind, EntryState, Group, Removable, Repo, RepoKey, Revival, Running,
+    Snapshot, Startable, Unremovable, Unstartable,
 };
 use agent_core::names::{
     AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName, Title,
@@ -2431,6 +2431,8 @@ pub struct Model {
     pub terminal: TerminalFocus,
     /// Which checkouts [1] lists.
     pub visibility: Visibility,
+    /// The groups the user closed in the agents tab, listed or not.
+    pub closed: HashSet<Group>,
     facts_reads: FactsEpoch,
     /// [0]'s diff: the cursor over its lines.
     pub diff_view: crate::review::DiffView,
@@ -2508,6 +2510,7 @@ impl Model {
             elsewhere_due: None,
             terminal: TerminalFocus::Focused,
             visibility: Visibility::Active,
+            closed: HashSet::new(),
             facts_reads: FactsEpoch::ORIGIN,
             diff_view: crate::review::DiffView::default(),
             opened: None,
@@ -4257,7 +4260,36 @@ impl Model {
     /// Whether [1] lists `entry`: it's active, or it's what's selected, so
     /// the cursor never vanishes.
     pub fn shown(&self, entry: &Entry) -> bool {
-        self.active(entry) || self.subject().and_then(Cursor::entry_name) == Some(entry.name())
+        self.active(entry) || self.selects(entry)
+    }
+
+    fn selects(&self, entry: &Entry) -> bool {
+        self.subject().and_then(Cursor::entry_name) == Some(entry.name())
+    }
+
+    /// What `repo` is a heading for in the agents tab, and whether the user
+    /// closed it. `None` when it is one row there, which has nothing to close.
+    fn group(&self, repo: &Repo) -> Option<(Group, Fold)> {
+        let group = match (&self.view, self.sole(repo)) {
+            (View::Overview, None) => repo.key().group(),
+            (View::Overview, Some(_)) | (View::NeedsYou(_) | View::Focus | View::Pinned, _) => None,
+        }?;
+        let fold = if self.closed.contains(&group) {
+            Fold::Closed
+        } else {
+            Fold::Open
+        };
+        Some((group, fold))
+    }
+
+    /// The group whose heading or row the cursor is on.
+    pub fn selected_group(&self) -> Option<(Group, Fold)> {
+        self.group(self.cursor()?.repo(self.snapshot()?)?)
+    }
+
+    /// Whether `repo` is a heading the user closed.
+    pub fn put_away(&self, repo: &Repo) -> bool {
+        matches!(self.group(repo), Some((_, Fold::Closed)))
     }
 
     /// The entry a repo is listed as, with no repo row: the only one [1]
@@ -4307,7 +4339,12 @@ impl Model {
             View::Focus => self
                 .selected()
                 .map_or(0, |(repo, _)| hidden(repo.entries())),
-            View::Overview => snapshot.repos().iter().map(|r| hidden(r.entries())).sum(),
+            View::Overview => snapshot
+                .repos()
+                .iter()
+                .filter(|r| !(self.put_away(r) && r.entries().iter().any(|e| self.shown(e))))
+                .map(|r| hidden(r.entries()))
+                .sum(),
         }
     }
 
@@ -4354,6 +4391,7 @@ impl Model {
             .iter()
             .map(|r| match self.sole(r) {
                 Some(_) => 0,
+                None if self.put_away(r) => 0,
                 None => r.entries().iter().filter(|e| self.shown(e)).count(),
             })
             .collect();
@@ -4368,7 +4406,7 @@ impl Model {
             let shut = tallest - sizes.iter().sum::<usize>();
             folds(&sizes, origin, room.saturating_sub(shut))
         };
-        for (repo, fold) in repos.iter().zip(folds) {
+        for (repo, fits) in repos.iter().zip(folds) {
             if let Some(only) = self.sole(repo) {
                 rows.push(Row::Entry {
                     name: only.name().clone(),
@@ -4380,16 +4418,23 @@ impl Model {
             if !selected && !repo.entries().iter().any(|e| listed(&e)) {
                 continue;
             }
+            let fold = if self.put_away(repo) {
+                Fold::Closed
+            } else {
+                fits
+            };
             rows.push(Row::Repo {
                 key: repo.key().clone(),
                 fold,
             });
-            if let Fold::Open = fold {
-                rows.extend(repo.entries().iter().filter(listed).map(|e| Row::Entry {
-                    name: e.name().clone(),
-                    place: Placement::Nested,
-                }));
-            }
+            let follows = |e: &&Entry| match fold {
+                Fold::Open => self.shown(e),
+                Fold::Closed => self.selects(e),
+            };
+            rows.extend(repo.entries().iter().filter(follows).map(|e| Row::Entry {
+                name: e.name().clone(),
+                place: Placement::Nested,
+            }));
         }
         rows
     }
@@ -4406,8 +4451,10 @@ impl Model {
             .collect()
     }
 
-    /// The sidebar list at its tallest: Overview with every repo open, and
-    /// Needs you with every agent in it, since any may come to need you.
+    /// The sidebar list at its tallest: Overview with every repo open but
+    /// those the user closed, which take one row between them for the cursor
+    /// to be on, and Needs you with every agent in it, since any may come to
+    /// need you.
     pub fn extent(&self) -> Extent {
         let Some(snapshot) = self.snapshot() else {
             return Extent::default();
@@ -4428,13 +4475,16 @@ impl Model {
                     .iter()
                     .filter(|r| self.sole(r).is_none())
                     .filter(|r| r.entries().iter().any(|e| self.active(e)));
+                let (closed, open): (Vec<_>, Vec<_>) = snapshot
+                    .entries()
+                    .filter(|(_, e)| self.active(e))
+                    .partition(|(r, _)| self.put_away(r));
+                let tallest = closed
+                    .into_iter()
+                    .max_by_key(|(_, e)| matches!(e.state(), EntryState::Live));
                 (
                     repos.count(),
-                    snapshot
-                        .entries()
-                        .map(|(_, e)| e)
-                        .filter(|e| self.active(e))
-                        .collect(),
+                    open.into_iter().chain(tallest).map(|(_, e)| e).collect(),
                 )
             }
             View::Pinned => (0, snapshot.pinned().into_iter().map(|(_, e)| e).collect()),
@@ -4588,7 +4638,13 @@ impl Model {
     /// Keeps the selection on what it was if the tab lists it, or on the
     /// row it fell to if not. A tab listing nothing keeps what was selected
     /// while it still exists, and only the user selecting a row ends that.
+    /// An agent that went from a group the user closed leaves the cursor on
+    /// its heading, so no other row of it shows.
     fn reconcile(&mut self, previous_repo: Option<&RepoKey>) {
+        let heading = previous_repo
+            .and_then(|key| self.snapshot()?.repo(key))
+            .filter(|repo| self.put_away(repo))
+            .map(|repo| Cursor::Repo(repo.key().clone()));
         let view = &self.view;
         let start_dir = &self.start_dir;
         let visibility = self.visibility;
@@ -4640,9 +4696,12 @@ impl Model {
                 .iter()
                 .find_map(|name| snapshot.entry(name))
                 .and_then(|(_, e)| entry_of(e)),
-            View::Focus | View::Overview => previous_repo
-                .and_then(|k| snapshot.repo(k))
-                .and_then(|r| entry_of(lead(visibility, r)))
+            View::Focus | View::Overview => heading
+                .or_else(|| {
+                    previous_repo
+                        .and_then(|k| snapshot.repo(k))
+                        .and_then(|r| entry_of(lead(visibility, r)))
+                })
                 .or_else(|| {
                     snapshot
                         .containing(start_dir)
