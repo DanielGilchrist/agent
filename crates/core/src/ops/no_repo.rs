@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
 use super::launch::Launch;
-use super::{Error, Installed, Result, Services, StartFailed, io_error, recorded, start_found};
+use super::{Error, Installed, Result, Services, StartFailed, io_error, recorded, start};
 use crate::discover::Warning;
 use crate::model::{Hosting, Startable};
 use crate::names::Prompt;
@@ -69,23 +69,24 @@ fn record(
     Ok(at)
 }
 
-/// Starts an agent with no repo to do `task`, in a folder made for it. One
-/// that fails once its record is stored stays, and its task is sent when it is
-/// started again.
-pub fn start_no_repo(svc: Services<'_>, task: &Prompt, harness: &dyn Harness) -> Result<Launch> {
-    let installed = Installed::find(harness)?;
+/// Makes an agent with no repo to do `task`, in a folder made for it, which is
+/// sent the task when it is started. An error left no agent.
+pub fn make_no_repo(svc: Services<'_>, task: &Prompt, harness: &dyn Harness) -> Result<Startable> {
+    Installed::find(harness)?;
     let claimed = claim(svc, task)?;
-    let at = match record(svc, claimed.folder(), task, harness) {
-        Ok(at) => at,
-        Err(e) => {
-            let path = claimed.folder().path().display().to_string();
-            if let Err(left) = claimed.unclaim() {
-                svc.store.note(&format!("deleting {path}: {left}"));
-            }
-            return Err(e);
+    record(svc, claimed.folder(), task, harness).inspect_err(|_| {
+        let path = claimed.folder().path().display().to_string();
+        if let Err(left) = claimed.unclaim() {
+            svc.store.note(&format!("deleting {path}: {left}"));
         }
-    };
-    start_found(svc, &at, installed, None).map_err(|e| match e {
+    })
+}
+
+/// Makes an agent with no repo and starts it. One that fails to start stays,
+/// and its task is sent when it is started again.
+pub fn start_no_repo(svc: Services<'_>, task: &Prompt, harness: &dyn Harness) -> Result<Launch> {
+    let at = make_no_repo(svc, task, harness)?;
+    start(svc, &at, harness, None).map_err(|e| match e {
         // Another start has the agent, and sends its task.
         Error::Host(HostError::Live(_)) => e,
         e => StartFailed::keeping_its_task(at.name(), &e).into(),

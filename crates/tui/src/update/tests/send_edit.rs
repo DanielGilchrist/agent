@@ -10,7 +10,10 @@ fn edits(effects: &[Effect]) -> Vec<(String, String)> {
     effects
         .iter()
         .filter_map(|effect| match effect {
-            Effect::EditMessage { to, text } => Some((to.to_string(), text.clone())),
+            Effect::EditMessage {
+                to: Recipient::Agent(to),
+                text,
+            } => Some((to.to_string(), text.clone())),
             _ => None,
         })
         .collect()
@@ -26,7 +29,7 @@ fn box_with(text: &str) -> Model {
 }
 
 fn edited(m: &mut Model, result: Result<Option<String>, String>) -> Option<String> {
-    message_edited(m, &name(WHO), result)
+    message_edited(m, &Recipient::Agent(name(WHO)), result)
 }
 
 #[test]
@@ -133,7 +136,11 @@ fn the_editor_holds_only_the_typed_message_and_the_quote_and_review_stay_outside
     };
     assert_eq!(text, "why?", "no quote and no review comments in it");
     assert_eq!(
-        message_edited(&mut m, &who, Ok(Some("why not?".into()))),
+        message_edited(
+            &mut m,
+            &Recipient::Agent(who.clone()),
+            Ok(Some("why not?".into()))
+        ),
         None
     );
     assert_eq!(

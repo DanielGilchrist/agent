@@ -162,7 +162,9 @@ fn the_peek_keeps_its_own_send_while_agents_are_marked() {
     m.peek = Some(crate::model::Peek::Pane);
     assert_eq!(hint(&m, "s").as_deref(), Some("send"));
     update(&mut m, key(KeyCode::Char('s')));
-    assert!(matches!(&m.overlay, Overlay::Talk(to) if to.as_str() == "payroll-fix-3"));
+    assert!(
+        matches!(&m.overlay, Overlay::Talk(Recipient::Agent(to)) if to.as_str() == "payroll-fix-3")
+    );
 }
 
 /// Marks a sendable trio and one asking agent, then sends `hi` to them.

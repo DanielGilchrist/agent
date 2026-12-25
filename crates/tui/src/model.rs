@@ -37,9 +37,10 @@ use crate::marks::{Broadcast, Bulk, Gathering, Mark, Marks};
 use crate::output::OutputWatch;
 use crate::palette::Palette;
 use crate::touched::{self, Roots, TouchedFile};
-use crate::track::{CachedTree, FactsEpoch, FactsRead, Starting};
+use crate::track::{CachedTree, Compose, FactsEpoch, FactsRead, Starting};
 pub use crate::track::{Inspected, Tracked, Watched};
 use crate::tree::{self, ChangesScope, ChangesView, Node, TreeRow};
+use crate::typed::Message;
 
 pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 pub const INFO_TTL: Duration = Duration::from_secs(4);
@@ -1832,6 +1833,52 @@ pub struct CommentDraft {
     pub rev: Option<crate::review::Rev>,
 }
 
+/// Whom what is typed in the box `s` and `N` open is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recipient {
+    /// Its message is the agent's `Compose`.
+    Agent(SessionName),
+    /// An agent with no repo that `⏎` starts. Its task is `Model::errand`.
+    NoRepo,
+}
+
+/// The task typed for an agent with no repo, until an agent has it. It stays
+/// across the box closing.
+pub enum Errand {
+    Editing {
+        text: Message,
+        /// Why the last start made no agent, until the text is edited.
+        failed: Option<Cause>,
+    },
+    /// Its agent is being made, which is answered for `ticket`.
+    Starting { text: Message, ticket: Ticket },
+}
+
+impl Default for Errand {
+    fn default() -> Self {
+        Self::Editing {
+            text: Message::default(),
+            failed: None,
+        }
+    }
+}
+
+impl Errand {
+    pub fn holds_work(&self) -> bool {
+        match self {
+            Self::Editing { text, .. } => !text.is_blank(),
+            Self::Starting { .. } => true,
+        }
+    }
+}
+
+/// What the box for a [`Recipient`] holds.
+pub enum Written<'a> {
+    Editing(&'a Message),
+    /// With the worker, so it can't be edited.
+    Sending,
+}
+
 pub enum Overlay {
     None,
     New(Box<NewAgent>),
@@ -1841,8 +1888,7 @@ pub enum Overlay {
     Help(HelpState),
     /// The configured actions, to run on this agent.
     Actions(SessionName),
-    /// The box for the message in the agent's `Compose`.
-    Talk(SessionName),
+    Talk(Recipient),
     /// The box for the message in `Model::broadcast`, to these agents.
     Broadcast(Marks),
     /// Working out what a bulk confirmation will say. It replaces this
@@ -1929,10 +1975,13 @@ impl Planning {
 /// Why the model wants an agent selected when it next appears.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Follow {
-    /// What the form launched: its launch connects the pane itself.
-    Submitted { name: SessionName, ticket: Ticket },
-    /// A launch sent to the background with Esc: preview it once it shows.
-    Backgrounded { name: SessionName, ticket: Ticket },
+    /// What a box started: select it once it shows, unless the user does
+    /// something else once the box is closed.
+    Started {
+        /// `None` until an agent with no repo is made.
+        name: Option<SessionName>,
+        ticket: Ticket,
+    },
     /// The selection from the last run, previewed like any selection. Only
     /// the first snapshot can honour it, and starting inside an agent's
     /// checkout overrides it.
@@ -2282,6 +2331,7 @@ pub struct Model {
     pub work_room: WorkRoom,
     /// An agent to select once a refresh shows it.
     pub follow: Option<Follow>,
+    pub errand: Errand,
     /// Agents the form is launching, by the launch's ticket. A new
     /// worktree shows up before its session has started, and a second
     /// start from `⏎` would race the first and skip its prompt.
@@ -2383,6 +2433,7 @@ impl Model {
             panel: Panel::Agents,
             work_room: WorkRoom::Fits,
             follow: None,
+            errand: Errand::default(),
             launching: Vec::new(),
             restarts: None,
             displaced: None,
@@ -2991,6 +3042,20 @@ impl Model {
         self.agents.get(name).map_or(&[], |t| t.draft.as_slice())
     }
 
+    /// What is written for `to`, if anything is.
+    pub fn written(&self, to: &Recipient) -> Option<Written<'_>> {
+        Some(match to {
+            Recipient::Agent(name) => match self.tracked(name)?.compose.as_ref()? {
+                Compose::Editing { text, .. } => Written::Editing(text),
+                Compose::Sending { .. } => Written::Sending,
+            },
+            Recipient::NoRepo => match &self.errand {
+                Errand::Editing { text, .. } => Written::Editing(text),
+                Errand::Starting { .. } => Written::Sending,
+            },
+        })
+    }
+
     /// The marked agents the snapshot lists, in its order.
     pub fn marks(&self) -> Option<Marks> {
         let snapshot = self.snapshot()?;
@@ -3030,7 +3095,8 @@ impl Model {
                 .filter_map(|t| t.compose.as_ref())
                 .filter(|c| c.holds_work())
                 .count()
-                + usize::from(self.broadcast.holds_work()),
+                + usize::from(self.broadcast.holds_work())
+                + usize::from(self.errand.holds_work()),
             restarts: self.restarts.as_ref().map_or(0, Batch::queued),
         }
     }
@@ -4345,20 +4411,7 @@ impl Model {
         };
         self.reconcile(previous_repo.as_ref());
         match self.follow.take() {
-            Some(Follow::Submitted { name, ticket }) => match self.entry_cursor(&name) {
-                Some(cursor) => {
-                    self.set_cursor(cursor);
-                    self.preview_at = None;
-                }
-                None => self.follow = Some(Follow::Submitted { name, ticket }),
-            },
-            Some(Follow::Backgrounded { name, ticket }) => match self.entry_cursor(&name) {
-                Some(cursor) => {
-                    self.set_cursor(cursor);
-                    self.schedule_preview();
-                }
-                None => self.follow = Some(Follow::Backgrounded { name, ticket }),
-            },
+            Some(Follow::Started { name, ticket }) => self.follow_started(name, ticket),
             Some(Follow::Restored(name)) if first => {
                 let here = self
                     .snapshot()
@@ -4383,6 +4436,23 @@ impl Model {
                 }
             }
             Some(Follow::Restored(_)) | None => {}
+        }
+    }
+
+    /// Selects what `ticket` started, or waits for a snapshot that shows it. A
+    /// pane already on it is left alone, since a preview would drop the client
+    /// it waits for.
+    pub fn follow_started(&mut self, name: Option<SessionName>, ticket: Ticket) {
+        match name.as_ref().and_then(|name| self.entry_cursor(name)) {
+            Some(cursor) => {
+                self.set_cursor(cursor);
+                if self.pane.session() == name.as_ref() {
+                    self.preview_at = None;
+                } else {
+                    self.schedule_preview();
+                }
+            }
+            None => self.follow = Some(Follow::Started { name, ticket }),
         }
     }
 

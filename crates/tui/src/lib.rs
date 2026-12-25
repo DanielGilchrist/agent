@@ -528,6 +528,10 @@ impl Runtime {
                 Effect::Quit => return Ok(Flow::Quit),
                 Effect::Job(job) => self.send(job)?,
                 Effect::Restart(restarts) => self.restart(restarts)?,
+                Effect::Make(making) => {
+                    let sent = self.workers.makings.send(making).ok();
+                    sent.context("the worker that makes agents stopped")?;
+                }
                 Effect::CheckElsewhere(look) => self.workers.look_elsewhere(look),
                 Effect::Inspect {
                     name,
@@ -683,7 +687,7 @@ impl Runtime {
         &self,
         m: &mut Model,
         terminal: &mut DefaultTerminal,
-        to: &SessionName,
+        to: &model::Recipient,
         text: &str,
     ) {
         Self::fill_screen(m, terminal);
@@ -692,16 +696,14 @@ impl Runtime {
         let Some(lost) = update::message_edited(m, to, edited.map_err(|e| format!("{e:#}"))) else {
             return;
         };
-        match write_transcript(&format!("{to}-message"), &lost, Document::Markdown) {
-            Ok(path) => m.error(format!(
-                "the edited message was dropped: {} is gone · kept in {}",
-                m.called(to),
-                path.display()
-            )),
-            Err(e) => m.error(format!(
-                "the edited message was dropped: {} is gone · {e:#}",
-                m.called(to)
-            )),
+        let name = match to {
+            model::Recipient::Agent(name) => name.as_str(),
+            model::Recipient::NoRepo => "no-repo",
+        };
+        let dropped = update::dropped(m, to);
+        match write_transcript(&format!("{name}-message"), &lost, Document::Markdown) {
+            Ok(path) => m.error(format!("{dropped} · kept in {}", path.display())),
+            Err(e) => m.error(format!("{dropped} · {e:#}")),
         }
     }
 

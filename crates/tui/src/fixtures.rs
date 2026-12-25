@@ -595,6 +595,15 @@ pub fn fleet_beside(n: usize, folders: &[&str]) -> Model {
 /// A [`fleet`] and live agents with no repo, each with the task it was started
 /// with. Those with one are pinned.
 pub fn fleet_doing(n: usize, folders: &[(&str, Option<&str>)]) -> Model {
+    fleet_with(n, folders, &[])
+}
+
+/// A [`fleet_doing`] beside agents with no repo that were never started.
+pub fn fleet_with(
+    n: usize,
+    folders: &[(&str, Option<&str>)],
+    idle: &[(&str, Option<&str>)],
+) -> Model {
     let layout = Layout::new("/w".into()).expect("absolute");
     let mut sessions = Vec::new();
     let mut repos = Vec::new();
@@ -650,6 +659,7 @@ pub fn fleet_doing(n: usize, folders: &[(&str, Option<&str>)]) -> Model {
         repos,
         folders: folders
             .iter()
+            .chain(idle)
             .map(|(folder, task)| SeenFolder {
                 folder: layout.own_folder(folder.parse().expect("parses")),
                 title: task.and_then(|task| Title::of(&task.parse().expect("parses"))),

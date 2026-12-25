@@ -32,12 +32,12 @@ use agent_term::{CommandsShown, Remainder, truncate_end};
 use crate::keymap::{self, Priority, Situation, Spelling};
 use crate::marks::{Broadcast, Bulk, Marks};
 use crate::model::{
-    AgentStatus, Areas, Blocked, CommentDraft, Confirm, Derived, Drawn, Enter, Field, FleetAsk,
-    Focus, FormKind, HelpState, Launchable, Load, Mention, Model, NameCheck, NameSource,
+    AgentStatus, Areas, Blocked, CommentDraft, Confirm, Derived, Drawn, Enter, Errand, Field,
+    FleetAsk, Focus, FormKind, HelpState, Launchable, Load, Mention, Model, NameCheck, NameSource,
     NamingState, NewAgent, OfferEffect, Overlay, Pane, Peek, Phase, Planning, PrBranch, Proposal,
-    Pulse, Query, Reach, RepoInput, RestartAsk, Screen, StatusKind, Submission, TITLE_MENTIONED,
-    Tab, Unsent, View, Waiting, Watch, WatchView, Windows, WorkRoom, elsewhere_banner,
-    elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
+    Pulse, Query, Reach, Recipient, RepoInput, RestartAsk, Screen, StatusKind, Submission,
+    TITLE_MENTIONED, Tab, Unsent, View, Waiting, Watch, WatchView, Windows, WorkRoom,
+    elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
 };
 use crate::palette::Palette;
 use crate::switcher::{self, SearchField, Searchable, SwitchRow, Switcher, found_in};
@@ -423,7 +423,8 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
         Overlay::Confirm(confirm) => draw_confirm(frame, m, confirm),
         Overlay::Help(help) => drawn.overlay_offset = Some(draw_help(frame, m, help)),
         Overlay::Actions(target) => draw_actions(frame, m, target),
-        Overlay::Talk(to) => draw_talk(frame, m, to),
+        Overlay::Talk(Recipient::Agent(to)) => draw_talk(frame, m, to),
+        Overlay::Talk(Recipient::NoRepo) => draw_errand(frame, m),
         Overlay::Comment(draft) => {
             draw_comment(frame, m, draft);
         }
@@ -718,10 +719,15 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
             .windows()
             .map_or_else(|| banner(&Windows::unknown()), banner),
         (Load::Pending, ..) => Line::styled("Loading…", dim()),
-        (_, _, None) => match nothing_listed(&m.view) {
-            Some(said) => Line::styled(said, dim()),
-            None => action("n", says("new agent").into_owned()),
-        },
+        (_, _, None) => nothing_listed(&m.view).map_or_else(
+            || {
+                let mut line = action("n", says("new agent").into_owned());
+                line.spans.push(Span::raw("   "));
+                line.extend(action("N", "no repo".to_string()));
+                line
+            },
+            |said| Line::styled(said, dim()),
+        ),
         (_, _, Some((repo, None))) => action("⏎", format!("focus {}", repo.name())),
         (_, _, Some((_, Some(entry)))) => match m.reach(entry) {
             Reach::Own => Line::styled("this TUI runs here", dim()),
@@ -860,8 +866,9 @@ fn status_counts(m: &Model, focus: &Focus<'_>, nav: &str) -> Vec<Span<'static>> 
 
 /// The mode badge, then context hints, then the status message on the
 /// right. Hints that don't fit are dropped least important first (`? keys`
-/// always stays). The status never pushes hints out, which made the row
-/// jitter as messages came and went, it's cut to fit instead.
+/// always stays). An error or a warning gets its room before the hints do.
+/// Info is cut to what they leave, so the row doesn't jitter as it comes and
+/// goes.
 fn draw_status_bar(frame: &mut Frame<'_>, m: &Model, area: Rect) {
     let focus = m.focus();
     let spelling = Spelling::of(&m.keys);
@@ -925,9 +932,14 @@ fn draw_status_bar(frame: &mut Frame<'_>, m: &Model, area: Rect) {
             counts => counts + 3,
         };
     let width = usize::from(area.width);
-    drop_to_fit(&mut hints, width.saturating_sub(badge_width));
+    let said = m.shown_status();
+    let reserved = match &said {
+        Some((text, StatusKind::Error | StatusKind::Warning)) => text.width() + 3,
+        Some((_, StatusKind::Info)) | None => 0,
+    };
+    drop_to_fit(&mut hints, width.saturating_sub(badge_width + reserved));
     let room_for_status = width.saturating_sub(badge_width + hints_width(&hints) + 3);
-    let mut status = match m.shown_status() {
+    let mut status = match said {
         Some((text, kind)) if room_for_status > 0 => {
             let style = match kind {
                 StatusKind::Error => error(),
@@ -2771,11 +2783,8 @@ fn draw_talk(frame: &mut Frame<'_>, m: &Model, to: &SessionName) {
     };
     let draft = m.draft(to);
     let shown = draft.len().min(3);
-    let room = talk_room(frame.area());
-    let wrapped = room.map(|r| Wrapped::of(text.as_str(), r.columns));
-    let input_rows = room
-        .zip(wrapped.as_ref())
-        .map_or(1, |(r, w)| w.rows().len().clamp(1, r.rows.get()));
+    let typed = Typed::of(text, frame.area());
+    let input_rows = typed.shown;
     let height = u16::try_from(
         2 + input_rows + shown + usize::from(draft.len() > shown) + usize::from(quote.is_some()),
     )
@@ -2824,11 +2833,71 @@ fn draw_talk(frame: &mut Frame<'_>, m: &Model, to: &SessionName) {
         .unwrap_or(u16::MAX)
         .saturating_sub(above.height);
     frame.render_widget(Paragraph::new(lines).scroll((hidden, 0)), above);
-    let rows = wrapped.map_or_else(
-        || vec![Line::from(Span::styled(" › ", accent()))],
-        |w| input_rows_of(text, &w, usize::from(input.height), sending),
-    );
-    frame.render_widget(Paragraph::new(rows), input);
+    typed.draw(frame, input, sending);
+}
+
+/// The text of a box and how many of its rows show.
+struct Typed<'a> {
+    text: &'a Message,
+    wrapped: Option<Wrapped>,
+    shown: usize,
+}
+
+impl<'a> Typed<'a> {
+    fn of(text: &'a Message, screen: Rect) -> Self {
+        let room = talk_room(screen);
+        let wrapped = room.map(|r| Wrapped::of(text.as_str(), r.columns));
+        let shown = room
+            .zip(wrapped.as_ref())
+            .map_or(1, |(r, w)| w.rows().len().clamp(1, r.rows.get()));
+        Self {
+            text,
+            wrapped,
+            shown,
+        }
+    }
+
+    fn draw(&self, frame: &mut Frame<'_>, area: Rect, sending: bool) {
+        let rows = self.wrapped.as_ref().map_or_else(
+            || vec![Line::from(Span::styled(" › ", accent()))],
+            |w| input_rows_of(self.text, w, usize::from(area.height), sending),
+        );
+        frame.render_widget(Paragraph::new(rows), area);
+    }
+}
+
+fn draw_errand(frame: &mut Frame<'_>, m: &Model) {
+    let (text, failed, sending) = match &m.errand {
+        Errand::Editing { text, failed } => (text, failed.as_ref(), false),
+        Errand::Starting { text, .. } => (text, None, true),
+    };
+    let typed = Typed::of(text, frame.area());
+    let inner = usize::from(box_width(frame.area().width, TALK_WIDTH).saturating_sub(2));
+    let why: Vec<Line<'_>> = failed
+        .map(|e| wrap(&e.says(m), inner.saturating_sub(2)))
+        .into_iter()
+        .flat_map(|rows| std::iter::once(String::new()).chain(rows))
+        .map(|row| Line::styled(format!(" {row}"), error()))
+        .collect();
+    let height = u16::try_from(2 + typed.shown + why.len()).unwrap_or(u16::MAX);
+    let area = centred(frame, TALK_WIDTH, height);
+    clear_around(frame, area);
+    let (title, keys) = if sending {
+        ("Starting, no repo…".into(), hints(&[("Esc", "close")]))
+    } else {
+        let start = (!text.is_blank()).then_some(("⏎", "start"));
+        let rest = [("alt-⏎", "newline"), ("⌃E", "edit"), ("Esc", "close")];
+        let keys: Vec<_> = start.into_iter().chain(rest).collect();
+        (says("New agent, no repo"), hints(&keys))
+    };
+    let block = overlay_block(&title, keys, dim());
+    let inside = block.inner(area);
+    frame.render_widget(block, area);
+    let shown = u16::try_from(typed.shown).unwrap_or(u16::MAX);
+    let [input, below] =
+        Layout::vertical([Constraint::Length(shown), Constraint::Fill(1)]).areas(inside);
+    typed.draw(frame, input, sending);
+    frame.render_widget(Paragraph::new(why), below);
 }
 
 /// `Send to 3 · a, b, c`, the names cut to `room` columns.
@@ -2846,14 +2915,10 @@ fn draw_broadcast(frame: &mut Frame<'_>, m: &Model, to: &Marks) {
         Broadcast::Editing(text) => text,
         Broadcast::Idle | Broadcast::Sending(_) => &empty,
     };
-    let room = talk_room(frame.area());
-    let wrapped = room.map(|r| Wrapped::of(text.as_str(), r.columns));
-    let input_rows = room
-        .zip(wrapped.as_ref())
-        .map_or(1, |(r, w)| w.rows().len().clamp(1, r.rows.get()));
+    let typed = Typed::of(text, frame.area());
     let columns = usize::from(box_width(frame.area().width, TALK_WIDTH).saturating_sub(2));
     let skips = skips(m, to, columns);
-    let height = u16::try_from(2 + input_rows + skips.len()).unwrap_or(u16::MAX);
+    let height = u16::try_from(2 + typed.shown + skips.len()).unwrap_or(u16::MAX);
     let area = centred(frame, TALK_WIDTH, height);
     clear_around(frame, area);
     let title = broadcast_title(m, to, heading_room(area));
@@ -2861,15 +2926,11 @@ fn draw_broadcast(frame: &mut Frame<'_>, m: &Model, to: &Marks) {
     let block = overlay_block(&title, keys, dim());
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let input_height = u16::try_from(input_rows).unwrap_or(u16::MAX);
+    let input_height = u16::try_from(typed.shown).unwrap_or(u16::MAX);
     let [above, input] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(input_height)]).areas(inner);
     frame.render_widget(Paragraph::new(skips), above);
-    let rows = wrapped.map_or_else(
-        || vec![Line::from(Span::styled(" › ", accent()))],
-        |w| input_rows_of(text, &w, usize::from(input.height), false),
-    );
-    frame.render_widget(Paragraph::new(rows), input);
+    typed.draw(frame, input, false);
 }
 
 /// The marked agents a message sent now would skip, in `room` columns. A

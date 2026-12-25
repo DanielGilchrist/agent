@@ -8,7 +8,7 @@ use std::time::Duration;
 use agent_core::actions::{Action, CommandLine, Context, EventName, Invocation};
 use agent_core::activity::{Activity, AgentId, Hold, Standing, State, TranscriptRef};
 use agent_core::config::KeyField;
-use agent_core::model::{Checkout, Entry, EntryState, RepoKey, Snapshot, Unremovable};
+use agent_core::model::{Checkout, Entry, EntryState, RepoKey, Snapshot, Startable, Unremovable};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
 use agent_core::ops::{Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed};
 use agent_core::paths::{RepoRoot, Typed, typed_path};
@@ -27,12 +27,13 @@ use crate::keyspec::Sendable;
 use crate::log::{EntryKey, Nav};
 use crate::model::{
     ActivityRow, Answer, Areas, Arrival, ChangesList, CheckHealth, Checked, CommentDraft, Company,
-    Confirm, Cursor, DirCheck, Direction, Drawn, Edge, Enter, Entering, Field, FirstLine, Focus,
-    Follow, FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing, Listed,
-    LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState, Need, NewAgent, Overlay,
-    Pane, Panel, Peek, Phase, Planning, PromptEdit, Query, Reach, Reply, ReplyTo, RepoInput,
-    Screen, StatusKind, Submission, TerminalFocus, Ticket, Unreachable, View, WARNING_TTL, Watch,
-    WatchView, WorkRoom, elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
+    Confirm, Cursor, DirCheck, Direction, Drawn, Edge, Enter, Entering, Errand, Field, FirstLine,
+    Focus, Follow, FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing,
+    Listed, LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState, Need, NewAgent,
+    Overlay, Pane, Panel, Peek, Phase, Planning, PromptEdit, Query, Reach, Recipient, Reply,
+    ReplyTo, RepoInput, Screen, StatusKind, Submission, TerminalFocus, Ticket, Unreachable, View,
+    WARNING_TTL, Watch, WatchView, WorkRoom, Written, elsewhere_banner, fuzzy_match, match_rank,
+    repo_matches, unlisted,
 };
 pub(crate) use marks::{Untypeable, untypeable};
 
@@ -44,11 +45,12 @@ use crate::track::{Compose, Found, ImagePaste, Probed, Seen, Starting};
 use crate::tree::ChangesView;
 use crate::typed::{Columns, Message};
 use crate::worker::{
-    Arrived, ImageError, Job, Msg, Outcome, OutputRead, OutputRequest, ScrollbackRead, SendError,
-    Sightings,
+    Arrived, ImageError, Job, Making, Msg, Outcome, OutputRead, OutputRequest, ScrollbackRead,
+    SendError, Sightings,
 };
 
 mod marks;
+mod no_repo;
 mod restart;
 
 /// How long the pane shows a finished agent, terminal focused, before it
@@ -127,6 +129,8 @@ pub enum Effect {
     Job(Job),
     /// Hand restarts to the restart thread, which runs them in order.
     Restart(Vec<agent_core::ops::Restart>),
+    /// Hand it to the thread that makes agents with no repo.
+    Make(Making),
     /// Read git facts about an agent's checkout.
     Inspect {
         name: SessionName,
@@ -201,7 +205,7 @@ pub enum Effect {
     EditTask(String),
     /// Suspend the TUI and edit the message written for `to` in `$EDITOR`.
     EditMessage {
-        to: SessionName,
+        to: Recipient,
         text: String,
     },
     Quit,
@@ -274,6 +278,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         Msg::FleetPlanned { ticket, result } => restart::on_fleet_planned(m, ticket, result),
         Msg::Restarted { name, finish } => restart::on_restarted(m, &name, finish),
         Msg::Launched { ticket, result } => on_launched(m, ticket, result),
+        Msg::Made { ticket, result } => no_repo::on_made(m, ticket, result),
         Msg::Started { name, ticket, how } => on_started(m, &name, ticket, how),
         Msg::Observed { ticket, result } => on_observed(m, ticket, result),
         Msg::Done(Ok(outcome)) => {
@@ -489,13 +494,14 @@ fn on_paste(m: &mut Model, text: &str) -> Vec<Effect> {
         }
         Overlay::Talk(to) => {
             let to = to.clone();
-            paste_into_talk(m, &to, text);
+            write(m, &to, |typed, _| typed.insert_str(&pasted_text(text)));
         }
         Overlay::Comment(CommentDraft { text: typed, .. }) => {
             typed.insert_str(&pasted_text(text));
         }
         Overlay::Broadcast(_) => marks::paste(m, &pasted_text(text)),
         Overlay::None => {
+            stop_waiting(m);
             if let Some(forwarded) = forward_paste(m, text) {
                 return forwarded;
             }
@@ -537,18 +543,33 @@ fn pasted_text(text: &str) -> String {
     )
 }
 
-/// Inserts a paste into `to`'s message box at its caret, cleaned like typed
-/// text.
-fn paste_into_talk(m: &mut Model, to: &SessionName, text: &str) {
+/// Changes what is written for `to`, with the box's columns, and keeps the
+/// caret in view. `None` when nothing is there to edit.
+fn write(
+    m: &mut Model,
+    to: &Recipient,
+    change: impl FnOnce(&mut Message, Option<Columns>),
+) -> Option<()> {
     let room = crate::view::talk_room(m.size);
-    if let Some(Compose::Editing { text: typed, .. }) =
-        m.tracked_mut(to).and_then(|t| t.compose.as_mut())
-    {
-        typed.insert_str(&pasted_text(text));
-        if let Some(room) = room {
-            typed.reveal(room);
-        }
+    let (text, failed) = match to {
+        Recipient::Agent(name) => match m.tracked_mut(name)?.compose.as_mut()? {
+            Compose::Editing { text, .. } => (text, None),
+            Compose::Sending { .. } => return None,
+        },
+        Recipient::NoRepo => match &mut m.errand {
+            Errand::Editing { text, failed } => (text, Some(failed)),
+            Errand::Starting { .. } => return None,
+        },
+    };
+    let before = text.as_str().to_string();
+    change(text, room.map(|r| r.columns));
+    if let Some(failed) = failed.filter(|_| text.as_str() != before) {
+        *failed = None;
     }
+    if let Some(room) = room {
+        text.reveal(room);
+    }
+    Some(())
 }
 
 /// A paste in NAV opens the box of the agent `s` would, with the paste in
@@ -564,7 +585,11 @@ fn paste_in_nav(m: &mut Model, text: &str) {
     };
     match open_talk(m, &name, None) {
         None => {}
-        Some(Opened::Editing) => paste_into_talk(m, &name, &pasted),
+        Some(Opened::Editing) => {
+            write(m, &Recipient::Agent(name), |typed, _| {
+                typed.insert_str(&pasted);
+            });
+        }
         Some(Opened::Sending) => {
             m.overlay = Overlay::None;
             let called = m.called(&name);
@@ -911,14 +936,29 @@ fn await_client(m: &mut Model, name: &SessionName, ticket: Ticket, landing: Land
     });
 }
 
-/// Like [`connecting`], for a session being started.
-fn starting(m: &mut Model, name: &SessionName, landing: Landing) -> Ticket {
-    let ticket = connecting(m, name, landing);
+fn start_reached(m: &mut Model, name: &SessionName, how_far: Starting) {
     let now = m.clock.wall();
     let tracked = m.track(name);
     tracked.launched(now);
-    tracked.starting = Some(Starting::Asked(ticket));
-    ticket
+    tracked.starting = Some(how_far);
+}
+
+/// Starts `name` under `ticket`, whether or not the pane waits on it. `doing`
+/// is the word for it.
+fn start_at(
+    m: &mut Model,
+    name: &SessionName,
+    at: Startable,
+    ticket: Ticket,
+    doing: &str,
+) -> Vec<Effect> {
+    start_reached(m, name, Starting::Asked(ticket));
+    m.info(format!("{doing} {}", m.called(name).ongoing()));
+    vec![Effect::Job(Job::Start {
+        at,
+        harness: m.harness.clone(),
+        ticket,
+    })]
 }
 
 /// Reads what the selected agent's terminal shows and has scrolled off. The
@@ -1305,25 +1345,27 @@ fn on_launched(m: &mut Model, ticket: Ticket, result: Result<Arrived, Cause>) ->
     m.launching.retain(|(t, _)| *t != ticket);
     match result {
         Ok(shown) => {
-            let now = m.clock.wall();
-            let tracked = m.track(&shown.session);
-            tracked.launched(now);
-            tracked.starting = Some(Starting::Created(ticket));
+            start_reached(m, &shown.session, Starting::Created(ticket));
             if matches!(&m.overlay, Overlay::New(form) if matches!(form.phase, Phase::Submitting { ticket: t, .. } if t == ticket))
             {
                 m.overlay = Overlay::None;
             }
             // A checkout reaches the worktree already on its branch, whatever
             // name the form had.
-            if let Some(
-                Follow::Submitted { name, ticket: t } | Follow::Backgrounded { name, ticket: t },
-            ) = &mut m.follow
+            if let Some(Follow::Started { name, ticket: t }) = &mut m.follow
                 && *t == ticket
             {
-                name.clone_from(&shown.session);
+                *name = Some(shown.session.clone());
             }
             // A backgrounded launch no longer has the pane waiting on it, so
-            // this connects nothing. Its follow previews it instead.
+            // this connects nothing. Its follow previews it instead, and the
+            // selection does when a key ended the follow.
+            if matches!(m.pane, Pane::Empty)
+                && m.selected_entry()
+                    .is_some_and(|e| e.name() == &shown.session)
+            {
+                m.schedule_preview();
+            }
             vec![Effect::Connect { shown, ticket }]
         }
         Err(e) => {
@@ -1333,9 +1375,8 @@ fn on_launched(m: &mut Model, ticket: Ticket, result: Result<Arrived, Cause>) ->
                     .starting
                     .take_if(|asked| *asked == Starting::Asked(ticket));
             }
-            m.follow = m.follow.take().filter(|f| {
-                !matches!(f, Follow::Submitted { ticket: t, .. } | Follow::Backgrounded { ticket: t, .. } if *t == ticket)
-            });
+            m.follow
+                .take_if(|f| matches!(f, Follow::Started { ticket: t, .. } if *t == ticket));
             if let Overlay::New(form) = &mut m.overlay
                 && matches!(form.phase, Phase::Submitting { ticket: t, .. } if t == ticket)
             {
@@ -1444,10 +1485,7 @@ fn report(m: &mut Model, outcome: Outcome) {
                 Listing::AlreadyListed => m.info(format!("{name} is already listed")),
             }
             // A launch in flight keeps its follow: the repo is still listed.
-            if !matches!(
-                m.follow,
-                Some(Follow::Submitted { .. } | Follow::Backgrounded { .. })
-            ) {
+            if !matches!(m.follow, Some(Follow::Started { .. })) {
                 m.follow = Some(Follow::Repo {
                     root: listed.repo,
                     until: m.snapshots + 2,
@@ -1738,7 +1776,7 @@ fn forget_gone(m: &mut Model) {
                 "{name} never started · dropped {drafted} drafted for it"
             ));
         }
-        if matches!(&m.overlay, Overlay::Talk(open) if *open == name) {
+        if matches!(&m.overlay, Overlay::Talk(Recipient::Agent(open)) if *open == name) {
             m.overlay = Overlay::None;
         }
         if tracked.compose.as_ref().is_some_and(Compose::holds_work) {
@@ -2059,23 +2097,20 @@ fn open(m: &mut Model, name: &SessionName, enter: Enter, then: Checked) -> Vec<E
         Enter::Attach => vec![check_first(m, name, then)],
         Enter::Await(ticket) => {
             await_client(m, name, ticket, then.into());
+            Refusal::Starting.say(m, name);
             Vec::new()
         }
         Enter::Resurrect => {
-            let ticket = starting(m, name, then.into());
+            let ticket = connecting(m, name, then.into());
+            start_reached(m, name, Starting::Asked(ticket));
             vec![Effect::Job(Job::Resurrect {
                 name: name.clone(),
                 ticket,
             })]
         }
         Enter::Start(at) => {
-            let ticket = starting(m, name, then.into());
-            m.info(format!("starting {}", m.called(name).ongoing()));
-            vec![Effect::Job(Job::Start {
-                at,
-                harness: m.harness.clone(),
-                ticket,
-            })]
+            let ticket = connecting(m, name, then.into());
+            start_at(m, name, at, ticket, "starting")
         }
         Enter::Refused(why) => {
             m.set_pane(Pane::Empty);
@@ -2083,21 +2118,24 @@ fn open(m: &mut Model, name: &SessionName, enter: Enter, then: Checked) -> Vec<E
             Vec::new()
         }
         Enter::Restart(at) => {
-            let ticket = starting(m, name, then.into());
-            m.info(format!("resurrecting {}", m.called(name).ongoing()));
-            vec![Effect::Job(Job::Start {
-                at,
-                harness: m.harness.clone(),
-                ticket,
-            })]
+            let ticket = connecting(m, name, then.into());
+            start_at(m, name, at, ticket, "resurrecting")
         }
     }
+}
+
+/// The user went on to something else, so what a closed box started doesn't
+/// take the selection when it shows.
+fn stop_waiting(m: &mut Model) {
+    m.follow
+        .take_if(|follow| matches!(follow, Follow::Started { .. }));
 }
 
 fn on_key(m: &mut Model, key: KeyEvent) -> Vec<Effect> {
     if !matches!(m.overlay, Overlay::None) {
         return on_overlay_key(m, key);
     }
+    stop_waiting(m);
     if m.peek.is_none()
         && let Some(chord) = chord_pressed(m, &key)
     {
@@ -3062,6 +3100,7 @@ fn overlay_key(m: &mut Model, key: &KeyEvent, selected: Option<&Entry>) -> Optio
         KeyCode::Char(' ' | '/') => return Some(open_switcher(m)),
         KeyCode::Char('?') => m.overlay = Overlay::Help(HelpState::default()),
         KeyCode::Char('n') => open_form(m, FormKind::New),
+        KeyCode::Char('N') => m.overlay = Overlay::Talk(Recipient::NoRepo),
         KeyCode::Char('c') if !m.main_focused() => open_form(m, FormKind::Checkout),
         KeyCode::Char('s') => {
             if let Some(entry) = selected {
@@ -3395,7 +3434,7 @@ fn open_talk(
             Opened::Editing
         }
     };
-    m.overlay = Overlay::Talk(to);
+    m.overlay = Overlay::Talk(Recipient::Agent(to));
     Some(opened)
 }
 
@@ -3441,6 +3480,15 @@ fn open_peek(m: &mut Model) -> Vec<Effect> {
     }
 }
 
+fn unsendable(why: InvalidPrompt) -> String {
+    match why {
+        InvalidPrompt::Empty => "type something first · Esc closes".to_string(),
+        InvalidPrompt::Control(c) => {
+            format!("the text has a control character ({c:?}) · Esc closes")
+        }
+    }
+}
+
 /// Types the message now, or refuses and keeps the box open with its text.
 fn talk(m: &mut Model, to: SessionName) -> Vec<Effect> {
     let draft = m.draft(&to).to_vec();
@@ -3460,16 +3508,13 @@ fn talk(m: &mut Model, to: SessionName) -> Vec<Effect> {
     };
     let refused = match message.parse::<Prompt>() {
         Ok(prompt) => typeable(m, &to).map(|()| prompt),
-        Err(InvalidPrompt::Empty) => Err("type a message first · Esc closes".to_string()),
-        Err(InvalidPrompt::Control(c)) => Err(format!(
-            "the message has a control character ({c:?}) · Esc closes"
-        )),
+        Err(why) => Err(unsendable(why)),
     };
     let prompt = match refused {
         Ok(prompt) => prompt,
         Err(why) => {
             m.info(why);
-            m.overlay = Overlay::Talk(to);
+            m.overlay = Overlay::Talk(Recipient::Agent(to));
             return Vec::new();
         }
     };
@@ -3553,7 +3598,7 @@ fn on_sent(m: &mut Model, to: &SessionName, ticket: Ticket, result: Result<(), S
     };
     match result {
         Ok(()) => {
-            if matches!(&m.overlay, Overlay::Talk(open) if open == to) {
+            if matches!(&m.overlay, Overlay::Talk(Recipient::Agent(open)) if open == to) {
                 m.overlay = Overlay::None;
             }
             match unpasted {
@@ -3570,9 +3615,7 @@ fn on_sent(m: &mut Model, to: &SessionName, ticket: Ticket, result: Result<(), S
                 }
                 SendError::Failed(e) => {
                     let e = e.says(m);
-                    m.error(format!(
-                        "couldn't send to {called}: {e} · not sent, s to edit"
-                    ));
+                    m.error(format!("couldn't send to {called}, s to edit: {e}"));
                 }
             }
         }
@@ -3804,58 +3847,82 @@ fn edit(text: &mut Message, key: &KeyEvent, columns: Option<Columns>) {
     }
 }
 
-fn on_talk_key(m: &mut Model, to: SessionName, key: &KeyEvent) -> Vec<Effect> {
-    let room = crate::view::talk_room(m.size);
-    let Some(tracked) = m.tracked_mut(&to) else {
-        return Vec::new();
-    };
-    match &mut tracked.compose {
-        Some(Compose::Sending { .. }) => {
-            if key.code != KeyCode::Esc {
-                if ctrl(key, 'u') {
-                    m.info("sending · can't cancel");
-                }
-                m.overlay = Overlay::Talk(to);
+/// Whether `key` is a newline in a box where `⏎` alone sends.
+fn adds_line(key: &KeyEvent) -> bool {
+    ctrl(key, 'j')
+        || key.code == KeyCode::Enter
+            && key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)
+}
+
+fn on_talk_key(m: &mut Model, to: Recipient, key: &KeyEvent) -> Vec<Effect> {
+    let text = match m.written(&to) {
+        None => return Vec::new(),
+        Some(Written::Sending) if key.code == KeyCode::Esc => {
+            if let (Recipient::NoRepo, Errand::Starting { ticket, .. }) = (&to, &m.errand) {
+                m.follow = Some(Follow::Started {
+                    name: None,
+                    ticket: *ticket,
+                });
             }
-            Vec::new()
+            return Vec::new();
         }
-        Some(Compose::Editing { quote, text }) => {
-            match key.code {
-                KeyCode::Esc => {
-                    if text.is_blank() {
-                        tracked.compose = None;
-                    }
-                    return Vec::new();
-                }
-                KeyCode::Enter
-                    if key
-                        .modifiers
-                        .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
-                {
-                    text.insert('\n');
-                }
-                KeyCode::Enter => return talk(m, to),
-                _ if ctrl(key, 'j') => text.insert('\n'),
-                _ if ctrl(key, 'v') => {
-                    m.overlay = Overlay::Talk(to.clone());
-                    return paste_image(m, to);
-                }
-                _ if ctrl(key, 'e') => {
-                    let text = text.as_str().to_string();
-                    m.overlay = Overlay::Talk(to.clone());
-                    return vec![Effect::EditMessage { to, text }];
-                }
-                KeyCode::Backspace if text.is_empty() => *quote = None,
-                _ => edit(text, key, room.map(|r| r.columns)),
-            }
-            if let Some(room) = room {
-                text.reveal(room);
+        Some(Written::Sending) => {
+            if ctrl(key, 'u') {
+                m.info(match to {
+                    Recipient::Agent(_) => "sending · can't cancel",
+                    Recipient::NoRepo => "starting · can't cancel",
+                });
             }
             m.overlay = Overlay::Talk(to);
-            Vec::new()
+            return Vec::new();
         }
-        None => Vec::new(),
+        Some(Written::Editing(text)) => text,
+    };
+    match (key.code, &to) {
+        (KeyCode::Esc, _) => {
+            if text.is_blank() {
+                match to {
+                    Recipient::Agent(name) => m.track(&name).compose = None,
+                    Recipient::NoRepo => m.errand = Errand::default(),
+                }
+            }
+            return Vec::new();
+        }
+        (KeyCode::Enter, _) if !adds_line(key) => {
+            return match to {
+                Recipient::Agent(name) => talk(m, name),
+                Recipient::NoRepo => no_repo::start(m),
+            };
+        }
+        (_, Recipient::Agent(name)) if ctrl(key, 'v') => {
+            let name = name.clone();
+            m.overlay = Overlay::Talk(to);
+            return paste_image(m, name);
+        }
+        _ if ctrl(key, 'e') => {
+            let text = text.as_str().to_string();
+            m.overlay = Overlay::Talk(to.clone());
+            return vec![Effect::EditMessage { to, text }];
+        }
+        (KeyCode::Backspace, Recipient::Agent(name)) if text.is_empty() => {
+            if let Some(Compose::Editing { quote, .. }) = &mut m.track(name).compose {
+                *quote = None;
+            }
+        }
+        _ => {
+            write(m, &to, |text, columns| {
+                if adds_line(key) {
+                    text.insert('\n');
+                } else {
+                    edit(text, key, columns);
+                }
+            });
+        }
     }
+    m.overlay = Overlay::Talk(to);
+    Vec::new()
 }
 
 /// Has the agent attach the clipboard's image now, ahead of the message,
@@ -3903,7 +3970,7 @@ fn on_image_pasted(m: &mut Model, to: &SessionName, result: Result<(), ImageErro
 #[must_use]
 pub fn message_edited(
     m: &mut Model,
-    to: &SessionName,
+    to: &Recipient,
     result: Result<Option<String>, String>,
 ) -> Option<String> {
     let edited = match result {
@@ -3914,23 +3981,21 @@ pub fn message_edited(
             return None;
         }
     };
-    let room = crate::view::talk_room(m.size);
-    let Some(Compose::Editing { text, .. }) = m
-        .tracked_mut(to)
-        .and_then(|tracked| tracked.compose.as_mut())
-    else {
-        if edited.trim().is_empty() {
-            return None;
-        }
-        let called = m.called(to);
-        m.error(format!("the edited message was dropped: {called} is gone"));
-        return Some(edited);
-    };
-    *text = Message::from(edited.as_str());
-    if let Some(room) = room {
-        text.reveal(room);
+    let replaced = write(m, to, |text, _| *text = Message::from(edited.as_str()));
+    if replaced.is_some() || edited.trim().is_empty() {
+        return None;
     }
-    None
+    m.error(dropped(m, to));
+    Some(edited)
+}
+
+/// Why the message an editor gave back for `to` has no box to go in.
+pub fn dropped(m: &Model, to: &Recipient) -> String {
+    let why = match to {
+        Recipient::Agent(name) => format!("{} is gone", m.called(name)),
+        Recipient::NoRepo => says("its agent is starting").into_owned(),
+    };
+    format!("the edited message was dropped: {why}")
 }
 
 fn on_comment_key(m: &mut Model, mut draft: CommentDraft, key: &KeyEvent) -> Vec<Effect> {
@@ -4144,7 +4209,10 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
         if key.code == KeyCode::Esc {
             let (ticket, name) = (*ticket, launch.session());
             m.abandon(ticket);
-            m.follow = Some(Follow::Backgrounded { name, ticket });
+            m.follow = Some(Follow::Started {
+                name: Some(name),
+                ticket,
+            });
             m.overlay = Overlay::None;
         }
         return Vec::new();
@@ -4246,8 +4314,8 @@ fn submit(m: &mut Model) -> Vec<Effect> {
         landing: Landing::Preview,
     });
     m.launching.push((ticket, session.clone()));
-    m.follow = Some(Follow::Submitted {
-        name: session,
+    m.follow = Some(Follow::Started {
+        name: Some(session),
         ticket,
     });
     vec![Effect::Job(Job::Launch {
@@ -4399,11 +4467,14 @@ fn on_mouse(m: &mut Model, mouse: MouseEvent) -> Vec<Effect> {
     if m.peeking() {
         return Vec::new();
     }
+    let scrolling = matches!(
+        mouse.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    );
+    if clicked || scrolling {
+        stop_waiting(m);
+    }
     if let Some(cell) = CellPos::within(m.areas.terminal, at) {
-        let scrolling = matches!(
-            mouse.kind,
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-        );
         if clicked && m.shows_document() {
             m.focus_document();
             return Vec::new();
@@ -4852,8 +4923,8 @@ mod tests {
     fn listing_a_repo_doesnt_clobber_a_launch_being_followed() {
         let mut m = model(&[]);
         let ticket = m.ticket();
-        m.follow = Some(Follow::Submitted {
-            name: name("web"),
+        m.follow = Some(Follow::Started {
+            name: Some(name("web")),
             ticket,
         });
         update(
@@ -4865,8 +4936,8 @@ mod tests {
         );
         assert_eq!(
             m.follow,
-            Some(Follow::Submitted {
-                name: name("web"),
+            Some(Follow::Started {
+                name: Some(name("web")),
                 ticket,
             })
         );
@@ -6372,7 +6443,7 @@ mod tests {
         };
         let ticket = *ticket;
         update(&mut m, key(KeyCode::Esc));
-        assert!(matches!(m.follow, Some(Follow::Backgrounded { .. })));
+        assert!(matches!(m.follow, Some(Follow::Started { .. })));
         update(
             &mut m,
             Msg::Launched {
@@ -6384,7 +6455,7 @@ mod tests {
             },
         );
         assert!(
-            matches!(&m.follow, Some(Follow::Backgrounded { name: n, .. }) if *n == name("idle"))
+            matches!(&m.follow, Some(Follow::Started { name: Some(n), .. }) if *n == name("idle"))
         );
     }
 
@@ -7070,7 +7141,7 @@ mod tests {
             "navigating can't be undone by the late result"
         );
         assert!(
-            matches!(&m.follow, Some(Follow::Backgrounded { name, .. }) if name.as_str() == "add-dark-mode")
+            matches!(&m.follow, Some(Follow::Started { name: Some(name), .. }) if name.as_str() == "add-dark-mode")
         );
     }
 
@@ -8911,7 +8982,7 @@ mod tests {
             }
             update(&mut m, key(KeyCode::Char('s')));
             assert!(
-                matches!(&m.overlay, Overlay::Talk(to) if to.as_str() == "auth-refresh-2"),
+                matches!(&m.overlay, Overlay::Talk(Recipient::Agent(to)) if to.as_str() == "auth-refresh-2"),
                 "{:?}",
                 m.panel
             );
@@ -9071,7 +9142,7 @@ mod tests {
         let effects = talk_to(&mut m, AGENT, "");
         assert!(effects.is_empty());
         assert!(matches!(m.overlay, Overlay::Talk(_)), "the box stays");
-        assert!(status(&m).contains("type a message"));
+        assert!(status(&m).contains("type something"));
     }
 
     #[test]
@@ -9527,7 +9598,7 @@ mod tests {
             quote: None,
             text: "unsent".into(),
         });
-        m.overlay = Overlay::Talk(gone.clone());
+        m.overlay = Overlay::Talk(Recipient::Agent(gone.clone()));
         m.track(&gone).listed();
         forget_gone(&mut m);
         assert!(matches!(m.overlay, Overlay::None));
@@ -9538,7 +9609,7 @@ mod tests {
         );
 
         update(&mut m, Msg::Paste("late".into()));
-        m.overlay = Overlay::Talk(gone.clone());
+        m.overlay = Overlay::Talk(Recipient::Agent(gone.clone()));
         update(&mut m, key(KeyCode::Char('x')));
         update(&mut m, Msg::Paste("late".into()));
         assert!(m.tracked(&gone).is_none(), "no record is made for it");
@@ -9595,7 +9666,7 @@ mod tests {
         assert!(
             m.status
                 .as_ref()
-                .is_some_and(|s| s.text.contains("type a message first"))
+                .is_some_and(|s| s.text.contains("type something first"))
         );
     }
 
@@ -10440,7 +10511,7 @@ mod tests {
     }
 
     fn talk_of(m: &Model) -> Option<(Option<&str>, &str)> {
-        let Overlay::Talk(to) = &m.overlay else {
+        let Overlay::Talk(Recipient::Agent(to)) = &m.overlay else {
             return None;
         };
         match m.tracked(to)?.compose.as_ref()? {
@@ -11278,6 +11349,7 @@ mod tests {
     mod marks;
     mod nav_key;
     mod nav_toggle;
+    mod no_repo;
     mod paste;
     mod preview_scroll;
     mod pull_requests;

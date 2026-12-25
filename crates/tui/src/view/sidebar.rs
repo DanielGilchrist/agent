@@ -2166,7 +2166,7 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{fleet, fleet_beside, name, reported, reports};
-    use crate::model::{Overlay, Tab, Visibility};
+    use crate::model::{Errand, Overlay, Recipient, Tab, Visibility};
 
     const SIZES: [(u16, u16); 3] = [(200, 50), (100, 30), (80, 24)];
     const FLEETS: [usize; 5] = [0, 1, 2, 8, 20];
@@ -2949,7 +2949,7 @@ mod tests {
         for size in SIZES {
             let mut m = titled(1, LONG);
             m.set_cursor(Cursor::Entry(name("stats")));
-            m.overlay = Overlay::Talk(name("stats"));
+            m.overlay = Overlay::Talk(Recipient::Agent(name("stats")));
             let shown = screen(&render(&mut m, size)).join("\n");
             assert!(shown.contains(&format!("Send to {longer}")), "{shown}");
             press(&mut m, crossterm::event::KeyCode::Esc);
@@ -4224,7 +4224,7 @@ mod tests {
         let palette = SENTINEL;
         let ours = [1, 2, 3, 4, 5].map(|n| Some(Color::Rgb(n, n, n)));
         for size in SIZES {
-            let cases: [Surface; 12] = [
+            let cases: [Surface; 13] = [
                 (Focused::Agents, |_| Overlay::None),
                 (Focused::Agents, |_| {
                     removal_box(&stats_world(&["a", "site/b"], &[("site", work(1, 1))]))
@@ -4247,6 +4247,7 @@ mod tests {
                 (Focused::Agents, |m| {
                     Overlay::Broadcast(m.marks().expect("two are marked"))
                 }),
+                (Focused::Agents, |_| Overlay::Talk(Recipient::NoRepo)),
             ];
             for (panel, overlay) in cases {
                 let mut m = fleet(8);
@@ -4259,6 +4260,7 @@ mod tests {
                     );
                 }
                 m.palette = palette;
+                m.errand = not_started("pull stats");
                 for agent in ["obs-layout-4", "payroll-fix-3"] {
                     m.track(&name(agent)).mark = crate::marks::Mark::Marked;
                 }
@@ -4559,8 +4561,9 @@ mod tests {
             planning,
         };
         let next = match previous {
-            Overlay::None => (Says::Title, Overlay::Talk(name(UNSAID))),
-            Overlay::Talk(_) => (Says::Title, Overlay::Actions(name(UNSAID))),
+            Overlay::None => (Says::Title, Overlay::Talk(Recipient::Agent(name(UNSAID)))),
+            Overlay::Talk(Recipient::Agent(_)) => (Says::Nothing, Overlay::Talk(Recipient::NoRepo)),
+            Overlay::Talk(Recipient::NoRepo) => (Says::Title, Overlay::Actions(name(UNSAID))),
             Overlay::Actions(_) => {
                 let draft = CommentDraft {
                     to: name(UNSAID),
@@ -4689,7 +4692,7 @@ mod tests {
             comments: Vec::new(),
             ticket,
         });
-        m.overlay = Overlay::Talk(name(UNSAID));
+        m.overlay = Overlay::Talk(Recipient::Agent(name(UNSAID)));
         m
     }
 
@@ -6029,13 +6032,130 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_error_or_a_warning_is_shown_before_any_hint_but_keys_at_every_size() {
+        let failed = "obs-layout-4 didn't start: no such program";
+        for size in SIZES {
+            for panel in [
+                Focused::Agents,
+                Focused::activity(),
+                Focused::Changes { file: 0 },
+            ] {
+                let mut m = fleet(10);
+                m.set_cursor(Cursor::Entry(name("obs-layout-4")));
+                m.panel = panel;
+                let quiet = footer_of(&mut m, size);
+                let ticket = m.ticket();
+                let result = Err(Cause::message(failed.into()));
+                crate::update::update(&mut m, crate::worker::Msg::Launched { ticket, result });
+                let error = footer_of(&mut m, size);
+                m.warn(failed);
+                for footer in [error, footer_of(&mut m, size)] {
+                    assert!(footer.contains(failed), "{size:?} {footer}");
+                    assert!(footer.contains("? keys"), "{size:?} {footer}");
+                }
+                m.error(format!("{failed} {}", "at length ".repeat(40)));
+                let long = footer_of(&mut m, size);
+                assert!(long.contains(failed), "{size:?} {long}");
+                assert!(long.contains('…') && long.contains("? keys"), "{long}");
+                m.info(failed);
+                let told = footer_of(&mut m, size);
+                assert!(
+                    hint_words(&quiet).iter().all(|hint| told.contains(hint)),
+                    "{size:?} {told}"
+                );
+            }
+        }
+    }
+
     fn talking(m: &mut Model, quote: Option<crate::log::Quote>, text: &str) {
         let to = name("obs-layout-4");
         m.track(&to).compose = Some(crate::track::Compose::Editing {
             quote,
             text: text.into(),
         });
-        m.overlay = Overlay::Talk(to);
+        m.overlay = Overlay::Talk(Recipient::Agent(to));
+    }
+
+    const NOT_INSTALLED: &str = "Claude isn't installed: `claude` isn't on PATH";
+
+    fn not_started(text: &str) -> Errand {
+        Errand::Editing {
+            text: text.into(),
+            failed: Some(Cause::message(NOT_INSTALLED.into())),
+        }
+    }
+
+    fn errand_box(m: &mut Model, errand: Errand, size: (u16, u16)) -> Vec<String> {
+        m.errand = errand;
+        m.overlay = Overlay::Talk(Recipient::NoRepo);
+        screen(&render(m, size))
+    }
+
+    #[test]
+    fn the_box_for_an_agent_with_no_repo_fits_its_text_keys_and_why_it_failed_at_every_size() {
+        for size in SIZES {
+            for text in ["pull stats", &format!("{} the end", "word ".repeat(400))] {
+                let mut m = fleet(8);
+                let shown = errand_box(&mut m, not_started(text), size).join("\n");
+                for part in ["New agent, no repo", NOT_INSTALLED, "⏎ start", "Esc close"] {
+                    assert!(shown.contains(part), "{size:?} {part}\n{shown}");
+                }
+                let end = &text[text.len() - 5..];
+                assert!(shown.contains(end), "{size:?}\n{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_box_for_an_agent_with_no_repo_offers_only_what_its_keys_do() {
+        for size in SIZES {
+            let mut m = fleet(8);
+            let empty = errand_box(&mut m, Errand::default(), size).join("\n");
+            assert!(!empty.contains("⏎ start"), "{empty}");
+            assert!(empty.contains("alt-⏎ newline"), "{empty}");
+            let starting = Errand::Starting {
+                text: "pull stats".into(),
+                ticket: m.ticket(),
+            };
+            let starting = errand_box(&mut m, starting, size).join("\n");
+            assert!(starting.contains("Starting, no repo…"), "{starting}");
+            assert!(starting.contains("pull stats"), "{starting}");
+            assert!(!starting.contains("newline"), "{starting}");
+        }
+    }
+
+    #[test]
+    fn an_empty_list_offers_an_agent_with_no_repo() {
+        for size in SIZES {
+            let shown = screen(&render(&mut fleet(0), size)).join("\n");
+            assert!(shown.contains("n new agent   N no repo"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn no_repo_pushes_no_hint_but_the_repo_pickers_out_of_a_full_footer() {
+        for panel in [
+            Focused::Agents,
+            Focused::activity(),
+            Focused::Changes { file: 0 },
+        ] {
+            let footer = |width| {
+                let mut m = fleet(10);
+                m.set_cursor(Cursor::Entry(name("obs-layout-4")));
+                m.panel = panel.clone();
+                footer_of(&mut m, (width, 24))
+            };
+            let wide = footer(400);
+            assert!(wide.contains("N no repo"), "{wide}");
+            let every = hint_words(&wide).len();
+            for width in 80..400 {
+                let shown = footer(width);
+                if shown.contains("N no repo") {
+                    assert!(hint_words(&shown).len() + 1 >= every, "{width}: {shown}");
+                }
+            }
+        }
     }
 
     fn send_box(m: &mut Model) -> String {

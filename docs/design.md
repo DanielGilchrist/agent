@@ -6,7 +6,7 @@ The rules a change to the TUI has to follow. What each key does is in `crates/tu
 
 1. **Agents never move because of their state.** An agent stays in its repo, or under "no repo", and its card shows that it needs you. Only the inbox lists agents by who needs you, and its rows hold still while you are in it.
 2. **Only the user's keys move the cursor, change the tab or change what has the keys.** Nothing an agent does takes a diff away from someone reading it.
-3. **Typing into an agent is always deliberate.** `⏎`, `i`, the nav key and `focus_right` enter an agent. Everything else that goes to one (`0`, `a`, the switcher, a click, a finished launch) only shows it. The switcher starts one that isn't running and then shows it. If you move away while a session is starting, it is shown and not entered.
+3. **Typing into an agent is always deliberate.** `⏎`, `i`, the nav key and `focus_right` enter an agent. Everything else that goes to one (`0`, `a`, the switcher, a click, a finished launch) only shows it. The switcher starts one that isn't running and then shows it. If you move away while a session is starting, it isn't entered. What the `n` or `N` box started is selected and shown if you wait. Once that box is closed, any key, click, scroll or paste keeps your selection where it is.
 4. **Leaving is free.** The key that leaves an agent enters it again.
 5. **The mode is written out.** The badge says `NAV`, `AGENT` or `PEEK`, so it never depends on colour.
 6. **Confirmation matches what is lost.** See Confirming.
@@ -35,7 +35,7 @@ Three panels are stacked on the left and one fills the right.
 
 ### Status bar
 
-One row: the mode, the key hints, then the status message, then how many agents need you. Hints that don't fit are dropped by rank, `? keys` last. A message is cut to fit and never pushes a hint out. Errors stay until the next key. Warnings and info expire.
+One row: the mode, the key hints, then the status message, then how many agents need you. Hints that don't fit are dropped by rank, `? keys` last. An error or a warning gets the room it needs before the hints do, and is cut at the end when it is longer than the row, so what to do comes before why. Info is cut to fit and never pushes a hint out. Errors stay until the next key. Warnings and info expire.
 
 ### Truncation
 

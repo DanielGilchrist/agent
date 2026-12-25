@@ -1202,6 +1202,13 @@ pub const BINDINGS: &[Binding] = &[
         "Focus a listed repo, or add one from the catalogue or by path.",
     ),
     Binding::new(
+        &["N"],
+        PANELS,
+        SPARE,
+        Say("no repo"),
+        "New agent with no repo, in an empty folder of its own. Type what you want and Enter starts it. The keys that edit the text are those of s. Esc keeps it for the next N.",
+    ),
+    Binding::new(
         &["+", "_"],
         PANELS,
         Hidden,

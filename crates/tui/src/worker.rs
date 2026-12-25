@@ -15,7 +15,7 @@ use agent_core::model::{Checkout, Removable, Snapshot, Startable};
 use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
 use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, Fleet, Kill, Launch, Reached, RemovalPlan, Removed,
-    Restart, RestartApproval, StartFailed,
+    Restart, RestartApproval, Services, StartFailed,
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
@@ -61,6 +61,12 @@ pub enum Msg {
     Launched {
         ticket: Ticket,
         result: Result<Arrived, Cause>,
+    },
+    /// What came of making the agent with no repo asked for under `ticket`. It
+    /// follows a snapshot that lists the agent. An error left no agent.
+    Made {
+        ticket: Ticket,
+        result: Result<Startable, Cause>,
     },
     /// What came of the session shown for `ticket`, which always follows it.
     Started {
@@ -217,6 +223,13 @@ pub enum Outcome {
     Started(String),
     /// It exited successfully.
     Finished(String),
+}
+
+/// A request to make an agent with no repo, which isn't started.
+pub struct Making {
+    pub task: Prompt,
+    pub harness: HarnessId,
+    pub ticket: Ticket,
 }
 
 /// A session a launch reached, to show before it is known how it got on.
@@ -389,6 +402,10 @@ pub struct Workers {
     /// Restarts run one at a time, in the order sent, on a thread of their
     /// own because stopping a harness can take seconds.
     pub restarts: Sender<Restart>,
+    /// Agents with no repo are made on a thread of their own, so a removal in
+    /// progress doesn't hold one up.
+    pub makings: Sender<Making>,
+    maker: Option<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
     restarter: Option<JoinHandle<()>>,
     inspector: Arc<Inspector>,
@@ -484,19 +501,20 @@ impl Workers {
 
 impl Drop for Workers {
     /// Stops taking jobs and waits for the one in flight, however the TUI
-    /// exits, so quitting can't interrupt a removal halfway. Restarts still
-    /// waiting are dropped, and the one in flight finishes.
+    /// exits, so quitting can't interrupt a removal or a making halfway.
+    /// Restarts still waiting are dropped, and the one in flight finishes.
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
         let (closed, _) = mpsc::channel();
         drop(std::mem::replace(&mut self.jobs, closed));
         let (closed, _) = mpsc::channel();
         drop(std::mem::replace(&mut self.restarts, closed));
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-        if let Some(restarter) = self.restarter.take() {
-            let _ = restarter.join();
+        let (closed, _) = mpsc::channel();
+        drop(std::mem::replace(&mut self.makings, closed));
+        for thread in [&mut self.worker, &mut self.restarter, &mut self.maker] {
+            if let Some(thread) = thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -944,49 +962,13 @@ fn spawn_lookout(scan: &Scan, msgs: &Sender<Msg>) -> Arc<Lookout> {
 /// Two threads: one refreshes the snapshot, coalescing requests. The other
 /// runs user actions in order. A slow refresh never delays an action.
 pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Workers {
-    let (refresh, refresh_rx) = mpsc::channel::<()>();
-    {
-        let backend = Arc::clone(&backend);
-        let msgs = msgs.clone();
-        thread::spawn(move || {
-            let mut heard = HashMap::new();
-            let mut offered = (Vec::new(), Vec::new());
-            loop {
-                let msg = match refresh_rx.recv_timeout(ACTIVITY_POLL) {
-                    Ok(()) => {
-                        refresh_rx.try_iter().for_each(drop);
-                        let catalogue = discover::catalogue(sources.dirs());
-                        let warnings: Vec<String> =
-                            catalogue.warnings.iter().map(ToString::to_string).collect();
-                        if (&catalogue.repos, &warnings) != (&offered.0, &offered.1) {
-                            offered = (catalogue.repos.clone(), warnings.clone());
-                            let msg = Msg::Catalogue {
-                                repos: catalogue.repos.clone(),
-                                warnings,
-                            };
-                            if msgs.send(msg).is_err() {
-                                return;
-                            }
-                        }
-                        refreshed_snapshot(&backend, &catalogue)
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => match backend.store.activities() {
-                        Ok(activities) if activities != heard => {
-                            heard.clone_from(&activities);
-                            Msg::Activities(activities)
-                        }
-                        Ok(_) => continue,
-                        Err(e) => Msg::Done(Err(Cause::of(&e))),
-                    },
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                };
-                if msgs.send(msg).is_err() {
-                    return;
-                }
-            }
-        });
-    }
-
+    let snapshots = Arc::new(Snapshots::new(Arc::clone(&backend), msgs.clone()));
+    let refresh = spawn_refresher(
+        Arc::clone(&backend),
+        Arc::clone(&snapshots),
+        sources,
+        msgs.clone(),
+    );
     let inspector = spawn_inspectors(&backend, &msgs);
     let subagents = spawn_subagent_readers(&backend, &msgs);
     let (activities, outputs) = spawn_transcript_readers(&backend, &msgs);
@@ -1015,11 +997,20 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
     let pulls = spawn_pull_listers(&backend, &msgs);
     let (restarts, restarts_rx) = mpsc::channel::<Restart>();
     let stopping = Arc::new(AtomicBool::new(false));
-    let restarter = spawn_restarter(Arc::clone(&backend), msgs.clone(), restarts_rx, &stopping);
+    let restarter = spawn_restarter(
+        Arc::clone(&backend),
+        Arc::clone(&snapshots),
+        msgs.clone(),
+        restarts_rx,
+        &stopping,
+    );
+    let (makings, maker) = spawn_maker(Arc::clone(&backend), snapshots, msgs.clone());
     let (jobs, worker) = spawn_job_queue(backend, msgs, refresh.clone());
     Workers {
         jobs,
         restarts,
+        makings,
+        maker: Some(maker),
         stopping,
         restarter: Some(restarter),
         inspector,
@@ -1035,6 +1026,58 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
         refresh,
         worker: Some(worker),
     }
+}
+
+/// Refreshes the snapshot when asked, coalescing requests, and passes on what
+/// the harnesses reported in between.
+fn spawn_refresher(
+    backend: Arc<Backend>,
+    snapshots: Arc<Snapshots>,
+    sources: Sources,
+    msgs: Sender<Msg>,
+) -> Sender<()> {
+    let (refresh, refresh_rx) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        let mut heard = HashMap::new();
+        let mut offered = (Vec::new(), Vec::new());
+        loop {
+            let msg = match refresh_rx.recv_timeout(ACTIVITY_POLL) {
+                Ok(()) => {
+                    refresh_rx.try_iter().for_each(drop);
+                    let catalogue = discover::catalogue(sources.dirs());
+                    let warnings: Vec<String> =
+                        catalogue.warnings.iter().map(ToString::to_string).collect();
+                    if (&catalogue.repos, &warnings) != (&offered.0, &offered.1) {
+                        offered = (catalogue.repos.clone(), warnings.clone());
+                        let msg = Msg::Catalogue {
+                            repos: catalogue.repos.clone(),
+                            warnings,
+                        };
+                        if msgs.send(msg).is_err() {
+                            return;
+                        }
+                    }
+                    if snapshots.refresh(&catalogue).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => match backend.store.activities() {
+                    Ok(activities) if activities != heard => {
+                        heard.clone_from(&activities);
+                        Msg::Activities(activities)
+                    }
+                    Ok(_) => continue,
+                    Err(e) => Msg::Done(Err(Cause::of(&e))),
+                },
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            if msgs.send(msg).is_err() {
+                return;
+            }
+        }
+    });
+    refresh
 }
 
 /// The one queue every [`Job`] goes through: they run one at a time in the
@@ -1061,12 +1104,42 @@ fn spawn_job_queue(
     (jobs, worker)
 }
 
+fn spawn_maker(
+    backend: Arc<Backend>,
+    snapshots: Arc<Snapshots>,
+    msgs: Sender<Msg>,
+) -> (Sender<Making>, JoinHandle<()>) {
+    let (makings, rx) = mpsc::channel::<Making>();
+    let maker = thread::spawn(move || {
+        for making in rx {
+            make(&backend, &snapshots, &making, &msgs);
+        }
+    });
+    (makings, maker)
+}
+
+/// The snapshot goes first, so what is said of the agent calls it by its title.
+fn make(backend: &Backend, snapshots: &Snapshots, making: &Making, msgs: &Sender<Msg>) {
+    let svc = backend.services();
+    let made = svc
+        .harness(&making.harness)
+        .and_then(|harness| ops::make_no_repo(svc, &making.task, harness));
+    if made.is_ok() {
+        let _ = snapshots.take();
+    }
+    let _ = msgs.send(Msg::Made {
+        ticket: making.ticket,
+        result: made.map_err(|e| Cause::of(&e)),
+    });
+}
+
 /// Runs restarts in the order they come, each answered with a snapshot and
 /// then its own message. Once `stopping`, the ones still waiting are dropped.
 /// A flag does that because a receiver goes on yielding what was sent
 /// before its sender dropped.
 fn spawn_restarter(
     backend: Arc<Backend>,
+    snapshots: Arc<Snapshots>,
     msgs: Sender<Msg>,
     restarts: mpsc::Receiver<Restart>,
     stopping: &Arc<AtomicBool>,
@@ -1087,7 +1160,7 @@ fn spawn_restarter(
                 Err(e) => Finish::Failed(Cause::of(&e)),
             };
             let restarted = Msg::Restarted { name, finish };
-            if msgs.send(snapshot(&backend)).is_err() || msgs.send(restarted).is_err() {
+            if snapshots.take().is_err() || msgs.send(restarted).is_err() {
                 return;
             }
         }
@@ -1152,28 +1225,47 @@ fn run_action(label: &str, launch: &CommandLine, msgs: &Sender<Msg>) -> Result<O
     )))
 }
 
-fn refreshed_snapshot(backend: &Backend, catalogue: &discover::Catalogue) -> Msg {
-    let svc = backend.services();
-    match ops::refresh(svc, catalogue) {
-        Ok(refreshed) => {
-            ops::unpin_vanished(svc, &refreshed.vanished);
-            Msg::Snapshot(Ok((
-                refreshed.snapshot,
-                refreshed.warnings.iter().map(ToString::to_string).collect(),
-            )))
-        }
-        Err(e) => Msg::Snapshot(Err(Cause::of(&e))),
-    }
+/// Sends the snapshots the threads take. Each is taken and sent before the next
+/// is begun, so none arrives after one that saw more.
+struct Snapshots {
+    backend: Arc<Backend>,
+    msgs: Mutex<Sender<Msg>>,
 }
 
-fn snapshot(backend: &Backend) -> Msg {
-    Msg::Snapshot(
-        ops::snapshot(backend.services())
-            .map(|(snapshot, warnings)| {
-                (snapshot, warnings.iter().map(ToString::to_string).collect())
-            })
-            .map_err(|e| Cause::of(&e)),
-    )
+impl Snapshots {
+    fn new(backend: Arc<Backend>, msgs: Sender<Msg>) -> Self {
+        Self {
+            backend,
+            msgs: Mutex::new(msgs),
+        }
+    }
+
+    fn refresh(&self, catalogue: &discover::Catalogue) -> Result<(), mpsc::SendError<()>> {
+        self.send(|svc| {
+            let refreshed = ops::refresh(svc, catalogue)?;
+            ops::unpin_vanished(svc, &refreshed.vanished);
+            Ok((refreshed.snapshot, refreshed.warnings))
+        })
+    }
+
+    fn take(&self) -> Result<(), mpsc::SendError<()>> {
+        self.send(ops::snapshot)
+    }
+
+    fn send(
+        &self,
+        take: impl FnOnce(Services<'_>) -> ops::Result<(Snapshot, Vec<discover::Warning>)>,
+    ) -> Result<(), mpsc::SendError<()>> {
+        let msgs = self.msgs.lock().unwrap_or_else(PoisonError::into_inner);
+        msgs.send(Msg::Snapshot(
+            take(self.backend.services())
+                .map(|(snapshot, warnings)| {
+                    (snapshot, warnings.iter().map(ToString::to_string).collect())
+                })
+                .map_err(|e| Cause::of(&e)),
+        ))
+        .map_err(|_| mpsc::SendError(()))
+    }
 }
 
 fn image_error(result: ops::Result<()>) -> Result<(), ImageError> {
@@ -1690,6 +1782,124 @@ mod tests {
                 .starts_with("fix didn't start: no such program"),
             "{why}"
         );
+    }
+
+    fn making(backend: &Backend) -> Making {
+        Making {
+            task: "pull stats".parse().expect("a prompt"),
+            harness: backend.services().harnesses.default_harness().id().clone(),
+            ticket: crate::fixtures::fleet(1).ticket(),
+        }
+    }
+
+    #[test]
+    fn an_agent_made_and_not_started_is_an_idle_row_that_enter_starts_with_its_task() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let host = Arc::new(agent_core::testing::FakeHost::default());
+        let (backend, _) = backend_in(dir.path(), SharedHost(Arc::clone(&host)));
+        let (msgs, replies) = mpsc::channel();
+        let snapshots = Snapshots::new(Arc::clone(&backend), msgs.clone());
+        make(&backend, &snapshots, &making(&backend), &msgs);
+        let listed = replies.try_recv().expect("a snapshot comes first");
+        let Ok(Msg::Made { result: Ok(at), .. }) = replies.try_recv() else {
+            panic!("then the agent");
+        };
+        assert!(host.created.lock().expect("lock").is_empty());
+
+        let mut m = crate::fixtures::fleet(0);
+        m.harness = making(&backend).harness;
+        crate::update::update(&mut m, listed);
+        m.set_cursor(crate::model::Cursor::Entry(at.name()));
+        assert_eq!(m.called(&at.name()).to_string(), "pull stats");
+        let enter = KeyEvent::from(crossterm::event::KeyCode::Enter);
+        let mut effects = crate::update::update(&mut m, Msg::Key(enter));
+        let Some(crate::update::Effect::Job(job @ Job::Start { .. })) = effects.pop() else {
+            panic!("it starts");
+        };
+        assert!(run(&backend, job, &msgs).is_none());
+        assert_eq!(host.created.lock().expect("lock").len(), 1);
+        let record = backend.store.record(&at.name()).expect("reads");
+        let record = record.expect("is kept");
+        assert!(
+            record
+                .pending()
+                .is_some_and(agent_core::ports::PendingPrompt::has_a_task)
+        );
+        assert_eq!(record.task().map(Prompt::as_str), Some("pull stats"));
+    }
+
+    #[test]
+    fn a_snapshot_begun_before_an_agent_was_made_never_follows_the_one_that_lists_it() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let host = agent_core::testing::FakeHost::default();
+        let (backend, _) = backend_in(dir.path(), host);
+        let (msgs, replies) = mpsc::channel();
+        let snapshots = Snapshots::new(Arc::clone(&backend), msgs.clone());
+        let (began, begun) = mpsc::channel();
+        let (finish, finished) = mpsc::channel::<()>();
+        thread::scope(|s| {
+            let snapshots = &snapshots;
+            s.spawn(move || {
+                snapshots.send(|svc| {
+                    let older = ops::snapshot(svc);
+                    began.send(()).expect("is waited for");
+                    let _ = finished.recv_timeout(PATIENCE);
+                    older
+                })
+            });
+            begun.recv_timeout(PATIENCE).expect("one is being taken");
+            s.spawn(|| make(&backend, snapshots, &making(&backend), &msgs));
+            let early = replies.recv_timeout(std::time::Duration::from_millis(200));
+            finish.send(()).expect("is waited for");
+            assert!(early.is_err(), "a newer one waits for it");
+        });
+        let agents = |msg| match msg {
+            Ok(Msg::Snapshot(Ok((snapshot, _)))) => snapshot.entries().count(),
+            _ => panic!("a snapshot"),
+        };
+        let older = agents(replies.try_recv());
+        assert_eq!(agents(replies.try_recv()), older + 1);
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Msg::Made { result: Ok(_), .. })
+        ));
+    }
+
+    #[test]
+    fn a_making_that_made_nothing_is_an_error_with_no_snapshot() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::create_dir_all(dir.path().join("w")).expect("creates");
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("w/.no-repo")).expect("links");
+        let host = agent_core::testing::FakeHost::default();
+        let (backend, _) = backend_in(dir.path(), host);
+        let (msgs, replies) = mpsc::channel();
+        let snapshots = Snapshots::new(Arc::clone(&backend), msgs.clone());
+        make(&backend, &snapshots, &making(&backend), &msgs);
+        let answer = replies.try_recv();
+        assert!(matches!(answer, Ok(Msg::Made { result: Err(_), .. })));
+        assert!(replies.try_recv().is_err(), "nothing else is answered");
+    }
+
+    #[test]
+    fn a_busy_action_worker_holds_up_no_making_and_quitting_finishes_one() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let host = Arc::new(agent_core::testing::FakeHost::default());
+        let (backend, _) = backend_in(dir.path(), SharedHost(Arc::clone(&host)));
+        let (msgs, replies) = mpsc::channel();
+        let sources = Sources::default();
+        let workers = spawn(Arc::clone(&backend), sources, msgs);
+        let busy = host.written.lock().expect("lock");
+        let to = "fix".parse().expect("parses");
+        workers.jobs.send(Job::PasteImage { to }).expect("sent");
+        workers.makings.send(making(&backend)).expect("sent");
+        let made = |msg: Msg| matches!(msg, Msg::Made { result: Ok(_), .. });
+        let mut answers = std::iter::from_fn(|| replies.recv_timeout(PATIENCE).ok());
+        assert!(answers.any(made), "while the action worker waits");
+        drop(busy);
+
+        workers.makings.send(making(&backend)).expect("sent");
+        drop(workers);
+        assert!(replies.try_iter().any(made), "before quitting returns");
     }
 
     #[test]

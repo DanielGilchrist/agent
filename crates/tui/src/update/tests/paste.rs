@@ -61,7 +61,7 @@ fn ctrl_v_keeps_the_box_open_with_its_text() {
     let mut m = ready_box();
     type_text(&mut m, "look at this");
     ctrl_v(&mut m);
-    assert!(matches!(&m.overlay, Overlay::Talk(to) if to.as_str() == WHO));
+    assert!(matches!(&m.overlay, Overlay::Talk(Recipient::Agent(to)) if to.as_str() == WHO));
     assert_eq!(composing(&m, WHO), Some((None, "look at this".into())));
 }
 
@@ -132,7 +132,7 @@ fn a_nav_paste_opens_the_box_prefilled_with_cleaned_text_and_sends_nothing() {
     set_state(&mut m, WHO, done(), 1);
     m.set_cursor(Cursor::Entry(name(WHO)));
     let effects = update(&mut m, Msg::Paste("one\r\ntwo\x1b[31m\rthree".into()));
-    assert!(matches!(&m.overlay, Overlay::Talk(to) if to.as_str() == WHO));
+    assert!(matches!(&m.overlay, Overlay::Talk(Recipient::Agent(to)) if to.as_str() == WHO));
     assert_eq!(composing(&m, WHO), Some((None, "one\ntwo\nthree".into())));
     assert!(effects.is_empty(), "nothing is sent");
     let sent = update(&mut m, key(KeyCode::Enter));
@@ -179,7 +179,7 @@ fn a_nav_paste_to_a_held_agent_opens_the_box_as_s_does_and_keeps_the_text() {
         .insert(name(WHO), asking("rm?", 1));
     m.set_cursor(Cursor::Entry(name(WHO)));
     let effects = update(&mut m, Msg::Paste("text".into()));
-    assert!(matches!(&m.overlay, Overlay::Talk(to) if to.as_str() == WHO));
+    assert!(matches!(&m.overlay, Overlay::Talk(Recipient::Agent(to)) if to.as_str() == WHO));
     assert_eq!(composing(&m, WHO), Some((None, "text".into())));
     assert!(effects.is_empty());
     let sent = update(&mut m, key(KeyCode::Enter));
@@ -225,7 +225,7 @@ fn a_nav_paste_goes_to_the_agent_the_peek_shows_not_the_selected_one() {
     m.peek = Some(Peek::Pane);
     m.set_cursor(Cursor::Entry(name("obs-layout-4")));
     update(&mut m, Msg::Paste("hi".into()));
-    assert!(matches!(&m.overlay, Overlay::Talk(to) if to.as_str() == WHO));
+    assert!(matches!(&m.overlay, Overlay::Talk(Recipient::Agent(to)) if to.as_str() == WHO));
     assert_eq!(composing(&m, WHO), Some((None, "hi".into())));
 }
 

@@ -1,11 +1,11 @@
 use agent_core::activity::Hold;
 use agent_core::brand::says;
 use agent_core::model::Entry;
-use agent_core::names::{InvalidPrompt, Prompt, SessionName};
+use agent_core::names::{Prompt, SessionName};
 use agent_core::ops::{RemovalPlan, Restart, RestartApproval};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::{Effect, Job, ctrl, edit, let_go_of, restart, unreachable_state};
+use super::{Effect, Job, adds_line, edit, let_go_of, restart, unreachable_state, unsendable};
 use crate::cause::Cause;
 use crate::marks::{Broadcast, Bulk, Gather, Gathering, Marks, Sending, Several, Skipped};
 use crate::model::{
@@ -100,15 +100,8 @@ pub(super) fn on_broadcast_key(m: &mut Model, to: Marks, key: &KeyEvent) -> Vec<
             }
             return Vec::new();
         }
-        KeyCode::Enter
-            if key
-                .modifiers
-                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
-        {
-            text.insert('\n');
-        }
+        _ if adds_line(key) => text.insert('\n'),
         KeyCode::Enter => return send(m, to),
-        _ if ctrl(key, 'j') => text.insert('\n'),
         _ => edit(text, key, room.map(|r| r.columns)),
     }
     if let Some(room) = room {
@@ -138,15 +131,8 @@ fn send(m: &mut Model, to: Marks) -> Vec<Effect> {
     };
     let prompt = match parsed {
         Ok(prompt) => prompt,
-        Err(InvalidPrompt::Empty) => {
-            m.info("type a message first · Esc closes");
-            m.overlay = Overlay::Broadcast(to);
-            return Vec::new();
-        }
-        Err(InvalidPrompt::Control(c)) => {
-            m.info(format!(
-                "the message has a control character ({c:?}) · Esc closes"
-            ));
+        Err(why) => {
+            m.info(unsendable(why));
             m.overlay = Overlay::Broadcast(to);
             return Vec::new();
         }
