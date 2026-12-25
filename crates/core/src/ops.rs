@@ -13,8 +13,7 @@ use crate::activity::{
 use crate::conversation::OwnConversation;
 use crate::discover::{self, Warning};
 use crate::model::{
-    self, HostedRepo, HostedWorktree, Hosting, NOT_REMOVABLE_YET, Presence, Snapshot, Startable,
-    Unremovable,
+    self, HostedRepo, HostedWorktree, Hosting, Presence, Snapshot, Startable, Unremovable,
 };
 use crate::names::{
     AgentName, BranchName, Checkout, InvalidPrompt, NameError, NameLimit, Prompt, SessionName,
@@ -59,8 +58,6 @@ pub enum Error {
     },
     #[error("{}", self.told())]
     NotFound(SessionName),
-    #[error("{}", self.told())]
-    NotRemovableYet(SessionName),
     #[error("{0} is still being created. Try again in a moment")]
     Creating(AgentName),
     #[error("not inside a git repository (pass --repo)")]
@@ -210,7 +207,6 @@ impl Error {
             Self::NotFound(name) => {
                 Sentence::ending(format!("{} named ", says("no agent or session")), name)
             }
-            Self::NotRemovableYet(name) => Sentence::opening(name, format!(" {NOT_REMOVABLE_YET}")),
             Self::WorktreeGone { name, path } => Sentence::opening(
                 name,
                 format!(
@@ -309,7 +305,6 @@ impl Error {
     pub fn unremovable(name: SessionName, why: Unremovable) -> Self {
         match why {
             Unremovable::NothingThere => Self::NotFound(name),
-            Unremovable::NoRepo => Self::NotRemovableYet(name),
         }
     }
 }
@@ -527,10 +522,17 @@ pub(crate) enum Home {
 }
 
 impl Home {
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         match self {
             Self::Worktree(worktree) => worktree.path(),
             Self::Folder(folder) => folder.path(),
+        }
+    }
+
+    pub(crate) fn name(&self) -> &AgentName {
+        match self {
+            Self::Worktree(worktree) => worktree.name(),
+            Self::Folder(folder) => folder.name(),
         }
     }
 

@@ -371,10 +371,10 @@ fn a_name_a_folder_and_a_worktree_both_have_is_the_worktrees_until_a_session_is_
     let cwd = Some(folder.path().to_path_buf());
     w.add_session("fix", SessionStatus::Exited { cwd });
     assert_eq!(plan_for(&w, "fix").expect("plans").0, starts_at(&folder));
-    assert!(matches!(
-        removable(w.svc(), &session("fix")),
-        Err(Error::NotRemovableYet(_))
-    ));
+    assert_eq!(
+        removable(w.svc(), &session("fix")).expect("the folder"),
+        Removable::Folder(folder)
+    );
 }
 
 /// Directories a session of an ordinary agent's name may have been launched in.
@@ -615,24 +615,6 @@ fn a_restart_starts_the_agent_in_its_folder_again() {
     let created = w.host.created.lock().expect("lock");
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].pane.cwd(), folder.path());
-}
-
-#[test]
-fn removing_an_agent_with_no_repo_is_refused_whatever_its_session() {
-    let [live, exited] = LAUNCHED;
-    for status in [None, Some(live), Some(exited)] {
-        let w = World::new();
-        let folder = w.own_folder("stats");
-        if let Some(status) = status {
-            w.add_session("stats", status(Some(folder.path().into())));
-        }
-        let refused = removable(w.svc(), &session("stats")).expect_err("refused");
-        assert_eq!(refused.to_string(), "stats can't be removed yet");
-        assert_eq!(
-            entry(&w, "stats").removable(),
-            Err(model::Unremovable::NoRepo)
-        );
-    }
 }
 
 #[test]

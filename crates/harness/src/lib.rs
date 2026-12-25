@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
@@ -14,7 +15,8 @@ use agent_core::conversation::OwnConversation;
 use agent_core::names::Prompt;
 use agent_core::ports::{
     ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, Harnesses, LaunchCtx,
-    Launching, Log, Lookup, Outcome, PendingPrompt, Probe, Seen, TranscriptStamp, ends_with_report,
+    Launching, Log, Lookup, Maker, Outcome, PendingPrompt, Probe, Seen, TranscriptStamp,
+    ends_with_report,
 };
 use agent_core::process::{LaunchSpec, quiet};
 use serde::Deserialize;
@@ -89,6 +91,51 @@ const INHERITED_SESSION_ENV: &[&str] = &[
 /// environment Claude Code starts in moves it, not `--settings`.
 /// <https://code.claude.com/docs/en/env-vars>
 const TEMP_ROOT_ENV: &str = "CLAUDE_CODE_TMPDIR";
+
+/// Beside `claude-<uid>/` in the temporary root, seen under the scratch
+/// directories of agents on Claude Code 2.1. The last is its security plugin's.
+const OWN_TEMP: [&str; 4] = [
+    "cc-socks",
+    "cc-daemon",
+    "claude-host",
+    "claude-security-guidance",
+];
+
+/// `claude` of `claude-501`, for user 501.
+fn for_user<'a>(name: &'a str, uid: &str) -> Option<&'a str> {
+    name.strip_suffix(uid)?.strip_suffix('-')
+}
+
+fn is_session_uuid(name: &str) -> bool {
+    uuid::Uuid::try_parse(name).is_ok_and(|id| id.hyphenated().to_string() == name)
+}
+
+/// Who made what is at `inside` a temporary root of the user `uid`:
+///
+/// ```text
+/// cc-socks/  claude-host-<uid>/  claude-security-guidance-<uid>/
+/// claude-<uid>/bash-edit-diff/
+/// claude-<uid>/-<project>/<session uuid>/{started,tasks,images}
+/// claude-<uid>/-<project>/<session uuid>/scratchpad/    the agent writes here
+/// claude-<uid>/s/<12 digits>/scratchpad/                and here
+/// ```
+fn made_in_temp_root(inside: &Path, uid: &str) -> Maker {
+    let parts: Vec<Cow<'_, str>> = inside.iter().map(OsStr::to_string_lossy).collect();
+    let parts: Vec<&str> = parts.iter().map(AsRef::as_ref).collect();
+    let own = match parts.as_slice() {
+        [top, rest @ ..] if for_user(top, uid) == Some("claude") => match rest {
+            ["bash-edit-diff", ..] => true,
+            [project, session, "started" | "tasks" | "images", ..] => {
+                project.starts_with('-') && is_session_uuid(session)
+            }
+            [file] => file.starts_with("cache-break-state-") || file.starts_with("fswatch-probe-"),
+            _ => false,
+        },
+        [top, ..] => OWN_TEMP.contains(&for_user(top, uid).unwrap_or(top)),
+        [] => false,
+    };
+    if own { Maker::Harness } else { Maker::Agent }
+}
 
 pub struct Claude {
     id: HarnessId,
@@ -645,6 +692,10 @@ impl Harness for Claude {
 
     fn label(&self) -> &'static str {
         "claude"
+    }
+
+    fn maker(&self, inside: &Path) -> Maker {
+        made_in_temp_root(inside, &nix::unistd::getuid().to_string())
     }
 
     fn program(&self) -> &OsStr {
@@ -1902,6 +1953,48 @@ mod tests {
             settings.pointer("/permissions/additionalDirectories"),
             Some(&serde_json::json!(["/state/scratch/fix"]))
         );
+    }
+
+    #[test]
+    fn only_what_claude_keeps_for_itself_in_a_temporary_root_is_its_own() {
+        for own in [
+            "cc-socks/70238.sock",
+            "claude-host-501",
+            "claude-security-guidance-501/slot0.lock",
+            "claude-501/bash-edit-diff",
+            "claude-501/-w-stats/9a5b3284-9d64-4ec3-8bf7-a0344080ac80/started",
+            "claude-501/-w-stats/9a5b3284-9d64-4ec3-8bf7-a0344080ac80/tasks/b1.output",
+            "claude-501/-w-stats/9a5b3284-9d64-4ec3-8bf7-a0344080ac80/images",
+        ] {
+            assert_eq!(
+                made_in_temp_root(Path::new(own), "501"),
+                Maker::Harness,
+                "{own}"
+            );
+        }
+        for theirs in [
+            "notes.md",
+            "claude-501",
+            "claude-501/hits.txt",
+            "claude-501/-w-stats",
+            "claude-501/-w-stats/9a5b3284-9d64-4ec3-8bf7-a0344080ac80",
+            "claude-501/-w-stats/9a5b3284-9d64-4ec3-8bf7-a0344080ac80/scratchpad/a.md",
+            "claude-501/-w-stats/9a5b3284-9d64-4ec3-8bf7-a0344080ac80/notes/a.md",
+            "claude-501/dod/src/tasks/plan.md",
+            "claude-501/dod/9a5b3284-9d64-4ec3-8bf7-a0344080ac80/tasks/plan.md",
+            "claude-501/-w-stats/src/tasks/plan.md",
+            "claude-501/s/notes.md",
+            "claude-501/s/652802808078/scratchpad/plan.md",
+            "claude-502/s",
+            "claude-notes/tasks",
+            "tasks",
+        ] {
+            assert_eq!(
+                made_in_temp_root(Path::new(theirs), "501"),
+                Maker::Agent,
+                "{theirs}"
+            );
+        }
     }
 
     #[test]

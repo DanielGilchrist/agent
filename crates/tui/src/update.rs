@@ -8,9 +8,7 @@ use std::time::Duration;
 use agent_core::actions::{Action, CommandLine, Context, EventName, Invocation};
 use agent_core::activity::{Activity, AgentId, Hold, Standing, State, TranscriptRef};
 use agent_core::config::KeyField;
-use agent_core::model::{
-    Checkout, Entry, EntryState, NOT_REMOVABLE_YET, RepoKey, Snapshot, Unremovable,
-};
+use agent_core::model::{Checkout, Entry, EntryState, RepoKey, Snapshot, Unremovable};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
 use agent_core::ops::{Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed};
 use agent_core::paths::{RepoRoot, Typed, typed_path};
@@ -3259,18 +3257,12 @@ fn kill_selected(m: &mut Model, selected: Option<Entry>) {
         Some((
             Reach::Other {
                 enter: Enter::Resurrect | Enter::Restart(_),
-                remove,
                 ..
             },
             entry,
         )) => {
             let called = m.called(entry.name());
-            m.info(match remove {
-                Err(Unremovable::NoRepo) => format!("{called} isn't running"),
-                Ok(_) | Err(Unremovable::NothingThere) => {
-                    format!("{called} isn't running. D removes it")
-                }
-            });
+            m.info(format!("{called} isn't running. D removes it"));
         }
         Some((Reach::Other { .. }, _)) | None => m.info("no session to kill"),
     }
@@ -3358,7 +3350,6 @@ fn request_removal(m: &mut Model) -> Vec<Effect> {
             Unremovable::NothingThere => {
                 format!("{} has nothing to remove", m.called(entry.name()))
             }
-            Unremovable::NoRepo => format!("{} {NOT_REMOVABLE_YET}", m.called(entry.name())),
         }),
         Reach::Restarting => m.info(format!("{} is restarting", m.called(entry.name()))),
     }
@@ -4283,8 +4274,16 @@ fn remove(m: &mut Model, approved: Approved) -> Vec<Effect> {
         | Deletes::Agent {
             session: SessionFate::Goes | SessionFate::GoesButScratch | SessionFate::GoesAlone(_),
             ..
+        }
+        | Deletes::Folder {
+            session: SessionFate::Goes | SessionFate::GoesButScratch | SessionFate::GoesAlone(_),
+            ..
         } => let_go_of(m, &approved.name()),
         Deletes::Agent {
+            session: SessionFate::Stays(_),
+            ..
+        }
+        | Deletes::Folder {
             session: SessionFate::Stays(_),
             ..
         } => {}
@@ -4510,22 +4509,57 @@ mod tests {
     }
 
     #[test]
-    fn removing_an_agent_with_no_repo_is_refused_and_asks_for_nothing() {
+    fn removing_an_agent_with_no_repo_asks_what_is_in_its_folder() {
         let mut m = crate::fixtures::fleet_beside(1, &["stats"]);
         m.set_cursor(Cursor::Entry(name("stats")));
         let effects = update(&mut m, key(KeyCode::Char('D')));
-        assert!(effects.is_empty());
-        assert!(matches!(m.overlay, Overlay::None));
-        let status = m.status.expect("says why");
-        assert_eq!(status.text, "stats can't be removed yet");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::Job(Job::PlanRemoval { target: agent_core::model::Removable::Folder(folder), .. })]
+                    if folder.name().as_str() == "stats"
+            ),
+            "asks for a plan"
+        );
+        assert!(matches!(m.overlay, Overlay::Planning { .. }));
     }
 
     #[test]
-    fn killing_an_exited_agent_with_no_repo_offers_no_key_that_would_remove_it() {
+    fn marking_an_agent_with_no_repo_leaves_it_out_of_a_removal() {
+        let mut m = crate::fixtures::fleet_beside(1, &["stats"]);
+        m.track(&name("stats")).mark = crate::marks::Mark::Marked;
+        assert!(update(&mut m, key(KeyCode::Char('D'))).is_empty());
+        let status = m.status.expect("says why");
+        assert!(
+            status.text.contains("remove it on its own"),
+            "{}",
+            status.text
+        );
+    }
+
+    #[test]
+    fn an_empty_folder_goes_with_y_and_one_with_files_only_with_a_capital_y() {
+        for (files, wrong, right) in [(false, 'Y', 'y'), (true, 'y', 'Y')] {
+            let world = agent_core::testing::World::new();
+            let folder = world.own_folder("stats");
+            if files {
+                std::fs::write(folder.path().join("a"), "x").expect("writes");
+            }
+            let plan = crate::fixtures::planned_removal(&world, "stats");
+            let mut m = crate::fixtures::fleet_beside(1, &["stats"]);
+            m.overlay = Overlay::Confirm(Confirm::Remove(plan.into()));
+            assert!(update(&mut m, key(KeyCode::Char(wrong))).is_empty());
+            let effects = update(&mut m, key(KeyCode::Char(right)));
+            assert!(matches!(effects.as_slice(), [Effect::Job(Job::Remove(_))]));
+        }
+    }
+
+    #[test]
+    fn killing_an_exited_agent_with_no_repo_says_what_removes_it() {
         let mut m = crate::fixtures::exited_with_no_repo("stats", "pull stats");
         assert!(update(&mut m, key(KeyCode::Char('d'))).is_empty());
         let status = m.status.expect("says why");
-        assert_eq!(status.text, "pull stats isn't running");
+        assert_eq!(status.text, "pull stats isn't running. D removes it");
     }
 
     #[test]

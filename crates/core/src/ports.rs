@@ -13,6 +13,7 @@ use crate::activity::{
     Activity, AgentId, Current, Launched, MainEvent, Move, Reported, Run, Standing, TaskId, ToolId,
     TranscriptRef,
 };
+use crate::contents::{NestedRepo, Unsaved};
 use crate::conversation::OwnConversation;
 use crate::model::{self, Head, Presence, Running, Worktree};
 use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName};
@@ -586,6 +587,10 @@ pub trait Vcs: Send + Sync {
     /// remote ref (work on a detached HEAD).
     fn unreachable_commits(&self, checkout: &model::Checkout) -> Result<usize, CommandError>;
     fn delete_branch(&self, repo: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError>;
+    /// What deleting the directory `repo` is in would lose of it. Commits and
+    /// stashes kept in a git directory outside that one aren't lost. Commits
+    /// only a remote on this machine has are, since that can go too.
+    fn unsaved(&self, repo: &NestedRepo) -> Result<Option<Unsaved>, CommandError>;
     /// The local branches created in `worktree` while it existed, read from
     /// reflogs, which `git worktree prune` deletes with the worktree's
     /// admin dir: call it before. A branch counts when its own reflog
@@ -1333,12 +1338,25 @@ impl Lookup {
     }
 }
 
+/// Who made what is at a path in an agent's scratch directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maker {
+    /// The harness, for itself, along with anything under it.
+    Harness,
+    /// The agent, or not only the harness.
+    Agent,
+}
+
 /// A coding agent (Claude Code, …): how to start or resume it in a worktree
 /// and how to type into it.
 pub trait Harness: Send + Sync {
     fn id(&self) -> &HarnessId;
     /// A short human name, e.g. "claude".
     fn label(&self) -> &'static str;
+    /// Who made what is at `inside`, a path within a scratch directory.
+    fn maker(&self, _inside: &Path) -> Maker {
+        Maker::Agent
+    }
     /// The program `launch` starts, as a path or a name to find on the
     /// `PATH`. Nothing is created or stopped for a launch it is missing for.
     fn program(&self) -> &OsStr;

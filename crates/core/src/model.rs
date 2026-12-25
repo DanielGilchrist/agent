@@ -259,19 +259,16 @@ impl Startable {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Removable {
     Worktree(AgentWorktree),
+    Folder(OwnFolder),
     /// A session with no agent worktree (a main checkout, an adopted or
     /// orphan session): only the session goes.
     Session(ListedSession),
 }
 
-/// What is said of an agent [`Unremovable::NoRepo`], after its name.
-pub const NOT_REMOVABLE_YET: &str = "can't be removed yet";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unremovable {
     /// A main checkout with no session.
     NothingThere,
-    NoRepo,
 }
 
 /// A session as it was listed, so another that has its name by the time it is
@@ -500,7 +497,7 @@ impl Entry {
             EntryKind::Adopted { session, .. } | EntryKind::Orphan { session } => {
                 Ok(Removable::Session(session.into()))
             }
-            EntryKind::NoRepo { .. } => Err(Unremovable::NoRepo),
+            EntryKind::NoRepo { folder, .. } => Ok(Removable::Folder(folder.at().clone())),
         }
     }
 

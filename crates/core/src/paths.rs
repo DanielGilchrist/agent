@@ -77,7 +77,7 @@ pub fn normalise(path: &Path) -> PathBuf {
 }
 
 /// `path` with the links in the part of it that exists followed.
-pub(crate) fn resolved(path: &Path) -> PathBuf {
+pub fn resolved(path: &Path) -> PathBuf {
     path.ancestors()
         .find_map(|existing| {
             let real = existing.canonicalize().ok()?;
@@ -449,9 +449,20 @@ impl Layout {
         Some(self.own_folder(name.to_str()?.parse().ok()?))
     }
 
-    /// Every folder of an agent with no repo that's there, by name.
+    /// The own folder whose directory is exactly `path`.
+    pub fn own_folder_at(&self, path: &Path) -> Option<OwnFolder> {
+        self.enclosing_folder(path)
+            .filter(|folder| folder.path == path)
+    }
+
+    /// Every folder of an agent with no repo that's there, by name. Fails when
+    /// the directory they are in is a link, since what is past it isn't ours.
     pub fn own_folders(&self) -> io::Result<Vec<OwnFolder>> {
-        let entries = match std::fs::read_dir(self.own_folders_dir()) {
+        let dir = self.own_folders_dir();
+        if std::fs::symlink_metadata(&dir).is_ok_and(|found| found.is_symlink()) {
+            return Err(io::Error::other("it is a link"));
+        }
+        let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) => {
                 return match e.kind() {
@@ -645,6 +656,20 @@ mod tests {
             [folder("empty"), folder("stats")]
         );
         assert_eq!(layout.scan_states().expect("scans"), []);
+    }
+
+    #[test]
+    fn own_folders_past_a_link_are_an_error_and_never_listed() {
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        let layout = Layout::new(tmp.path().join("w")).expect("absolute");
+        std::fs::create_dir(layout.root()).expect("creates");
+        std::fs::create_dir_all(tmp.path().join("outside/mine")).expect("creates");
+        for to in ["outside", "nowhere"] {
+            let link = layout.own_folders_dir();
+            std::os::unix::fs::symlink(tmp.path().join(to), &link).expect("links");
+            assert!(layout.own_folders().is_err(), "{to}");
+            std::fs::remove_file(link).expect("deletes");
+        }
     }
 
     #[test]

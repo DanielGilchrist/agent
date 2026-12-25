@@ -2158,6 +2158,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use agent_core::activity::{Activity, AgentId, Common, Reported, State, ToolId};
+    use agent_core::contents::Work;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Cell;
@@ -2961,7 +2962,7 @@ mod tests {
         let mut m = crate::fixtures::fleet_doing(1, &[("stats", Some(LONG))]);
         m.set_cursor(Cursor::Entry(name("stats")));
         press(&mut m, crossterm::event::KeyCode::Char('E'));
-        let shown = screen(&render(&mut m, (200, 50)));
+        let shown = screen(&render(&mut m, (220, 50)));
         let bar = shown.last().expect("a status bar");
         assert!(bar.contains(&format!("scrollback of {short}")), "{bar}");
     }
@@ -4223,8 +4224,11 @@ mod tests {
         let palette = SENTINEL;
         let ours = [1, 2, 3, 4, 5].map(|n| Some(Color::Rgb(n, n, n)));
         for size in SIZES {
-            let cases: [Surface; 11] = [
+            let cases: [Surface; 12] = [
                 (Focused::Agents, |_| Overlay::None),
+                (Focused::Agents, |_| {
+                    removal_box(&stats_world(&["a", "site/b"], &[("site", work(1, 1))]))
+                }),
                 (Focused::Agents, |_| {
                     let mut switcher = crate::switcher::Switcher::default();
                     switcher.query.set_text("a".into());
@@ -5050,6 +5054,146 @@ mod tests {
             .chunks(width)
             .map(|row| row.iter().map(Cell::symbol).collect::<String>())
             .collect()
+    }
+
+    /// The agent with no repo `stats` with `files` in its folder, and what git
+    /// says of the `repos` there.
+    fn stats_world(files: &[&str], repos: &[(&str, Work)]) -> agent_core::testing::World {
+        let world = agent_core::testing::World::new();
+        let folder = world.own_folder("stats");
+        for file in files {
+            let file = folder.path().join(file);
+            std::fs::create_dir_all(file.parent().expect("a parent")).expect("creates");
+            std::fs::write(file, "four").expect("writes");
+        }
+        for (repo, work) in repos {
+            world.nested(folder.path().join(repo), Some(*work));
+        }
+        world
+    }
+
+    fn work(uncommitted_files: usize, unpushed_commits: usize) -> Work {
+        Work {
+            uncommitted_files,
+            unpushed_commits,
+            stashes: 0,
+        }
+    }
+
+    fn removal_box(world: &agent_core::testing::World) -> Overlay {
+        let plan = crate::fixtures::planned_removal(world, "stats");
+        Overlay::Confirm(crate::model::Confirm::Remove(plan.into()))
+    }
+
+    /// The screen while the removal of `stats` is confirmed, and the colour of
+    /// the box's border.
+    fn removal_screen(world: &agent_core::testing::World, size: (u16, u16)) -> (String, Color) {
+        let mut m =
+            crate::fixtures::exited_with_no_repo("stats", "pull last week's github stats and rank");
+        m.overlay = removal_box(world);
+        let terminal = render(&mut m, size);
+        let buffer = terminal.backend().buffer();
+        let rows = screen(&terminal);
+        let (y, row) = rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.contains(" Remove pull"))
+            .expect("the box");
+        let title = row[..row.find(" Remove pull").expect("the title")]
+            .chars()
+            .count();
+        let corner = u16::try_from(title - 1).expect("on screen");
+        let corner = &buffer[(corner, u16::try_from(y).expect("on screen"))];
+        (rows.join("\n"), corner.fg)
+    }
+
+    fn assert_says(screen: &str, all: &[&str], context: &str) {
+        for said in all {
+            assert!(screen.contains(said), "{said:?} at {context}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn removing_an_agent_with_no_repo_says_its_folder_is_empty_at_every_size() {
+        for size in SIZES {
+            let (screen, border) = removal_screen(&stats_world(&[], &[]), size);
+            assert_says(
+                &screen,
+                &[
+                    "Remove pull last week's github stats and rank",
+                    "Deletes the session and its folder, which is empty.",
+                    "y remove",
+                    "n/Esc cancel",
+                ],
+                &format!("{size:?}"),
+            );
+            assert_eq!(Some(border), crate::view::warning().fg);
+        }
+    }
+
+    #[test]
+    fn removing_an_agent_with_no_repo_lists_what_is_only_in_its_folder_at_every_size() {
+        let files = [
+            "README.md",
+            "fetch.py",
+            "data/a.csv",
+            ".env",
+            "site/index.html",
+        ];
+        for size in SIZES {
+            let world = stats_world(&files, &[("site", work(2, 3))]);
+            let (screen, border) = removal_screen(&world, size);
+            assert_says(
+                &screen,
+                &[
+                    "Deletes the session and its folder.",
+                    "5 files, 20 bytes, will be deleted:",
+                    ".env  README.md  data  fetch.py  site",
+                    "site has 2 uncommitted files and 3 unpushed commits",
+                    "Y discard and remove",
+                    "n/Esc cancel",
+                ],
+                &format!("{size:?}"),
+            );
+            assert_eq!(Some(border), crate::view::error().fg);
+        }
+    }
+
+    #[test]
+    fn a_crowded_removal_cuts_the_names_in_the_folder_and_never_what_is_lost_or_the_keys() {
+        let files: Vec<String> = (0..300).map(|n| format!("a-file-of-notes-{n}")).collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let repos: Vec<String> = (0..60)
+            .map(|n| format!("deep/in/the/folder/repo-{n}"))
+            .collect();
+        let repos: Vec<_> = repos.iter().map(|at| (at.as_str(), work(1, 0))).collect();
+        for size in SIZES {
+            let world = stats_world(&files, &repos);
+            world.existing_worktree("stats");
+            let cwd = Some(world.own_folder("stats").path().to_path_buf());
+            world.add_session("stats", agent_core::ports::SessionStatus::Exited { cwd });
+            let (screen, _) = removal_screen(&world, size);
+            assert_says(
+                &screen,
+                &[
+                    "300 files, 1.2 KB, will be deleted:",
+                    " more",
+                    "repo-0 has 1 uncommitted file",
+                    "more repos have work only here",
+                    "Any scratch directory stays",
+                    "Y discard and remove",
+                    "n/Esc cancel",
+                ],
+                &format!("{size:?}"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_could_disguise_a_file_or_draw_over_the_box_is_shown_as_text() {
+        let world = stats_world(&["a\nb\u{1b}[2J", "\u{200b}"], &[]);
+        let (screen, _) = removal_screen(&world, (80, 24));
+        assert_says(&screen, &["a b", "\\u{200b}"], "80x24");
     }
 
     #[test]

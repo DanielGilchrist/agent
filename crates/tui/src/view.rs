@@ -1,16 +1,18 @@
 use agent_core::activity::Hold;
-use agent_core::brand::{Symbol, says, symbol};
+use agent_core::brand::{Symbol, capitalised, says, symbol};
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use agent_core::actions::Kind;
 use agent_core::config::KeyField;
+use agent_core::contents::{Contents, Held, RepoLoss, Tally};
 use agent_core::model::{Called, Entry, Head, Repo, Running};
 use agent_core::names::{Checkout, NameLimit, SessionName};
-use agent_core::ops::{BackgroundFate, Deletes, DoomedBranch};
+use agent_core::ops::{BackgroundFate, Deletes, DoomedBranch, Hazard};
 use agent_core::ports::{BranchPullRequest, PullRequestState, SurvivorState};
 use agent_core::several::Several;
 use agent_core::tenancy::{SCRATCH_MAY_BE_IN_USE, ScratchFate, SessionFate};
@@ -1839,6 +1841,8 @@ fn heading_room(area: Rect) -> usize {
 
 /// Columns of a confirmation's width that aren't a row's.
 const CONFIRM_INSET: usize = 6;
+/// Rows of its height that aren't.
+const CONFIRM_ROWS: usize = 4;
 
 /// What a confirmation says: its title, the lines under it, the keys on
 /// its border and the colour of that border.
@@ -1849,8 +1853,26 @@ struct ConfirmCard {
     border: Style,
 }
 
-/// `room` is the most columns a row can have.
-fn confirm_card(m: &Model, confirm: &Confirm, room: usize) -> ConfirmCard {
+/// The most columns a row of a confirmation can have, and the most rows it
+/// shows.
+#[derive(Clone, Copy)]
+struct CardRoom {
+    columns: usize,
+    rows: usize,
+}
+
+impl CardRoom {
+    fn on(screen: Rect) -> Self {
+        let columns = usize::from(box_width(screen.width, u16::MAX));
+        Self {
+            columns: columns.saturating_sub(CONFIRM_INSET),
+            rows: usize::from(screen.height.saturating_sub(2)).saturating_sub(CONFIRM_ROWS),
+        }
+    }
+}
+
+fn confirm_card(m: &Model, confirm: &Confirm, space: CardRoom) -> ConfirmCard {
+    let room = space.columns;
     let now = m.clock.wall();
     let warn = warning();
     let danger = error();
@@ -1892,15 +1914,20 @@ fn confirm_card(m: &Model, confirm: &Confirm, room: usize) -> ConfirmCard {
         Confirm::MarkedRestarts(bulk) => marked_restarts_card(m, bulk, now, room),
         Confirm::Remove(proposal) => {
             let plan = proposal.plan();
+            let background = background_line(m, plan.background());
             let mut body = match plan.deletes() {
                 Deletes::Agent {
                     worktree: _,
                     session,
                     branches,
-                } => agent_removal_lines(session, branches),
-                Deletes::Session { scratch } => session_removal_lines(scratch),
+                } => followed_by(background, agent_removal_lines(session, branches)),
+                Deletes::Session { scratch } => {
+                    followed_by(background, session_removal_lines(scratch))
+                }
+                Deletes::Folder { session, contents } => {
+                    folder_removal_lines(session, contents, background, space)
+                }
             };
-            body.extend(background_line(m, plan.background()).map(Line::raw));
             body.extend(
                 plan.worktree_hazards()
                     .iter()
@@ -2203,6 +2230,11 @@ fn background_line(m: &Model, background: &BackgroundFate) -> Option<String> {
     }
 }
 
+fn followed_by(last: Option<String>, mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    lines.extend(last.map(Line::raw));
+    lines
+}
+
 fn session_removal_lines(scratch: &ScratchFate) -> Vec<Line<'static>> {
     let alone = "Deletes the session. No files or branches are touched.";
     match scratch {
@@ -2219,31 +2251,29 @@ fn session_removal_lines(scratch: &ScratchFate) -> Vec<Line<'static>> {
     }
 }
 
+/// What outlives the removal of an agent that did `session` to its session.
+fn what_stays(session: &SessionFate) -> Option<String> {
+    match session {
+        SessionFate::Goes => None,
+        SessionFate::GoesButScratch => Some(format!("{SCRATCH_MAY_BE_IN_USE}.")),
+        SessionFate::GoesAlone(keeper) => Some(format!("{keeper}.")),
+        SessionFate::Stays(bystander) => Some(format!("The session stays. {bystander}.")),
+    }
+}
+
 fn agent_removal_lines(
     session: &SessionFate,
     branches: Option<&Several<DoomedBranch>>,
 ) -> Vec<Line<'static>> {
-    let (with_branches, alone, stays) = match session {
-        SessionFate::Goes => (
-            "the session, the worktree",
-            "the session and the worktree",
-            None,
-        ),
-        SessionFate::GoesButScratch => (
-            "the session, the worktree",
-            "the session and the worktree",
-            Some(Line::raw(format!("{SCRATCH_MAY_BE_IN_USE}."))),
-        ),
-        SessionFate::GoesAlone(keeper) => (
+    let (with_branches, alone) = match session {
+        SessionFate::Goes | SessionFate::GoesButScratch => {
+            ("the session, the worktree", "the session and the worktree")
+        }
+        SessionFate::GoesAlone(_) => (
             "any session it has, the worktree",
             "the worktree and any session it has",
-            Some(Line::raw(format!("{keeper}."))),
         ),
-        SessionFate::Stays(bystander) => (
-            "the worktree",
-            "the worktree",
-            Some(Line::raw(format!("The session stays. {bystander}."))),
-        ),
+        SessionFate::Stays(_) => ("the worktree", "the worktree"),
     };
     let mut lines = match branches {
         Some(branches) => {
@@ -2256,8 +2286,160 @@ fn agent_removal_lines(
         }
         None => vec![Line::raw(format!("Deletes {alone}. It created no branch."))],
     };
-    lines.extend(stays);
+    lines.extend(what_stays(session).map(Line::raw));
     lines
+}
+
+/// The most rows the names in a folder take.
+const NAMES_ROWS: usize = 4;
+
+/// `names` side by side in at most `rows` rows of `columns`, then how many
+/// more there are.
+fn name_rows(names: &Several<OsString>, columns: usize, rows: usize) -> Vec<String> {
+    let total = names.count().get();
+    let fits = rows.saturating_mul(columns);
+    let shown: Vec<String> = names
+        .iter()
+        .take(fits)
+        .map(|name| {
+            let name = name.to_string_lossy();
+            let shown = agent_term::printable(&name, agent_term::Lines::Flatten);
+            if agent_core::visible::has_visible(&shown) {
+                truncate_end(&shown, columns)
+            } else {
+                truncate_end(&name.escape_debug().to_string(), columns)
+            }
+        })
+        .collect();
+    let laid_out = |count: usize| {
+        let more = (count < total).then(|| format!("+{} more", total - count));
+        let mut out: Vec<String> = Vec::new();
+        for word in shown.iter().take(count).chain(&more) {
+            match out.last_mut() {
+                Some(row) if row.width() + 2 + word.width() <= columns => {
+                    row.push_str("  ");
+                    row.push_str(word);
+                }
+                Some(_) | None => out.push(word.clone()),
+            }
+        }
+        out
+    };
+    (0..=shown.len())
+        .rev()
+        .map(laid_out)
+        .find(|out| out.len() <= rows)
+        .unwrap_or_default()
+}
+
+fn tallied(tally: Tally) -> String {
+    match tally.size() {
+        Some(size) => format!("{}, {size},", tally.count()),
+        None => tally.count(),
+    }
+}
+
+/// What removing an agent with no repo says. Only the names in its folder,
+/// and which repos past the first, give way when `room` is short: what is
+/// lost is always said.
+fn folder_removal_lines(
+    session: &SessionFate,
+    contents: &Contents,
+    background: Option<String>,
+    room: CardRoom,
+) -> Vec<Line<'static>> {
+    let danger = error().add_modifier(Modifier::BOLD);
+    let deletes = match session {
+        SessionFate::Goes | SessionFate::GoesButScratch => "the session and its folder",
+        SessionFate::GoesAlone(_) => "any session it has and its folder",
+        SessionFate::Stays(_) => "its folder",
+    };
+    let wrapped = |text: String, style: Style| {
+        wrap(&text, room.columns)
+            .into_iter()
+            .map(move |row| Line::styled(row, style))
+    };
+    let mut lines = Vec::new();
+    let names = match contents.folder() {
+        Held::Nothing => {
+            lines.extend(wrapped(
+                format!("Deletes {deletes}, which is empty."),
+                Style::new(),
+            ));
+            None
+        }
+        Held::NoFiles => {
+            lines.extend(wrapped(
+                format!("Deletes {deletes}, which has no files."),
+                Style::new(),
+            ));
+            None
+        }
+        Held::Unread => {
+            lines.extend(wrapped(format!("Deletes {deletes}."), Style::new()));
+            None
+        }
+        Held::Files { tally, top } => {
+            lines.extend(wrapped(format!("Deletes {deletes}."), Style::new()));
+            let lost = format!("{} will be deleted:", tallied(tally));
+            lines.extend(wrapped(lost, danger));
+            Some(top)
+        }
+    };
+    let mut after: Vec<Line<'static>> = Vec::new();
+    if let Some(tally) = contents.scratch() {
+        let lost = format!(
+            "{} in its scratch directory will be deleted.",
+            tallied(tally)
+        );
+        after.extend(wrapped(lost, danger));
+    }
+    let gaps = contents.gaps().into_iter();
+    after.extend(gaps.flat_map(|gap| wrapped(capitalised(&format!("{gap}.")), danger)));
+    after.extend(
+        what_stays(session)
+            .into_iter()
+            .chain(background)
+            .flat_map(|text| wrapped(text, Style::new())),
+    );
+    let left = room.rows.saturating_sub(lines.len() + after.len());
+    let repos = repo_rows(
+        contents.repos(),
+        room.columns,
+        left.saturating_sub(usize::from(names.is_some())),
+    );
+    if let Some(names) = names {
+        let rows = left.saturating_sub(repos.len()).min(NAMES_ROWS);
+        let names = name_rows(names, room.columns.saturating_sub(2), rows);
+        lines.extend(names.into_iter().map(|row| Line::raw(format!("  {row}"))));
+    }
+    lines.extend(repos.into_iter().map(|row| Line::styled(row, danger)));
+    lines.extend(after);
+    lines
+}
+
+/// A row per repo with what is lost of it, then how many more there are.
+fn repo_rows(repos: &[RepoLoss], columns: usize, rows: usize) -> Vec<String> {
+    let shown = if repos.len() <= rows {
+        repos.len()
+    } else {
+        rows.saturating_sub(1)
+    };
+    let more = repos.len() - shown;
+    repos
+        .iter()
+        .take(shown)
+        .map(|repo| {
+            let loses = repo.loses();
+            let label = agent_term::printable(&repo.label(), agent_term::Lines::Flatten);
+            let label = truncate_start(&label, columns.saturating_sub(loses.width() + 1));
+            format!("{label} {loses}")
+        })
+        .chain((more > 0).then(|| match shown {
+            0 => format!("{more} repos have work only here"),
+            _ => format!("+{more} more repos have work only here"),
+        }))
+        .collect()
 }
 
 fn marked_rows<T>(
@@ -2308,7 +2490,7 @@ fn marked_removals_summary(bulk: &Bulk<Proposal>) -> &'static str {
         .go
         .iter()
         .filter_map(|proposal| match proposal.plan().deletes() {
-            Deletes::Agent { session, .. } => Some(session),
+            Deletes::Agent { session, .. } | Deletes::Folder { session, .. } => Some(session),
             Deletes::Session { .. } => None,
         })
         .collect();
@@ -2340,6 +2522,11 @@ fn marked_removals_summary(bulk: &Bulk<Proposal>) -> &'static str {
 fn marked_removals_card(m: &Model, bulk: &Bulk<Proposal>, room: usize) -> Card {
     let n = bulk.go.count();
     let danger = error().add_modifier(Modifier::BOLD);
+    let losing = |hazards: Vec<Hazard>| {
+        hazards
+            .into_iter()
+            .map(|hazard| Line::styled(format!("  {hazard}"), danger))
+    };
     let mut body = marked_rows(m, bulk, "", room, |proposal| {
         let plan = proposal.plan();
         let (deletes, branches) = match plan.deletes() {
@@ -2365,6 +2552,7 @@ fn marked_removals_card(m: &Model, bulk: &Bulk<Proposal>, room: usize) -> Card {
                 let rows = branches.map(|branches| branch_rows(branches, danger));
                 (deletes, rows.unwrap_or_default())
             }
+            Deletes::Folder { .. } => ("folder".to_string(), losing(plan.hazards()).collect()),
             Deletes::Session { scratch } => {
                 let deletes = match scratch {
                     ScratchFate::Missing => "session only",
@@ -2396,11 +2584,7 @@ fn marked_removals_card(m: &Model, bulk: &Bulk<Proposal>, room: usize) -> Card {
         row.push(Span::styled(what, dim()));
         let mut rows = vec![Line::from(row)];
         rows.extend(branches);
-        rows.extend(
-            plan.worktree_hazards()
-                .iter()
-                .map(|h| Line::styled(format!("  {h}"), danger)),
-        );
+        rows.extend(losing(plan.worktree_hazards()));
         rows
     });
     body.push(Line::styled(marked_removals_summary(bulk), dim()));
@@ -2479,11 +2663,7 @@ fn draw_confirm(frame: &mut Frame<'_>, m: &Model, confirm: &Confirm) {
         body,
         keys,
         border,
-    } = confirm_card(
-        m,
-        confirm,
-        usize::from(box_width(frame.area().width, u16::MAX)).saturating_sub(CONFIRM_INSET),
-    );
+    } = confirm_card(m, confirm, CardRoom::on(frame.area()));
     let content = body
         .iter()
         .map(Line::width)
@@ -2500,7 +2680,7 @@ fn draw_confirm(frame: &mut Frame<'_>, m: &Model, confirm: &Confirm) {
         .iter()
         .map(|l| l.width().div_ceil(inner_width).max(1))
         .sum();
-    let height = u16::try_from(wrapped + 4).unwrap_or(u16::MAX);
+    let height = u16::try_from(wrapped + CONFIRM_ROWS).unwrap_or(u16::MAX);
     let area = overlay_area(frame, area.width, height);
     clear_around(frame, area);
     let mut lines = vec![Line::raw("")];
@@ -3280,12 +3460,17 @@ mod tests {
         Proposal::from(crate::fixtures::planned_removal(world, agent))
     }
 
+    const ROOMY: CardRoom = CardRoom {
+        columns: 140,
+        rows: 40,
+    };
+
     fn texts(lines: &[Line<'_>]) -> Vec<String> {
         lines.iter().map(ToString::to_string).collect()
     }
 
     fn card(confirm: &Confirm) -> ConfirmCard {
-        confirm_card(&crate::fixtures::model("/w"), confirm, 140)
+        confirm_card(&crate::fixtures::model("/w"), confirm, ROOMY)
     }
 
     #[test]
@@ -3337,6 +3522,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_couldnt_be_read_in_a_folder_is_said_alone_and_among_marked_agents() {
+        use std::os::unix::fs::PermissionsExt;
+        let world = agent_core::testing::World::new();
+        let locked = world.own_folder("stats").path().join("locked");
+        std::fs::create_dir(&locked).expect("creates");
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&locked, mode).expect("changes");
+        };
+        mode(0o000);
+        let plan = crate::fixtures::planned_removal(&world, "stats");
+        mode(0o755);
+        let one = Confirm::Remove(plan.clone().into());
+        assert_eq!(
+            texts(&card(&one).body),
+            [
+                "Deletes the session and its folder.",
+                "Part of its folder couldn't be read.",
+            ]
+        );
+        let marked = Confirm::MarkedRemovals(Box::new(crate::marks::Bulk {
+            go: Several::of([plan.into()]).expect("one"),
+            skipped: Vec::new(),
+        }));
+        let marked = card(&marked);
+        assert_eq!(
+            texts(&marked.body)[..2],
+            ["stats  folder", "  part of its folder couldn't be read"]
+        );
+        assert_eq!(marked.border.fg, error().fg);
+    }
+
     /// `agent`'s removal while its name is the session of another checkout,
     /// or of nobody knows which.
     fn removal_leaving_a_session(
@@ -3385,7 +3603,7 @@ mod tests {
         let proposal = removal_with_branches(&world, "payroll-fix");
         let worktree = match proposal.plan().deletes() {
             Deletes::Agent { worktree, .. } => worktree.clone(),
-            Deletes::Session { .. } => panic!("a worktree"),
+            Deletes::Session { .. } | Deletes::Folder { .. } => panic!("a worktree"),
         };
         let other = world.layout.root().join("zoo/payroll-fix");
         std::fs::create_dir_all(other.join(".git")).expect("creates");

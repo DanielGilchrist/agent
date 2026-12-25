@@ -13,7 +13,7 @@ use crate::model::{
     Unreachable, Unrestartable,
 };
 use crate::worker::SendError;
-use agent_core::model::{NOT_REMOVABLE_YET, Unremovable, Unstartable};
+use agent_core::model::{Removable, Unremovable, Unstartable};
 
 /// `V` in [1]: marks the agent under the cursor, or unmarks it.
 pub(super) fn toggle(m: &mut Model) {
@@ -279,6 +279,10 @@ fn request_removals(m: &mut Model, marks: &Marks) -> Vec<Effect> {
             Reach::Other {
                 remove: Ok(target), ..
             } => {
+                if let Removable::Folder(_) = *target {
+                    left.push(skipped(name, "remove it on its own"));
+                    continue;
+                }
                 let ticket = m.ticket();
                 asked.push((ticket, name.clone()));
                 effects.push(Effect::Job(Job::PlanRemoval {
@@ -292,7 +296,6 @@ fn request_removals(m: &mut Model, marks: &Marks) -> Vec<Effect> {
                 name,
                 match why {
                     Unremovable::NothingThere => "nothing to remove",
-                    Unremovable::NoRepo => NOT_REMOVABLE_YET,
                 },
             )),
             Reach::Own => left.push(skipped(name, "this TUI runs in it")),

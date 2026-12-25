@@ -98,10 +98,6 @@ mod tests {
                 "no agent or session named zebrafish",
             ),
             (
-                Error::NotRemovableYet(name()),
-                "zebrafish can't be removed yet",
-            ),
-            (
                 Error::WorktreeGone {
                     name: name(),
                     path: path(),

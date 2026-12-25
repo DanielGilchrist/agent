@@ -13,6 +13,7 @@ use crate::activity::{
     Activity, Current, Event, Input, Launched, MainEvent, Move, Reported, Standing, Talk, TaskId,
     ToolId, TranscriptRef,
 };
+use crate::contents::{NestedRepo, Unsaved, Work};
 use crate::conversation::OwnConversation;
 use crate::model::{self, Head, HostedWorktree, ListedSession, Running, Startable, Worktree};
 use crate::names::{BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
@@ -23,7 +24,7 @@ use crate::ports::{
     CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase,
     Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError, HarnessId, Harnesses, Hint,
     HostError, Identity, LaunchCtx, LaunchId, Launching, ListError, Listing, Liveness, LocalBranch,
-    Lookup, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch,
+    Lookup, Maker, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch,
     RemoteRef, Rendering, Replaced, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo,
     SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState, TranscriptStamp, Unlisted,
     Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
@@ -64,6 +65,10 @@ pub struct FakeVcs {
     pub heads: Mutex<HashMap<PathBuf, Head>>,
     pub states: Mutex<HashMap<BranchName, BranchState>>,
     pub dirty: Mutex<HashMap<PathBuf, usize>>,
+    /// What a nested repo would lose, `None` when git can't read it.
+    pub nested: Mutex<HashMap<PathBuf, Option<Work>>>,
+    /// The repos [`Vcs::unsaved`] was asked about.
+    pub asked_unsaved: Mutex<Vec<NestedRepo>>,
     /// A worktree this has a harness process stopped in has a file that
     /// process left uncommitted.
     pub dirtied_by_stop: Mutex<Option<Journal>>,
@@ -100,6 +105,8 @@ impl FakeVcs {
             heads: Mutex::default(),
             states: Mutex::default(),
             dirty: Mutex::default(),
+            nested: Mutex::default(),
+            asked_unsaved: Mutex::default(),
             dirtied_by_stop: Mutex::default(),
             detached_commits: Mutex::default(),
             deleted: Mutex::default(),
@@ -326,6 +333,18 @@ impl Vcs for FakeVcs {
             .unwrap_or(0))
     }
 
+    fn unsaved(&self, repo: &NestedRepo) -> Result<Option<Unsaved>, CommandError> {
+        self.asked_unsaved.lock().expect("lock").push(repo.clone());
+        match self.nested.lock().expect("lock").get(repo.path()) {
+            Some(Some(work)) => Ok(Unsaved::of(*work)),
+            Some(None) => Err(CommandError::Parse {
+                command: "git status".into(),
+                detail: "not a git repository".into(),
+            }),
+            None => Ok(None),
+        }
+    }
+
     fn facts(&self, _: &model::Checkout) -> Result<WorktreeFacts, CommandError> {
         Ok(WorktreeFacts::unchanged(Compared::NoBase {
             checkout: Checkout::Detached("0000000".into()),
@@ -448,8 +467,13 @@ pub struct FakeHost {
     pub written: Mutex<Vec<(SessionName, Vec<u8>)>>,
     /// Creating a session fails, as when the host can't be reached.
     pub create_fails: Mutex<bool>,
+    /// A session someone starts once the sessions were listed this many more
+    /// times.
+    pub appears: Mutex<Option<(usize, SessionInfo)>>,
     /// Killing a session fails.
     pub kill_fails: Mutex<bool>,
+    /// The file the next session killed writes as it ends.
+    pub writes_when_killed: Mutex<Option<PathBuf>>,
     /// What another checkout starts under the name of the next session
     /// killed, before anything can look again.
     pub taken_over: Mutex<Option<SessionStatus>>,
@@ -617,6 +641,16 @@ impl SessionHost for FakeHost {
     }
 
     fn sessions(&self) -> Result<Vec<SessionInfo>, HostError> {
+        let mut appears = self.appears.lock().expect("lock");
+        *appears = match appears.take() {
+            Some((0, session)) => {
+                self.sessions.lock().expect("lock").push(session);
+                None
+            }
+            Some((left, session)) => Some((left - 1, session)),
+            None => None,
+        };
+        drop(appears);
         if *self.list_fails.lock().expect("lock") {
             return Err(HostError::Io {
                 context: "listing sessions".into(),
@@ -732,6 +766,9 @@ impl SessionHost for FakeHost {
                 context: format!("killing {name}").into(),
                 source: std::io::Error::other("no host"),
             });
+        }
+        if let Some(file) = self.writes_when_killed.lock().expect("lock").take() {
+            std::fs::write(file, "last words").expect("writes");
         }
         let listings = std::mem::take(&mut *self.kill_lag.lock().expect("lock"));
         if listings > 0 {
@@ -903,6 +940,8 @@ pub struct MemStore {
     pub notes: Mutex<Vec<String>>,
     /// The sessions with a scratch directory.
     pub scratches: Mutex<Vec<SessionName>>,
+    /// Where they are on disk, for a test that puts files in them.
+    pub scratches_in: Mutex<Option<PathBuf>>,
     /// Deleting a scratch directory fails.
     pub scratch_fails: AtomicBool,
     pub journal: Journal,
@@ -1019,7 +1058,10 @@ impl Store for MemStore {
             .lock()
             .expect("lock")
             .contains(name)
-            .then(|| Self::scratch_path(name)))
+            .then(|| match &*self.scratches_in.lock().expect("lock") {
+                Some(root) => root.join(name.as_str()),
+                None => Self::scratch_path(name),
+            }))
     }
 
     fn remove_scratch(&self, own: &OwnName) -> Result<(), StoreError> {
@@ -1275,6 +1317,14 @@ impl Harness for FakeHarness {
         "fake"
     }
 
+    fn maker(&self, inside: &Path) -> Maker {
+        if inside.starts_with("harness") {
+            Maker::Harness
+        } else {
+            Maker::Agent
+        }
+    }
+
     fn program(&self) -> &OsStr {
         OsStr::new(if self.missing.load(Ordering::SeqCst) {
             "/nonexistent/fake"
@@ -1498,6 +1548,12 @@ impl World {
         let folder = self.layout.own_folder(name.parse().expect("parses"));
         std::fs::create_dir_all(folder.path()).expect("creates");
         folder
+    }
+
+    /// A git repo at `path` with `work` in it, or that git can't read.
+    pub fn nested(&self, path: PathBuf, work: Option<Work>) {
+        std::fs::create_dir_all(path.join(".git")).expect("creates");
+        self.vcs.nested.lock().expect("lock").insert(path, work);
     }
 
     /// `name` has a record, and was never launched.

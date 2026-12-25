@@ -376,20 +376,15 @@ fn restart_from_inside_the_agents_own_session_starts_it_again() {
 }
 
 #[test]
-fn an_agent_with_no_repo_is_listed_without_one_and_not_removed_even_after_git_init() {
+fn an_agent_with_no_repo_is_listed_without_one_and_is_the_one_meant_in_its_folder() {
     let scratch = Scratch::new();
     let folder = scratch.path("wt/.no-repo/stats");
     std::fs::create_dir_all(&folder).expect("creates");
     git_at(&folder, 50, &["init", "-q"]);
-
-    let refusal = "Error: stats can't be removed yet";
-    let by_name = scratch.agent(&["rm", "stats"]);
-    assert_eq!(text(&by_name.stderr), refusal);
     let inside = |args: &[&str]| {
         let mut command = scratch.command(args);
         command.current_dir(&folder).output().expect("runs")
     };
-    assert_eq!(text(&inside(&["rm"]).stderr), refusal);
     assert!(!inside(&["repo"]).status.success());
     assert!(!inside(&["add"]).status.success());
     assert!(inside(&["pin"]).status.success(), "it is the one meant");
@@ -408,4 +403,55 @@ fn an_agent_with_no_repo_is_listed_without_one_and_not_removed_even_after_git_in
             vec!["-", "stats", "idle", "pinned", &path],
         ]
     );
+}
+
+#[test]
+fn rm_of_an_agent_with_no_repo_is_refused_with_the_count_of_its_files_unless_forced() {
+    let scratch = Scratch::new();
+    let folder = scratch.path("wt/.no-repo/stats");
+    std::fs::create_dir_all(folder.join("data")).expect("creates");
+    for file in ["fetch.py", "data/a.csv"] {
+        std::fs::write(folder.join(file), "four").expect("writes");
+    }
+    let tmp = scratch.path("state/agent/scratch/stats");
+    std::fs::create_dir_all(&tmp).expect("creates");
+    std::fs::write(tmp.join("notes.txt"), "x").expect("writes");
+    for name in [&["rm", "stats"][..], &["rm"]] {
+        let mut command = scratch.command(name);
+        let refused = command.current_dir(&folder).output().expect("runs");
+        assert!(!refused.status.success());
+        assert_eq!(
+            text(&refused.stderr),
+            "Error: refusing to remove stats: 2 files (8 bytes) in its folder, \
+             1 file (1 byte) in its scratch directory (re-run with --force to discard)"
+        );
+    }
+    assert!(folder.join("fetch.py").exists() && tmp.exists());
+
+    let forced = scratch.agent(&["rm", "--force", "stats"]);
+    assert!(forced.status.success(), "{}", text(&forced.stderr));
+    assert_eq!(text(&forced.stdout), "agent rm: removed stats");
+    assert_eq!(text(&forced.stderr), "");
+    assert!(!folder.exists() && !tmp.exists());
+    assert!(folder.parent().expect("a parent").exists());
+
+    std::fs::create_dir_all(&folder).expect("creates");
+    let empty = scratch.agent(&["rm", "stats"]);
+    assert!(empty.status.success(), "{}", text(&empty.stderr));
+    assert!(!folder.exists());
+}
+
+#[test]
+fn an_agent_with_no_repo_that_removes_itself_is_removed_by_a_process_that_outlives_it() {
+    let scratch = Scratch::new();
+    let folder = scratch.path("wt/.no-repo/stats");
+    std::fs::create_dir_all(&folder).expect("creates");
+    std::fs::write(folder.join("a"), "x").expect("writes");
+    let said = scratch.path("said");
+    let script = format!("'{AGENT}' rm --force > '{}' 2>&1; read x", said.display());
+    scratch.host("stats", &folder, &script);
+    let gone = eventually(WAIT, || !folder.exists() && !has_session(&scratch, "stats"));
+    let said = std::fs::read_to_string(&said).unwrap_or_default();
+    assert!(gone, "{said}");
+    assert!(said.contains("removing stats in the background"), "{said}");
 }

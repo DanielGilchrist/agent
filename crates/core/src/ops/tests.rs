@@ -1138,7 +1138,7 @@ fn doomed(plan: &RemovalPlan) -> Vec<(BranchName, Option<BranchLoss>)> {
             .flat_map(Several::iter)
             .map(|b| (b.name().clone(), b.loss()))
             .collect(),
-        Deletes::Session { .. } => Vec::new(),
+        Deletes::Session { .. } | Deletes::Folder { .. } => Vec::new(),
     }
 }
 
@@ -1247,7 +1247,7 @@ fn the_branch_the_agent_is_on_is_deleted_unless_it_is_proved_older_than_the_work
             .flat_map(Several::iter)
             .map(|b| (b.name().clone(), b.doom()))
             .collect(),
-        Deletes::Session { .. } => Vec::new(),
+        Deletes::Session { .. } | Deletes::Folder { .. } => Vec::new(),
     };
     assert_eq!(
         dooms(&plan),
@@ -2495,6 +2495,7 @@ fn a_start_found_after_the_command_asked_again_leaves_the_newer_question_open() 
     );
 }
 
+mod folder;
 mod launch;
 mod no_repo;
 mod removal;

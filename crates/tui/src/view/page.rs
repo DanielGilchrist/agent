@@ -3,6 +3,7 @@
 
 use agent_core::activity::{AgentId, TaskId};
 use agent_core::brand::{Symbol, symbol};
+use agent_core::contents::grouped;
 use agent_core::model::{Head, RepoKey};
 use agent_core::names::{CarriageReturn, SessionName, clean};
 use agent_core::ports::{
@@ -1224,7 +1225,7 @@ fn diff_rows_info(
             if *more > 0 {
                 rows.push(Line::from(vec![
                     gutter(),
-                    Span::styled(format!("{} more lines · e open", thousands(*more)), dim()),
+                    Span::styled(format!("{} more lines · e open", grouped(*more)), dim()),
                 ]));
             } else if rows.is_empty() {
                 rows.push(Line::from(vec![
@@ -1264,18 +1265,6 @@ fn size(bytes: u64) -> String {
         1024..1_048_576 => format!("{} KB", bytes / 1024),
         _ => format!("{} MB", bytes / 1_048_576),
     }
-}
-
-fn thousands(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1336,9 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn counts_read_with_separators() {
-        assert_eq!(thousands(12_340), "12,340");
-        assert_eq!(thousands(7), "7");
+    fn a_size_reads_in_whole_units() {
         assert_eq!(size(48 * 1024), "48 KB");
     }
 }

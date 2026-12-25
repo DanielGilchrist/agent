@@ -7,9 +7,10 @@ use super::background::{BackgroundFate, Halted, Kill, Shown, beside, halt};
 use super::{
     Error, Home, Own, Patience, Planned, Result, Services, find_home, find_session, io_error,
 };
+use crate::contents::{Contents, Gap, Held, Place, RepoLoss, Tally, plural};
 use crate::model::{Checkout, ListedSession, Removable, Running, ToStop};
 use crate::names::{AgentName, BranchName, SessionName};
-use crate::paths::{AgentWorktree, RepoRoot, TrashSlot};
+use crate::paths::{AgentWorktree, OwnFolder, RepoRoot, TrashSlot};
 use crate::ports::{BranchAge, BranchState};
 use crate::several::Several;
 use crate::tenancy::{Holder, Picked, Relook, ScratchFate, SessionFate, ShownHolder};
@@ -18,9 +19,13 @@ use crate::tenancy::{Holder, Picked, Relook, ScratchFate, SessionFate, ShownHold
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hazard {
     /// Modified, staged or untracked files.
-    Uncommitted { files: NonZeroUsize },
+    Uncommitted {
+        files: NonZeroUsize,
+    },
     /// Commits on a detached HEAD that no branch or remote holds.
-    Detached { commits: NonZeroUsize },
+    Detached {
+        commits: NonZeroUsize,
+    },
     Unmerged {
         branch: BranchName,
         ahead: NonZeroUsize,
@@ -31,11 +36,17 @@ pub enum Hazard {
         ahead: NonZeroUsize,
     },
     /// No default branch to compare against.
-    Unverifiable { branch: BranchName },
-}
-
-fn plural(n: NonZeroUsize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n.get() == 1 { one } else { many })
+    Unverifiable {
+        branch: BranchName,
+    },
+    Files {
+        tally: Tally,
+        place: Place,
+    },
+    /// What else could be lost with them.
+    Unseen(Gap),
+    /// Work in a repo inside them that no remote has.
+    Nested(RepoLoss),
 }
 
 impl fmt::Display for Hazard {
@@ -62,6 +73,21 @@ impl fmt::Display for Hazard {
                 )
             }
             Self::Unverifiable { branch } => write!(f, "can't tell whether {branch} is merged"),
+            Self::Files { tally, place } => {
+                let size = tally.size().map(|size| format!(" ({size})"));
+                let place = match place {
+                    Place::Folder => "folder",
+                    Place::Scratch => "scratch directory",
+                };
+                write!(
+                    f,
+                    "{}{} in its {place}",
+                    tally.count(),
+                    size.unwrap_or_default()
+                )
+            }
+            Self::Unseen(gap) => gap.fmt(f),
+            Self::Nested(repo) => repo.fmt(f),
         }
     }
 }
@@ -252,17 +278,6 @@ impl Survey {
         })
     }
 
-    /// The survey a removal goes by, which only counts once nothing of the
-    /// agent is left to change what is there.
-    fn last(
-        svc: Services<'_>,
-        repo: &RepoRoot,
-        worktree: &AgentWorktree,
-        _: &Halted,
-    ) -> Result<Self> {
-        Self::take(svc, repo, worktree)
-    }
-
     fn hazards(&self) -> Vec<Hazard> {
         self.losses
             .iter()
@@ -290,12 +305,112 @@ impl Survey {
     }
 }
 
+fn folder_hazards(contents: &Contents) -> Vec<Hazard> {
+    let folder = match contents.folder() {
+        Held::Files { tally, .. } => Some((tally, Place::Folder)),
+        Held::Nothing | Held::NoFiles | Held::Unread => None,
+    };
+    let scratch = contents.scratch().map(|tally| (tally, Place::Scratch));
+    folder
+        .into_iter()
+        .chain(scratch)
+        .map(|(tally, place)| Hazard::Files { tally, place })
+        .chain(contents.gaps().into_iter().map(Hazard::Unseen))
+        .chain(contents.repos().iter().cloned().map(Hazard::Nested))
+        .collect()
+}
+
+/// An agent's directory as a removal would find it, which goes to the trash.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Target {
-    Agent {
+enum Estate {
+    Worktree {
         worktree: AgentWorktree,
         repo: RepoRoot,
         survey: Box<Survey>,
+    },
+    Folder {
+        folder: OwnFolder,
+        contents: Box<Contents>,
+    },
+}
+
+impl Estate {
+    fn take(svc: Services<'_>, home: Home, fate: &SessionFate) -> Result<Self> {
+        Ok(match home {
+            Home::Worktree(worktree) => {
+                let repo = repo_of(svc, &worktree)?;
+                let survey = Box::new(Survey::take(svc, &repo, &worktree)?);
+                Self::Worktree {
+                    worktree,
+                    repo,
+                    survey,
+                }
+            }
+            Home::Folder(folder) => {
+                let contents = Box::new(Contents::look(svc, &folder, fate)?);
+                Self::Folder { folder, contents }
+            }
+        })
+    }
+
+    fn home(&self) -> Home {
+        match self {
+            Self::Worktree { worktree, .. } => Home::Worktree(worktree.clone()),
+            Self::Folder { folder, .. } => Home::Folder(folder.clone()),
+        }
+    }
+
+    fn hazards(&self) -> Vec<Hazard> {
+        match self {
+            Self::Worktree { survey, .. } => survey.hazards(),
+            Self::Folder { contents, .. } => folder_hazards(contents),
+        }
+    }
+
+    /// The look a removal goes by, which only counts once nothing of the
+    /// agent is left to change what is there. Refused when more would be
+    /// lost than was agreed to.
+    fn look_again(
+        &self,
+        svc: Services<'_>,
+        fate: &SessionFate,
+        agreed: Agreed,
+        _: &Halted,
+    ) -> Result<()> {
+        let changed = || Err(Error::Changed(self.home().name().session()));
+        match self {
+            Self::Worktree {
+                worktree,
+                repo,
+                survey,
+            } => {
+                let now = Survey::take(svc, repo, worktree)?;
+                if !now.same_target(survey) {
+                    return changed();
+                }
+                let found = now.hazards();
+                match agreed {
+                    Agreed::Nothing if !found.is_empty() => Err(Error::Hazards(found)),
+                    Agreed::Nothing | Agreed::Shown | Agreed::Anything => Ok(()),
+                }
+            }
+            Self::Folder { folder, contents } => {
+                let same = match agreed {
+                    Agreed::Nothing | Agreed::Shown => {
+                        contents.covers(&Contents::look(svc, folder, fate)?)
+                    }
+                    Agreed::Anything => contents.is_of(svc.layout, folder)?,
+                };
+                if same { Ok(()) } else { changed() }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    Agent {
+        estate: Estate,
         shown: ShownHolder,
     },
     Session {
@@ -339,7 +454,10 @@ impl Hazardous {
 
     /// Go ahead despite the hazards the user saw.
     pub fn force(self) -> Approved {
-        Approved(Box::new(Approval::Forced(*self.0)))
+        Approved {
+            plan: self.0,
+            agreed: Agreed::Shown,
+        }
     }
 }
 
@@ -356,45 +474,46 @@ pub enum Deletes<'a> {
         session: &'a SessionFate,
         branches: Option<&'a Several<DoomedBranch>>,
     },
+    /// The folder of an agent with no repo, with all that is in it, and what
+    /// `session` says of the session and all kept under its name.
+    Folder {
+        session: &'a SessionFate,
+        contents: &'a Contents,
+    },
 }
 
-/// What removal checks again just before deleting anything.
-enum Recheck {
-    /// Refuse if anything could now be lost.
-    Hazards,
-    /// The user accepted the losses, so only refuse if what would be
-    /// deleted changed.
-    TargetOnly,
+/// What the user agreed to lose, which the last look goes by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Agreed {
+    Nothing,
+    /// The hazards of the plan. A folder may hold no more than those. A
+    /// worktree has to be on the same branch with the same branches to delete.
+    Shown,
+    /// Whatever is in the folder by then, as long as it is the same folder.
+    Anything,
 }
 
-/// A removal the user has agreed to. Only [`RemovalPlan::approve`] and
-/// [`Hazardous::force`] make one.
+/// A removal the user has agreed to. Only [`RemovalPlan::approve`],
+/// [`Hazardous::force`] and [`RemovalPlan::discard`] make one.
 #[derive(Debug)]
-pub struct Approved(Box<Approval>);
-
-#[derive(Debug)]
-enum Approval {
-    /// Refused at removal time if anything changed or could be lost.
-    Clean(RemovalPlan),
-    /// Goes ahead despite the hazards the user saw, but still refused if the
-    /// worktree switched branch or its branches changed since.
-    Forced(RemovalPlan),
+pub struct Approved {
+    plan: Box<RemovalPlan>,
+    agreed: Agreed,
 }
 
-/// What the user agreed to lose.
+/// What the user agreed to lose without being shown it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Consent {
     /// Nothing: refuse if anything would be lost.
     Clean,
-    /// Unmerged commits and uncommitted files.
+    /// Unmerged commits and uncommitted files, or whatever is in the folder of
+    /// an agent with no repo when it goes. See [`RemovalPlan::discard`].
     Discard,
 }
 
 impl Approved {
     pub fn plan(&self) -> &RemovalPlan {
-        match &*self.0 {
-            Approval::Clean(plan) | Approval::Forced(plan) => plan,
-        }
+        &self.plan
     }
 
     pub fn name(&self) -> SessionName {
@@ -405,7 +524,7 @@ impl Approved {
 impl RemovalPlan {
     pub fn name(&self) -> SessionName {
         match &self.target {
-            Target::Agent { worktree, .. } => worktree.name().session(),
+            Target::Agent { estate, .. } => estate.home().name().session(),
             Target::Session { picked, .. } => picked.name().clone(),
         }
     }
@@ -413,7 +532,7 @@ impl RemovalPlan {
     /// Everything the removal would lose, the worktree's own first.
     pub fn hazards(&self) -> Vec<Hazard> {
         match &self.target {
-            Target::Agent { survey, .. } => survey.hazards(),
+            Target::Agent { estate, .. } => estate.hazards(),
             Target::Session { .. } => Vec::new(),
         }
     }
@@ -421,23 +540,38 @@ impl RemovalPlan {
     /// What the worktree itself would lose, apart from its branches.
     pub fn worktree_hazards(&self) -> Vec<Hazard> {
         match &self.target {
-            Target::Agent { survey, .. } => survey.losses.iter().map(|l| l.hazard()).collect(),
-            Target::Session { .. } => Vec::new(),
+            Target::Agent {
+                estate: Estate::Worktree { survey, .. },
+                ..
+            } => survey.losses.iter().map(|l| l.hazard()).collect(),
+            Target::Agent {
+                estate: Estate::Folder { .. },
+                ..
+            }
+            | Target::Session { .. } => Vec::new(),
         }
     }
 
     /// What removal deletes, for describing it.
     pub fn deletes(&self) -> Deletes<'_> {
         match &self.target {
-            Target::Agent {
-                worktree,
-                survey,
-                shown,
-                repo: _,
-            } => Deletes::Agent {
-                worktree,
-                session: &shown.fate,
-                branches: survey.branches.as_ref(),
+            Target::Agent { estate, shown } => match estate {
+                Estate::Worktree {
+                    worktree,
+                    survey,
+                    repo: _,
+                } => Deletes::Agent {
+                    worktree,
+                    session: &shown.fate,
+                    branches: survey.branches.as_ref(),
+                },
+                Estate::Folder {
+                    folder: _,
+                    contents,
+                } => Deletes::Folder {
+                    session: &shown.fate,
+                    contents,
+                },
             },
             Target::Session { scratch, .. } => Deletes::Session { scratch },
         }
@@ -460,24 +594,47 @@ impl RemovalPlan {
     /// Approval without forcing, refused when anything could be lost.
     pub fn approve(self) -> Result<Approved, Hazardous> {
         if self.hazards().is_empty() {
-            Ok(Approved(Box::new(Approval::Clean(self))))
+            Ok(Approved {
+                plan: Box::new(self),
+                agreed: Agreed::Nothing,
+            })
         } else {
             Err(Hazardous(Box::new(self)))
         }
     }
+
+    /// Approval by a user who wasn't shown the plan and asked for everything
+    /// to be discarded. A worktree that would have lost nothing when it was
+    /// planned is still held to that.
+    pub fn discard(self) -> Approved {
+        match &self.target {
+            Target::Agent {
+                estate: Estate::Folder { .. },
+                ..
+            } => Approved {
+                plan: Box::new(self),
+                agreed: Agreed::Anything,
+            },
+            Target::Agent {
+                estate: Estate::Worktree { .. },
+                ..
+            }
+            | Target::Session { .. } => self.approve().unwrap_or_else(Hazardous::force),
+        }
+    }
 }
 
-/// What `name` refers to for removal: its agent worktree if it has one,
+/// What `name` refers to for removal: its agent worktree or folder if it has one,
 /// otherwise its session.
 pub fn removable(svc: Services<'_>, name: &SessionName) -> Result<Removable> {
     let session = find_session(svc, name)?;
     if let Ok(agent) = name.as_str().parse::<AgentName>()
         && let Some(home) = find_home(svc, &agent, session.as_ref())?
     {
-        return match home {
-            Home::Worktree(worktree) => Ok(Removable::Worktree(worktree)),
-            Home::Folder(_) => Err(Error::NotRemovableYet(name.clone())),
-        };
+        return Ok(match home {
+            Home::Worktree(worktree) => Removable::Worktree(worktree),
+            Home::Folder(folder) => Removable::Folder(folder),
+        });
     }
     match session {
         Some(session) => Ok(Removable::Session(ListedSession::from(&session))),
@@ -485,43 +642,57 @@ pub fn removable(svc: Services<'_>, name: &SessionName) -> Result<Removable> {
     }
 }
 
+struct Seen {
+    target: Target,
+    to_stop: ToStop,
+    background: BackgroundFate,
+}
+
+impl Seen {
+    fn session(svc: Services<'_>, listed: ListedSession) -> Result<Self> {
+        let session = Picked::look(svc.host, &listed)?.ok_or(Error::SessionGone(listed.name))?;
+        let conversant = session.conversant();
+        Ok(Self {
+            to_stop: session.to_stop(svc.own),
+            background: beside(svc, session.name(), Some(conversant), session.presence())?,
+            target: Target::Session {
+                scratch: session.scratch(svc)?,
+                picked: session,
+            },
+        })
+    }
+
+    fn agent(svc: Services<'_>, home: Home) -> Result<Self> {
+        let holder = Holder::look(svc, &home)?;
+        let name = home.name().session();
+        let shown = holder.shown();
+        Ok(Self {
+            to_stop: holder.to_stop(&home, svc.own),
+            background: beside(svc, &name, holder.conversant(&home), holder.presence())?,
+            target: Target::Agent {
+                estate: Estate::take(svc, home, &shown.fate)?,
+                shown,
+            },
+        })
+    }
+}
+
 /// The session this process runs in is never offered for killing, and
-/// removing it is a [`Planned::Own`]. A worktree whose name another
-/// checkout's session has is removed without that session, even from inside
-/// it.
+/// removing it is a [`Planned::Own`]. A worktree or folder whose name
+/// another checkout's session has is removed without that session, even from
+/// inside it.
 pub fn plan_removal(
     svc: Services<'_>,
     target: Removable,
 ) -> Result<Planned<RemovalPlan, OwnRemoval>> {
-    let (target, to_stop, background) = match target {
-        Removable::Session(listed) => {
-            let session =
-                Picked::look(svc.host, &listed)?.ok_or(Error::SessionGone(listed.name))?;
-            let to_stop = session.to_stop(svc.own);
-            let conversant = session.conversant();
-            let background = beside(svc, session.name(), Some(conversant), session.presence())?;
-            let target = Target::Session {
-                scratch: session.scratch(svc)?,
-                picked: session,
-            };
-            (target, to_stop, background)
-        }
-        Removable::Worktree(worktree) => {
-            let holder = Holder::look(svc, &worktree)?;
-            let name = worktree.name().session();
-            let conversant = holder.conversant(&worktree);
-            let background = beside(svc, &name, conversant, holder.presence())?;
-            let repo = repo_of(svc, &worktree)?;
-            let survey = Box::new(Survey::take(svc, &repo, &worktree)?);
-            let to_stop = holder.to_stop(&worktree, svc.own);
-            let target = Target::Agent {
-                worktree,
-                repo,
-                survey,
-                shown: holder.shown(),
-            };
-            (target, to_stop, background)
-        }
+    let Seen {
+        target,
+        to_stop,
+        background,
+    } = match target {
+        Removable::Session(listed) => Seen::session(svc, listed)?,
+        Removable::Worktree(worktree) => Seen::agent(svc, Home::Worktree(worktree))?,
+        Removable::Folder(folder) => Seen::agent(svc, Home::Folder(folder))?,
     };
     let plan = |running| RemovalPlan {
         target,
@@ -563,20 +734,22 @@ pub enum Removed {
         background: BackgroundFate,
         warnings: Vec<String>,
     },
+    Folder {
+        folder: OwnFolder,
+        session: SessionFate,
+        background: BackgroundFate,
+        warnings: Vec<String>,
+    },
 }
 
-/// Whose the worktree's name is now, refused when that or a session isn't
+/// Whose the agent's name is now, refused when that or a session isn't
 /// what was `shown`.
-fn holder_as_shown(
-    svc: Services<'_>,
-    worktree: &AgentWorktree,
-    shown: &ShownHolder,
-) -> Result<Holder> {
-    let holder = Holder::look(svc, worktree)?;
+fn holder_as_shown(svc: Services<'_>, home: &Home, shown: &ShownHolder) -> Result<Holder> {
+    let holder = Holder::look(svc, home)?;
     if shown.covers(&holder.shown()) {
         Ok(holder)
     } else {
-        Err(Error::Changed(worktree.name().session()))
+        Err(Error::Changed(home.name().session()))
     }
 }
 
@@ -632,34 +805,27 @@ pub(super) fn remove_within(
     approved: Approved,
     patience: Patience,
 ) -> Result<Removed> {
-    let (plan, recheck) = match *approved.0 {
-        Approval::Clean(plan) => (plan, Recheck::Hazards),
-        Approval::Forced(plan) => (plan, Recheck::TargetOnly),
-    };
+    let Approved { plan, agreed } = approved;
     let name = plan.name();
-    let (worktree, repo, planned, shown) = match plan.target {
+    let (estate, shown) = match plan.target {
         Target::Session { picked, scratch } => {
             return remove_session(svc, &picked, scratch, &plan.background, patience);
         }
-        Target::Agent {
-            worktree,
-            repo,
-            survey,
-            shown,
-        } => (worktree, repo, survey, shown),
+        Target::Agent { estate, shown } => (estate, shown),
     };
+    let home = estate.home();
 
     // Stop the agent (resurrectably) and its background session, which works
-    // in the same worktree, so nothing changes under the final check. Only
-    // once the worktree is safely in the trash is the session deleted for
+    // in the same directory, so nothing changes under the final check. Only
+    // once the directory is safely in the trash is the session deleted for
     // good.
-    let holder = holder_as_shown(svc, &worktree, &shown)?;
-    let running = match holder.to_stop(&worktree, svc.own) {
+    let holder = holder_as_shown(svc, &home, &shown)?;
+    let running = match holder.to_stop(&home, svc.own) {
         ToStop::Caller => return Err(Error::OwnSession(name)),
         ToStop::Kill(running) => Some(running),
         ToStop::Nothing => None,
     };
-    let agent = holder.conversant(&worktree);
+    let agent = holder.conversant(&home);
     let halted = halt(
         svc,
         &name,
@@ -670,31 +836,22 @@ pub(super) fn remove_within(
     )?;
     // The reflogs that name the agent's branches go with the worktree's
     // admin dir when it is pruned, so the last look is before the move.
-    let now = Survey::last(svc, &repo, &worktree, &halted)?;
-    if !now.same_target(&planned) {
-        return Err(Error::Changed(name));
-    }
-    if let Recheck::Hazards = recheck {
-        let found = now.hazards();
-        if !found.is_empty() {
-            return Err(Error::Hazards(found));
-        }
-    }
+    estate.look_again(svc, &shown.fate, agreed, &halted)?;
 
     let trash = svc.layout.trash();
     std::fs::create_dir_all(&trash).map_err(io_error(format!("creating {}", trash.display())))?;
-    let slot = svc.layout.trash_slot(worktree.name());
+    let slot = svc.layout.trash_slot(home.name());
     // The name can have changed hands since the kill, or the session be running
     // again and have written files since the survey. An exited session can't
     // be started from here on. With none, one can be, and then keeps what is
-    // under its name but not its worktree.
-    let doomed = holder_as_shown(svc, &worktree, &holder.shown().killed())?
-        .stopped(&worktree)
+    // under its name but not its directory.
+    let doomed = holder_as_shown(svc, &home, &holder.shown().killed())?
+        .stopped(&home)
         .ok_or(Error::Changed(name))?
         .reserve(svc.host)?;
-    std::fs::rename(worktree.path(), slot.path()).map_err(io_error(format!(
+    std::fs::rename(home.path(), slot.path()).map_err(io_error(format!(
         "moving {} to the trash",
-        worktree.path().display()
+        home.path().display()
     )))?;
 
     let mut warnings = Vec::new();
@@ -706,6 +863,21 @@ pub(super) fn remove_within(
         }
     };
     warn(&says("forgetting the agent"), doomed.delete(svc.store));
+    let (worktree, repo, planned) = match estate {
+        Estate::Worktree {
+            worktree,
+            repo,
+            survey,
+        } => (worktree, repo, survey),
+        Estate::Folder { folder, .. } => {
+            return Ok(Removed::Folder {
+                folder,
+                session: shown.fate,
+                background: halted.into_background(),
+                warnings,
+            });
+        }
+    };
     warn(
         "pruning worktrees",
         svc.vcs.prune_worktrees(&repo).map_err(Error::from),

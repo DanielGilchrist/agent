@@ -30,7 +30,7 @@ use agent_harness::Registry;
 use agent_native::Native;
 use agent_session::RuntimeDir;
 use agent_store::FsStore;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use update::Updated;
 
@@ -137,13 +137,14 @@ enum Cmd {
         #[arg(long)]
         headless: bool,
     },
-    /// Remove an agent's worktree and the branches it created, with its session and scratch
-    /// directory unless they may belong to another agent (inferred from the cwd).
+    /// Remove an agent's worktree and the branches it created, or the folder of an agent with no
+    /// repo, with its session and scratch directory unless they may belong to another agent
+    /// (inferred from the cwd).
     ///
     /// A background session known to be its own is stopped too, and nothing is removed if that fails
     Rm {
         name: Option<SessionName>,
-        /// Discard unmerged commits
+        /// Discard uncommitted files, unmerged commits and the files of an agent with no repo
         #[arg(short, long)]
         force: bool,
         /// Every agent worktree (asks first)
@@ -229,8 +230,11 @@ enum Cmd {
 /// it found it. A name could be another agent's by then.
 #[derive(Args)]
 struct HandedOver {
-    #[arg(long, hide = true, conflicts_with_all = ["name", "all", "session"])]
+    #[arg(long, hide = true, conflicts_with_all = ["name", "all", "session", "folder"])]
     worktree: Option<PathBuf>,
+    /// Of an agent with no repo
+    #[arg(long, hide = true, conflicts_with_all = ["name", "all", "session"])]
+    folder: Option<PathBuf>,
     #[arg(long, hide = true, conflicts_with_all = ["name", "all"], requires = "launched")]
     session: Option<SessionName>,
     #[arg(long, hide = true, requires = "session", group = "launched")]
@@ -251,6 +255,9 @@ impl HandedOver {
         match target {
             Removable::Worktree(worktree) => {
                 vec![OsStr::new("--worktree"), worktree.path().as_os_str()]
+            }
+            Removable::Folder(folder) => {
+                vec![OsStr::new("--folder"), folder.path().as_os_str()]
             }
             Removable::Session(ListedSession {
                 name,
@@ -291,6 +298,11 @@ impl HandedOver {
                 cwd,
                 identity,
             })));
+        }
+        if let Some(path) = self.folder {
+            let folder = svc.layout.own_folder_at(&path);
+            let missing = || format!("{} isn't an agent's folder", path.display());
+            return Ok(Some(Removable::Folder(folder.with_context(missing)?)));
         }
         let Some(path) = self.worktree else {
             return Ok(None);
@@ -588,8 +600,9 @@ fn entry_around(svc: Services<'_>, cwd: &Path) -> Result<Entry> {
         .context(says("not inside an agent's checkout (pass a name)"))
 }
 
-/// What removing the agent worktree or repo checkout containing the cwd acts
-/// on. A name wouldn't do, since a worktree of another repo can share it.
+/// What removing the agent worktree, own folder or repo checkout containing
+/// the cwd acts on. A name wouldn't do, since a worktree of another repo can
+/// share it.
 fn infer_removable(svc: Services<'_>) -> Result<Removable> {
     let cwd = cwd()?;
     match svc.layout.enclosing_state(&cwd) {
@@ -602,7 +615,7 @@ fn infer_removable(svc: Services<'_>) -> Result<Removable> {
         Some((_, WorktreeState::Gone)) | None => {}
     }
     if let Some(folder) = svc.layout.enclosing_folder(&cwd) {
-        return Err(ops::Error::NotRemovableYet(folder.name().session()).into());
+        return Ok(Removable::Folder(folder));
     }
     let entry = entry_around(svc, &cwd)?;
     let target = entry.removable();
@@ -829,48 +842,38 @@ fn planned_branches(deletes: Deletes<'_>) -> String {
                 .flat_map(Several::iter)
                 .map(DoomedBranch::name),
         ),
-        Deletes::Session { .. } => String::new(),
+        Deletes::Session { .. } | Deletes::Folder { .. } => String::new(),
     }
 }
 
-fn refuse_unless_forced(
-    name: &SessionName,
-    hazards: &[Hazard],
-    deletes: Deletes<'_>,
-    consent: Consent,
-) -> Result<()> {
-    if hazards.is_empty() || consent == Consent::Discard {
-        return Ok(());
-    }
+fn refusal(name: &SessionName, hazards: &[Hazard], deletes: Deletes<'_>) -> anyhow::Error {
     let why: Vec<String> = hazards.iter().map(ToString::to_string).collect();
-    bail!(
+    anyhow!(
         "refusing to remove {name}{}: {} (re-run with --force to discard)",
         planned_branches(deletes),
         why.join(", ")
-    );
+    )
 }
 
 fn remove(svc: Services<'_>, target: &Removable, consent: Consent) -> Result<String> {
     let plan = match ops::plan_removal(svc, target.clone())? {
         Planned::Own(own) => {
             let hazards = own.plan().hazards();
-            refuse_unless_forced(&own.name(), &hazards, own.plan().deletes(), consent)?;
-            let needed = if hazards.is_empty() {
-                Consent::Clean
-            } else {
-                Consent::Discard
+            let needed = match consent {
+                _ if hazards.is_empty() => Consent::Clean,
+                Consent::Clean => return Err(refusal(&own.name(), &hazards, own.plan().deletes())),
+                Consent::Discard => Consent::Discard,
             };
             return remove_own(&own.name(), target, needed);
         }
         Planned::Elsewhere(plan) => plan,
     };
-    let approved = match plan.approve() {
-        Ok(approved) => approved,
-        Err(hazardous) => {
+    let approved = match consent {
+        Consent::Discard => plan.discard(),
+        Consent::Clean => plan.approve().map_err(|hazardous| {
             let plan = hazardous.plan();
-            refuse_unless_forced(&plan.name(), &plan.hazards(), plan.deletes(), consent)?;
-            hazardous.force()
-        }
+            refusal(&plan.name(), &plan.hazards(), plan.deletes())
+        })?,
     };
     Ok(match ops::remove(svc, approved)? {
         Removed::Session {
@@ -899,9 +902,7 @@ fn remove(svc: Services<'_>, target: &Removable, consent: Consent) -> Result<Str
             ..
         } => {
             ops::spawn_sweep(svc, std::slice::from_ref(&worktree))?;
-            for warning in &warnings {
-                eprintln!("{me} rm: warning: {warning}", me = command::name());
-            }
+            warn_of(&warnings);
             format!(
                 "removed {}{}{}{}",
                 worktree.name(),
@@ -910,7 +911,29 @@ fn remove(svc: Services<'_>, target: &Removable, consent: Consent) -> Result<Str
                 staying(worktree.name(), &session)
             )
         }
+        Removed::Folder {
+            folder,
+            session,
+            background,
+            warnings,
+            ..
+        } => {
+            ops::spawn_sweep(svc, &[])?;
+            warn_of(&warnings);
+            format!(
+                "removed {}{}{}",
+                folder.name(),
+                and_background(&background),
+                staying(folder.name(), &session)
+            )
+        }
     })
+}
+
+fn warn_of(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("{me} rm: warning: {warning}", me = command::name());
+    }
 }
 
 /// Runs `agent <args>` in a process that outlives this one: outside the

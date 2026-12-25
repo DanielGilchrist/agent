@@ -17,7 +17,7 @@ use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, Fleet, Kill, Launch, Reached, RemovalPlan, Removed,
     Restart, RestartApproval, StartFailed,
 };
-use agent_core::paths::RepoRoot;
+use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
     ActivityDetail, BranchPullRequest, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint,
     HostError, Log, Observation, Place, Probe, PullRequestHead, Rendering, SessionInfo, Sighting,
@@ -1384,18 +1384,44 @@ fn remove(svc: ops::Services<'_>, approved: Approved) -> Result<Outcome, Cause> 
             background,
             warnings,
             ..
-        } => {
-            let mut warnings: Vec<_> = warnings.into_iter().map(Cause::message).collect();
-            let name = worktree.name().session();
-            if let Err(e) = ops::spawn_sweep(svc, &[worktree]) {
-                warnings.push(Cause::of(&e));
-            }
-            Ok(Outcome::Removed {
-                name,
-                background,
-                warnings,
-            })
-        }
+        } => Ok(trashed(
+            svc,
+            worktree.name().session(),
+            &[worktree],
+            background,
+            warnings,
+        )),
+        Removed::Folder {
+            folder,
+            background,
+            warnings,
+            ..
+        } => Ok(trashed(
+            svc,
+            folder.name().session(),
+            &[],
+            background,
+            warnings,
+        )),
+    }
+}
+
+/// Starts emptying the trash a removal filled, and says how it went.
+fn trashed(
+    svc: ops::Services<'_>,
+    name: SessionName,
+    removed: &[AgentWorktree],
+    background: BackgroundFate,
+    warnings: Vec<String>,
+) -> Outcome {
+    let mut warnings: Vec<_> = warnings.into_iter().map(Cause::message).collect();
+    if let Err(e) = ops::spawn_sweep(svc, removed) {
+        warnings.push(Cause::of(&e));
+    }
+    Outcome::Removed {
+        name,
+        background,
+        warnings,
     }
 }
 

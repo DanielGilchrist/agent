@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,9 +6,10 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use agent_core::contents::{NestedRepo, Unsaved, Work};
 use agent_core::model::{self, Head, Worktree};
 use agent_core::names::{self, BranchName, NameError, PullRequest};
-use agent_core::paths::{AgentWorktree, RepoRoot, Searchable};
+use agent_core::paths::{AgentWorktree, RepoRoot, Searchable, resolved};
 use agent_core::ports::{
     Added, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change, ChangeKind,
     Checkout, Compared, DiffBase, Edit, Fetch, FileDiff, FileState, Forge, Lines, ListError,
@@ -291,13 +292,42 @@ fn custom_ssh() -> bool {
     *CUSTOM.get_or_init(|| {
         std::env::var_os("GIT_SSH_COMMAND").is_some()
             || std::env::var_os("GIT_SSH").is_some()
-            || process::output(process::quiet("git").args(["config", "--get", "core.sshCommand"]))
+            || process::output(bare_git().args(["config", "--get", "core.sshCommand"]))
                 .is_ok_and(|out| out.status.success())
     })
 }
 
-fn git(dir: &Path) -> Command {
+/// What `git rev-parse --local-env-vars` lists, and `GIT_NAMESPACE`. A hook or
+/// an alias sets them, and git would answer for their repo instead of the one
+/// asked about. The `-c` settings it lists are kept, as git keeps them for a
+/// submodule.
+const REPO_ENVIRONMENT: [&str; 14] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+fn bare_git() -> Command {
     let mut cmd = process::quiet("git");
+    for variable in REPO_ENVIRONMENT {
+        cmd.env_remove(variable);
+    }
+    cmd
+}
+
+fn git(dir: &Path) -> Command {
+    let mut cmd = bare_git();
     // Output is parsed, and the lock reason a worktree add writes is
     // translated, so git runs in the C locale.
     cmd.env("LC_ALL", "C")
@@ -309,6 +339,46 @@ fn git(dir: &Path) -> Command {
         cmd.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
     }
     cmd
+}
+
+/// Git in `repo`. One whose `.git` is damaged isn't taken for the repo above
+/// it.
+fn nested(repo: &NestedRepo) -> Command {
+    let mut cmd = git(repo.path());
+    if let Some(above) = repo.path().parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", above);
+    }
+    cmd
+}
+
+fn resolves(repo: &NestedRepo, name: &str) -> Result<bool, CommandError> {
+    query(nested(repo).args(["rev-parse", "--verify", "--quiet", name]))
+}
+
+/// Whether `url` is one git reaches another machine with. One it isn't known
+/// to, such as a path or a remote helper, isn't.
+///
+/// <https://git-scm.com/docs/git-fetch#_git_urls>
+fn is_on_another_machine(url: &str) -> bool {
+    const SCHEMES: [&str; 6] = ["ssh", "git", "http", "https", "ftp", "ftps"];
+    match url.split_once("://") {
+        Some((scheme, _)) => SCHEMES.contains(&scheme),
+        None => url
+            .split_once(':')
+            .is_some_and(|(host, path)| !host.contains('/') && !path.starts_with(':')),
+    }
+}
+
+/// The remotes in the output of `git remote --verbose` that keep a commit safe
+/// when this machine's copy goes: every URL of theirs is on another one.
+fn saving_remotes(listed: &str) -> Vec<&str> {
+    let mut urls: BTreeMap<&str, bool> = BTreeMap::new();
+    for line in listed.lines() {
+        let (name, url) = line.split_once('\t').unwrap_or((line, ""));
+        *urls.entry(name).or_insert(true) &= is_on_another_machine(url);
+    }
+    let saving = urls.into_iter().filter(|(_, saves)| *saves);
+    saving.map(|(name, _)| name).collect()
 }
 
 /// Bytes left to read untracked files with.
@@ -547,7 +617,10 @@ impl Git {
 
     /// Every modified, staged and untracked file.
     fn status(dir: &Path) -> Result<Vec<Uncommitted>, CommandError> {
-        let mut cmd = git(dir);
+        Self::uncommitted(git(dir))
+    }
+
+    fn uncommitted(mut cmd: Command) -> Result<Vec<Uncommitted>, CommandError> {
         cmd.args([
             "status",
             "--porcelain=v1",
@@ -559,7 +632,10 @@ impl Git {
     }
 
     fn count(dir: &Path, range: &[&str]) -> Result<usize, CommandError> {
-        let mut cmd = git(dir);
+        Self::counted(git(dir), range)
+    }
+
+    fn counted(mut cmd: Command, range: &[&str]) -> Result<usize, CommandError> {
         cmd.args(["rev-list", "--count"]).args(range);
         let count = process::run(&mut cmd)?;
         count
@@ -917,6 +993,49 @@ impl Vcs for Git {
             checkout.path(),
             &["HEAD", "--not", "--branches", "--remotes"],
         )
+    }
+
+    fn unsaved(&self, repo: &NestedRepo) -> Result<Option<Unsaved>, CommandError> {
+        let uncommitted_files = Self::uncommitted(nested(repo))?.len();
+        let mut cmd = nested(repo);
+        cmd.args(["rev-parse", "--git-common-dir"]);
+        let kept_in = process::run(&mut cmd)?;
+        let kept_in = repo.path().join(kept_in.trim_end_matches('\n'));
+        let kept_in = resolved(&kept_in);
+        if !repo.deleted().any(|dir| kept_in.starts_with(resolved(dir))) {
+            let only_here = ["HEAD", "--not", "--branches", "--tags", "--remotes"];
+            return Ok(Unsaved::of(Work {
+                uncommitted_files,
+                unpushed_commits: if resolves(repo, "HEAD")? {
+                    Self::counted(nested(repo), &only_here)?
+                } else {
+                    0
+                },
+                stashes: 0,
+            }));
+        }
+        let mut cmd = nested(repo);
+        cmd.args(["remote", "--verbose"]);
+        let listed = process::run(&mut cmd)?;
+        let remotes = saving_remotes(&listed);
+        let mut unpushed = vec!["--exclude=refs/stash".to_string()];
+        // A release tag can be on no branch of the remote it was fetched from.
+        if !remotes.is_empty() {
+            unpushed.push("--exclude=refs/tags/*".to_string());
+        }
+        unpushed.extend(["--all", "--not"].map(String::from));
+        unpushed.extend(remotes.iter().map(|name| format!("--remotes={name}")));
+        let unpushed: Vec<&str> = unpushed.iter().map(String::as_str).collect();
+        let stashes = if resolves(repo, "refs/stash")? {
+            Self::counted(nested(repo), &["--walk-reflogs", "refs/stash"])?
+        } else {
+            0
+        };
+        Ok(Unsaved::of(Work {
+            uncommitted_files,
+            unpushed_commits: Self::counted(nested(repo), &unpushed)?,
+            stashes,
+        }))
     }
 
     fn facts(&self, checkout: &model::Checkout) -> Result<WorktreeFacts, CommandError> {
@@ -2158,6 +2277,217 @@ mod tests {
             Git.branch_state(&repo, &main).expect("succeeds"),
             BranchState::Safe
         );
+    }
+
+    /// A folder `folder` with repos in it, beside a repo `origin` with a commit
+    /// on `main` and a tagged one on no branch.
+    struct Nest {
+        _tmp: tempfile::TempDir,
+        base: PathBuf,
+    }
+
+    impl Nest {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().expect("a temp dir");
+            let base = tmp.path().canonicalize().expect("exists");
+            let nest = Self { _tmp: tmp, base };
+            std::fs::create_dir(nest.base.join("folder")).expect("creates");
+            nest.sh(".", "git init -q -b main origin && cd origin && commit one");
+            nest.sh(
+                "origin",
+                "git checkout -q --detach && commit release && git tag v1 && git checkout -q main",
+            );
+            nest
+        }
+
+        fn sh(&self, dir: &str, script: &str) {
+            let setup = "export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t \
+                         GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t; \
+                         commit() { git commit -q --allow-empty -m \"$1\"; }";
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(format!("set -e; {setup}; {script}"));
+            let done = cmd.current_dir(self.base.join(dir)).status();
+            assert!(done.expect("runs").success(), "{script}");
+        }
+
+        /// A clone whose `origin` is another machine's, as far as git knows.
+        fn clone(&self, name: &str) {
+            self.sh("folder", &format!("git clone -q ../origin {name}"));
+            let elsewhere = "git remote set-url origin https://example.invalid/origin";
+            self.sh(&format!("folder/{name}"), elsewhere);
+        }
+
+        fn unsaved_within(repo: &str, within: PathBuf) -> Result<Option<Unsaved>, CommandError> {
+            Git.unsaved(&NestedRepo::for_testing(within.join(repo), within, None))
+        }
+
+        /// The uncommitted files, unpushed commits and stashes are `lost`.
+        #[track_caller]
+        fn assert_loses(&self, repo: &str, lost: [usize; 3]) {
+            let [uncommitted_files, unpushed_commits, stashes] = lost;
+            let work = Work {
+                uncommitted_files,
+                unpushed_commits,
+                stashes,
+            };
+            let found = Self::unsaved_within(repo, self.base.join("folder"));
+            assert_eq!(found.expect("reads"), Unsaved::of(work), "{repo}");
+        }
+    }
+
+    #[test]
+    fn work_in_a_nested_repo_is_what_no_remote_has_and_what_goes_with_its_folder() {
+        let nest = Nest::new();
+        nest.clone("site");
+        nest.assert_loses("site", [0, 0, 0]);
+        nest.sh("folder/site", "echo x > new && mkdir d && echo y > d/new");
+        nest.assert_loses("site", [2, 0, 0]);
+        nest.sh(
+            "folder/site",
+            "git checkout -q -b other && commit two && git checkout -q main",
+        );
+        nest.assert_loses("site", [2, 1, 0]);
+        nest.sh("folder/site", "git checkout -q --detach && commit detached");
+        nest.assert_loses("site", [2, 2, 0]);
+
+        nest.sh("folder", "git init -q fresh");
+        nest.assert_loses("fresh", [0, 0, 0]);
+        nest.sh("folder/fresh", "commit one && commit two");
+        nest.assert_loses("fresh", [0, 2, 0]);
+
+        nest.sh("folder", "git init -q . && mkdir -p broken/.git");
+        let broken = Nest::unsaved_within("broken", nest.base.join("folder"));
+        assert!(broken.is_err(), "not the repo above it");
+    }
+
+    #[test]
+    fn a_remote_on_this_machine_saves_nothing_and_with_no_other_tags_count() {
+        let nest = Nest::new();
+        nest.sh("folder", "git clone -q ../origin site");
+        nest.assert_loses("site", [0, 2, 0]);
+        let to = |url: &str| {
+            nest.sh("folder/site", &format!("git remote set-url origin {url}"));
+        };
+        for here in ["file:///srv/origin", "./a:b", "helper::x"] {
+            to(here);
+            nest.assert_loses("site", [0, 2, 0]);
+        }
+        for elsewhere in ["https://example.invalid/o", "git@example.invalid:o"] {
+            to(elsewhere);
+            nest.assert_loses("site", [0, 0, 0]);
+        }
+        nest.sh(
+            "folder/site",
+            "commit two && git remote add backup ../../origin && git push -q backup HEAD:refs/heads/b",
+        );
+        nest.assert_loses("site", [0, 1, 0]);
+        nest.sh(
+            "folder/site",
+            "git remote set-url --add --push origin /srv/backup",
+        );
+        nest.assert_loses("site", [0, 3, 0]);
+
+        nest.sh(
+            "folder",
+            "git init -q tagged && cd tagged && commit one && git checkout -q --detach && \
+             commit two && git tag kept && git checkout -q -",
+        );
+        nest.assert_loses("tagged", [0, 2, 0]);
+    }
+
+    #[test]
+    fn a_git_directory_in_the_scratch_directory_is_lost_exactly_when_that_goes() {
+        let nest = Nest::new();
+        nest.sh(
+            ".",
+            "mkdir scratch && git clone -q --bare origin scratch/bare.git && \
+             git -C scratch/bare.git worktree add -q -b wt ../../folder/linked",
+        );
+        nest.sh("folder/linked", "commit mine && echo x > f && git add f");
+        nest.sh("folder/linked", "git stash push -q");
+        nest.sh(
+            "folder",
+            "git init -q --separate-git-dir ../scratch/apart.git apart && cd apart && commit one",
+        );
+        let folder = nest.base.join("folder");
+        let lost = |repo: &str, scratch: Option<PathBuf>| {
+            let repo = NestedRepo::for_testing(folder.join(repo), folder.clone(), scratch);
+            Git.unsaved(&repo).expect("reads")
+        };
+        let work = |unpushed_commits, stashes| {
+            Unsaved::of(Work {
+                uncommitted_files: 0,
+                unpushed_commits,
+                stashes,
+            })
+        };
+        let goes = Some(nest.base.join("scratch"));
+        assert_eq!(lost("apart", goes.clone()), work(1, 0));
+        assert_eq!(lost("apart", None), None);
+        assert_eq!(lost("linked", goes), work(3, 1));
+        assert_eq!(lost("linked", None), None);
+    }
+
+    #[test]
+    fn git_is_told_nothing_about_another_repo_by_what_it_inherits() {
+        let cmd = git(Path::new("/w"));
+        let removed: HashSet<_> = cmd
+            .get_envs()
+            .filter_map(|(name, value)| value.is_none().then_some(name))
+            .collect();
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+        ] {
+            assert!(removed.contains(std::ffi::OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn each_stash_is_counted_once_and_as_a_stash() {
+        let nest = Nest::new();
+        nest.clone("site");
+        nest.sh(
+            "folder/site",
+            "for n in 1 2 3; do echo $n > f && git add f && git stash push -q; done",
+        );
+        nest.assert_loses("site", [0, 0, 3]);
+    }
+
+    #[test]
+    fn what_a_git_directory_outside_the_folder_keeps_isnt_lost_however_it_is_reached() {
+        let nest = Nest::new();
+        nest.sh(
+            "origin",
+            "git worktree add -q -b linked ../folder/linked && git checkout -q -b mine && commit mine",
+        );
+        nest.sh("folder/linked", "commit kept && echo x > f && git add f");
+        nest.sh("folder/linked", "git stash push -q");
+        nest.assert_loses("linked", [0, 0, 0]);
+        nest.sh("folder/linked", "git checkout -q --detach && commit lost");
+        nest.assert_loses("linked", [0, 1, 0]);
+        nest.sh("folder/linked", "git checkout -q --orphan unborn");
+        nest.assert_loses("linked", [0, 0, 0]);
+
+        nest.sh("folder", "mkdir far && ln -s ../../origin/.git far/.git");
+        nest.assert_loses("far", [0, 0, 0]);
+
+        nest.sh(
+            "folder",
+            "git init -q home && cd home && commit one && git worktree add -q -b side ../side",
+        );
+        nest.sh(".", "ln -s folder reached");
+        let reached = Nest::unsaved_within("side", nest.base.join("reached"));
+        let work = Work {
+            unpushed_commits: 1,
+            ..Work::default()
+        };
+        assert_eq!(reached.expect("reads"), Unsaved::of(work));
     }
 
     #[test]
