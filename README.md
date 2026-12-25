@@ -128,7 +128,7 @@ When one should become a project, `agent move` moves its folder to a new path, m
 agent move ~/repos/stats
 ```
 
-If it belongs in a repo you already have, press `M` and pick that repo from the list. A second agent starts there, knowing what the first was asked and where to look for what it left. The first one isn't stopped or changed
+If it belongs in a repo you already have, press `M`, type part of its name and pick it. A second agent starts there, knowing what the first was asked and where to look for what it left. The first one isn't stopped or changed
 
 ### Where things live
 
