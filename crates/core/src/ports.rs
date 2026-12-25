@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -13,11 +13,12 @@ use crate::activity::{
     Activity, AgentId, Current, Launched, MainEvent, Move, Reported, Run, Standing, TaskId, ToolId,
     TranscriptRef,
 };
+use crate::contents::first_commit::{FirstCommitError, Listed};
 use crate::contents::{NestedRepo, Unsaved};
 use crate::conversation::OwnConversation;
 use crate::model::{self, Head, Presence, Running, Worktree};
 use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName};
-use crate::paths::{AgentWorktree, RepoRoot, Searchable};
+use crate::paths::{AgentWorktree, OwnFolder, RepoRoot, Searchable};
 use crate::process::{CommandError, LaunchSpec};
 use crate::sentence::Sentence;
 use crate::size::TermSize;
@@ -547,6 +548,19 @@ pub enum BranchState {
     Unknown,
 }
 
+/// A repo that isn't in its folder until it has a commit. Dropping it deletes
+/// it. Paths are inside the folder, spelt as git spells them.
+pub trait StartedRepo {
+    /// Everything in the folder but what is no file or link. Fails when some
+    /// of it, or a `.gitignore`, can't be read.
+    fn list(&self) -> Result<Vec<(PathBuf, Listed)>, FirstCommitError>;
+    /// Adds `lines` to the end of the `.gitignore` at `file`, in one write.
+    fn ignore(&self, file: &Path, lines: &BTreeSet<OsString>) -> Result<(), FirstCommitError>;
+    /// Commits `files` as the user and puts the repo in the folder, or neither
+    /// when the commit doesn't have exactly those.
+    fn commit(self: Box<Self>, files: &BTreeSet<PathBuf>) -> Result<(), FirstCommitError>;
+}
+
 pub trait Vcs: Send + Sync {
     /// The repo containing `dir`, or `None` when it isn't in one.
     fn repo_of(&self, dir: Searchable<'_>) -> Result<Option<RepoRoot>, CommandError>;
@@ -591,6 +605,14 @@ pub trait Vcs: Send + Sync {
     /// stashes kept in a git directory outside that one aren't lost. Commits
     /// only a remote on this machine has are, since that can go too.
     fn unsaved(&self, repo: &NestedRepo) -> Result<Option<Unsaved>, CommandError>;
+    /// A new repo for the files of `folder`, kept beside `destination` so the
+    /// user's git config applies as it will there. Fails before making
+    /// anything when that doesn't say who they are.
+    fn start_repo(
+        &self,
+        folder: &OwnFolder,
+        destination: &RepoRoot,
+    ) -> Result<Box<dyn StartedRepo>, FirstCommitError>;
     /// The local branches created in `worktree` while it existed, read from
     /// reflogs, which `git worktree prune` deletes with the worktree's
     /// admin dir: call it before. A branch counts when its own reflog

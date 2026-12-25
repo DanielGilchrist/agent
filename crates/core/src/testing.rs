@@ -13,6 +13,7 @@ use crate::activity::{
     Activity, Current, Event, Input, Launched, MainEvent, Move, Reported, Standing, Talk, TaskId,
     ToolId, TranscriptRef,
 };
+use crate::contents::first_commit::FirstCommitError;
 use crate::contents::{NestedRepo, Unsaved, Work};
 use crate::conversation::OwnConversation;
 use crate::model::{self, Head, HostedWorktree, ListedSession, Running, Startable, Worktree};
@@ -26,8 +27,8 @@ use crate::ports::{
     HostError, Identity, LaunchCtx, LaunchId, Launching, ListError, Listing, Liveness, LocalBranch,
     Lookup, Maker, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch,
     RemoteRef, Rendering, Replaced, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo,
-    SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState, TranscriptStamp, Unlisted,
-    Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
+    SessionStatus, StartedRepo, Stop, Store, StoreError, Survivor, SurvivorState, TranscriptStamp,
+    Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
@@ -388,6 +389,14 @@ impl Vcs for FakeVcs {
             .cloned()
             .map(LocalBranch::found)
             .collect())
+    }
+
+    fn start_repo(
+        &self,
+        _: &OwnFolder,
+        _: &RepoRoot,
+    ) -> Result<Box<dyn StartedRepo>, FirstCommitError> {
+        Err(FirstCommitError::NoIdentity)
     }
 
     fn branch_age(

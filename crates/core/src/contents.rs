@@ -12,10 +12,12 @@ use std::path::{Path, PathBuf};
 
 use crate::ops::{Error, Services};
 use crate::paths::{Layout, OwnFolder};
-use crate::ports::{Harness, Maker};
+use crate::ports::{Harness, Maker, Vcs};
 use crate::process::parallel_map;
 use crate::several::Several;
 use crate::tenancy::SessionFate;
+
+pub mod first_commit;
 
 /// Once this many files were found no other folder is read.
 const COUNTED: usize = 50_000;
@@ -203,6 +205,16 @@ pub enum RepoWork {
     Unknown,
 }
 
+impl RepoWork {
+    /// `None` when it has none.
+    fn of(vcs: &dyn Vcs, repo: &NestedRepo) -> Option<Self> {
+        match vcs.unsaved(repo) {
+            Ok(unsaved) => unsaved.map(Self::Unsaved),
+            Err(_) => Some(Self::Unknown),
+        }
+    }
+}
+
 /// A repo whose work would be lost with the directory it is in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoLoss {
@@ -377,10 +389,7 @@ impl Contents {
                 folder: folder.path().to_path_buf(),
                 scratch: scratch_dir.clone(),
             };
-            let work = match svc.vcs.unsaved(&repo) {
-                Ok(unsaved) => RepoWork::Unsaved(unsaved?),
-                Err(_) => RepoWork::Unknown,
-            };
+            let work = RepoWork::of(svc.vcs, &repo)?;
             let root = match place {
                 Place::Folder => Some(folder.path()),
                 Place::Scratch => scratch_dir.as_deref(),

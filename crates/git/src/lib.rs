@@ -6,22 +6,26 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use agent_core::contents::first_commit::FirstCommitError;
 use agent_core::contents::{NestedRepo, Unsaved, Work};
 use agent_core::model::{self, Head, Worktree};
 use agent_core::names::{self, BranchName, NameError, PullRequest};
-use agent_core::paths::{AgentWorktree, RepoRoot, Searchable, resolved};
+use agent_core::paths::{AgentWorktree, OwnFolder, RepoRoot, Searchable, resolved};
 use agent_core::ports::{
     Added, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change, ChangeKind,
     Checkout, Compared, DiffBase, Edit, Fetch, FileDiff, FileState, Forge, Lines, ListError,
     LocalBranch, PullRequestHead, PullRequestState, RemoteBranch, RemoteRef, RepoWorktrees,
-    TrackedState, Uncommitted, Unlisted, Vcs, WorktreeFacts, WorktreeStart, reviewed_pull_request,
+    StartedRepo, TrackedState, Uncommitted, Unlisted, Vcs, WorktreeFacts, WorktreeStart,
+    reviewed_pull_request,
 };
 use agent_core::process::{self, Capped, CommandError};
 use serde_json::Value;
 
+mod first_commit;
 mod nested;
 mod reflog;
 
+use first_commit::Beside;
 use nested::NestedGit;
 
 /// A diff over this many lines keeps only the first of them.
@@ -1024,6 +1028,14 @@ impl Vcs for Git {
         }))
     }
 
+    fn start_repo(
+        &self,
+        folder: &OwnFolder,
+        destination: &RepoRoot,
+    ) -> Result<Box<dyn StartedRepo>, FirstCommitError> {
+        Ok(Box::new(Beside::start(folder, destination)?))
+    }
+
     fn facts(&self, checkout: &model::Checkout) -> Result<WorktreeFacts, CommandError> {
         let worktree = checkout.path();
         let status = Status::read(worktree, Self::status(worktree)?);
@@ -1685,7 +1697,7 @@ mod tests {
         );
     }
 
-    fn run_git(dir: &Path, args: &[&str]) -> String {
+    pub fn run_git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .arg("-C")
             .arg(dir)

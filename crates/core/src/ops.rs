@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use crate::activity::{
     Activity, Hold, Launched, MainEvent, Move, Reported, Run, Standing, TaskId, TranscriptRef,
 };
+use crate::contents::first_commit::FirstCommitError;
 use crate::conversation::OwnConversation;
 use crate::discover::{self, Warning};
 use crate::model::{
@@ -45,6 +46,8 @@ pub enum Error {
     Store(#[from] StoreError),
     #[error(transparent)]
     Harness(#[from] HarnessError),
+    #[error(transparent)]
+    FirstCommit(#[from] FirstCommitError),
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -284,6 +287,7 @@ impl Error {
             | Self::Command(_)
             | Self::Store(_)
             | Self::Harness(_)
+            | Self::FirstCommit(_)
             | Self::Io { .. }
             | Self::Hazards(_)
             | Self::Ambiguous { .. }
