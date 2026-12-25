@@ -673,7 +673,8 @@ pub fn fleet_with(
         &pins,
         agent_core::testing::NAME_LIMIT,
     )
-    .0;
+    .0
+    .with_usual_parent((n > 0).then(|| "/src".into()));
     let mut m = model("/elsewhere");
     m.view = crate::model::View::Focus;
     update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
@@ -732,6 +733,54 @@ pub fn planned_removal(
 ) -> agent_core::ops::RemovalPlan {
     let target = agent_core::ops::removable(world.svc(), &name(agent)).expect("removable");
     agent_core::ops::plan_removal(world.svc(), target)
+        .expect("plans")
+        .elsewhere()
+        .expect("not own")
+}
+
+/// The plan for moving the agent with no repo `agent` to `repos/<to>`, whose
+/// folder in `world` holds what the test put there. It was started and is as
+/// `status` says.
+pub fn planned_move(
+    world: &agent_core::testing::World,
+    agent: &str,
+    to: &str,
+    status: fn(Option<std::path::PathBuf>) -> SessionStatus,
+) -> agent_core::ops::MovePlan {
+    let talked = agent_core::activity::TranscriptRef::new("/talked.jsonl");
+    let record = unlaunched(world).launched_into(talked);
+    planned_move_of(world, agent, to, status, record)
+}
+
+/// The record of an agent with no repo that was never launched.
+pub fn unlaunched(world: &agent_core::testing::World) -> agent_core::ports::AgentRecord {
+    let harness = world.harness().id().clone();
+    let task = "pull stats".parse().expect("a prompt");
+    agent_core::ports::AgentRecord::with_no_repo(harness, task)
+}
+
+/// [`planned_move`] for the agent `record` is of.
+pub fn planned_move_of(
+    world: &agent_core::testing::World,
+    agent: &str,
+    to: &str,
+    status: fn(Option<std::path::PathBuf>) -> SessionStatus,
+    record: agent_core::ports::AgentRecord,
+) -> agent_core::ops::MovePlan {
+    let folder = world.own_folder(agent);
+    let mut records = world.store.records.lock().expect("lock");
+    records.insert(name(agent), record);
+    drop(records);
+    world.add_session(agent, status(Some(folder.path().to_path_buf())));
+    let repos = world.layout.root().with_file_name("repos");
+    std::fs::create_dir_all(&repos).expect("creates");
+    let to = repos.join(to);
+    let root = RepoRoot::new(to.clone()).expect("absolute");
+    let mut others = world.vcs.other_repos.lock().expect("lock");
+    others.insert(to.clone(), root);
+    drop(others);
+    world.vcs.not_repos.lock().expect("lock").push(repos);
+    agent_core::ops::plan_move(world.svc(), &folder, &to)
         .expect("plans")
         .elsewhere()
         .expect("not own")

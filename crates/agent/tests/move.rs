@@ -161,7 +161,7 @@ fn a_move_says_what_goes_where_and_the_agent_runs_in_the_new_repo() {
         said,
         format!(
             "agent move: no-repo-stats to {dest}, as stats\n\
-             \x20 first commit: 2 files, 8 bytes\n\
+             \x20 first commit, 2 files, 8 bytes\n\
              \x20 left out:\n\
              \x20   .env: looks like a secret\n\
              \x20 stops its session\n\
@@ -205,7 +205,7 @@ fn a_name_alone_goes_where_the_listed_repos_are_and_a_long_left_out_list_is_coun
     let to = scratch.path("repos/named");
     let first = format!("agent move: no-repo-stats to {}, as named\n", to.display());
     assert!(said.starts_with(&first), "{said}");
-    assert!(said.contains("\n  first commit: no files\n"), "{said}");
+    assert!(said.contains("\n  first commit, no files\n"), "{said}");
     assert!(said.contains(".env.19: looks like a secret\n    and 2 more\n"));
     assert!(!said.contains(".env.20"), "{said}");
     assert!(to.join(".git").is_dir());

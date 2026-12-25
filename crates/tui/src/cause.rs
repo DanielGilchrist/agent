@@ -39,10 +39,11 @@ impl Cause {
     /// Its first line, after what `name` is `called` when it doesn't say
     /// whom it is about.
     pub fn of_agent(&self, m: &Model, name: &SessionName, called: &Mention) -> String {
-        let line = self.first_line(m);
         if self.0.agent() == Some(name) {
-            line
+            let line = self.0.says(|_| called.to_string());
+            crate::log::first_printable_line(&line).unwrap_or_default()
         } else {
+            let line = self.first_line(m);
             format!("{called}: {line}")
         }
     }

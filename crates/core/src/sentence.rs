@@ -192,8 +192,8 @@ mod tests {
                     to: path(),
                     why: Box::new(Error::NoRepo),
                 }),
-                "zebrafish's folder is now \"/w/web\", but the move isn't finished: not inside a git \
-                 repository (pass --repo). Starting it there finishes it",
+                "zebrafish's move isn't finished. Start it in \"/w/web\" to finish it: not inside a \
+                 git repository (pass --repo)",
             ),
             (
                 Error::Move(MoveError::Unfinished {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::fixtures::{fleet, in_nvim, restart_approval, restart_fleet};
-use crate::model::{AgentStatus, Finish, Planning, Reach, StatusKind, Unsent};
+use crate::model::{AgentStatus, Finish, Planning, Reach, StatusKind, Underway, Unsent};
 use agent_core::activity::Busy;
 use agent_core::ops::{End, Interrupts, Stops};
 use agent_core::ports::SurvivorState;
@@ -77,7 +77,7 @@ fn r_plans_a_restart_and_an_idle_agent_goes_ahead_with_no_question() {
     assert_eq!(restarts_in(&effects), [AGENT]);
     assert!(matches!(m.overlay, Overlay::None), "no confirmation");
     let entry = m.selected_entry().expect("selected").clone();
-    assert_eq!(m.status(&entry), AgentStatus::Restarting);
+    assert_eq!(m.status(&entry), AgentStatus::Busy(Underway::Restarting));
     assert_eq!(
         m.shown_status().map(|s| s.0),
         Some(format!("restarting {AGENT}…"))
@@ -517,7 +517,7 @@ fn nothing_acts_on_a_restarting_agent_through_any_key() {
         m.status = None;
     }
     let entry = m.selected_entry().expect("selected").clone();
-    assert!(matches!(m.reach(&entry), Reach::Restarting));
+    assert!(matches!(m.reach(&entry), Reach::Busy(Underway::Restarting)));
 }
 
 #[test]
@@ -637,6 +637,6 @@ fn capital_r_leaves_out_what_is_already_restarting() {
     let effects = press(&mut m, 'R');
     assert!(matches!(
         effects.as_slice(),
-        [Effect::Job(Job::PlanRestarts { restarting, .. })] if *restarting == [name(AGENT)]
+        [Effect::Job(Job::PlanRestarts { busy, .. })] if *busy == [name(AGENT)]
     ));
 }

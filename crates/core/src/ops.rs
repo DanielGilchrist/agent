@@ -381,7 +381,9 @@ pub fn refresh(svc: Services<'_>, catalogue: &discover::Catalogue) -> Result<Ref
     let mut warnings = assembled.warnings;
     warnings.append(&mut obs.warnings);
     Ok(Refreshed {
-        snapshot: assembled.snapshot,
+        snapshot: assembled
+            .snapshot
+            .with_usual_parent(usual_parent(&listed).map(Path::to_path_buf)),
         warnings,
         vanished: assembled.vanished,
     })
@@ -1632,8 +1634,8 @@ pub use launch::{Delivery, Launch, Reached, StartFailed};
 mod moving;
 pub(crate) use moving::Landed;
 pub use moving::{
-    DestinationError, Does, HandOver, MoveError, MovePlan, Moved, OwnMove, movable, move_to_repo,
-    plan_move, typed_destination, usual_parent,
+    DestinationError, Does, GoesOn, HandOver, MoveError, MovePlan, Moved, OwnMove, movable,
+    move_to_repo, plan_move, typed_destination, usual_parent,
 };
 use moving::{Settled, settle};
 mod no_repo;

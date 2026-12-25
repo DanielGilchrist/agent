@@ -6,6 +6,7 @@ mod keyspec;
 mod log;
 mod marks;
 mod model;
+mod moving;
 mod output;
 mod palette;
 pub mod probe;
@@ -532,6 +533,10 @@ impl Runtime {
                     let sent = self.workers.makings.send(making).ok();
                     sent.context("the worker that makes agents stopped")?;
                 }
+                Effect::Move(moving) => {
+                    let sent = self.workers.moves.send(moving).ok();
+                    sent.context("the worker that moves agents stopped")?;
+                }
                 Effect::CheckElsewhere(look) => self.workers.look_elsewhere(look),
                 Effect::Inspect {
                     name,
@@ -859,8 +864,7 @@ fn event_loop(
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if let Flow::Quit = rt.apply(&mut m, terminal, effects)? {
-            let batch = m.restarts.as_ref();
-            if let Some(finishing) = batch.and_then(|batch| batch.finishing(&m)) {
+            if let Some(finishing) = m.finishing() {
                 m.info(finishing);
                 view::paint(terminal, &mut m)?;
             }

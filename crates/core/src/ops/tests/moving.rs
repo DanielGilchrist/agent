@@ -9,7 +9,7 @@ use crate::contents::Work;
 use crate::contents::first_commit::{Committed, Plan as FolderPlan};
 use crate::model::{Entry, EntryState, Revival};
 use crate::ops::moving::{landed, move_within};
-use crate::ops::{DestinationError, movable, typed_destination, usual_parent};
+use crate::ops::{DestinationError, GoesOn, movable, typed_destination, usual_parent};
 use crate::ports::{Launches, Seen, SurvivorState};
 use crate::testing::{FAKE_NOTICE, Lurking, Mishap, Step};
 
@@ -1211,14 +1211,11 @@ fn a_listed_agent_with_no_folder_is_told_so() {
 
 #[test]
 fn a_typed_destination_is_trimmed_and_a_name_alone_goes_in_the_usual_directory() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let api = dir.path().join("code/api");
-    std::fs::create_dir_all(&api).expect("creates");
-    let repos = listed(std::slice::from_ref(&api));
+    let code = Some(Path::new("/code"));
     let (base, home) = (Path::new("/b/c"), Path::new("/h"));
-    let to = |typed: &str| typed_destination(typed, base, Some(home), &repos);
+    let to = |typed: &str| typed_destination(typed, base, Some(home), code);
     for (typed, path) in [
-        (" named ", dir.path().join("code/named")),
+        (" named ", "/code/named".into()),
         ("~/x ", "/h/x".into()),
         (" /x/y", "/x/y".into()),
         ("sub/x", "/b/c/sub/x".into()),
@@ -1229,9 +1226,34 @@ fn a_typed_destination_is_trimmed_and_a_name_alone_goes_in_the_usual_directory()
     assert_eq!(to(" "), Err(DestinationError::Empty));
     let other = DestinationError::OtherUser("~bob/x".into());
     assert_eq!(to("~bob/x"), Err(other));
-    let no_home = typed_destination("~/x", base, None, &repos);
+    let no_home = typed_destination("~/x", base, None, code);
     assert_eq!(no_home, Err(DestinationError::NoHome("~/x".into())));
-    let nowhere = typed_destination("named", base, Some(home), &[]);
+    let nowhere = typed_destination("named", base, Some(home), None);
     let why = DestinationError::NoUsualDirectory("named".into());
     assert_eq!(nowhere, Err(why));
+}
+
+#[test]
+fn a_plan_says_whether_the_conversation_goes_on_or_the_task_is_sent_again() {
+    let goes_on = |idea: &Idea| match idea.plan().does() {
+        Does::Move { goes_on, .. } => goes_on,
+        Does::Finish => panic!("a whole move"),
+    };
+    let idea = Idea::live();
+    assert_eq!(goes_on(&idea), GoesOn::InItsConversation);
+    idea.record(idea.untold());
+    assert_eq!(goes_on(&idea), GoesOn::FromItsTask);
+}
+
+#[test]
+fn a_snapshot_puts_a_name_alone_where_the_listed_repos_are_not_the_others() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let listed = dir.path().join("listed/api");
+    std::fs::create_dir_all(&listed).expect("creates");
+    let idea = Idea::live();
+    idea.w.existing_worktree("fix");
+    let root = RepoRoot::new(listed.clone()).expect("absolute");
+    idea.w.store.list_repo(&root).expect("lists");
+    let (snapshot, _) = snapshot(idea.w.svc()).expect("discovers");
+    assert_eq!(snapshot.usual_parent(), listed.parent());
 }

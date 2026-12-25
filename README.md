@@ -123,7 +123,7 @@ These folders are in `~/worktrees/.no-repo`. Claude Code asks whether you trust 
 mkdir -p ~/worktrees/.no-repo && cd ~/worktrees/.no-repo && claude
 ```
 
-When one should become a project, `agent move` moves its folder to a new path, makes it a repo with a first commit and the agent carries on there. Claude Code asks you to trust the new folder. Ask the agent to do it, or run this from inside it
+When one should become a project, `agent move` moves its folder to a new path, makes it a repo with a first commit and the agent carries on there. Claude Code asks you to trust the new folder. Press `M` on it in the TUI, ask the agent to do it, or run this from inside it
 ```sh
 agent move ~/repos/stats
 ```

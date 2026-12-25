@@ -52,7 +52,7 @@ fn starts(m: &mut Model, agent: &str, ticket: Ticket, how: Result<Reached, Start
     assert!(update(m, Msg::Started { name, ticket, how }).is_empty());
 }
 
-fn no_program() -> StartFailed {
+pub(super) fn no_program() -> StartFailed {
     use agent_core::ports::{Began, Reason};
     let world = agent_core::testing::World::new();
     let why = Began::Failed(Reason::said("no such program"));

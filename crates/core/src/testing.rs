@@ -18,7 +18,7 @@ use crate::contents::{NestedRepo, Unsaved, Work};
 use crate::conversation::OwnConversation;
 use crate::model::{self, Head, HostedWorktree, ListedSession, Running, Startable, Worktree};
 use crate::names::{BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
-use crate::ops::Services;
+use crate::ops::{Backend, Services};
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Searchable};
 use crate::ports::{
     AgentRecord, Attachment, Began, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches,
@@ -1679,7 +1679,7 @@ pub enum Doing {
 /// Every in-memory port, wired to one [`Journal`], with a temp directory for
 /// the agent worktrees.
 pub struct World {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     pub vcs: FakeVcs,
     pub forge: FakeForge,
     pub host: FakeHost,
@@ -1714,7 +1714,7 @@ impl World {
             layout: Layout::new(base.join("w")).expect("absolute"),
             exe: "/bin/agent".into(),
             own: None,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -1730,6 +1730,22 @@ impl World {
             own: self.own.as_ref(),
             attachment: Attachment::Window,
         }
+    }
+
+    /// Its paths go when the directory given with it is dropped.
+    pub fn into_backend(self) -> (Backend, tempfile::TempDir) {
+        let backend = Backend {
+            vcs: Box::new(self.vcs),
+            forge: Box::new(self.forge),
+            host: Box::new(self.host),
+            store: Box::new(self.store),
+            harnesses: Box::new(self.harnesses),
+            layout: self.layout,
+            exe: self.exe,
+            own: self.own,
+            attachment: Attachment::Window,
+        };
+        (backend, self.dir)
     }
 
     pub fn harness(&self) -> &dyn Harness {

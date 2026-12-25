@@ -244,7 +244,7 @@ fn request_kills(m: &mut Model, marks: &Marks) {
             } => go.push(running),
             Reach::Other { .. } => left.push(skipped(name, "not running")),
             Reach::Own => left.push(skipped(name, "this TUI runs in it")),
-            Reach::Restarting => left.push(skipped(name, "restarting")),
+            Reach::Busy(underway) => left.push(skipped(name, underway.says())),
         }
     }
     match Several::of(go) {
@@ -281,7 +281,7 @@ fn request_removals(m: &mut Model, marks: &Marks) -> Vec<Effect> {
                 },
             )),
             Reach::Own => left.push(skipped(name, "this TUI runs in it")),
-            Reach::Restarting => left.push(skipped(name, "restarting")),
+            Reach::Busy(underway) => left.push(skipped(name, underway.says())),
         }
     }
     if asked.is_empty() {
@@ -314,7 +314,7 @@ fn request_restarts(m: &mut Model, marks: &Marks) -> Vec<Effect> {
                 restart: Err(why), ..
             } => left.push(skipped(name, unrestartable(why))),
             Reach::Own => left.push(skipped(name, "this TUI runs in it")),
-            Reach::Restarting => left.push(skipped(name, "already restarting")),
+            Reach::Busy(underway) => left.push(skipped(name, underway.refuses_restart())),
         }
     }
     if asked.is_empty() {

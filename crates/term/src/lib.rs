@@ -10,8 +10,8 @@ mod vt;
 
 pub use clipboard::{CLIPBOARD_LIMIT, CLIPBOARD_SELECTIONS, ClipboardWrite, Selections};
 pub use commands::{
-    CommandsShown, Remainder, ShownCommand, ShownName, command_lines, printable_id,
-    skipped_because, truncate_end,
+    CommandsShown, Remainder, ShownCommand, ShownName, command_lines, move_stops, printable_id,
+    skipped_because, stops_for, truncate_end,
 };
 pub use escapes::{Lines, output_lines, printable, strip_escapes};
 pub use handoff::{Ended, hand_over};

@@ -6,7 +6,7 @@ The rules a change to the TUI has to follow. What each key does is in `crates/tu
 
 1. **Agents never move because of their state.** An agent stays in its repo, or under "no repo", and its card shows that it needs you. Only the inbox lists agents by who needs you, and its rows hold still while you are in it.
 2. **Only the user's keys move the cursor, change the tab or change what has the keys.** Nothing an agent does takes a diff away from someone reading it.
-3. **Typing into an agent is always deliberate.** `⏎`, `i`, the nav key and `focus_right` enter an agent. Everything else that goes to one (`0`, `a`, the switcher, a click, a finished launch) only shows it. The switcher starts one that isn't running and then shows it. If you move away while a session is starting, it isn't entered. What the `n` or `N` box started is selected and shown if you wait. Once that box is closed, any key, click, scroll or paste keeps your selection where it is.
+3. **Typing into an agent is always deliberate.** `⏎`, `i`, the nav key and `focus_right` enter an agent. Everything else that goes to one (`0`, `a`, the switcher, a click, a finished launch) only shows it. The switcher starts one that isn't running and then shows it. If you move away while a session is starting, it isn't entered. What the `n` or `N` box started is selected and shown if you wait. Once that box is closed, any key, click, scroll or paste keeps your selection where it is. An agent `M` moves stays selected if you are still on it when its row changes.
 4. **Leaving is free.** The key that leaves an agent enters it again.
 5. **The mode is written out.** The badge says `NAV`, `AGENT` or `PEEK`, so it never depends on colour.
 6. **Confirmation matches what is lost.** See Confirming.
@@ -106,7 +106,7 @@ A session has one size, so one window owns it at a time. While another window ha
 | Something that can't be undone | `y` |
 | Work: uncommitted files, unmerged commits, or the files of an agent with no repo | `Y`, with a red border |
 
-`Esc` and `n` always cancel. The box lists what will be lost, branch by branch. For an agent with no repo it counts the files, less what git keeps in a `.git`, and names what is at the top of its folder, and only those names, then the repos past the first few, are cut on a small screen. A box about several agents only counts what one with no repo loses, or one whose branches don't fit. When some of the agents don't fit, it says how many, and counts what all of them lose and stop. It always says when something couldn't be checked. An action never does more than its box said: if that changes before it runs, it is refused. Restarting asks only when it would stop something or disconnect a window.
+`Esc` and `n` cancel, except in the box `M` opens. A box lists what will be lost, branch by branch. For an agent with no repo it counts the files, less what git keeps in a `.git`, and names what is at the top of its folder, and only those names, then the repos past the first few, are cut on a small screen. A box about several agents only counts what one with no repo loses, or one whose branches don't fit. When some of the agents don't fit, it says how many, and counts what all of them lose and stop. It always says when something couldn't be checked. An action never does more than its box said: if that changes before it runs, it is refused. Restarting asks only when it would stop something or disconnect a window. The box `M` opens has a field before what it confirms, so only `⏎` moves and `Esc` goes back a step.
 
 ## Choosing keys
 

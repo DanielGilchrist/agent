@@ -16,6 +16,7 @@ use super::{
 use crate::brand::says;
 use crate::contents::Inode;
 use crate::contents::first_commit::{self, Committed};
+use crate::conversation::OwnConversation;
 use crate::model::{HostedRepo, Hosting, Presence, RepoKey, Startable, ToStop};
 use crate::names::SessionName;
 use crate::paths::{OwnFolder, RepoRoot, Typed, normalise, typed_path};
@@ -66,14 +67,14 @@ impl MoveError {
                 Sentence::opening(name, format!(" was moved to {to:?}"))
             }
             Self::Unfinished { name, to, why } => {
-                let next = match **why {
-                    // The same is in the way of a start.
-                    Error::Move(_) => "",
-                    _ => ". Starting it there finishes it",
-                };
                 let to = to.to_string_lossy();
-                let after =
-                    format!("'s folder is now {to:?}, but the move isn't finished: {why}{next}");
+                let after = match **why {
+                    // The same is in the way of a start.
+                    Error::Move(_) => {
+                        format!("'s folder is now {to:?}, but the move isn't finished: {why}")
+                    }
+                    _ => format!("'s move isn't finished. Start it in {to:?} to finish it: {why}"),
+                };
                 Sentence::opening(name, after)
             }
             Self::NoParent(_)
@@ -120,12 +121,12 @@ pub enum DestinationError {
 
 /// Where `typed` says to move to. Text with a `/`, or one that
 /// [`typed_path`] reads, is a path from `base`. A name alone goes in the
-/// [`usual_parent`] of the `listed` repos.
+/// `usual` directory.
 pub fn typed_destination(
     typed: &str,
     base: &Path,
     home: Option<&Path>,
-    listed: &[RepoRoot],
+    usual: Option<&Path>,
 ) -> std::result::Result<PathBuf, DestinationError> {
     let typed = typed.trim();
     if typed.is_empty() {
@@ -136,7 +137,7 @@ pub fn typed_destination(
         Some(Typed::Unsupported) => return Err(DestinationError::OtherUser(typed.to_owned())),
         Some(Typed::NoHome) => return Err(DestinationError::NoHome(typed.to_owned())),
         None if typed.contains('/') => base.join(typed),
-        None => usual_parent(listed)
+        None => usual
             .ok_or_else(|| DestinationError::NoUsualDirectory(typed.to_owned()))?
             .join(typed),
     };
@@ -147,8 +148,8 @@ pub fn typed_destination(
 /// `listed` repos that exist. `None` when there are none or it is a tie.
 pub fn usual_parent(listed: &[RepoRoot]) -> Option<&Path> {
     let mut held = BTreeMap::new();
-    let found = listed.iter().filter(|repo| repo.path().is_dir());
-    for parent in found.filter_map(|repo| repo.path().parent()) {
+    let exist = listed.iter().filter(|repo| repo.path().is_dir());
+    for parent in exist.filter_map(|repo| repo.path().parent()) {
         *held.entry(parent).or_insert(0_usize) += 1;
     }
     let most = held.values().copied().max()?;
@@ -369,6 +370,7 @@ struct Whole {
     shown: ShownHolder,
     stops: Option<Stops>,
     background: BackgroundFate,
+    goes_on: GoesOn,
 }
 
 /// What the user is told to expect from the harness of the agent `name` once
@@ -454,8 +456,26 @@ impl MovePlan {
                 presence: whole.shown.presence(),
                 stops: whole.stops.as_ref(),
                 background: &whole.background,
+                goes_on: whole.goes_on,
             },
             Stage::Rest(_) => Does::Finish,
+        }
+    }
+}
+
+/// What an agent picks up from once it is moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoesOn {
+    InItsConversation,
+    /// It was never launched, or its conversation isn't known.
+    FromItsTask,
+}
+
+impl From<&OwnConversation> for GoesOn {
+    fn from(own: &OwnConversation) -> Self {
+        match own {
+            OwnConversation::Last { .. } => Self::InItsConversation,
+            OwnConversation::NotYet | OwnConversation::Unrecorded { .. } => Self::FromItsTask,
         }
     }
 }
@@ -471,6 +491,7 @@ pub enum Does<'a> {
         /// What the agent is doing that is stopped.
         stops: Option<&'a Stops>,
         background: &'a BackgroundFate,
+        goes_on: GoesOn,
     },
     /// Its folder is at the destination already, from a move that was cut
     /// short.
@@ -683,6 +704,7 @@ impl Whole {
             shown,
             stops: would_stop(activity.as_ref(), seen),
             background,
+            goes_on: GoesOn::from(&OwnConversation::of(svc.store, &name)?),
         };
         Ok((whole, holder.to_stop(&home, svc.own)))
     }

@@ -305,6 +305,27 @@ pub enum Committed {
     Earlier,
 }
 
+impl fmt::Display for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Already { work, .. } => {
+                f.write_str("its folder is a repo already")?;
+                match work {
+                    Some(work) => write!(f, ", which {work}"),
+                    None => Ok(()),
+                }
+            }
+            Self::Commit(first) => match first.selection().tally() {
+                None => f.write_str("first commit, no files"),
+                Some(tally) => match tally.size() {
+                    Some(size) => write!(f, "first commit, {}, {size}", tally.count()),
+                    None => write!(f, "first commit, {}", tally.count()),
+                },
+            },
+        }
+    }
+}
+
 impl Plan {
     /// Refuses a repo that wouldn't work once it is moved. Leaves nothing
     /// changed. It can take seconds. Git can still refuse a

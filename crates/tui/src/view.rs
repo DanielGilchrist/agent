@@ -47,6 +47,7 @@ use crate::typed::{Columns, Message, Room, Wrapped, scrolled};
 use crate::update::{Pick, Picks, Untypeable, Unusable, picker_matches, untypeable};
 
 mod log;
+mod moving;
 mod page;
 mod sidebar;
 pub(crate) use sidebar::activity_message;
@@ -190,7 +191,7 @@ fn glyph(status: &AgentStatus, now: SystemTime) -> Span<'static> {
         AgentStatus::Exited => Span::styled(symbol(Symbol::Exited), dim()),
         AgentStatus::Idle => Span::raw(symbol(Symbol::Idle)),
         AgentStatus::Starting { .. }
-        | AgentStatus::Restarting
+        | AgentStatus::Busy(_)
         | AgentStatus::Working {
             pulse: Pulse::Steady,
             ..
@@ -222,7 +223,7 @@ fn name_style(status: &AgentStatus, selected: bool) -> Style {
         }
         AgentStatus::Idle
         | AgentStatus::Starting { .. }
-        | AgentStatus::Restarting
+        | AgentStatus::Busy(_)
         | AgentStatus::Working { .. }
         | AgentStatus::Interrupted { .. } => Style::new(),
     };
@@ -290,6 +291,11 @@ fn badge(text: impl Into<Cow<'static, str>>) -> Span<'static> {
             .fg(palette().accent)
             .add_modifier(Modifier::REVERSED | Modifier::BOLD),
     )
+}
+
+/// [`display_path`] with nothing in it that isn't safe to draw.
+pub(crate) fn shown_path(path: &Path, home: Option<&Path>) -> String {
+    agent_term::printable(&display_path(path, home), agent_term::Lines::Flatten)
 }
 
 fn display_path(path: &Path, home: Option<&Path>) -> String {
@@ -422,6 +428,7 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
         Overlay::Switcher(switcher) => drawn.overlay_offset = draw_switcher(frame, m, switcher),
         Overlay::Picker(query) => drawn.overlay_offset = Some(draw_picker(frame, m, query)),
         Overlay::Confirm(confirm) => draw_confirm(frame, m, confirm),
+        Overlay::Move(open) => moving::draw(frame, m, open),
         Overlay::Help(help) => drawn.overlay_offset = Some(draw_help(frame, m, help)),
         Overlay::Actions(target) => draw_actions(frame, m, target),
         Overlay::Talk(Recipient::Agent(to)) => draw_talk(frame, m, to),
@@ -732,8 +739,8 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
         (_, _, Some((repo, None))) => action("⏎", format!("focus {}", repo.name())),
         (_, _, Some((_, Some(entry)))) => match m.reach(entry) {
             Reach::Own => Line::styled("this TUI runs here", dim()),
-            Reach::Restarting => Line::styled(
-                format!("restarting {}", m.called(entry.name()).ongoing()),
+            Reach::Busy(underway) => Line::styled(
+                format!("{} {}", underway.says(), m.called(entry.name()).ongoing()),
                 dim(),
             ),
             Reach::Other {
@@ -1294,6 +1301,11 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
         .iter()
         .map(|row| text[row.clone()].trim_end().to_string())
         .collect()
+}
+
+fn wrapped(text: &str, style: Style, columns: usize) -> Vec<Line<'static>> {
+    let rows = wrap(text, columns).into_iter();
+    rows.map(|row| Line::styled(row, style)).collect()
 }
 
 fn rows_taken(lines: &[Line<'_>], columns: usize) -> usize {
@@ -2038,6 +2050,11 @@ fn may_stop_lines(commands: &BackgroundCommands) -> Vec<Line<'static>> {
         .collect()
 }
 
+fn disconnects(windows: &Windows) -> Line<'static> {
+    let note = elsewhere_note(windows);
+    Line::styled(format!("{note} · its window disconnects"), warning())
+}
+
 fn restart_card(m: &Model, ask: &RestartAsk, now: SystemTime) -> Card {
     let plan = ask.plan();
     let stops = ask.stops();
@@ -2058,12 +2075,7 @@ fn restart_card(m: &Model, ask: &RestartAsk, now: SystemTime) -> Card {
     if let Some(commands) = stops.and_then(Stops::commands) {
         body.extend(may_stop_lines(commands));
     }
-    if let Some(windows) = &ask.windows {
-        body.push(Line::styled(
-            format!("{} · its window disconnects", elsewhere_note(windows)),
-            warning(),
-        ));
-    }
+    body.extend(ask.windows.as_ref().map(disconnects));
     let keys = [go_ahead("y/⏎", "restart"), hints(&[("n/Esc", "cancel")])].concat();
     (
         Heading::Agent {
@@ -2369,11 +2381,7 @@ fn folder_removal_lines(
         SessionFate::GoesAlone(_) => "any session it has and its folder",
         SessionFate::Stays(_) => "its folder",
     };
-    let wrapped = |text: String, style: Style| {
-        wrap(&text, room.columns)
-            .into_iter()
-            .map(move |row| Line::styled(row, style))
-    };
+    let wrapped = |text: String, style| wrapped(&text, style, room.columns);
     let mut lines = Vec::new();
     let names = match contents.folder() {
         Held::Nothing => {
@@ -2474,11 +2482,20 @@ fn skipped_row(m: &Model, skipped: &Skipped, lead: &'static str, columns: usize)
     Line::from(fit(row, columns)).style(dim())
 }
 
+/// How many of `total` rows to show in `most`, one of which then counts the
+/// rest, and how many that is.
+fn cut_to_fit(total: usize, most: usize) -> (usize, usize) {
+    let shown = if total > most {
+        most.saturating_sub(1)
+    } else {
+        total
+    };
+    (shown, total - shown)
+}
+
 /// In at most a third of the box, then how many more there are.
 fn skipped_rows(m: &Model, skipped: &[Skipped], room: CardRoom) -> Vec<Line<'static>> {
-    let most = (room.rows / 3).max(1);
-    let shown = if skipped.len() > most { most - 1 } else { most };
-    let more = skipped.len().saturating_sub(shown);
+    let (shown, more) = cut_to_fit(skipped.len(), (room.rows / 3).max(1));
     let shown = skipped.iter().take(shown);
     let rows = shown.map(|skipped| skipped_row(m, skipped, "", room.columns));
     rows.chain((more > 0).then(|| Line::styled(format!("+{more} more skipped"), dim())))
@@ -2819,12 +2836,16 @@ fn unsent_words(unsent: Unsent) -> String {
 }
 
 fn draw_confirm(frame: &mut Frame<'_>, m: &Model, confirm: &Confirm) {
+    draw_card(frame, confirm_card(m, confirm, CardRoom::on(frame.area())));
+}
+
+fn draw_card(frame: &mut Frame<'_>, card: ConfirmCard) {
     let ConfirmCard {
         title,
         body,
         keys,
         border,
-    } = confirm_card(m, confirm, CardRoom::on(frame.area()));
+    } = card;
     let content = body
         .iter()
         .map(Line::width)

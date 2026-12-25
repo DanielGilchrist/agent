@@ -78,6 +78,13 @@ impl Message {
         &self.text
     }
 
+    /// Makes `change`, and says whether the text is another now.
+    pub fn changed_by(&mut self, change: impl FnOnce(&mut Self)) -> bool {
+        let before = self.text.clone();
+        change(self);
+        self.text != before
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }

@@ -17,7 +17,7 @@ pub(super) fn request_restart(m: &mut Model) -> Vec<Effect> {
     let called = m.called(entry.name());
     match m.reach(&entry) {
         Reach::Own => m.error(format!("can't restart {called}: this TUI runs in it")),
-        Reach::Restarting => m.info(format!("{called} is already restarting")),
+        Reach::Busy(underway) => m.info(format!("{called} is {}", underway.refuses_restart())),
         Reach::Other {
             restart: Ok(at), ..
         } => {
@@ -58,8 +58,9 @@ pub(super) fn request_restarts(m: &mut Model) -> Vec<Effect> {
         ticket,
         planning: Planning::Restarts,
     };
-    let restarting = m.restarts.as_ref().map_or_else(Vec::new, Batch::names);
-    vec![Effect::Job(Job::PlanRestarts { ticket, restarting })]
+    let mut busy = m.restarts.as_ref().map_or_else(Vec::new, Batch::names);
+    busy.extend(m.moves.names().cloned());
+    vec![Effect::Job(Job::PlanRestarts { ticket, busy })]
 }
 
 pub(super) fn on_restart_planned(

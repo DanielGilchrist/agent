@@ -31,9 +31,9 @@ use crate::model::{
     Focus, Follow, FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing,
     Listed, LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState, Need, NewAgent,
     Overlay, Pane, Panel, Peek, Phase, Planning, PromptEdit, Query, Reach, Recipient, Reply,
-    ReplyTo, RepoInput, Screen, StatusKind, Submission, TerminalFocus, Ticket, Unreachable, View,
-    WARNING_TTL, Watch, WatchView, WorkRoom, Written, elsewhere_banner, fuzzy_match, match_rank,
-    repo_matches, unlisted,
+    ReplyTo, RepoInput, Screen, StatusKind, Submission, TerminalFocus, Ticket, Underway,
+    Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom, Written, elsewhere_banner,
+    fuzzy_match, match_rank, repo_matches, unlisted,
 };
 pub(crate) use marks::{Untypeable, untypeable};
 
@@ -45,11 +45,12 @@ use crate::track::{Compose, Found, ImagePaste, Probed, Seen, Starting};
 use crate::tree::ChangesView;
 use crate::typed::{Columns, Message};
 use crate::worker::{
-    Arrived, Gone, ImageError, Job, Making, Msg, Outcome, OutputRead, OutputRequest,
+    Arrived, Gone, ImageError, Job, Making, Move, Msg, Outcome, OutputRead, OutputRequest,
     ScrollbackRead, SendError, Sightings,
 };
 
 mod marks;
+mod moving;
 mod no_repo;
 mod restart;
 
@@ -131,6 +132,8 @@ pub enum Effect {
     Restart(Vec<agent_core::ops::Restart>),
     /// Hand it to the thread that makes agents with no repo.
     Make(Making),
+    /// Hand it to the thread that moves agents to a new repo.
+    Move(Move),
     /// Read git facts about an agent's checkout.
     Inspect {
         name: SessionName,
@@ -279,6 +282,8 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         Msg::Restarted { name, finish } => restart::on_restarted(m, &name, finish),
         Msg::Launched { ticket, result } => on_launched(m, ticket, result),
         Msg::Made { ticket, result } => no_repo::on_made(m, ticket, result),
+        Msg::MovePlanned { ticket, result } => moving::on_planned(m, ticket, result),
+        Msg::Moved { ticket, result } => moving::on_moved(m, ticket, result),
         Msg::Started { name, ticket, how } => on_started(m, &name, ticket, how),
         Msg::Observed { ticket, result } => on_observed(m, ticket, result),
         Msg::Removed { name, result } => on_removed(m, &name, result),
@@ -515,6 +520,7 @@ fn on_paste(m: &mut Model, text: &str) -> Vec<Effect> {
                 switcher.query.push(c);
             }
         }
+        Overlay::Move(moving) => moving.paste(&pasted_text(text)),
         Overlay::Picker(_)
         | Overlay::Confirm(_)
         | Overlay::Help(_)
@@ -564,9 +570,8 @@ fn write(
             Errand::Starting { .. } => return None,
         },
     };
-    let before = text.as_str().to_string();
-    change(text, room.map(|r| r.columns));
-    if let Some(failed) = failed.filter(|_| text.as_str() != before) {
+    let changed = text.changed_by(|text| change(text, room.map(|r| r.columns)));
+    if let Some(failed) = failed.filter(|_| changed) {
         *failed = None;
     }
     if let Some(room) = room {
@@ -1401,11 +1406,18 @@ fn on_started(
     ticket: Ticket,
     how: Result<Reached, StartFailed>,
 ) -> Vec<Effect> {
-    let Some(tracked) = m
-        .tracked_mut(name)
-        .filter(|tracked| tracked.starting == Some(Starting::Created(ticket)))
-    else {
+    let Some(tracked) = m.tracked_mut(name).filter(|tracked| {
+        matches!(
+            &tracked.starting,
+            Some(Starting::Created(asked) | Starting::Moved { ticket: asked, .. })
+                if *asked == ticket
+        )
+    }) else {
         return Vec::new();
+    };
+    let moved = match tracked.starting.take() {
+        Some(Starting::Moved { said, .. }) => Some(said),
+        Some(Starting::Asked(_) | Starting::Created(_) | Starting::Ran) | None => None,
     };
     tracked.starting = how.is_ok().then_some(Starting::Ran);
     let previewed = match &m.pane {
@@ -1421,7 +1433,7 @@ fn on_started(
     };
     let called = m.called(name);
     match how {
-        Ok(Reached::Running) if previewed => {
+        Ok(Reached::Running) if previewed && moved.is_none() => {
             m.info(format!("{called} is ready · ⏎ enters"));
         }
         Ok(Reached::Running) => {}
@@ -1431,7 +1443,11 @@ fn on_started(
             if m.pane.connection().is_some_and(|c| &c.name == name) {
                 m.set_pane(Pane::Empty);
             }
-            m.failed(&Cause::of(&why));
+            let why = Cause::of(&why).says(m);
+            m.error(match moved {
+                Some(moved) => format!("{moved}, but {why}"),
+                None => why,
+            });
         }
     }
     Vec::new()
@@ -1481,7 +1497,10 @@ fn report(m: &mut Model, outcome: Outcome) {
                 Listing::AlreadyListed => m.info(format!("{name} is already listed")),
             }
             // A launch in flight keeps its follow: the repo is still listed.
-            if !matches!(m.follow, Some(Follow::Started { .. })) {
+            if !matches!(
+                m.follow,
+                Some(Follow::Started { .. } | Follow::Moved { .. })
+            ) {
                 m.follow = Some(Follow::Repo {
                     root: listed.repo,
                     until: m.snapshots + 2,
@@ -1744,7 +1763,8 @@ fn forget_gone(m: &mut Model) {
     let Some(snapshot) = m.snapshot() else {
         return;
     };
-    let known: HashSet<SessionName> = snapshot.entries().map(|(_, e)| e.name().clone()).collect();
+    let listed = snapshot.entries().map(|(_, e)| e.name());
+    let known: HashSet<SessionName> = listed.chain(m.moves.names()).cloned().collect();
     let now = m.clock.wall();
     for (name, tracked) in &mut m.agents {
         tracked
@@ -1966,7 +1986,7 @@ enum Refusal {
     Gone,
     Starting,
     Own,
-    Restarting,
+    Busy(Underway),
 }
 
 impl Refusal {
@@ -1976,7 +1996,7 @@ impl Refusal {
             Self::Gone => {}
             Self::Starting => m.info(format!("{called} is still starting")),
             Self::Own => m.error(format!("this TUI is running inside {called}")),
-            Self::Restarting => m.info(format!("{called} is restarting")),
+            Self::Busy(underway) => m.say_busy(name, *underway),
         }
     }
 }
@@ -1990,7 +2010,7 @@ fn admit(m: &Model, name: &SessionName, reach: Reach) -> Result<Enter, Refusal> 
     }
     match reach {
         Reach::Own => Err(Refusal::Own),
-        Reach::Restarting => Err(Refusal::Restarting),
+        Reach::Busy(underway) => Err(Refusal::Busy(underway)),
         Reach::Other { enter, .. } => Ok(enter),
     }
 }
@@ -2124,7 +2144,7 @@ fn open(m: &mut Model, name: &SessionName, enter: Enter, then: Checked) -> Vec<E
 /// take the selection when it shows.
 fn stop_waiting(m: &mut Model) {
     m.follow
-        .take_if(|follow| matches!(follow, Follow::Started { .. }));
+        .take_if(|follow| matches!(follow, Follow::Started { .. } | Follow::Moved { .. }));
 }
 
 fn on_key(m: &mut Model, key: KeyEvent) -> Vec<Effect> {
@@ -3113,10 +3133,12 @@ fn overlay_key(m: &mut Model, key: &KeyEvent, selected: Option<&Entry>) -> Optio
 
 /// Opens the actions menu for `target`, or says why it can't.
 fn open_actions(m: &mut Model, target: Option<&Entry>) {
+    if let Some(entry) = target
+        && let Reach::Busy(underway) = m.reach(entry)
+    {
+        return m.say_busy(entry.name(), underway);
+    }
     match target {
-        Some(entry) if matches!(m.reach(entry), Reach::Restarting) => {
-            m.info(format!("{} is restarting", m.called(entry.name())));
-        }
         _ if m.actions.is_empty() => m.info(format!(
             "no actions · add [[action]] to {}",
             crate::config_hint()
@@ -3229,6 +3251,10 @@ fn action_key(m: &mut Model, key: &KeyEvent, selected: Option<Entry>) -> Option<
         KeyCode::Char('m') => {
             if let Some(entry) = selected {
                 let name = entry.name().clone();
+                if m.underway(&name) == Some(Underway::Moving) {
+                    m.say_busy(&name, Underway::Moving);
+                    return Some(Vec::new());
+                }
                 return Some(vec![Effect::Job(match entry.pin() {
                     Some(_) => Job::Unpin(name),
                     None => Job::Pin(name),
@@ -3248,6 +3274,7 @@ fn action_key(m: &mut Model, key: &KeyEvent, selected: Option<Entry>) -> Option<
         KeyCode::Char('E') => return Some(read_scrollback(m, selected.as_ref())),
         KeyCode::Char('d') => kill_selected(m, selected),
         KeyCode::Char('D') => return Some(request_removal(m)),
+        KeyCode::Char('M') => moving::open(m),
         KeyCode::Char('r') => return Some(restart::request_restart(m)),
         KeyCode::Char('R') => return Some(restart::request_restarts(m)),
         KeyCode::Char('a') => {
@@ -3286,9 +3313,7 @@ fn kill_selected(m: &mut Model, selected: Option<Entry>) {
                 m.called(entry.name())
             ));
         }
-        Some((Reach::Restarting, entry)) => {
-            m.info(format!("{} is restarting", m.called(entry.name())));
-        }
+        Some((Reach::Busy(underway), entry)) => m.say_busy(entry.name(), underway),
         Some((
             Reach::Other {
                 enter: Enter::Resurrect | Enter::Restart(_),
@@ -3386,7 +3411,7 @@ fn request_removal(m: &mut Model) -> Vec<Effect> {
                 format!("{} has nothing to remove", m.called(entry.name()))
             }
         }),
-        Reach::Restarting => m.info(format!("{} is restarting", m.called(entry.name()))),
+        Reach::Busy(underway) => m.say_busy(entry.name(), underway),
     }
     Vec::new()
 }
@@ -3458,8 +3483,8 @@ fn open_peek(m: &mut Model) -> Vec<Effect> {
             m.info(format!("{called} is where this TUI runs"));
             Vec::new()
         }
-        Reach::Restarting => {
-            m.info(format!("{called} is restarting"));
+        Reach::Busy(underway) => {
+            m.say_busy(&name, underway);
             Vec::new()
         }
         Reach::Other {
@@ -3547,7 +3572,7 @@ fn unreachable_says(called: &Mention, why: Unreachable) -> String {
     let state = unreachable_state(called, why);
     match why {
         Unreachable::NotRunning => format!("{state} · ⏎ starts it"),
-        Unreachable::Own | Unreachable::Restarting => state,
+        Unreachable::Own | Unreachable::Busy(_) => state,
         Unreachable::Unreported => {
             format!("{state}, so a menu open in it can't be known · ⏎ enters")
         }
@@ -3558,7 +3583,7 @@ fn unreachable_state(called: &Mention, why: Unreachable) -> String {
     match why {
         Unreachable::NotRunning => format!("{called} isn't running"),
         Unreachable::Own => format!("{called} is where this TUI runs"),
-        Unreachable::Restarting => format!("{called} is restarting"),
+        Unreachable::Busy(underway) => format!("{called} is {}", underway.says()),
         Unreachable::Unreported => format!("{called} hasn't reported through hooks"),
     }
 }
@@ -3802,6 +3827,7 @@ fn on_overlay_key(m: &mut Model, key: KeyEvent) -> Vec<Effect> {
         Overlay::Switcher(switcher) => on_switcher_key(m, switcher, &key),
         Overlay::Picker(query) => on_picker_key(m, query, &key),
         Overlay::Confirm(confirm) => on_confirm_key(m, confirm, &key),
+        Overlay::Move(open) => moving::on_key(m, open, &key),
         Overlay::Planning { ticket, planning } => {
             if !matches!(key.code, KeyCode::Esc | KeyCode::Char('n' | 'q')) {
                 m.overlay = Overlay::Planning { ticket, planning };
@@ -4012,7 +4038,11 @@ fn on_switcher_key(m: &mut Model, mut switcher: Switcher, key: &KeyEvent) -> Vec
     match key.code {
         KeyCode::Esc | KeyCode::Tab => return Vec::new(),
         KeyCode::Enter => match switcher.query.pick(&rows) {
-            Some(SwitchRow::Agent { name, .. }) => return switch_to(m, &name.clone()),
+            Some(SwitchRow::Agent { name, .. }) => {
+                let name = name.clone();
+                stop_waiting(m);
+                return switch_to(m, &name);
+            }
             Some(SwitchRow::Checkout(pr)) => {
                 let link = pr.link();
                 open_form(m, FormKind::Checkout);
@@ -11336,6 +11366,7 @@ mod tests {
     mod entering;
     mod focus_chords;
     mod marks;
+    mod moving;
     mod nav_key;
     mod nav_toggle;
     mod no_repo;

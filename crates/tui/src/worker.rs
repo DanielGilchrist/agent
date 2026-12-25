@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -14,8 +14,8 @@ use agent_core::discover;
 use agent_core::model::{Checkout, Removable, Snapshot, Startable};
 use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
 use agent_core::ops::{
-    self, Approved, Backend, BackgroundFate, Fleet, Kill, Launch, Reached, RemovalPlan, Removed,
-    Restart, RestartApproval, Services, StartFailed,
+    self, Approved, Backend, BackgroundFate, Fleet, Kill, Launch, MovePlan, Reached, RemovalPlan,
+    Removed, Restart, RestartApproval, Services, StartFailed,
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
@@ -67,6 +67,17 @@ pub enum Msg {
     Made {
         ticket: Ticket,
         result: Result<Startable, Cause>,
+    },
+    /// What the move asked about for `ticket` would do.
+    MovePlanned {
+        ticket: Ticket,
+        result: Result<MovePlan, Cause>,
+    },
+    /// What came of the move `ticket` began. It follows a snapshot that lists
+    /// the agent where it is now.
+    Moved {
+        ticket: Ticket,
+        result: Result<Moved, Cause>,
     },
     /// What came of the session shown for `ticket`, which always follows it.
     Started {
@@ -238,6 +249,20 @@ pub struct Making {
     pub ticket: Ticket,
 }
 
+pub struct Move {
+    pub plan: MovePlan,
+    pub ticket: Ticket,
+}
+
+/// Where an agent was moved, and what is left to say of it.
+pub struct Moved {
+    pub repo: RepoRoot,
+    pub background: BackgroundFate,
+    pub notice: Option<&'static str>,
+    /// Why no session was made for it there. How one that was gets on follows.
+    pub launch: Result<(), Cause>,
+}
+
 /// A session a launch reached, to show before it is known how it got on.
 pub struct Arrived {
     pub session: SessionName,
@@ -312,6 +337,12 @@ pub enum Job {
         ticket: Ticket,
     },
     Remove(Approved),
+    /// What moving the agent `name` to `to` would do.
+    PlanMove {
+        name: SessionName,
+        to: PathBuf,
+        ticket: Ticket,
+    },
     PlanRestart {
         /// The session it is shown with.
         shown: Option<SessionInfo>,
@@ -320,9 +351,9 @@ pub enum Job {
     },
     PlanRestarts {
         ticket: Ticket,
-        /// Agents that were restarting when it was asked for, which it leaves
-        /// out.
-        restarting: Vec<SessionName>,
+        /// Agents that were restarting or moving when it was asked for, which
+        /// it leaves out.
+        busy: Vec<SessionName>,
     },
     Pin(SessionName),
     Unpin(SessionName),
@@ -361,6 +392,7 @@ impl Job {
             | Self::Unpin(_)
             | Self::ListRepo(_) => true,
             Self::PlanRemoval { .. }
+            | Self::PlanMove { .. }
             | Self::PlanRestart { .. }
             | Self::PlanRestarts { .. }
             | Self::Select(_)
@@ -411,7 +443,11 @@ pub struct Workers {
     /// Agents with no repo are made on a thread of their own, so a removal in
     /// progress doesn't hold one up.
     pub makings: Sender<Making>,
+    /// Agents are moved on a thread of their own, since stopping one and
+    /// making its repo can take seconds.
+    pub moves: Sender<Move>,
     maker: Option<JoinHandle<()>>,
+    mover: Option<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
     restarter: Option<JoinHandle<()>>,
     inspector: Arc<Inspector>,
@@ -507,7 +543,7 @@ impl Workers {
 
 impl Drop for Workers {
     /// Stops taking jobs and waits for the one in flight, however the TUI
-    /// exits, so quitting can't interrupt a removal or a making halfway.
+    /// exits, so quitting can't interrupt a removal, a making or a move halfway.
     /// Restarts still waiting are dropped, and the one in flight finishes.
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
@@ -517,7 +553,14 @@ impl Drop for Workers {
         drop(std::mem::replace(&mut self.restarts, closed));
         let (closed, _) = mpsc::channel();
         drop(std::mem::replace(&mut self.makings, closed));
-        for thread in [&mut self.worker, &mut self.restarter, &mut self.maker] {
+        let (closed, _) = mpsc::channel();
+        drop(std::mem::replace(&mut self.moves, closed));
+        for thread in [
+            &mut self.worker,
+            &mut self.restarter,
+            &mut self.maker,
+            &mut self.mover,
+        ] {
             if let Some(thread) = thread.take() {
                 let _ = thread.join();
             }
@@ -1009,13 +1052,16 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
         restarts_rx,
         &stopping,
     );
-    let (makings, maker) = spawn_maker(Arc::clone(&backend), snapshots, msgs.clone());
+    let (makings, maker) = spawn_in_order(&backend, &snapshots, &msgs, make);
+    let (moves, mover) = spawn_in_order(&backend, &snapshots, &msgs, carry_out);
     let (jobs, worker) = spawn_job_queue(backend, msgs, refresh.clone());
     Workers {
         jobs,
         restarts,
         makings,
+        moves,
         maker: Some(maker),
+        mover: Some(mover),
         stopping,
         restarter: Some(restarter),
         inspector,
@@ -1109,31 +1155,73 @@ fn spawn_job_queue(
     (jobs, worker)
 }
 
-fn spawn_maker(
-    backend: Arc<Backend>,
-    snapshots: Arc<Snapshots>,
-    msgs: Sender<Msg>,
-) -> (Sender<Making>, JoinHandle<()>) {
-    let (makings, rx) = mpsc::channel::<Making>();
-    let maker = thread::spawn(move || {
-        for making in rx {
-            make(&backend, &snapshots, &making, &msgs);
+/// A thread that does what it is sent one at a time, also what was still
+/// waiting when its sender dropped.
+fn spawn_in_order<T: Send + 'static>(
+    backend: &Arc<Backend>,
+    snapshots: &Arc<Snapshots>,
+    msgs: &Sender<Msg>,
+    each: fn(&Backend, &Snapshots, T, &Sender<Msg>),
+) -> (Sender<T>, JoinHandle<()>) {
+    let (sent, rx) = mpsc::channel();
+    let (backend, snapshots) = (Arc::clone(backend), Arc::clone(snapshots));
+    let msgs = msgs.clone();
+    let thread = thread::spawn(move || {
+        for asked in rx {
+            each(&backend, &snapshots, asked, &msgs);
         }
     });
-    (makings, maker)
+    (sent, thread)
+}
+
+/// The snapshot goes first, so the row it is said to be in is there. A move
+/// that failed can have stopped and started the agent, so it has one too.
+fn carry_out(
+    backend: &Backend,
+    snapshots: &Snapshots,
+    Move { plan, ticket }: Move,
+    msgs: &Sender<Msg>,
+) {
+    let moved = ops::move_to_repo(backend.services(), plan);
+    let _ = snapshots.take();
+    let (result, launch) = match moved {
+        Ok(moved) => {
+            let (launch, started) = match moved.launch {
+                Ok(launch) => (Ok(()), Some(launch)),
+                Err(why) => (Err(Cause::of(&why)), None),
+            };
+            let moved = Moved {
+                repo: moved.repo,
+                background: moved.background,
+                notice: moved.new_repo_notice,
+                launch,
+            };
+            (Ok(moved), started)
+        }
+        Err(why) => (Err(Cause::of(&why)), None),
+    };
+    let _ = msgs.send(Msg::Moved { ticket, result });
+    if let Some(launch) = launch {
+        follow_up(launch, ticket, msgs);
+    }
 }
 
 /// The snapshot goes first, so what is said of the agent calls it by its title.
-fn make(backend: &Backend, snapshots: &Snapshots, making: &Making, msgs: &Sender<Msg>) {
+fn make(backend: &Backend, snapshots: &Snapshots, making: Making, msgs: &Sender<Msg>) {
+    let Making {
+        task,
+        harness,
+        ticket,
+    } = making;
     let svc = backend.services();
     let made = svc
-        .harness(&making.harness)
-        .and_then(|harness| ops::make_no_repo(svc, &making.task, harness));
+        .harness(&harness)
+        .and_then(|harness| ops::make_no_repo(svc, &task, harness));
     if made.is_ok() {
         let _ = snapshots.take();
     }
     let _ = msgs.send(Msg::Made {
-        ticket: making.ticket,
+        ticket,
         result: made.map_err(|e| Cause::of(&e)),
     });
 }
@@ -1352,6 +1440,7 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
                 .and_then(ops::Planned::elsewhere)
                 .map_err(err),
         },
+        Job::PlanMove { name, to, ticket } => plan_move(svc, &name, &to, ticket),
         Job::Remove(approved) => Msg::Removed {
             name: approved.name(),
             result: remove(svc, approved),
@@ -1362,9 +1451,9 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
                 .and_then(ops::Planned::elsewhere)
                 .map_err(err),
         },
-        Job::PlanRestarts { ticket, restarting } => Msg::FleetPlanned {
+        Job::PlanRestarts { ticket, busy } => Msg::FleetPlanned {
             ticket,
-            result: ops::plan_restarts(svc, &restarting).map_err(err),
+            result: ops::plan_restarts(svc, &busy).map_err(err),
         },
         Job::CloseElsewhere { name, own } => Msg::ClosedElsewhere {
             closed: close_elsewhere(svc, &name, own).map_err(|e| Cause::of(&e)),
@@ -1391,9 +1480,17 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
     })
 }
 
-/// The session is shown at once, and how it got on follows. The wait has a
-/// thread of its own, since it can take seconds, which starts once the session
-/// was sent to be shown so its answer can't come first.
+fn plan_move(svc: Services<'_>, name: &SessionName, to: &Path, ticket: Ticket) -> Msg {
+    let planned = ops::movable(svc, name).and_then(|folder| ops::plan_move(svc, &folder, to));
+    Msg::MovePlanned {
+        ticket,
+        result: planned
+            .and_then(ops::Planned::elsewhere)
+            .map_err(|e| Cause::of(&e)),
+    }
+}
+
+/// The session is shown at once, and how it got on follows.
 fn launched(ticket: Ticket, result: Result<Launch, Cause>, msgs: &Sender<Msg>) -> Option<Msg> {
     let launch = match result {
         Ok(launch) => launch,
@@ -1404,21 +1501,28 @@ fn launched(ticket: Ticket, result: Result<Launch, Cause>, msgs: &Sender<Msg>) -
             });
         }
     };
-    let name = launch.session.clone();
     let shown = Arrived {
-        session: name.clone(),
+        session: launch.session.clone(),
         spec: launch.spec.clone(),
     };
     let _ = msgs.send(Msg::Launched {
         ticket,
         result: Ok(shown),
     });
+    follow_up(launch, ticket, msgs);
+    None
+}
+
+/// Sends how `launch` got on. The wait has a thread of its own, since it can
+/// take seconds, which starts once the session was sent to be shown so its
+/// answer can't come first.
+fn follow_up(launch: Launch, ticket: Ticket, msgs: &Sender<Msg>) {
     let msgs = msgs.clone();
     thread::spawn(move || {
+        let name = launch.session.clone();
         let how = launch.wait();
         let _ = msgs.send(Msg::Started { name, ticket, how });
     });
-    None
 }
 
 /// What a job with nothing to report unless it failed replies.
@@ -1789,7 +1893,7 @@ mod tests {
         let (backend, _) = backend_in(dir.path(), SharedHost(Arc::clone(&host)));
         let (msgs, replies) = mpsc::channel();
         let snapshots = Snapshots::new(Arc::clone(&backend), msgs.clone());
-        make(&backend, &snapshots, &making(&backend), &msgs);
+        make(&backend, &snapshots, making(&backend), &msgs);
         let listed = replies.try_recv().expect("a snapshot comes first");
         let Ok(Msg::Made { result: Ok(at), .. }) = replies.try_recv() else {
             panic!("then the agent");
@@ -1838,7 +1942,7 @@ mod tests {
                 })
             });
             begun.recv_timeout(PATIENCE).expect("one is being taken");
-            s.spawn(|| make(&backend, snapshots, &making(&backend), &msgs));
+            s.spawn(|| make(&backend, snapshots, making(&backend), &msgs));
             let early = replies.recv_timeout(std::time::Duration::from_millis(200));
             finish.send(()).expect("is waited for");
             assert!(early.is_err(), "a newer one waits for it");
@@ -1864,7 +1968,7 @@ mod tests {
         let (backend, _) = backend_in(dir.path(), host);
         let (msgs, replies) = mpsc::channel();
         let snapshots = Snapshots::new(Arc::clone(&backend), msgs.clone());
-        make(&backend, &snapshots, &making(&backend), &msgs);
+        make(&backend, &snapshots, making(&backend), &msgs);
         let answer = replies.try_recv();
         assert!(matches!(answer, Ok(Msg::Made { result: Err(_), .. })));
         assert!(replies.try_recv().is_err(), "nothing else is answered");
@@ -1890,6 +1994,97 @@ mod tests {
         workers.makings.send(making(&backend)).expect("sent");
         drop(workers);
         assert!(replies.try_iter().any(made), "before quitting returns");
+    }
+
+    /// A move of `stats`, which is running, to `ideas`, and what carries it out.
+    fn moving() -> (Arc<Backend>, Move, tempfile::TempDir) {
+        let world = agent_core::testing::World::new();
+        let live = |cwd| agent_core::ports::SessionStatus::Live { cwd };
+        let plan = crate::fixtures::planned_move(&world, "stats", "ideas", live);
+        let ticket = crate::fixtures::fleet(1).ticket();
+        let (backend, dir) = world.into_backend();
+        (Arc::new(backend), Move { plan, ticket }, dir)
+    }
+
+    #[test]
+    fn a_moved_agent_is_listed_where_it_is_before_it_is_said_to_be_there() {
+        let (backend, moving, _dir) = moving();
+        let (msgs, replies) = mpsc::channel();
+        let snapshots = Snapshots::new(Arc::clone(&backend), msgs.clone());
+        carry_out(&backend, &snapshots, moving, &msgs);
+        let Ok(Msg::Snapshot(Ok((listed, _)))) = replies.try_recv() else {
+            panic!("a snapshot comes first");
+        };
+        let named = |name: &str| listed.entry(&name.parse().expect("a name")).is_some();
+        assert!(named("ideas") && !named("stats"));
+        let Ok(Msg::Moved { result: Ok(at), .. }) = replies.recv_timeout(PATIENCE) else {
+            panic!("then the move");
+        };
+        assert!(at.launch.is_ok() && at.repo.path().ends_with("repos/ideas"));
+        let Ok(Msg::Started { name, how, .. }) = replies.recv_timeout(PATIENCE) else {
+            panic!("then how it got on");
+        };
+        assert!(how.is_ok() && name.as_str() == "ideas");
+    }
+
+    #[test]
+    fn a_move_refused_as_it_runs_says_why_after_a_snapshot_with_the_agent_where_it_was() {
+        let (backend, moving, _dir) = moving();
+        std::fs::create_dir_all(moving.plan.destination().path()).expect("creates");
+        let (msgs, replies) = mpsc::channel();
+        let snapshots = Snapshots::new(Arc::clone(&backend), msgs.clone());
+        carry_out(&backend, &snapshots, moving, &msgs);
+        let Ok(Msg::Snapshot(Ok((listed, _)))) = replies.try_recv() else {
+            panic!("a snapshot comes first");
+        };
+        assert!(listed.entry(&"stats".parse().expect("a name")).is_some());
+        let answer = replies.try_recv();
+        assert!(matches!(answer, Ok(Msg::Moved { result: Err(_), .. })));
+        assert!(replies.try_recv().is_err(), "nothing else is answered");
+    }
+
+    #[test]
+    fn quitting_finishes_a_move() {
+        let (backend, moving, _dir) = moving();
+        let to = moving.plan.destination().path().to_path_buf();
+        let (msgs, replies) = mpsc::channel();
+        let workers = spawn(backend, Sources::default(), msgs);
+        workers.moves.send(moving).expect("sent");
+        drop(workers);
+        let moved = |msg: Msg| matches!(msg, Msg::Moved { result: Ok(_), .. });
+        assert!(replies.try_iter().any(moved) && to.is_dir());
+    }
+
+    #[test]
+    fn a_move_is_planned_only_for_an_agent_with_no_repo_that_is_still_there() {
+        let (backend, _, dir) = moving();
+        let (msgs, _replies) = mpsc::channel();
+        let ticket = crate::fixtures::fleet(1).ticket();
+        let plan = |name: &str| Job::PlanMove {
+            name: name.parse().expect("a name"),
+            to: dir.path().join("elsewhere"),
+            ticket,
+        };
+        let gone = run(&backend, plan("gone"), &msgs);
+        assert!(matches!(
+            gone,
+            Some(Msg::MovePlanned { result: Err(_), .. })
+        ));
+        let to = dir
+            .path()
+            .canonicalize()
+            .expect("exists")
+            .join("repos/ideas");
+        let job = Job::PlanMove {
+            name: "stats".parse().expect("a name"),
+            to,
+            ticket,
+        };
+        let there = run(&backend, job, &msgs);
+        assert!(matches!(
+            there,
+            Some(Msg::MovePlanned { result: Ok(_), .. })
+        ));
     }
 
     #[test]

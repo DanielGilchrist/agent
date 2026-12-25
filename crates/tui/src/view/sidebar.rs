@@ -28,7 +28,7 @@ use crate::cause::Cause;
 use crate::model::{
     ActivityHit, ActivityRow, AgentStatus, Commands, Cursor, Doing, Drawn, Extent, Failure,
     FirstLine, Fold, ListScroll, Listed, Mention, Model, Panel as Focused, Placement, Presence,
-    Pulse, Row, Spot, Target, WorkRoom,
+    Pulse, Row, Spot, Target, Underway, WorkRoom,
 };
 use crate::tree::{ChangesScope, Counts, Node, TreeRow};
 
@@ -128,7 +128,7 @@ enum Gist<'a> {
         target: Option<&'a Target>,
     },
     Starting,
-    Restarting,
+    Busy(Underway),
     Thinking,
     Delegating {
         subagents: NonZeroUsize,
@@ -147,7 +147,6 @@ enum Gist<'a> {
 }
 
 const STARTING: &str = "starting";
-const RESTARTING: &str = "restarting";
 
 impl<'a> Gist<'a> {
     /// `heard` is when the agent or any of its subagents last reported.
@@ -168,7 +167,7 @@ impl<'a> Gist<'a> {
             AgentStatus::Failed { failure, .. } => Some(Self::Failed(failure)),
             AgentStatus::Done { summary, .. } => Some(Self::Done(summary.as_deref())),
             AgentStatus::Starting { .. } => Some(Self::Starting),
-            AgentStatus::Restarting => Some(Self::Restarting),
+            AgentStatus::Busy(underway) => Some(Self::Busy(*underway)),
             AgentStatus::Working { doing, .. } => Some(match doing {
                 Doing::Thinking => Self::Thinking,
                 Doing::Tool { name, target } => Self::Tool {
@@ -203,7 +202,7 @@ impl<'a> Gist<'a> {
             (Self::Failed(failure), _) => gist_of(failure_text(failure)),
             (Self::Tool { name, target }, form) => tool_line(name, *target, form, width),
             (Self::Starting, _) => (STARTING.to_string(), Shown::Whole),
-            (Self::Restarting, _) => (RESTARTING.to_string(), Shown::Whole),
+            (Self::Busy(underway), _) => (underway.says().to_string(), Shown::Whole),
             (Self::Thinking, _) => ("thinking".to_string(), Shown::Whole),
             (Self::Delegating { subagents, quiet }, Form::Long) => {
                 let noun = if subagents.get() == 1 {
@@ -256,7 +255,7 @@ impl<'a> Gist<'a> {
             } => format!("{name}  {}", target_text(target)),
             Self::Tool { name, target: None } => (*name).to_string(),
             Self::Starting => STARTING.to_string(),
-            Self::Restarting => RESTARTING.to_string(),
+            Self::Busy(underway) => underway.says().to_string(),
             Self::Thinking => "thinking".to_string(),
             Self::HandingBack => "handing back".to_string(),
             Self::Done(Some(summary)) => without_markdown(summary),
@@ -768,10 +767,9 @@ fn time_in_state(status: &AgentStatus, now: SystemTime) -> Vec<Span<'static>> {
         | AgentStatus::Failed { since, .. }
         | AgentStatus::Done { since, .. }
         | AgentStatus::Interrupted { since } => vec![Span::styled(ago(*since, now), dim())],
-        AgentStatus::NoSession
-        | AgentStatus::Exited
-        | AgentStatus::Idle
-        | AgentStatus::Restarting => Vec::new(),
+        AgentStatus::NoSession | AgentStatus::Exited | AgentStatus::Idle | AgentStatus::Busy(_) => {
+            Vec::new()
+        }
     }
 }
 
@@ -810,7 +808,7 @@ impl RepoCounts {
                 AgentStatus::Done { .. } => &mut counts.done,
                 AgentStatus::Idle
                 | AgentStatus::Starting { .. }
-                | AgentStatus::Restarting
+                | AgentStatus::Busy(_)
                 | AgentStatus::Working { .. }
                 | AgentStatus::Interrupted { .. } => &mut counts.live,
                 AgentStatus::Exited => &mut counts.exited,
@@ -2103,6 +2101,7 @@ pub(super) fn pad_title(mut spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
 mod tests {
     use crate::keymap::Ctx;
     use crate::model::{Company, Mode};
+    use crate::moving::Stage;
     use agent_core::ports::Lines;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -2962,7 +2961,7 @@ mod tests {
         let mut m = crate::fixtures::fleet_doing(1, &[("stats", Some(LONG))]);
         m.set_cursor(Cursor::Entry(name("stats")));
         press(&mut m, crossterm::event::KeyCode::Char('E'));
-        let shown = screen(&render(&mut m, (220, 50)));
+        let shown = screen(&render(&mut m, (232, 50)));
         let bar = shown.last().expect("a status bar");
         assert!(bar.contains(&format!("scrollback of {short}")), "{bar}");
     }
@@ -4224,7 +4223,7 @@ mod tests {
         let palette = SENTINEL;
         let ours = [1, 2, 3, 4, 5].map(|n| Some(Color::Rgb(n, n, n)));
         for size in SIZES {
-            let cases: [Surface; 13] = [
+            let cases: [Surface; 16] = [
                 (Focused::Agents, |_| Overlay::None),
                 (Focused::Agents, |_| {
                     removal_box(&stats_world(&["a", "site/b"], &[("site", work(1, 1))]))
@@ -4248,6 +4247,9 @@ mod tests {
                     Overlay::Broadcast(m.marks().expect("two are marked"))
                 }),
                 (Focused::Agents, |_| Overlay::Talk(Recipient::NoRepo)),
+                (Focused::Agents, move_that_cannot_be),
+                (Focused::Agents, move_being_checked),
+                (Focused::Agents, move_that_leaves_something_out),
             ];
             for (panel, overlay) in cases {
                 let mut m = fleet(8);
@@ -4614,7 +4616,18 @@ mod tests {
                 Says::Nothing,
                 Overlay::Help(crate::model::HelpState::default()),
             ),
-            Overlay::Help(_) => return None,
+            Overlay::Help(_) => (Says::Title, move_field(m, UNSAID, "ideas")),
+            Overlay::Move(open) => match &open.stage {
+                Stage::Typing { .. } => {
+                    let world = stats_world(&[], &[]);
+                    let plan = move_plan(&world, UNSAID, "ideas");
+                    (
+                        Says::Title,
+                        move_box(m, UNSAID, "ideas", Stage::Planned(plan)),
+                    )
+                }
+                Stage::Checking { .. } | Stage::Planned(_) => return None,
+            },
         };
         Some(next)
     }
@@ -5098,6 +5111,273 @@ mod tests {
             unpushed_commits,
             stashes: 0,
         }
+    }
+
+    fn move_plan(
+        world: &agent_core::testing::World,
+        agent: &str,
+        to: &str,
+    ) -> agent_core::ops::MovePlan {
+        use agent_core::ports::SessionStatus;
+        crate::fixtures::planned_move(world, agent, to, |cwd| SessionStatus::Live { cwd })
+    }
+
+    fn move_box(m: &Model, agent: &str, typed: &str, stage: Stage) -> Overlay {
+        let mut open = crate::moving::MoveBox::new(m, name(agent), None);
+        open.text = typed.into();
+        open.stage = stage;
+        Overlay::Move(Box::new(open))
+    }
+
+    fn move_field(m: &Model, agent: &str, typed: &str) -> Overlay {
+        move_box(m, agent, typed, Stage::Typing { refused: None })
+    }
+
+    fn move_that_cannot_be(m: &Model) -> Overlay {
+        move_field(m, "docs-sweep-6", "~bob/x")
+    }
+
+    fn move_being_checked(m: &Model) -> Overlay {
+        let (to, ticket) = ("/src/ideas".into(), fleet(1).ticket());
+        move_box(m, "docs-sweep-6", "ideas", Stage::Checking { to, ticket })
+    }
+
+    fn move_that_leaves_something_out(m: &Model) -> Overlay {
+        let plan = move_plan(&stats_world(&["a", ".env"], &[]), "stats", "ideas");
+        move_box(m, "docs-sweep-6", "ideas", Stage::Planned(plan))
+    }
+
+    /// Of `stats`, which was started to do `title`.
+    fn move_screen(
+        title: &str,
+        size: (u16, u16),
+        overlay: impl FnOnce(&mut Model) -> Overlay,
+    ) -> String {
+        let mut m = crate::fixtures::fleet_doing(8, &[("stats", Some(title))]);
+        m.set_cursor(Cursor::Entry(name("stats")));
+        m.overlay = overlay(&mut m);
+        screen(&render(&mut m, size)).join("\n")
+    }
+
+    #[test]
+    fn the_field_of_a_move_says_where_it_goes_or_why_it_cannot_at_every_size() {
+        let refused = "/src/stats already exists. Move it aside first";
+        let long = format!("/{}end", "deep/".repeat(60));
+        for size in SIZES {
+            let context = format!("{size:?}");
+            for (typed, says) in [
+                ("", ["a name goes in /src", "Esc close"]),
+                ("ideas", ["/src/ideas", "⏎ check"]),
+                (long.as_str(), ["deep/end", "⏎ check"]),
+                ("~bob/x", ["only your own ~ is understood", "Esc close"]),
+            ] {
+                let shown = move_screen("pull stats", size, |m| move_field(m, "stats", typed));
+                assert_says(&shown, &["Move pull stats", "to › "], &context);
+                assert_says(&shown, &says, &context);
+                assert_eq!(shown.contains("⏎ check"), says[1] == "⏎ check", "{shown}");
+            }
+            let shown = move_screen("pull stats", size, |m| {
+                let refused = Some(Cause::message(refused.into()));
+                move_box(m, "stats", "stats", Stage::Typing { refused })
+            });
+            assert_says(&shown, &[refused, "⏎ check"], &context);
+            let shown = move_screen("pull stats", size, |m| {
+                let (to, ticket) = (long.clone().into(), m.ticket());
+                move_box(m, "stats", &long, Stage::Checking { to, ticket })
+            });
+            assert_says(
+                &shown,
+                &[" checking …", "deep/end…", "Esc cancel"],
+                &context,
+            );
+        }
+        let mut m = crate::fixtures::fleet_doing(0, &[("stats", Some("pull stats"))]);
+        m.overlay = move_field(&m, "stats", "");
+        let shown = screen(&render(&mut m, (80, 24))).join("\n");
+        assert_says(&shown, &["type a path"], "no repos");
+    }
+
+    #[test]
+    fn a_move_says_what_it_commits_leaves_out_and_stops_at_every_size() {
+        for size in SIZES {
+            for title in [
+                "pull stats",
+                "先週の統計をまとめて順位をつける先週の統計をまとめて順位をつける",
+            ] {
+                let shown = move_screen(title, size, |m| {
+                    let plan = crate::fixtures::planned_move(
+                        &stats_world(&[], &[]),
+                        "stats",
+                        "ideas",
+                        |cwd| agent_core::ports::SessionStatus::Exited { cwd },
+                    );
+                    move_box(m, "stats", "ideas", Stage::Planned(plan))
+                });
+                let start: String = title.chars().take(4).filter(|c| *c != ' ').collect();
+                assert_says(&shown, &["First commit, no files"], title);
+                let joined = shown.replace(' ', "");
+                assert!(joined.contains(&format!("Move{start}")), "{shown}");
+                assert!(!shown.contains("Left out"), "{shown}");
+                assert!(!shown.contains("Stops its session"), "{shown}");
+            }
+            let shown = move_screen("pull stats", size, |m| {
+                m.track(&name("stats")).company = crate::fixtures::in_nvim();
+                let world = stats_world(&["fetch.py", "data/a.csv", ".env", "node_modules/a"], &[]);
+                let plan = move_plan(&world, "stats", "ideas");
+                move_box(m, "stats", "ideas", Stage::Planned(plan))
+            });
+            assert_says(
+                &shown,
+                &[
+                    "Move pull stats",
+                    "/repos/ideas",
+                    "First commit, 2 files, 8 bytes",
+                    "Left out:",
+                    ".env  looks like a secret",
+                    "node_modules  dependencies, build output or a system file",
+                    "Stops its session.",
+                    "its window disconnects",
+                    "Its conversation continues there as ideas.",
+                    "⏎ move",
+                    "Esc back",
+                ],
+                &format!("{size:?}"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_move_with_much_left_out_counts_what_does_not_fit_and_keeps_the_rest() {
+        let files: Vec<String> = (10..70).map(|n| format!(".env.{n}")).collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        for size in SIZES.into_iter().chain([(80, 14), (40, 14)]) {
+            let shown = move_screen("pull stats", size, |m| {
+                let plan = move_plan(&stats_world(&files, &[]), "stats", "ideas");
+                move_box(m, "stats", "ideas", Stage::Planned(plan))
+            });
+            let context = format!("{size:?}");
+            let says = [
+                "First commit, no files",
+                " more",
+                "Stops its session.",
+                "⏎ move",
+            ];
+            assert_says(&shown, &says, &context);
+            assert_says(&shown, &["Its conversation", "as ideas."], &context);
+        }
+    }
+
+    #[test]
+    fn a_move_of_an_agent_with_no_known_conversation_says_its_task_is_sent_again() {
+        for size in SIZES {
+            let shown = move_screen("pull stats", size, |m| {
+                let world = stats_world(&[], &[]);
+                let record = crate::fixtures::unlaunched(&world);
+                let plan = crate::fixtures::planned_move_of(
+                    &world,
+                    "stats",
+                    "ideas",
+                    |cwd| agent_core::ports::SessionStatus::Exited { cwd },
+                    record,
+                );
+                move_box(m, "stats", "ideas", Stage::Planned(plan))
+            });
+            let context = format!("{size:?}");
+            let says = ["It starts there as ideas, with its task sent again."];
+            assert_says(&shown, &says, &context);
+            assert!(!shown.contains("conversation"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_would_check_nothing_is_not_offered_under_a_refusal() {
+        for (typed, offered) in [("", false), ("~bob/x", false), ("ideas", true)] {
+            let shown = move_screen("pull stats", (80, 24), |m| {
+                let refused = Some(Cause::message("this runs in it".into()));
+                move_box(m, "stats", typed, Stage::Typing { refused })
+            });
+            assert_says(&shown, &["this runs in it", "Esc close"], typed);
+            assert_eq!(shown.contains("⏎ check"), offered, "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_footer_offers_no_pin_on_an_agent_that_is_moving() {
+        let mut m = crate::fixtures::fleet_beside(8, &["stats"]);
+        m.set_cursor(Cursor::Entry(name("stats")));
+        let footer = |m: &mut Model| screen(&render(m, (200, 50))).pop().expect("a footer");
+        assert!(footer(&mut m).contains("m unpin") || footer(&mut m).contains("m pin"));
+        let ticket = m.ticket();
+        m.moves.add(crate::moving::Moving {
+            from: name("stats"),
+            to: name("ideas"),
+            called: crate::model::Mention::Title("stats".into()),
+            ticket,
+        });
+        let shown = footer(&mut m);
+        assert!(
+            !shown.contains("m unpin") && !shown.contains("m pin"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_repo_already_says_what_is_unsaved_and_a_move_cut_short_only_that_it_finishes() {
+        for size in SIZES {
+            let context = format!("{size:?}");
+            let shown = move_screen("pull stats", size, |m| {
+                let world = stats_world(&["a"], &[]);
+                world.nested(world.own_folder("stats").path().into(), Some(work(2, 3)));
+                let plan = move_plan(&world, "stats", "ideas");
+                move_box(m, "stats", "ideas", Stage::Planned(plan))
+            });
+            let repo = "Its folder is a repo already, which has 2 uncommitted files and 3";
+            assert_says(&shown, &[repo], &context);
+            let shown = move_screen("pull stats", size, |m| {
+                move_box(m, "stats", "ideas", Stage::Planned(move_cut_short()))
+            });
+            let says = ["Move pull stats", "Finishes its move to ", "⏎ finish"];
+            assert_says(&shown, &says, &context);
+            assert!(!shown.contains("commit") && !shown.contains("conversation"));
+        }
+    }
+
+    /// The plan for a move that got as far as moving the folder.
+    fn move_cut_short() -> agent_core::ops::MovePlan {
+        let world = stats_world(&["a"], &[]);
+        let plan = move_plan(&world, "stats", "ideas");
+        let to = plan.destination().path().to_path_buf();
+        let folder = world.layout.own_folder("stats".parse().expect("parses"));
+        let from = folder.path().to_path_buf();
+        world.journal().meanwhile(move |_| {
+            if !from.exists() {
+                std::panic::resume_unwind(Box::new(()));
+            }
+        });
+        let go = std::panic::AssertUnwindSafe(|| agent_core::ops::move_to_repo(world.svc(), plan));
+        assert!(std::panic::catch_unwind(go).is_err());
+        world.journal().alone();
+        let again = agent_core::ops::plan_move(world.svc(), &folder, &to).expect("plans");
+        again.elsewhere().expect("not own")
+    }
+
+    #[test]
+    fn the_footer_offers_a_move_only_on_an_agent_with_no_repo_and_never_beside_marks() {
+        let offered = |m: &mut Model| {
+            let shown = screen(&render(m, (200, 50)));
+            shown.last().expect("a footer").contains("M move")
+        };
+        let mut m = crate::fixtures::fleet_beside(8, &["stats"]);
+        m.set_cursor(Cursor::Entry(name("stats")));
+        assert!(offered(&mut m));
+        m.track(&name("payroll-fix-3")).mark = crate::marks::Mark::Marked;
+        assert!(!offered(&mut m), "marked");
+        m.track(&name("payroll-fix-3")).mark = crate::marks::Mark::Unmarked;
+        m.own_session = Some(name("stats"));
+        assert!(!offered(&mut m), "its own");
+        m.own_session = None;
+        m.set_cursor(Cursor::Entry(name("payroll-fix-3")));
+        assert!(!offered(&mut m), "has a repo");
     }
 
     fn removal_box(world: &agent_core::testing::World) -> Overlay {

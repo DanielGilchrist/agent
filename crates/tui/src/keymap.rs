@@ -15,7 +15,8 @@ use crate::document::Hover;
 use crate::keyspec::Sendable;
 use crate::marks::Mark;
 use crate::model::{
-    ChangesList, Focus, LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab, View, Visibility,
+    ChangesList, Focus, LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab, Underway, View,
+    Visibility,
 };
 use crate::tree::{ChangesScope, ChangesView, Node};
 use agent_core::config::KeyField;
@@ -169,6 +170,8 @@ pub enum Window {
 pub enum Pin {
     Pinned,
     Unpinned,
+    /// It is moving, and a pin now could land on its old name.
+    Held,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,7 +287,7 @@ fn reach_keys(reach: &Reach, moves_here: bool) -> ReachKeys {
             restart: Avail::from(restart.is_ok()),
             peek,
         },
-        Reach::Own | Reach::Restarting => ReachKeys {
+        Reach::Own | Reach::Busy(_) => ReachKeys {
             enter: None,
             kill: Avail::Absent,
             remove: Avail::Absent,
@@ -373,6 +376,22 @@ impl Situation {
     /// selected one.
     fn bulk(&self) -> Option<NonZeroUsize> {
         self.marked.filter(|_| self.ctx != Ctx::Peek)
+    }
+
+    fn pin_key(&self) -> Option<&'static str> {
+        match self.agent()?.pin {
+            Pin::Pinned => Some("unpin"),
+            Pin::Unpinned => Some("pin"),
+            Pin::Held => None,
+        }
+    }
+
+    /// `M` moves the selected agent, never the marked ones.
+    fn moves(&self) -> bool {
+        self.marked.is_none()
+            && self
+                .agent()
+                .is_some_and(|a| a.place == WorkPlace::OwnFolder && a.remove == Avail::Offered)
     }
 
     pub fn of(m: &Model) -> Self {
@@ -523,7 +542,9 @@ impl Situation {
             } else {
                 Window::Here
             },
-            pin: if entry.pin().is_some() {
+            pin: if m.underway(entry.name()) == Some(Underway::Moving) {
+                Pin::Held
+            } else if entry.pin().is_some() {
                 Pin::Pinned
             } else {
                 Pin::Unpinned
@@ -1102,8 +1123,8 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["m"],
         PANELS,
-        RankBy(|s| s.on_agent().then_some(3)),
-        By(|s| s.on_agent().then_some(if s.agent().is_some_and(|a| a.pin == Pin::Pinned) { "unpin" } else { "pin" })),
+        RankBy(|s| s.pin_key().map(|_| 3)),
+        By(Situation::pin_key),
         "Pin the agent to the pinned tab, or unpin it.",
     ),
     Binding::new(
@@ -1152,6 +1173,13 @@ pub const BINDINGS: &[Binding] = &[
             single: |s| s.can(|a| a.remove).then_some("remove"),
         },
         "Remove the worktree and the branches the agent created, or the folder of an agent with no repo, with its session, any background session known to be its own and its scratch directory unless they may belong to another agent. It lists each branch and anything that would be lost and asks first.",
+    ),
+    Binding::new(
+        &["M"],
+        PANELS,
+        RankBy(|s| s.moves().then_some(1)),
+        By(|s| s.moves().then_some("move")),
+        "Turn the folder of an agent with no repo into a new repo at the path you type. A name alone goes beside your other repos. It shows what is committed, left out and stopped, and asks first.",
     ),
     Binding::new(
         &["r"],

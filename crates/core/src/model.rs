@@ -664,12 +664,28 @@ impl Repo {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     repos: Vec<Repo>,
+    usual_parent: Option<PathBuf>,
 }
 
 impl Snapshot {
     pub(crate) fn new(mut repos: Vec<Repo>) -> Self {
         repos.sort_by(|a, b| a.key.cmp(&b.key));
-        Self { repos }
+        Self {
+            repos,
+            usual_parent: None,
+        }
+    }
+
+    /// Carries where [`crate::ops::usual_parent`] puts a repo given by name
+    /// alone, which takes the disk to work out.
+    #[must_use]
+    pub fn with_usual_parent(mut self, usual_parent: Option<PathBuf>) -> Self {
+        self.usual_parent = usual_parent;
+        self
+    }
+
+    pub fn usual_parent(&self) -> Option<&Path> {
+        self.usual_parent.as_deref()
     }
 
     pub fn repos(&self) -> &[Repo] {

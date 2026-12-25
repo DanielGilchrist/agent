@@ -4,16 +4,15 @@ use std::ffi::OsStr;
 
 use agent_core::command;
 use agent_core::contents::first_commit::{Plan, Selection};
-use agent_core::model::Presence;
 use agent_core::names::SessionName;
 use agent_core::ops::{
-    self, BackgroundFate, Does, HandOver, MovePlan, Moved, Planned, Services, Stops, movable,
+    self, BackgroundFate, Does, HandOver, MovePlan, Moved, Planned, Services, movable,
 };
 use agent_core::paths;
-use agent_term::{Lines, printable};
+use agent_term::{Lines, move_stops, printable, stops_for};
 use anyhow::{Context, Result, bail};
 
-use crate::restart::{OnStops, Terminal, describe_for};
+use crate::restart::{OnStops, Terminal};
 use crate::{Frontend, and_background, confirmed, cwd, detached_self, entry_around, finish};
 
 /// How many left out files are named before the rest are counted.
@@ -49,7 +48,9 @@ fn run(
     };
     let folder = movable(svc, &name)?;
     let home = paths::home().ok();
-    let to = ops::typed_destination(to, &cwd()?, home.as_deref(), &svc.store.repos()?)?;
+    let listed = svc.store.repos()?;
+    let usual = ops::usual_parent(&listed);
+    let to = ops::typed_destination(to, &cwd()?, home.as_deref(), usual)?;
     match ops::plan_move(svc, &folder, &to)? {
         Planned::Own(own) => {
             show(&name, own.plan().shown());
@@ -76,7 +77,7 @@ fn run(
                         stops: Some(stops), ..
                     } = plan.does()
                     {
-                        let stops = describe_for(stops, "a move");
+                        let stops = stops_for(stops, "a move");
                         bail!(
                             "not moving {name}: it is {stops} (re-run with --force to interrupt it)"
                         );
@@ -148,10 +149,15 @@ fn show(name: &SessionName, plan: &MovePlan) {
             presence,
             stops,
             background,
+            goes_on: _,
         } => {
             say(&format!("{name} to {to}{as_new}"));
-            let mut lines = made(makes);
-            lines.extend(stopped(presence, stops, background));
+            let mut lines = vec![makes.to_string()];
+            if let Plan::Commit(first) = makes {
+                lines.extend(left_out(first.selection()));
+            }
+            lines.extend(move_stops(presence, stops));
+            lines.extend(stopped_beside(background));
             for line in lines {
                 println!("  {}", clean(&line));
             }
@@ -159,31 +165,12 @@ fn show(name: &SessionName, plan: &MovePlan) {
     }
 }
 
-/// How the folder becomes a repo, and what stays out of it.
-fn made(makes: &Plan) -> Vec<String> {
-    match makes {
-        Plan::Already { work, .. } => {
-            let unsaved = work.map_or_else(String::new, |work| format!(", which {work}"));
-            vec![format!("its folder is a repo already{unsaved}")]
-        }
-        Plan::Commit(first) => committed(first.selection()),
-    }
-}
-
-fn committed(selection: &Selection) -> Vec<String> {
-    let files = selection.tally().map_or_else(
-        || "no files".to_string(),
-        |tally| match tally.size() {
-            Some(size) => format!("{}, {size}", tally.count()),
-            None => tally.count().to_string(),
-        },
-    );
-    let mut lines = vec![format!("first commit: {files}")];
+fn left_out(selection: &Selection) -> Vec<String> {
     let left_out = selection.left_out();
     if left_out.is_empty() {
-        return lines;
+        return Vec::new();
     }
-    lines.push("left out:".to_string());
+    let mut lines = vec!["left out:".to_string()];
     for (path, why) in left_out.iter().take(NAMED) {
         lines.push(format!("  {}: {why}", path.display()));
     }
@@ -193,21 +180,13 @@ fn committed(selection: &Selection) -> Vec<String> {
     lines
 }
 
-fn stopped(presence: Presence, stops: Option<&Stops>, background: &BackgroundFate) -> Vec<String> {
-    let doing = stops.map(|stops| describe_for(stops, "a move"));
-    let session = match (presence, doing) {
-        (Presence::Live, Some(doing)) => Some(format!("stops its session, and it is {doing}")),
-        (Presence::Live, None) => Some("stops its session".to_string()),
-        (Presence::Exited, Some(doing)) => Some(format!("it is {doing}")),
-        (Presence::Exited, None) => None,
-    };
-    let beside = match background {
+fn stopped_beside(background: &BackgroundFate) -> Option<String> {
+    match background {
         BackgroundFate::Stops(_) => Some("stops its background session".to_string()),
         BackgroundFate::NoneFound | BackgroundFate::Unknown | BackgroundFate::Stays(_) => {
             background.staying().map(|why| format!("any {why}"))
         }
-    };
-    session.into_iter().chain(beside).collect()
+    }
 }
 
 fn arrived(name: &SessionName, new: &SessionName, moved: Moved) -> Result<()> {

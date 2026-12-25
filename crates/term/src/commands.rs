@@ -1,6 +1,8 @@
 use std::time::Duration;
 
 use agent_core::activity::{BackgroundCommands, CommandLine, Running, TaskId};
+use agent_core::model::Presence;
+use agent_core::ops::Stops;
 
 /// What a command is called in a row: text that is safe to draw and has
 /// something visible in it. It is only built from such text, so no row or
@@ -64,7 +66,7 @@ pub fn truncate_end(text: &str, width: usize) -> String {
 
 /// Why a restart that was agreed was skipped: what `unseen` would stop that
 /// wasn't shown, naming any new commands.
-pub fn skipped_because(unseen: &agent_core::ops::Stops) -> String {
+pub fn skipped_because(unseen: &Stops) -> String {
     let because = unseen.became();
     match unseen
         .commands()
@@ -72,6 +74,29 @@ pub fn skipped_because(unseen: &agent_core::ops::Stops) -> String {
     {
         Some(names) => format!("{because}: {names}"),
         None => because,
+    }
+}
+
+/// What `by` would stop, naming the first few commands and counting
+/// the rest, so the total is right even when a command has no name to show.
+pub fn stops_for(stops: &Stops, by: &str) -> String {
+    let label = stops.label();
+    let Some(commands) = stops.commands() else {
+        return label;
+    };
+    match CommandsShown::of(commands).list() {
+        Some(names) => format!("{label}, which {by} may stop: {names}"),
+        None => format!("{label}, which {by} may stop"),
+    }
+}
+
+/// What moving an agent stops of its session.
+pub fn move_stops(presence: Presence, stops: Option<&Stops>) -> Option<String> {
+    let doing = stops.map(|stops| stops_for(stops, "a move"));
+    match (presence, doing) {
+        (Presence::Live, Some(doing)) => Some(format!("stops its session, and it is {doing}")),
+        (Presence::Live, None) => Some("stops its session".to_string()),
+        (Presence::Exited, doing) => doing.map(|doing| format!("it is {doing}")),
     }
 }
 

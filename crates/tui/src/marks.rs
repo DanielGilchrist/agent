@@ -164,6 +164,10 @@ impl Removals {
         self.waiting.is_empty()
     }
 
+    pub fn removing(&self, name: &SessionName) -> bool {
+        self.waiting.iter().any(|(waiting, ..)| waiting == name)
+    }
+
     /// `2 not removed: a, b · a changed · b changed · removed c`, an error
     /// when any failed or left something behind.
     pub fn summary(&self, m: &Model) -> (String, StatusKind) {

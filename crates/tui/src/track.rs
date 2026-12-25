@@ -158,17 +158,29 @@ impl Inspected {
 }
 
 /// How far a start of an agent's session has got.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Starting {
     /// Its session isn't known to exist.
     Asked(Ticket),
     /// Its session exists, and hasn't said how it got on.
     Created(Ticket),
+    /// As `Created`, by a move, of which `said` was said.
+    Moved { ticket: Ticket, said: String },
     /// It got on, and no snapshot has arrived since.
     Ran,
 }
 
 impl Tracked {
+    /// Takes what the user wrote and marked from `old`, the same agent before
+    /// it was moved. The rest here is of where it is now.
+    pub fn take_written(&mut self, old: Self) {
+        self.compose = old.compose.or_else(|| self.compose.take());
+        self.draft.splice(0..0, old.draft);
+        if old.mark == crate::marks::Mark::Marked {
+            self.mark = old.mark;
+        }
+    }
+
     /// Opens the folders in `folders`, which are closed or not.
     pub fn open_folders(&mut self, folders: &[PathBuf]) {
         for folder in folders {

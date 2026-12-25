@@ -7,7 +7,7 @@ use agent_core::names::SessionName;
 use agent_core::ops::{
     self, Error, Fleet, Planned, Restart, RestartApproval, Services, StopPolicy, Stops, WouldStop,
 };
-use agent_term::{CommandsShown, skipped_because};
+use agent_term::{skipped_because, stops_for};
 use anyhow::{Context, Result, bail};
 
 /// Whether a person can answer a question.
@@ -78,20 +78,7 @@ pub struct Console<'a> {
 }
 
 fn describe(stops: &Stops) -> String {
-    describe_for(stops, "a restart")
-}
-
-/// What `by` would stop, naming the first few commands and counting
-/// the rest, so the total is right even when a command has no name to show.
-pub fn describe_for(stops: &Stops, by: &str) -> String {
-    let label = stops.label();
-    let Some(commands) = stops.commands() else {
-        return label;
-    };
-    match CommandsShown::of(commands).list() {
-        Some(names) => format!("{label}, which {by} may stop: {names}"),
-        None => format!("{label}, which {by} may stop"),
-    }
+    stops_for(stops, "a restart")
 }
 
 fn startable(svc: Services<'_>, name: &SessionName) -> Result<Startable> {

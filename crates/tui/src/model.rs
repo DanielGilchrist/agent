@@ -1,5 +1,5 @@
 use agent_core::brand::{Symbol, brand, symbol};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,6 +34,7 @@ use crate::document::{BranchKey, CommitKey, DiffKey, Documents, FolderKey, Hover
 use crate::keyspec::Sendable;
 use crate::log::Nav;
 use crate::marks::{Broadcast, Bulk, Gathering, Mark, Marks, Removals};
+use crate::moving::{MoveBox, Moves};
 use crate::output::OutputWatch;
 use crate::palette::Palette;
 use crate::touched::{self, Roots, TouchedFile};
@@ -639,8 +640,10 @@ impl Inbox {
 
     /// Appends whoever in `waiting` isn't listed yet, and drops the agents
     /// the snapshot no longer has.
-    fn admit(&mut self, waiting: Vec<SessionName>, snapshot: &Snapshot) {
-        self.rows.retain(|name| snapshot.entry(name).is_some());
+    fn admit(&mut self, waiting: Vec<SessionName>, snapshot: &Snapshot, moves: &Moves) {
+        self.rows.retain(|name| {
+            snapshot.entry(name).is_some() || moves.names().any(|moving| moving == name)
+        });
         for name in waiting {
             if !self.rows.contains(&name) {
                 self.rows.push(name);
@@ -654,6 +657,16 @@ impl Inbox {
 
     pub fn lists(&self, name: &SessionName) -> bool {
         self.rows.contains(name)
+    }
+
+    /// Lists `to` in the row `from` has.
+    fn rename(&mut self, from: &SessionName, to: &SessionName) {
+        if from != to && self.lists(from) {
+            self.rows.retain(|row| row != to);
+            if let Some(row) = self.rows.iter_mut().find(|row| *row == from) {
+                row.clone_from(to);
+            }
+        }
     }
 }
 
@@ -1207,8 +1220,8 @@ pub enum AgentStatus {
     Starting {
         since: SystemTime,
     },
-    /// Handed to the restart thread and not answered yet.
-    Restarting,
+    /// Handed to a thread of its own and not answered yet.
+    Busy(Underway),
     Working {
         doing: Doing,
         since: SystemTime,
@@ -1403,7 +1416,7 @@ impl AgentStatus {
             | Self::Exited
             | Self::Idle
             | Self::Starting { .. }
-            | Self::Restarting
+            | Self::Busy(_)
             | Self::Working { .. }
             | Self::Interrupted { .. } => None,
         }
@@ -1416,15 +1429,40 @@ impl AgentStatus {
 pub enum Reach {
     /// The session this TUI runs in: nothing here can act on it.
     Own,
-    /// The restart thread has it. Nothing acts on a session about to be
+    /// A thread of its own has it. Nothing acts on a session about to be
     /// killed and started again.
-    Restarting,
+    Busy(Underway),
     Other {
         enter: Enter,
         kill: Option<Running>,
         remove: Result<Box<Removable>, Unremovable>,
         restart: Result<Box<Startable>, Unrestartable>,
     },
+}
+
+/// What is being done to an agent that nothing else may be done to until it
+/// is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Underway {
+    Restarting,
+    Moving,
+}
+
+impl Underway {
+    pub fn says(self) -> &'static str {
+        match self {
+            Self::Restarting => "restarting",
+            Self::Moving => "moving",
+        }
+    }
+
+    /// What `r` says, which would start a restart over.
+    pub fn refuses_restart(self) -> &'static str {
+        match self {
+            Self::Restarting => "already restarting",
+            Self::Moving => "moving",
+        }
+    }
 }
 
 /// Why `r` has nothing to restart.
@@ -1439,7 +1477,7 @@ impl Reach {
     pub fn enter(&self) -> Option<&Enter> {
         match self {
             Self::Other { enter, .. } => Some(enter),
-            Self::Own | Self::Restarting => None,
+            Self::Own | Self::Busy(_) => None,
         }
     }
 
@@ -1808,7 +1846,7 @@ impl<'a> Reachable<'a> {
 pub enum Unreachable {
     NotRunning,
     Own,
-    Restarting,
+    Busy(Underway),
     /// No hook activity: whether a menu is open can't be known.
     Unreported,
 }
@@ -1885,6 +1923,7 @@ pub enum Overlay {
     Switcher(crate::switcher::Switcher),
     Picker(Query),
     Confirm(Confirm),
+    Move(Box<MoveBox>),
     Help(HelpState),
     /// The configured actions, to run on this agent.
     Actions(SessionName),
@@ -1975,6 +2014,8 @@ impl Planning {
 /// Why the model wants an agent selected when it next appears.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Follow {
+    /// The new row of the selected agent, which was moved.
+    Moved { name: SessionName, ticket: Ticket },
     /// What a box started: select it once it shows, unless the user does
     /// something else once the box is closed.
     Started {
@@ -2339,6 +2380,7 @@ pub struct Model {
     /// The restarts in flight, if any.
     pub restarts: Option<Batch>,
     pub removals: Option<Removals>,
+    pub moves: Moves,
     /// What was selected before a tab that doesn't list it was cycled
     /// to, restored by the next tab that does unless you moved meanwhile.
     displaced: Option<Cursor>,
@@ -2438,6 +2480,7 @@ impl Model {
             launching: Vec::new(),
             restarts: None,
             removals: None,
+            moves: Moves::default(),
             displaced: None,
             next_ticket: 0,
             latest_look: None,
@@ -3760,8 +3803,8 @@ impl Model {
     }
 
     pub fn status(&self, entry: &Entry) -> AgentStatus {
-        if self.restarting(entry.name()) {
-            return AgentStatus::Restarting;
+        if let Some(underway) = self.underway(entry.name()) {
+            return AgentStatus::Busy(underway);
         }
         match entry.state() {
             EntryState::Idle(_) | EntryState::Unhostable(_) => return AgentStatus::NoSession,
@@ -3836,7 +3879,7 @@ impl Model {
         };
         match self.reach(entry) {
             Reach::Own => return Err(Unreachable::Own),
-            Reach::Restarting => return Err(Unreachable::Restarting),
+            Reach::Busy(underway) => return Err(Unreachable::Busy(underway)),
             Reach::Other { .. } => {}
         }
         self.activity(entry.name()).ok_or(Unreachable::Unreported)?;
@@ -4170,20 +4213,21 @@ impl Model {
         if self.own_session.as_ref() == Some(entry.name()) {
             return Reach::Own;
         }
-        if self.restarting(entry.name()) {
-            return Reach::Restarting;
+        if let Some(underway) = self.underway(entry.name()) {
+            return Reach::Busy(underway);
         }
-        let starting = self.tracked(entry.name()).and_then(|t| t.starting);
+        let starting = self.tracked(entry.name()).and_then(|t| t.starting.as_ref());
         let connected = self
             .pane
             .connection()
             .is_some_and(|c| &c.name == entry.name());
         let enter = match (entry.state(), starting) {
-            (EntryState::Live, _) | (_, Some(Starting::Created(_) | Starting::Ran)) => {
+            (EntryState::Live, _)
+            | (_, Some(Starting::Created(_) | Starting::Moved { .. } | Starting::Ran)) => {
                 Enter::Attach
             }
             _ if connected => Enter::Attach,
-            (_, Some(Starting::Asked(ticket))) => Enter::Await(ticket),
+            (_, Some(Starting::Asked(ticket))) => Enter::Await(*ticket),
             (EntryState::Exited(Revival::Restart(at)), None) => Enter::Restart(at),
             (EntryState::Exited(Revival::Resurrect), None) => Enter::Resurrect,
             (EntryState::Idle(at), None) => Enter::Start(at),
@@ -4401,6 +4445,7 @@ impl Model {
     pub fn load(&mut self, snapshot: Snapshot) {
         let first = matches!(self.load, Load::Pending);
         self.snapshots += 1;
+        self.follow_moves(&snapshot);
         let previous = self.selection().cloned();
         let previous_repo = previous.as_ref().and_then(|selection| {
             self.snapshot()
@@ -4414,6 +4459,7 @@ impl Model {
         self.reconcile(previous_repo.as_ref());
         match self.follow.take() {
             Some(Follow::Started { name, ticket }) => self.follow_started(name, ticket),
+            Some(Follow::Moved { name, ticket }) => self.follow_moved(name, ticket),
             Some(Follow::Restored(name)) if first => {
                 let here = self
                     .snapshot()
@@ -4441,6 +4487,38 @@ impl Model {
         }
     }
 
+    /// Hands what is kept of an agent that `snapshot` no longer lists where it
+    /// was moved from to its new name, and has the selection follow it
+    /// unless it already waits for something else.
+    fn follow_moves(&mut self, snapshot: &Snapshot) {
+        for moving in self.moves.all() {
+            if snapshot.entry(&moving.from).is_some() {
+                continue;
+            }
+            if self.follow.is_none()
+                && self
+                    .selected_entry()
+                    .is_some_and(|e| *e.name() == moving.from)
+            {
+                self.follow = Some(Follow::Moved {
+                    name: moving.to.clone(),
+                    ticket: moving.ticket,
+                });
+            }
+            if let View::NeedsYou(inbox) = &mut self.view {
+                inbox.rename(&moving.from, &moving.to);
+            }
+            if let Some(kept) = self.agents.remove(&moving.from) {
+                match self.agents.entry(moving.to.clone()) {
+                    hash_map::Entry::Vacant(vacant) => {
+                        vacant.insert(kept);
+                    }
+                    hash_map::Entry::Occupied(mut held) => held.get_mut().take_written(kept),
+                }
+            }
+        }
+    }
+
     /// Selects what `ticket` started, or waits for a snapshot that shows it. A
     /// pane already on it is left alone, since a preview would drop the client
     /// it waits for.
@@ -4455,6 +4533,28 @@ impl Model {
                 }
             }
             None => self.follow = Some(Follow::Started { name, ticket }),
+        }
+    }
+
+    /// Selects the row a move gave the selected agent, once the tab lists it,
+    /// so the tab stays.
+    fn follow_moved(&mut self, name: SessionName, ticket: Ticket) {
+        let cursor = self.entry_cursor(&name);
+        if cursor.as_ref().is_some_and(|cursor| self.tab_lists(cursor)) {
+            self.follow_started(Some(name), ticket);
+        } else {
+            self.follow = Some(Follow::Moved { name, ticket });
+        }
+    }
+
+    /// Pinned lists only pins and Needs you only its rows. The other tabs
+    /// have a row for anything.
+    fn tab_lists(&self, cursor: &Cursor) -> bool {
+        match (&self.view, cursor) {
+            (View::Overview | View::Focus, _) => true,
+            (View::Pinned | View::NeedsYou(_), Cursor::Repo(_)) => false,
+            (View::Pinned, Cursor::Entry(name)) => self.pinned(name),
+            (View::NeedsYou(inbox), Cursor::Entry(name)) => inbox.lists(name),
         }
     }
 
@@ -4575,13 +4675,7 @@ impl Model {
     /// tab doesn't list, since neither tab drops a row as agents change.
     pub fn set_cursor(&mut self, next: Cursor) {
         self.displaced = None;
-        let listed = match (&self.view, &next) {
-            (View::Overview | View::Focus, _) => true,
-            (View::Pinned | View::NeedsYou(_), Cursor::Repo(_)) => false,
-            (View::Pinned, Cursor::Entry(name)) => self.pinned(name),
-            (View::NeedsYou(inbox), Cursor::Entry(name)) => inbox.lists(name),
-        };
-        if !listed {
+        if !self.tab_lists(&next) {
             self.view = View::Overview;
         }
         let next = match (&self.view, next) {
@@ -4757,7 +4851,7 @@ impl Model {
         let waiting = self.needs_you();
         if let (View::NeedsYou(inbox), Load::Ready { snapshot, .. }) = (&mut self.view, &self.load)
         {
-            inbox.admit(waiting, snapshot);
+            inbox.admit(waiting, snapshot, &self.moves);
             self.reconcile(None);
         }
     }
@@ -4788,6 +4882,33 @@ impl Model {
         self.restarts
             .as_ref()
             .is_some_and(|batch| batch.restarting(name))
+    }
+
+    pub fn underway(&self, name: &SessionName) -> Option<Underway> {
+        if self.restarting(name) {
+            Some(Underway::Restarting)
+        } else if self.moves.names().any(|moving| moving == name) {
+            Some(Underway::Moving)
+        } else {
+            None
+        }
+    }
+
+    /// Says why nothing was done to `name`.
+    pub fn say_busy(&mut self, name: &SessionName, underway: Underway) {
+        let called = self.called(name);
+        self.info(format!("{called} is {}", underway.says()));
+    }
+
+    /// What to say while quitting waits for what is in flight.
+    pub fn finishing(&self) -> Option<String> {
+        let restarts = self.restarts.as_ref();
+        let restart = restarts.and_then(|batch| batch.finishing(self));
+        let said: Vec<String> = [restart, self.moves.finishing()]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!said.is_empty()).then(|| said.join(" · "))
     }
 
     pub fn info(&mut self, text: impl Into<String>) {
