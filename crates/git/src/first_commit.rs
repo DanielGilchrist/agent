@@ -236,7 +236,7 @@ fn succeed_given(cmd: &mut Command, input: Vec<u8>) -> Result<()> {
 }
 
 fn failed(doing: &str, at: &Path) -> impl FnOnce(io::Error) -> FirstCommitError {
-    let context = format!("{doing} {}", at.display());
+    let context = format!("{doing} {:?}", at.to_string_lossy());
     move |source| FirstCommitError::Io { context, source }
 }
 

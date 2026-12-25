@@ -217,6 +217,15 @@ impl RepoWork {
     }
 }
 
+impl fmt::Display for RepoWork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsaved(unsaved) => write!(f, "has {unsaved}"),
+            Self::Unknown => f.write_str("can't be checked for unpushed work"),
+        }
+    }
+}
+
 /// A repo whose work would be lost with the directory it is in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoLoss {
@@ -246,10 +255,7 @@ impl RepoLoss {
 
     /// What is lost, to follow its label.
     pub fn loses(&self) -> String {
-        match self.work {
-            RepoWork::Unsaved(unsaved) => format!("has {unsaved}"),
-            RepoWork::Unknown => "can't be checked for unpushed work".to_string(),
-        }
+        self.work.to_string()
     }
 
     fn covers(&self, now: &Self) -> bool {
@@ -656,7 +662,7 @@ impl Walked {
 }
 
 fn reading(at: &Path) -> impl FnOnce(io::Error) -> Error {
-    let context = format!("reading {}", at.display());
+    let context = format!("reading {:?}", at.to_string_lossy());
     move |source| Error::Io { context, source }
 }
 

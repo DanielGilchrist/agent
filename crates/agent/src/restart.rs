@@ -1,5 +1,5 @@
 use agent_core::brand::says;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 
 use agent_core::command;
 use agent_core::model::{Startable, Unstartable};
@@ -15,6 +15,16 @@ use anyhow::{Context, Result, bail};
 pub enum Terminal {
     Attached,
     Absent,
+}
+
+impl Terminal {
+    pub fn of_stdin() -> Self {
+        if std::io::stdin().is_terminal() {
+            Self::Attached
+        } else {
+            Self::Absent
+        }
+    }
 }
 
 /// What restarting one agent does when it would stop something.
@@ -67,16 +77,20 @@ pub struct Console<'a> {
     pub hand_over: &'a mut dyn FnMut(&SessionName) -> Result<()>,
 }
 
-/// What a restart would stop, naming the first few commands and counting
-/// the rest, so the total is right even when a command has no name to show.
 fn describe(stops: &Stops) -> String {
+    describe_for(stops, "a restart")
+}
+
+/// What `by` would stop, naming the first few commands and counting
+/// the rest, so the total is right even when a command has no name to show.
+pub fn describe_for(stops: &Stops, by: &str) -> String {
     let label = stops.label();
     let Some(commands) = stops.commands() else {
         return label;
     };
     match CommandsShown::of(commands).list() {
-        Some(names) => format!("{label}, which a restart may stop: {names}"),
-        None => format!("{label}, which a restart may stop"),
+        Some(names) => format!("{label}, which {by} may stop: {names}"),
+        None => format!("{label}, which {by} may stop"),
     }
 }
 

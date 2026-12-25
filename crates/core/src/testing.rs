@@ -1420,6 +1420,8 @@ pub fn unrecorded(others: impl IntoIterator<Item = TranscriptRef>) -> OwnConvers
     }
 }
 
+pub const FAKE_NOTICE: &str = "fake asks to trust the new folder";
+
 /// Launches `fake [bootstrap]`. Submits a prompt followed by a carriage
 /// return. Reports activity when told to.
 pub struct FakeHarness {
@@ -1515,6 +1517,10 @@ impl Stop for FakeProcess {
 impl Harness for FakeHarness {
     fn id(&self) -> &HarnessId {
         &self.id
+    }
+
+    fn new_repo_notice(&self) -> Option<&'static str> {
+        Some(FAKE_NOTICE)
     }
 
     fn acknowledged(

@@ -9,8 +9,9 @@ use crate::contents::Work;
 use crate::contents::first_commit::{Committed, Plan as FolderPlan};
 use crate::model::{Entry, EntryState, Revival};
 use crate::ops::moving::{landed, move_within};
+use crate::ops::{DestinationError, movable, typed_destination, usual_parent};
 use crate::ports::{Launches, Seen, SurvivorState};
-use crate::testing::{Lurking, Mishap, Step};
+use crate::testing::{FAKE_NOTICE, Lurking, Mishap, Step};
 
 const TASK: &str = "pull stats\nand rank them";
 const THEIRS: &str = "/t/idea";
@@ -1024,13 +1025,23 @@ fn the_callers_own_session_is_planned_and_never_moved() {
     let mut idea = Idea::live();
     let plan = idea.plan();
     idea.w.own = Some(session("idea"));
-    let own = plan_move(idea.w.svc(), &idea.folder, &idea.to).expect("plans");
-    let Planned::Own(own) = own else {
-        panic!("its own");
-    };
-    assert_eq!(own.plan().shown().destination().path(), idea.to);
+    let [own, later] = [(); 2].map(|()| {
+        let planned = plan_move(idea.w.svc(), &idea.folder, &idea.to).expect("plans");
+        let Planned::Own(own) = planned else {
+            panic!("its own");
+        };
+        own.into_plan()
+    });
+    assert_eq!(own.shown().destination().path(), idea.to);
     assert!(matches!(idea.go(plan), Err(Error::OwnSession(_))));
     idea.assert_here("refused");
+    let handed = own.look_again(idea.w.svc()).expect("as shown");
+    assert_eq!(*handed.name(), session("idea"));
+    assert_eq!(handed.destination(), &idea.root());
+    assert_eq!(handed.new_repo_notice(), Some(FAKE_NOTICE));
+    idea.w.prompts("idea");
+    let refused = later.look_again(idea.w.svc());
+    assert!(matches!(refused, Err(Error::WouldStop { .. })));
 }
 
 #[test]
@@ -1134,4 +1145,93 @@ fn what_the_move_stops_is_shown_and_its_background_session_is_stopped_first() {
     assert!(at(&Step::Kill(session("idea"))) < stop);
     assert!(stop < at(&Step::Delete(session("idea"))));
     idea.assert_there("moved");
+}
+
+fn listed(repos: &[PathBuf]) -> Vec<RepoRoot> {
+    let roots = repos.iter().map(|path| RepoRoot::new(path.clone()));
+    roots.collect::<Result<_, _>>().expect("absolute")
+}
+
+#[test]
+fn a_bare_name_goes_where_most_of_the_listed_repos_that_exist_are() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let made = |path: &str| {
+        let at = dir.path().join(path);
+        std::fs::create_dir_all(&at).expect("creates");
+        at
+    };
+    let [api, web, dots] = ["code/api", "code/web", "config/dots"].map(made);
+    let gone = ["config/a", "config/b", "config/c"].map(|path| dir.path().join(path));
+    let code = dir.path().join("code");
+    let parent = |repos: &[PathBuf]| usual_parent(&listed(repos)).map(Path::to_path_buf);
+    assert_eq!(parent(&[]), None, "no repos");
+    assert_eq!(
+        parent(std::slice::from_ref(&api)),
+        Some(code.clone()),
+        "one"
+    );
+    assert_eq!(parent(&[api.clone(), dots.clone()]), None, "a tie");
+    assert_eq!(
+        parent(&[api.clone(), web.clone(), dots.clone()]),
+        Some(code)
+    );
+    let mostly_gone: Vec<PathBuf> = [api, web, dots].into_iter().chain(gone.clone()).collect();
+    assert_eq!(
+        parent(&mostly_gone),
+        Some(dir.path().join("code")),
+        "missing"
+    );
+    assert_eq!(parent(&gone), None, "all missing");
+}
+
+#[test]
+fn only_an_agent_with_no_repo_can_be_moved_also_one_cut_short() {
+    let idea = Idea::live();
+    let svc = idea.w.svc();
+    let found = movable(svc, &session("idea")).expect("its folder");
+    assert_eq!(found, idea.folder);
+    idea.w.existing_worktree("fix");
+    let refused = movable(idea.w.svc(), &session("fix")).expect_err("has a repo");
+    assert_eq!(refused.to_string(), "fix already has a repo");
+    let unknown = movable(idea.w.svc(), &session("nothing"));
+    assert!(matches!(unknown, Err(Error::NotFound(_))));
+    cut_short_once_landed(&idea);
+    assert!(!idea.is_here());
+    let found = movable(idea.w.svc(), &session("idea")).expect("unfinished");
+    assert_eq!(found, idea.folder);
+}
+
+#[test]
+fn a_listed_agent_with_no_folder_is_told_so() {
+    let idea = Idea::live();
+    std::fs::remove_dir_all(idea.folder.path()).expect("removes");
+    let refused = movable(idea.w.svc(), &session("idea")).expect_err("gone");
+    assert_eq!(refused.to_string(), "idea has no folder to move");
+}
+
+#[test]
+fn a_typed_destination_is_trimmed_and_a_name_alone_goes_in_the_usual_directory() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let api = dir.path().join("code/api");
+    std::fs::create_dir_all(&api).expect("creates");
+    let repos = listed(std::slice::from_ref(&api));
+    let (base, home) = (Path::new("/b/c"), Path::new("/h"));
+    let to = |typed: &str| typed_destination(typed, base, Some(home), &repos);
+    for (typed, path) in [
+        (" named ", dir.path().join("code/named")),
+        ("~/x ", "/h/x".into()),
+        (" /x/y", "/x/y".into()),
+        ("sub/x", "/b/c/sub/x".into()),
+        ("../x", "/b/x".into()),
+    ] {
+        assert_eq!(to(typed), Ok(path), "{typed:?}");
+    }
+    assert_eq!(to(" "), Err(DestinationError::Empty));
+    let other = DestinationError::OtherUser("~bob/x".into());
+    assert_eq!(to("~bob/x"), Err(other));
+    let no_home = typed_destination("~/x", base, None, &repos);
+    assert_eq!(no_home, Err(DestinationError::NoHome("~/x".into())));
+    let nowhere = typed_destination("named", base, Some(home), &[]);
+    let why = DestinationError::NoUsualDirectory("named".into());
+    assert_eq!(nowhere, Err(why));
 }

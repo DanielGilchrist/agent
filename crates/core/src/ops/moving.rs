@@ -1,6 +1,7 @@
 //! Moving an agent with no repo to a new one: its folder becomes the repo, and
 //! the agent the one of its main checkout.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -10,14 +11,14 @@ use super::restart::{Seen, Stops, would_stop};
 use super::stop::{StoppedAgent, Stopping, reserve};
 use super::{
     Error, Home, Installed, Launch, Own, Patience, Planned, Result, Services, harness_of, io_error,
-    listable, repo_for, start, start_settled,
+    listable, repo_for, snapshot, start, start_settled,
 };
 use crate::brand::says;
 use crate::contents::Inode;
 use crate::contents::first_commit::{self, Committed};
-use crate::model::{HostedRepo, Hosting, Presence, Startable, ToStop};
+use crate::model::{HostedRepo, Hosting, Presence, RepoKey, Startable, ToStop};
 use crate::names::SessionName;
-use crate::paths::{OwnFolder, RepoRoot};
+use crate::paths::{OwnFolder, RepoRoot, Typed, normalise, typed_path};
 use crate::ports::{AgentRecord, HostError, Moving, Replaced, StoreError};
 use crate::sentence::Sentence;
 use crate::tenancy::{Holder, Leaving, SessionFate, ShownHolder};
@@ -25,14 +26,18 @@ use crate::tenancy::{Holder, Leaving, SessionFate, ShownHolder};
 /// Why an agent can't be moved, or how far it got.
 #[derive(Debug, thiserror::Error)]
 pub enum MoveError {
-    #[error("{} isn't a directory to make a repo in", .0.display())]
+    #[error("{0:?} isn't a directory to make a repo in")]
     NoParent(PathBuf),
-    #[error("{} is in the repo {}", .at.display(), .repo.path().display())]
+    #[error("{at:?} is in the repo {:?}", .repo.path())]
     InRepo { at: PathBuf, repo: RepoRoot },
-    #[error("{} is {}", .0.display(), says("among the agent worktrees"))]
+    #[error("{0:?} is {among}", among = says("among the agent worktrees"))]
     AmongAgents(PathBuf),
-    #[error("{} is on another disk, and the folder can only be renamed", .0.display())]
+    #[error("{0:?} is on another disk, and the folder can only be renamed")]
     OtherDisk(PathBuf),
+    #[error("{}", self.told())]
+    HasRepo(SessionName),
+    #[error("{}", self.told())]
+    NoFolder(SessionName),
     #[error("the name {0} is taken")]
     NameTaken(SessionName),
     #[error("{}", self.told())]
@@ -54,8 +59,11 @@ impl MoveError {
                 name,
                 " can't be moved, since something else may have its name",
             ),
+            Self::HasRepo(name) => Sentence::opening(name, " already has a repo"),
+            Self::NoFolder(name) => Sentence::opening(name, " has no folder to move"),
             Self::Elsewhere { name, to } => {
-                Sentence::opening(name, format!(" was moved to {}", to.display()))
+                let to = to.to_string_lossy();
+                Sentence::opening(name, format!(" was moved to {to:?}"))
             }
             Self::Unfinished { name, to, why } => {
                 let next = match **why {
@@ -63,9 +71,9 @@ impl MoveError {
                     Error::Move(_) => "",
                     _ => ". Starting it there finishes it",
                 };
-                let to = to.display();
+                let to = to.to_string_lossy();
                 let after =
-                    format!("'s folder is now {to}, but the move isn't finished: {why}{next}");
+                    format!("'s folder is now {to:?}, but the move isn't finished: {why}{next}");
                 Sentence::opening(name, after)
             }
             Self::NoParent(_)
@@ -74,6 +82,80 @@ impl MoveError {
             | Self::OtherDisk(_)
             | Self::NameTaken(_) => self.to_string().into(),
         }
+    }
+}
+
+/// The folder of the agent `name`, to move. One whose move was cut short has
+/// nothing where it was.
+pub fn movable(svc: Services<'_>, name: &SessionName) -> Result<OwnFolder> {
+    if let Ok(agent) = name.as_str().parse() {
+        let folder = svc.layout.own_folder(agent);
+        if folder.path().is_dir() || landed(svc, name).is_some() {
+            return Ok(folder);
+        }
+    }
+    let (snapshot, _) = snapshot(svc)?;
+    let (repo, _) = snapshot
+        .entry(name)
+        .ok_or_else(|| Error::NotFound(name.clone()))?;
+    Err(match repo.key() {
+        RepoKey::Root(_) => MoveError::HasRepo(name.clone()),
+        RepoKey::Orphan(_) | RepoKey::NoRepo => MoveError::NoFolder(name.clone()),
+    }
+    .into())
+}
+
+/// Why typed text names nowhere to move to.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DestinationError {
+    #[error("no destination given")]
+    Empty,
+    #[error("{0:?}: only your own ~ is understood")]
+    OtherUser(String),
+    #[error("{0:?}: there is no home directory for ~")]
+    NoHome(String),
+    #[error("can't tell which directory to put {0:?} in. Give a path")]
+    NoUsualDirectory(String),
+}
+
+/// Where `typed` says to move to. Text with a `/`, or one that
+/// [`typed_path`] reads, is a path from `base`. A name alone goes in the
+/// [`usual_parent`] of the `listed` repos.
+pub fn typed_destination(
+    typed: &str,
+    base: &Path,
+    home: Option<&Path>,
+    listed: &[RepoRoot],
+) -> std::result::Result<PathBuf, DestinationError> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Err(DestinationError::Empty);
+    }
+    let path = match typed_path(typed, base, home) {
+        Some(Typed::Path(path)) => path,
+        Some(Typed::Unsupported) => return Err(DestinationError::OtherUser(typed.to_owned())),
+        Some(Typed::NoHome) => return Err(DestinationError::NoHome(typed.to_owned())),
+        None if typed.contains('/') => base.join(typed),
+        None => usual_parent(listed)
+            .ok_or_else(|| DestinationError::NoUsualDirectory(typed.to_owned()))?
+            .join(typed),
+    };
+    Ok(normalise(&path))
+}
+
+/// Where a repo given by name alone goes: the directory with the most of the
+/// `listed` repos that exist. `None` when there are none or it is a tie.
+pub fn usual_parent(listed: &[RepoRoot]) -> Option<&Path> {
+    let mut held = BTreeMap::new();
+    let found = listed.iter().filter(|repo| repo.path().is_dir());
+    for parent in found.filter_map(|repo| repo.path().parent()) {
+        *held.entry(parent).or_insert(0_usize) += 1;
+    }
+    let most = held.values().copied().max()?;
+    let mut top = held.into_iter().filter(|(_, count)| *count == most);
+    match (top.next(), top.next()) {
+        (Some((parent, _)), None) => Some(parent),
+        _ => None,
     }
 }
 
@@ -115,7 +197,7 @@ fn destination(
 fn refuse_occupied(at: &Path) -> Result<()> {
     match at.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_error(format!("reading {}", at.display()))(e)),
+        Err(e) => Err(io_error(format!("reading {:?}", at.to_string_lossy()))(e)),
         Ok(_) => Err(Error::Occupied(at.to_path_buf())),
     }
 }
@@ -218,7 +300,7 @@ impl Landed {
         let at = to.root().path();
         begun.check_folder()?;
         refuse_occupied(at)?;
-        let context = format!("moving the folder to {}", at.display());
+        let context = format!("moving the folder to {:?}", at.to_string_lossy());
         std::fs::rename(begun.folder.path(), at).map_err(io_error(context))?;
         Ok(Self {
             folder: begun.folder.clone(),
@@ -289,6 +371,13 @@ struct Whole {
     background: BackgroundFate,
 }
 
+/// What the user is told to expect from the harness of the agent `name` once
+/// it is in a new repo.
+fn new_repo_notice(svc: Services<'_>, name: &SessionName) -> Option<&'static str> {
+    let record = svc.store.record(name).ok().flatten()?;
+    svc.harnesses.get(record.harness())?.new_repo_notice()
+}
+
 /// What moving the agent the caller runs in would do, which can't be done from
 /// inside it.
 #[derive(Debug)]
@@ -297,6 +386,47 @@ pub struct OwnMove(MovePlan);
 impl OwnMove {
     pub fn shown(&self) -> &MovePlan {
         &self.0
+    }
+
+    /// Refused when moving it now would do or stop more than was shown. The
+    /// caller still runs, so it can do more after this.
+    pub fn look_again(self, svc: Services<'_>) -> Result<HandOver> {
+        let folder = match &self.0.0 {
+            Stage::Whole(whole) => {
+                whole.compare(svc)?;
+                &whole.folder
+            }
+            Stage::Rest(landed) => &landed.folder,
+        };
+        let name = folder.name().session();
+        Ok(HandOver {
+            new_repo_notice: new_repo_notice(svc, &name),
+            to: self.0.destination().clone(),
+            name,
+        })
+    }
+}
+
+/// A move of the caller's own agent that was looked at again, to hand to a
+/// process that isn't under its session.
+#[derive(Debug)]
+pub struct HandOver {
+    name: SessionName,
+    to: RepoRoot,
+    new_repo_notice: Option<&'static str>,
+}
+
+impl HandOver {
+    pub fn name(&self) -> &SessionName {
+        &self.name
+    }
+
+    pub fn destination(&self) -> &RepoRoot {
+        &self.to
+    }
+
+    pub fn new_repo_notice(&self) -> Option<&'static str> {
+        self.new_repo_notice
     }
 }
 
@@ -321,6 +451,7 @@ impl MovePlan {
         match &self.0 {
             Stage::Whole(whole) => Does::Move {
                 makes: &whole.makes,
+                presence: whole.shown.presence(),
                 stops: whole.stops.as_ref(),
                 background: &whole.background,
             },
@@ -335,6 +466,8 @@ pub enum Does<'a> {
     Move {
         /// How its folder becomes a repo.
         makes: &'a first_commit::Plan,
+        /// Whether its session runs, and is stopped.
+        presence: Presence,
         /// What the agent is doing that is stopped.
         stops: Option<&'a Stops>,
         background: &'a BackgroundFate,
@@ -374,6 +507,7 @@ pub struct Moved {
     pub repo: RepoRoot,
     pub committed: Committed,
     pub background: BackgroundFate,
+    pub new_repo_notice: Option<&'static str>,
     /// An agent that didn't start is started as any main checkout's is.
     pub launch: Result<Launch>,
 }
@@ -400,6 +534,7 @@ pub(super) fn move_within(
                 repo,
                 committed: Committed::Earlier,
                 background: BackgroundFate::NoneFound,
+                new_repo_notice: new_repo_notice(svc, &arrived.at().name()),
                 launch: start_settled(svc, &arrived, svc.harnesses.default_harness(), None),
             })
         }
@@ -553,12 +688,9 @@ impl Whole {
     }
 
     /// Refuses when moving it now would do more than was shown.
-    fn look_again(&self, svc: Services<'_>) -> Result<()> {
+    fn compare(&self, svc: Services<'_>) -> Result<ToStop> {
         let name = self.folder.name().session();
         let (now, to_stop) = Self::look(svc, &self.folder, self.to.root().path())?;
-        if let ToStop::Caller = to_stop {
-            return Err(Error::OwnSession(name));
-        }
         if let Some(stops) = now
             .stops
             .and_then(|stops| stops.beyond(self.stops.as_ref()))
@@ -574,14 +706,16 @@ impl Whole {
             && now.background.stops() <= self.background.stops()
             && self.makes.covers(&now.makes);
         if same {
-            Ok(())
+            Ok(to_stop)
         } else {
             Err(Error::Changed(name))
         }
     }
 
     fn carry_out(self, svc: Services<'_>, patience: Patience) -> Result<Moved> {
-        self.look_again(svc)?;
+        if let ToStop::Caller = self.compare(svc)? {
+            return Err(Error::OwnSession(self.folder.name().session()));
+        }
         let home = Home::Folder(self.folder.clone());
         let stopping = Stopping::look(svc, &home, &self.shown)?;
         let was = stopping.presence();
@@ -602,6 +736,7 @@ impl Whole {
             repo,
             committed: left.committed,
             background: left.background,
+            new_repo_notice: new_repo_notice(svc, &arrived.at().name()),
             launch: start_settled(svc, &arrived, svc.harnesses.default_harness(), None),
         })
     }

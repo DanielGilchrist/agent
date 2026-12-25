@@ -293,7 +293,7 @@ fn complete_is_hidden_from_help() {
     assert!(!String::from_utf8_lossy(&help.stdout).contains("complete  "));
 }
 
-const ATTACH_LIKE: &str = "attach rm restart pin unpin dump prompt";
+const ATTACH_LIKE: &str = "attach rm restart move pin unpin dump prompt";
 
 #[test]
 fn the_fish_script_keeps_the_static_entries_and_adds_a_dynamic_one_per_kind() {

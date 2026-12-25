@@ -21,7 +21,9 @@ impl CompleteKind {
     /// The subcommands whose first positional argument is this kind.
     fn first_positional_of(self) -> &'static [&'static str] {
         match self {
-            Self::Agents => &["attach", "rm", "restart", "pin", "unpin", "dump", "prompt"],
+            Self::Agents => &[
+                "attach", "rm", "restart", "move", "pin", "unpin", "dump", "prompt",
+            ],
             Self::Branches => &["checkout", "co"],
             Self::Repos | Self::Harnesses => &[],
         }

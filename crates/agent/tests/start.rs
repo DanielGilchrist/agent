@@ -1,13 +1,12 @@
 //! Starting an agent with no terminal attached, with a harness that runs and
 //! one that can't be run.
 
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use agent_core::ports::Store;
 use agent_session::testing::{WAIT, eventually};
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use portable_pty::CommandBuilder;
 
 #[path = "support/claude.rs"]
 mod claude;
@@ -18,10 +17,12 @@ mod hosts;
 #[path = "support/pty.rs"]
 mod pty;
 mod support;
+#[path = "support/terminal.rs"]
+mod terminal;
 
 use git::git_at;
 use hosts::HostDir;
-use pty::exit_of;
+use terminal::in_a_terminal;
 
 const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
@@ -111,14 +112,6 @@ impl Scratch {
         args: &[&str],
         mut watch: impl FnMut(&str) + Send + 'static,
     ) -> (String, u32) {
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: 24,
-                cols: 500,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .expect("a pty");
         let mut command = CommandBuilder::new(AGENT);
         command.args(args);
         for (key, value) in self.env() {
@@ -126,21 +119,8 @@ impl Scratch {
         }
         command.env_remove("AGENT_SESSION");
         command.cwd(self.work());
-        let mut child = pair.slave.spawn_command(command).expect("runs");
-        drop(pair.slave);
-        let mut screen = pair.master.try_clone_reader().expect("a reader");
-        let reading = std::thread::spawn(move || {
-            let mut shown = Vec::new();
-            let mut chunk = [0; 4096];
-            while let Ok(read @ 1..) = screen.read(&mut chunk) {
-                shown.extend_from_slice(&chunk[..read]);
-                watch(&String::from_utf8_lossy(&shown));
-            }
-            shown
-        });
-        let code = exit_of(child.as_mut()).exit_code();
-        drop(pair.master);
-        (said(&reading.join().expect("reads")), code)
+        let (shown, status) = in_a_terminal(command, move |shown, _| watch(shown));
+        (shown.trim().to_string(), status.exit_code())
     }
 
     fn state_of(&self, agent: &str) -> String {

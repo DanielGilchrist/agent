@@ -13,6 +13,7 @@ use crate::activity::{
     Activity, AgentId, Current, Launched, MainEvent, Move, Reported, Run, Standing, TaskId, ToolId,
     TranscriptRef,
 };
+use crate::command;
 use crate::contents::first_commit::{FirstCommitError, Listed};
 use crate::contents::{FileNumber, NestedRepo, Unsaved};
 use crate::conversation::OwnConversation;
@@ -1378,6 +1379,11 @@ pub trait Harness: Send + Sync {
     fn id(&self) -> &HarnessId;
     /// A short human name, e.g. "claude".
     fn label(&self) -> &'static str;
+    /// What the user is told to expect when an agent is first started in a new
+    /// repo.
+    fn new_repo_notice(&self) -> Option<&'static str> {
+        None
+    }
     /// Who made what is at `inside`, a path within a scratch directory.
     fn maker(&self, _inside: &Path) -> Maker {
         Maker::Agent
@@ -1951,8 +1957,20 @@ impl Intro {
         }
     }
 
+    fn sent(self) -> String {
+        match self {
+            Self::Worktree => self.text().to_owned(),
+            Self::OwnFolder => format!(
+                "{} When the user wants this to be a repo, run `{} move <path>`, which ends this \
+                 session and carries you on there.",
+                self.text(),
+                command::name()
+            ),
+        }
+    }
+
     fn before(self, task: Option<&Prompt>) -> Prompt {
-        let intro: Prompt = self.text().parse().expect("the intro is a valid prompt");
+        let intro: Prompt = self.sent().parse().expect("the intro is a valid prompt");
         match task {
             Some(task) => {
                 let label = Self::LABEL.parse().expect("a valid prompt");
@@ -1971,8 +1989,9 @@ pub struct UsersWords(String);
 impl From<&str> for UsersWords {
     fn from(sent: &str) -> Self {
         let task = Intro::ALL.iter().find_map(|intro| {
-            let labelled = sent.strip_prefix(intro.text())?.trim_start();
-            labelled.strip_prefix(Intro::LABEL)
+            let rest = sent.strip_prefix(intro.text())?;
+            let (_, task) = rest.split_once(&format!("\n\n{}", Intro::LABEL))?;
+            Some(task)
         });
         Self(task.unwrap_or(sent).trim().to_owned())
     }
@@ -2579,6 +2598,16 @@ mod tests {
             assert_eq!(String::from(UsersWords::from(sent.as_str())), task);
         }
         assert_eq!(String::from(UsersWords::from(task)), task);
+        for sent in [
+            Intro::OwnFolder.text().to_owned(),
+            Intro::OwnFolder.sent().replace("`agent ", "`intern "),
+            format!("{} Worded another way.", Intro::OwnFolder.text()),
+        ] {
+            let labelled = format!("{sent}\n\nTask:\n\n{task}");
+            assert_eq!(String::from(UsersWords::from(labelled.as_str())), task);
+        }
+        let moving = "run `agent move <path>`, which ends this session";
+        assert!(Intro::OwnFolder.sent().contains(moving));
         for intro in Intro::ALL {
             let alone = UsersWords::from(intro.text());
             assert_eq!(String::from(alone), intro.text());

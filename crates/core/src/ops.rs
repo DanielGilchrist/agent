@@ -1583,6 +1583,10 @@ impl<P> Own<P> {
     pub fn plan(&self) -> &P {
         &self.plan
     }
+
+    pub fn into_plan(self) -> P {
+        self.plan
+    }
 }
 
 /// Delete everything in the trash, and any `removed` worktree directories
@@ -1627,7 +1631,10 @@ mod launch;
 pub use launch::{Delivery, Launch, Reached, StartFailed};
 mod moving;
 pub(crate) use moving::Landed;
-pub use moving::{Does, MoveError, MovePlan, Moved, OwnMove, move_to_repo, plan_move};
+pub use moving::{
+    DestinationError, Does, HandOver, MoveError, MovePlan, Moved, OwnMove, movable, move_to_repo,
+    plan_move, typed_destination, usual_parent,
+};
 use moving::{Settled, settle};
 mod no_repo;
 pub use no_repo::{make_no_repo, start_no_repo};

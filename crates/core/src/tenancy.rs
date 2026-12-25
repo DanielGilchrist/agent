@@ -841,6 +841,13 @@ pub(crate) struct ShownHolder {
 }
 
 impl ShownHolder {
+    pub(crate) fn presence(&self) -> Presence {
+        let mut shown = self.sessions.0.iter().map(|s| s.status.presence());
+        shown
+            .find(|presence| *presence == Presence::Live)
+            .unwrap_or(Presence::Exited)
+    }
+
     pub(crate) fn covers(&self, now: &Self) -> bool {
         self.fate == now.fate && self.sessions.cover(&now.sessions)
     }

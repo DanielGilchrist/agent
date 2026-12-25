@@ -711,6 +711,10 @@ impl Harness for Claude {
         "claude"
     }
 
+    fn new_repo_notice(&self) -> Option<&'static str> {
+        Some("Claude Code will ask you to trust the new folder")
+    }
+
     fn maker(&self, inside: &Path) -> Maker {
         made_in_temp_root(inside, &nix::unistd::getuid().to_string())
     }

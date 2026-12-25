@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs::File;
 use std::io;
 use std::num::NonZeroUsize;
@@ -29,15 +30,15 @@ pub enum FirstCommitError {
     NotWhole(CommandError),
     #[error("its repo has other worktrees, which moving it would break. Remove them first")]
     Worktrees,
-    #[error("not all of its folder can be read: {0}")]
+    #[error("not all of its folder can be read: {0:?}")]
     Unreadable(String),
-    #[error("{} isn't a plain file", .0.display())]
+    #[error("{0:?} isn't a plain file")]
     IgnoreFile(PathBuf),
     #[error("{0:?} has a line ending in its name, so no .gitignore can name it")]
     Unignorable(PathBuf),
-    #[error("a repo is already being made in {}", .0.display())]
+    #[error("a repo is already being made in {0:?}")]
     Underway(PathBuf),
-    #[error("git didn't commit {} as planned", .0.display())]
+    #[error("git didn't commit {0:?} as planned")]
     Differs(PathBuf),
     #[error(transparent)]
     Git(#[from] CommandError),
@@ -71,6 +72,19 @@ pub enum LeftOut {
     Ignored,
     Untrackable,
     Unreadable,
+}
+
+impl fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::LooksSecret => "looks like a secret",
+            Self::Generated => "dependencies, build output or a system file",
+            Self::Repo => "a repo of its own",
+            Self::Ignored => "already ignored",
+            Self::Untrackable => "git can't track its name",
+            Self::Unreadable => "can't be read",
+        })
+    }
 }
 
 impl LeftOut {
@@ -441,6 +455,18 @@ fn only(path: &Path) -> Result<OsString, FirstCommitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_control_character_in_a_file_name_is_never_said_raw() {
+        let path = PathBuf::from("a\x1b[2J/.gitignore");
+        for why in [
+            FirstCommitError::IgnoreFile(path.clone()),
+            FirstCommitError::Differs(path.clone()),
+            FirstCommitError::Underway(path),
+        ] {
+            assert!(!why.to_string().contains('\x1b'), "{why}");
+        }
+    }
 
     #[test]
     fn a_name_looks_secret_by_its_words_or_a_part_of_it_in_any_case() {

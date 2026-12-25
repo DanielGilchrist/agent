@@ -36,6 +36,7 @@ use update::Updated;
 mod build;
 mod completion;
 mod lineage;
+mod moving;
 mod restart;
 mod session;
 mod update;
@@ -163,6 +164,23 @@ enum Cmd {
         all: bool,
         #[command(flatten)]
         handed_over: HandedOver,
+    },
+    /// Turn the folder of an agent with no repo into a repo, and carry on there.
+    ///
+    /// With only a destination, moves the agent it runs in or whose folder it is run from. A
+    /// destination with a / or starting with ~ is a path. A name alone goes in the directory with
+    /// the most listed repos. Asks first in a terminal. With no terminal it goes ahead, but refuses
+    /// to interrupt another agent that is working or running background commands. Run by the agent
+    /// itself, it moves in the background
+    #[command(allow_missing_positional = true)]
+    Move {
+        /// The agent to move
+        agent: Option<SessionName>,
+        /// Where its folder goes
+        to: String,
+        /// Don't ask, and interrupt an agent that is working
+        #[arg(short, long)]
+        force: bool,
     },
     /// Restart an agent's harness so it runs the installed version, then resume its
     /// conversation (inferred from the cwd).
@@ -430,11 +448,15 @@ fn runs_tui(args: &[String]) -> bool {
     read_as_cli(args).is_some_and(|cli| matches!(cli.command, None | Some(Cmd::Tui)))
 }
 
-/// Whether `agent <args>` removes or restarts agents, which may be others
-/// than the one it is run in.
+/// Whether `agent <args>` removes, restarts or moves agents, which may be
+/// others than the one it is run in.
 fn settles_agents(args: &[String]) -> bool {
-    read_as_cli(args)
-        .is_some_and(|cli| matches!(cli.command, Some(Cmd::Rm { .. } | Cmd::Restart { .. })))
+    read_as_cli(args).is_some_and(|cli| {
+        matches!(
+            cli.command,
+            Some(Cmd::Rm { .. } | Cmd::Restart { .. } | Cmd::Move { .. })
+        )
+    })
 }
 
 /// Where a new agent's first prompt comes from.
@@ -1043,6 +1065,10 @@ fn ask_line(question: &str) -> Result<String> {
     Ok(answer.trim().to_string())
 }
 
+fn confirmed(question: &str) -> Result<bool> {
+    Ok(matches!(ask_line(question)?.as_str(), "y" | "Y" | "yes"))
+}
+
 /// Works without the backend up to the point of installing, so a build that
 /// can't read the state can still be replaced by one that can.
 fn update_command(wanted: &update::Wanted) -> Result<()> {
@@ -1066,11 +1092,8 @@ fn update_command(wanted: &update::Wanted) -> Result<()> {
         "{}",
         says("Agents that are running, and an open TUI, stay on the old build until restarted.")
     );
-    let restart = std::io::stdin().is_terminal()
-        && matches!(
-            ask_line(&says("Restart the idle agents now? [y/N] "))?.as_str(),
-            "y" | "Y" | "yes"
-        );
+    let restart =
+        std::io::stdin().is_terminal() && confirmed(&says("Restart the idle agents now? [y/N] "))?;
     if !restart {
         println!("`{me} restart --all --idle` restarts the idle ones.");
         return Ok(());
@@ -1083,14 +1106,8 @@ fn update_command(wanted: &update::Wanted) -> Result<()> {
 }
 
 fn restart_command(svc: Services<'_>, target: restart::Target) -> Result<()> {
-    let terminal = if std::io::stdin().is_terminal() {
-        restart::Terminal::Attached
-    } else {
-        restart::Terminal::Absent
-    };
-    let mut ask = |question: &str| {
-        ask_line(question).is_ok_and(|answer| matches!(answer.as_str(), "y" | "Y" | "yes"))
-    };
+    let terminal = restart::Terminal::of_stdin();
+    let mut ask = |question: &str| confirmed(question).is_ok_and(|yes| yes);
     let mut console = restart::Console {
         terminal,
         out: &mut std::io::stdout(),
@@ -1645,6 +1662,14 @@ fn run(command: Cmd, harness: Option<&HarnessId>) -> Result<()> {
             all: false,
             handed_over,
         } => rm_one(svc, name, handed_over, consent(force)),
+        Cmd::Move { agent, to, force } => {
+            let on_stops = if force {
+                restart::OnStops::Force
+            } else {
+                restart::OnStops::Ask
+            };
+            moving::command(svc, agent, &to, on_stops)
+        }
         Cmd::Restart {
             name,
             force,

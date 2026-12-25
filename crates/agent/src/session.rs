@@ -246,7 +246,7 @@ fn host(args: HostArgs) -> Result<()> {
 
 /// What becomes of a process that still runs under a killed agent. A host is
 /// told by the command that starts one, under whatever name this is installed.
-/// A removal or restart run from the agent may be of another one, which
+/// A removal, restart or move run from the agent may be of another one, which
 /// stopping it would leave half done.
 fn fate(argv: &Argv) -> Fate {
     let host = matches!(argv.args(), [session, host, ..] if session == "session" && host == "host");
@@ -362,11 +362,12 @@ mod tests {
     }
 
     #[test]
-    fn a_removal_or_restart_run_from_a_killed_agent_gets_to_finish() {
+    fn a_removal_restart_or_move_run_from_a_killed_agent_gets_to_finish() {
         for kept in [
             "/home/me/.local/bin/agent rm other --force",
             "agent --harness claude rm other",
             "agent restart --all --idle",
+            "/home/me/.local/bin/agent move idea /home/me/repos/stats --force",
         ] {
             assert_eq!(judged(kept), Fate::Keep, "{kept}");
         }

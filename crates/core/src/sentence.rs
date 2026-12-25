@@ -184,7 +184,7 @@ mod tests {
                     name: name(),
                     to: path(),
                 }),
-                "zebrafish was moved to /w/web",
+                "zebrafish was moved to \"/w/web\"",
             ),
             (
                 Error::Move(MoveError::Unfinished {
@@ -192,7 +192,7 @@ mod tests {
                     to: path(),
                     why: Box::new(Error::NoRepo),
                 }),
-                "zebrafish's folder is now /w/web, but the move isn't finished: not inside a git \
+                "zebrafish's folder is now \"/w/web\", but the move isn't finished: not inside a git \
                  repository (pass --repo). Starting it there finishes it",
             ),
             (
@@ -201,7 +201,7 @@ mod tests {
                     to: path(),
                     why: Box::new(MoveError::NameTaken("web".parse().expect("parses")).into()),
                 }),
-                "zebrafish's folder is now /w/web, but the move isn't finished: the name web is \
+                "zebrafish's folder is now \"/w/web\", but the move isn't finished: the name web is \
                  taken",
             ),
         ]);
