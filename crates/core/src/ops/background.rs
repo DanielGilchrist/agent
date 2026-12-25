@@ -132,7 +132,7 @@ impl<'a> Background<'a> {
         let current = match &own {
             OwnConversation::NotYet => return Ok(Looked::Found(Lookup::Gone)),
             OwnConversation::Unrecorded { .. } => return Ok(Looked::Unrecorded),
-            OwnConversation::Last { current, .. } => current,
+            OwnConversation::Last { current, .. } => &current.current,
         };
         Ok(match also_in(self.svc.store, name, &current.at)? {
             Some(other) => Looked::SharedWith(other),

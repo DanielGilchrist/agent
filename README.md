@@ -72,6 +72,7 @@ Run `agent` inside a repo to open the TUI, then press `n` to start an agent. It 
 | Key | |
 |---|---|
 | `n` | New agent |
+| `N` | New agent with no repo |
 | `⏎` | Type in the selected agent |
 | `ctrl-]` | Go back to the list |
 | `s` | Send a message without opening the agent |

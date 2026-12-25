@@ -66,6 +66,8 @@ pub enum EntryKind {
     Main {
         repo: HostedRepo,
         head: Head,
+        /// Of the conversation it is in, once its harness gives one.
+        given: Option<GivenTitle>,
         session: Option<SessionInfo>,
     },
     /// An agent worktree, named after its directory.
@@ -485,6 +487,27 @@ impl Entry {
 
     pub fn is_main(&self) -> bool {
         matches!(self.kind, EntryKind::Main { .. })
+    }
+
+    /// The title to show beside its name. A main checkout's only says where it
+    /// is.
+    pub fn title_beside(&self) -> Option<&Title> {
+        match &self.kind {
+            EntryKind::Main { given, .. } => given.as_ref().map(GivenTitle::title),
+            EntryKind::Agent { .. }
+            | EntryKind::Adopted { .. }
+            | EntryKind::Orphan { .. }
+            | EntryKind::NoRepo { .. } => None,
+        }
+    }
+
+    /// Whether the title of its conversation is shown, as its name with no repo
+    /// or beside it.
+    pub fn shows_its_title(&self) -> bool {
+        match &self.kind {
+            EntryKind::Main { .. } | EntryKind::NoRepo { .. } => true,
+            EntryKind::Agent { .. } | EntryKind::Adopted { .. } | EntryKind::Orphan { .. } => false,
+        }
     }
 
     /// The agent worktree this entry owns (and removing it would delete).

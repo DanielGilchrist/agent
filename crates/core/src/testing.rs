@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::activity::{
-    Activity, Current, Event, Input, Launched, MainEvent, Move, Reported, Standing, Talk, TaskId,
-    ToolId, TranscriptRef,
+    Activity, Current, Event, InConversation, Input, Launched, MainEvent, Move, Reported, Standing,
+    Talk, TaskId, ToolId, TranscriptRef,
 };
 use crate::contents::first_commit::{FirstCommitError, Listed};
 use crate::contents::{NestedRepo, Unsaved, Work};
@@ -1440,7 +1440,7 @@ pub fn last_in(
     earlier: impl IntoIterator<Item = (TranscriptRef, SystemTime)>,
 ) -> OwnConversation {
     OwnConversation::Last {
-        current,
+        current: current.into(),
         earlier: earlier.into_iter().collect(),
     }
 }
@@ -1480,6 +1480,8 @@ pub struct FakeHarness {
     /// What each launch was told is the agent's conversation. One it isn't
     /// told of starts at `/t/<session>-<how many launches so far>`.
     pub launched_in: Mutex<Vec<OwnConversation>>,
+    /// What it opens when the agent's own conversation can't be resumed.
+    pub opens: Mutex<Option<TranscriptRef>>,
     /// The conversation each look for a survivor was for.
     pub looked_for: Mutex<Vec<OwnConversation>>,
     pub journal: Journal,
@@ -1506,6 +1508,7 @@ impl FakeHarness {
             missing: AtomicBool::new(false),
             outputs_read_in: Mutex::new(Vec::new()),
             launched_in: Mutex::new(Vec::new()),
+            opens: Mutex::new(None),
             looked_for: Mutex::new(Vec::new()),
             journal,
         }
@@ -1594,7 +1597,18 @@ impl Harness for FakeHarness {
         let mut launched = self.launched_in.lock().expect("lock");
         launched.push(ctx.conversation.clone());
         let opens = match ctx.conversation {
-            OwnConversation::Last { current, .. } => current.clone(),
+            OwnConversation::Last {
+                current: InConversation { current, .. },
+                ..
+            } => Current {
+                at: self
+                    .opens
+                    .lock()
+                    .expect("lock")
+                    .clone()
+                    .unwrap_or_else(|| current.at.clone()),
+                talk: current.talk,
+            },
             OwnConversation::NotYet | OwnConversation::Unrecorded { .. } => Current {
                 at: TranscriptRef::new(format!("/t/{}-{}", ctx.session, launched.len())),
                 talk: Talk::Unspoken,

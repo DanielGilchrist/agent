@@ -395,6 +395,14 @@ impl Situation {
                 .is_some_and(|a| a.place == WorkPlace::OwnFolder && a.moves == Avail::Offered)
     }
 
+    fn row_rank(&self) -> u8 {
+        let place = self.agent().map(|a| a.place);
+        match (self.ctx, place) {
+            (Ctx::Agents, Some(WorkPlace::OwnFolder)) => 6,
+            _ => 1,
+        }
+    }
+
     pub fn of(m: &Model) -> Self {
         let ctx = match m.panel {
             _ if m.peeking() => Ctx::Peek,
@@ -1184,7 +1192,7 @@ pub const BINDINGS: &[Binding] = &[
         PANELS,
         RankBy(|s| match s.bulk() {
             Some(_) => Some(6),
-            None => s.can(|a| a.remove).then_some(1),
+            None => s.can(|a| a.remove).then_some(s.row_rank()),
         }),
         Label::Bulk {
             verb: "remove",
@@ -1195,7 +1203,7 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["M"],
         PANELS,
-        RankBy(|s| s.moves().then_some(1)),
+        RankBy(|s| s.moves().then_some(s.row_rank())),
         By(|s| s.moves().then_some("move")),
         "Turn the folder of an agent with no repo into a new repo at the path or name you type, where Tab completes folders, after showing what is committed, left out and stopped. Or pick a repo you have, where Tab writes its path: another agent starts there, told what this one was asked and where what it left is. This one stays as it is.",
     ),

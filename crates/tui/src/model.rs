@@ -4582,7 +4582,7 @@ impl Model {
             if let Some(kept) = self.agents.remove(&moving.from) {
                 match self.agents.entry(moving.to.clone()) {
                     hash_map::Entry::Vacant(vacant) => {
-                        vacant.insert(kept);
+                        vacant.insert(kept.moved());
                     }
                     hash_map::Entry::Occupied(mut held) => held.get_mut().take_written(kept),
                 }

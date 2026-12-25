@@ -22,7 +22,7 @@ use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
     ActivityDetail, BranchPullRequest, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint,
     HostError, Log, Observation, Place, Probe, PullRequestHead, ReadTo, Rendering, SessionInfo,
-    Sighting, StoreError, TranscriptStamp,
+    Sighting, StoreError, TitleRead, TranscriptStamp,
 };
 use agent_core::process::LaunchSpec;
 use crossterm::event::{KeyEvent, MouseEvent};
@@ -224,7 +224,7 @@ pub enum Msg {
     TitleRead {
         name: SessionName,
         at: TranscriptRef,
-        result: Result<Option<ReadTo>, Cause>,
+        result: Result<Option<TitleRead>, Cause>,
     },
 }
 
@@ -902,9 +902,7 @@ fn read_title(
     vec![Msg::TitleRead {
         name: name.clone(),
         at,
-        result: read
-            .map(|read| read.map(|read| read.to))
-            .map_err(|e| Cause::of(&e)),
+        result: read.map_err(|e| Cause::of(&e)),
     }]
 }
 

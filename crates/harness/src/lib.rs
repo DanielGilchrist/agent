@@ -311,7 +311,7 @@ impl Claude {
             current, earlier, ..
         } = own
         {
-            let transcripts = std::iter::once(&current.at).chain(earlier.keys());
+            let transcripts = std::iter::once(&current.current.at).chain(earlier.keys());
             let dirs = transcripts.filter_map(|at| at.path().parent());
             projects.extend(dirs.filter(|dir| self.is_project(dir)).map(PathBuf::from));
         }
@@ -388,7 +388,7 @@ impl Claude {
             OwnConversation::NotYet { .. } => Ok(None),
             OwnConversation::Last {
                 current, earlier, ..
-            } => self.last(&current.at, earlier),
+            } => self.last(&current.current.at, earlier),
             OwnConversation::Unrecorded { others, .. } => match workdir {
                 Some(workdir) => self.newest_unclaimed(workdir, others),
                 None => Ok(None),
@@ -503,7 +503,7 @@ impl Claude {
                     .filter(|(_, left)| **left >= since)
                     .map(|(at, _)| at);
                 Ok(self
-                    .kept_all(been_in.chain([&current.at]))?
+                    .kept_all(been_in.chain([&current.current.at]))?
                     .iter()
                     .flat_map(Kept::transcripts)
                     .filter_map(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
@@ -526,7 +526,7 @@ impl Claude {
     ) -> io::Result<Left> {
         let current = match own {
             OwnConversation::NotYet { .. } | OwnConversation::Unrecorded { .. } => None,
-            OwnConversation::Last { current, .. } => Some(current),
+            OwnConversation::Last { current, .. } => Some(&current.current),
         };
         Ok(match (kept, current) {
             (Some(kept), _) if kept.has_messages()? => Left::Messages(kept),
@@ -3029,7 +3029,7 @@ mod tests {
                 let OwnConversation::Last { current, .. } = own else {
                     panic!("in one");
                 };
-                last_in(current, [(project.at("mine"), left)])
+                last_in(current.current, [(project.at("mine"), left)])
             };
             let second = std::time::Duration::from_secs(1);
             assert!(
@@ -3438,6 +3438,7 @@ mod tests {
                 talk: Talk::Spoken,
             },
             run: Run::First {
+                current: None,
                 earlier: BTreeMap::from([(real("s0"), SystemTime::UNIX_EPOCH)]),
             },
         };

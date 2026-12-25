@@ -526,11 +526,9 @@ fn a_kill_looks_only_for_a_conversation_known_to_be_the_agents_own() {
         let looked_for = w.harnesses.0.looked_for.lock().expect("lock");
         assert_eq!(!looked_for.is_empty(), looks);
         assert_eq!(lurkers(&w), usize::from(!looks));
-        assert!(
-            looked_for.iter().all(
-                |own| matches!(own, OwnConversation::Last { current, .. } if current.at == at)
-            )
-        );
+        assert!(looked_for.iter().all(
+            |own| matches!(own, OwnConversation::Last { current, .. } if current.current.at == at)
+        ));
     }
 }
 

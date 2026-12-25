@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use agent_core::activity::{AgentId, Standing, Subagent, TaskId, TranscriptRef};
 use agent_core::model::Presence;
+use agent_core::names::GivenTitle;
 use agent_core::ports::{ActivityDetail, Log, ReadTo, TranscriptStamp, WorktreeFacts};
 
 use crate::cause::Cause;
@@ -130,8 +131,8 @@ pub struct Tracked {
     pub activity_view: ActivityWatch,
     /// Where reading its transcript stands.
     pub probed: Option<Probed>,
-    /// Where reading its transcript for a title stands. Only asked of an agent
-    /// with no repo.
+    /// Where reading its transcript for a title stands. Only read when that
+    /// title is shown.
     pub titled: Option<Titled>,
     /// Its changed files when that activity began.
     pub baseline: Baseline,
@@ -175,6 +176,16 @@ pub enum Starting {
 }
 
 impl Tracked {
+    /// As it goes to the name it was moved to. A title asked for under the old
+    /// one is never answered here.
+    #[must_use]
+    pub fn moved(self) -> Self {
+        Self {
+            titled: None,
+            ..self
+        }
+    }
+
     /// Takes what the user wrote and marked from `old`, the same agent before
     /// it was moved. The rest here is of where it is now.
     pub fn take_written(&mut self, old: Self) {
@@ -252,6 +263,8 @@ impl Probed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Titled {
     pub at: TranscriptRef,
+    /// What its activity has once what was read so far is kept.
+    pub title: Option<GivenTitle>,
     pub reading: TitleReading,
 }
 
@@ -283,10 +296,12 @@ impl Titled {
         }
     }
 
-    pub fn read_to(&self) -> Option<&ReadTo> {
+    /// Where to go on from while its activity has `title`. One that lost what
+    /// was found is read again from the start.
+    pub fn read_to(&self, title: Option<&GivenTitle>) -> Option<&ReadTo> {
         match &self.reading {
-            TitleReading::Read { to, .. } => to.as_ref(),
-            TitleReading::Asked(_) | TitleReading::Failed => None,
+            TitleReading::Read { to, .. } if self.title.as_ref() == title => to.as_ref(),
+            TitleReading::Read { .. } | TitleReading::Asked(_) | TitleReading::Failed => None,
         }
     }
 }

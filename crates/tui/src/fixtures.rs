@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use agent_core::activity::{
-    About, Activity, AgentId, Common, InterruptSignal, Join, Launch, ListedCommand, Reported,
-    Session, State, Subagent, Tool, ToolId, TranscriptRef,
+    About, Activity, AgentId, Common, Current, InConversation, InterruptSignal, Join, Launch,
+    ListedCommand, Reported, Session, State, Subagent, Talk, Tool, ToolId, TranscriptRef,
 };
 use agent_core::discover::{Observation, SeenFolder, assemble};
 use agent_core::model::{Head, OneOff, Worktree};
@@ -223,7 +223,14 @@ pub fn reported(state: State, secs_ago: u64) -> Activity {
     let since = moment().wall() - Duration::from_secs(secs_ago);
     let mut activity = Activity::fresh(since);
     activity.state = state;
-    activity.prompt = Some("go".into());
+    activity.current = Some(InConversation {
+        current: Current {
+            at: TranscriptRef::new("/t/s.jsonl"),
+            talk: Talk::Spoken,
+        },
+        prompt: Some("go".into()),
+        title: None,
+    });
     activity.prompts = 1;
     activity.prompt_event = 1;
     activity.events = 1;
@@ -668,7 +675,7 @@ pub fn fleet_with(
                 },
             })
             .collect(),
-        warnings: Vec::new(),
+        ..Observation::default()
     };
     let snapshot = assemble(
         &observation,
@@ -881,8 +888,7 @@ pub fn branches_with_auth_on(auth_branch: &str) -> agent_core::model::Snapshot {
                 },
             ),
         ],
-        folders: Vec::new(),
-        warnings: Vec::new(),
+        ..Observation::default()
     };
     assemble(
         &observation,
@@ -895,6 +901,12 @@ pub fn branches_with_auth_on(auth_branch: &str) -> agent_core::model::Snapshot {
 
 /// `api`'s main checkout live on `chore/enums`, beside an agent `auth`.
 pub fn main_checkout_on_a_feature_branch() -> Model {
+    main_checkout_called(None)
+}
+
+/// A [`main_checkout_on_a_feature_branch`] in a conversation called `title`.
+pub fn main_checkout_called(title: Option<&str>) -> Model {
+    let title = title.map(|title| title.parse().expect("a title"));
     let observation = Observation {
         sessions: agent_core::testing::standing(vec![
             live("api", "/src/api"),
@@ -907,8 +919,11 @@ pub fn main_checkout_on_a_feature_branch() -> Model {
                 linked: vec![on_branch("/w/api/auth", "fix-login")],
             },
         )],
-        folders: Vec::new(),
-        warnings: Vec::new(),
+        titles: title
+            .map(|title| (name("api"), title))
+            .into_iter()
+            .collect(),
+        ..Observation::default()
     };
     let snapshot = assemble(
         &observation,
@@ -945,7 +960,7 @@ pub fn pinned_with_and_without_a_repo(task: &str) -> Model {
                 ..OneOff::default()
             },
         }],
-        warnings: Vec::new(),
+        ..Observation::default()
     };
     let pins = [name("auth"), name("stats")];
     let limit = agent_core::testing::NAME_LIMIT;
@@ -978,8 +993,7 @@ pub fn pinned_main_checkouts() -> Model {
                 )
             })
             .collect(),
-        folders: Vec::new(),
-        warnings: Vec::new(),
+        ..Observation::default()
     };
     let snapshot = assemble(
         &observation,

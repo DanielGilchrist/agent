@@ -8,6 +8,7 @@ use super::*;
 use crate::contents::Work;
 use crate::contents::first_commit::{Committed, Plan as FolderPlan};
 use crate::model::{Entry, EntryState, Revival};
+use crate::names::Title;
 use crate::ops::moving::{landed, move_within};
 use crate::ops::{DestinationError, GoesOn, movable, typed_destination, usual_parent};
 use crate::ports::{Launches, Seen, SurvivorState};
@@ -65,6 +66,13 @@ impl Idea {
         let idea = Self::new();
         idea.session(|cwd| SessionStatus::Live { cwd });
         idea
+    }
+
+    /// The title shown beside its new main checkout.
+    fn title_beside(&self) -> Option<Title> {
+        let (snapshot, _) = snapshot(self.w.svc()).expect("discovers");
+        let (_, entry) = snapshot.entry(&self.new_name()).expect("listed");
+        entry.title_beside().cloned()
     }
 
     fn untold(&self) -> AgentRecord {
@@ -246,11 +254,88 @@ fn what_was_reported_under_the_new_name_before_is_dropped() {
         .at_transcript(Some(TranscriptRef::new("/t/theirs")));
     let name = session("stats");
     idea.w.store.report(&name, theirs).expect("reports");
+    let title = "Theirs".parse().expect("a title");
+    let titled = &TranscriptRef::new("/t/theirs");
+    idea.w.store.entitle(&name, titled, &title).expect("stored");
+    assert_eq!(idea.title_beside(), None);
     assert_eq!(idea.launches().0, continues());
     let activity = idea.w.store.activity(&name).expect("reads").expect("one");
     assert_eq!(activity.transcript(), Some(&TranscriptRef::new(THEIRS)));
     assert!(!activity.has_taken_a_prompt());
     assert!(activity.earlier().is_empty());
+}
+
+#[test]
+fn the_last_prompt_and_the_title_go_along_only_in_their_own_conversation() {
+    let at = |file: &str| Some(TranscriptRef::new(file));
+    let asked = || Reported::main(MainEvent::Prompted(Input::User("graph it".into())));
+    let started = || Reported::main(MainEvent::Started);
+    let told = || Reported::main(MainEvent::Prompted(Input::Notification));
+    let elsewhere = "/t/another";
+    for (reports, opens, kept) in [
+        (
+            vec![asked().at_transcript(at(THEIRS))],
+            None,
+            Some("graph it"),
+        ),
+        (vec![asked().at_transcript(at(THEIRS))], at(elsewhere), None),
+        (
+            vec![
+                asked().at_transcript(at(THEIRS)),
+                started().at_transcript(at("/t/cleared")),
+            ],
+            None,
+            None,
+        ),
+        (
+            vec![
+                asked().at_transcript(at(THEIRS)),
+                started().at_transcript(at("/t/cleared")),
+                told().at_transcript(at("/t/cleared")),
+            ],
+            None,
+            None,
+        ),
+        (Vec::new(), None, None),
+    ] {
+        let context = format!("{reports:?} {opens:?}");
+        let idea = Idea::live();
+        for report in reports {
+            let name = session("idea");
+            idea.w.store.report(&name, report).expect("reports");
+        }
+        let title = "Venues".parse().expect("a title");
+        let titled = idea
+            .w
+            .store
+            .entitle(&session("idea"), &TranscriptRef::new(THEIRS), &title);
+        titled.expect("stored");
+        let old = idea.w.store.activity(&session("idea"));
+        let old = old.expect("reads").expect("one").current.expect("in one");
+        *idea.w.harnesses.0.opens.lock().expect("lock") = opens;
+        idea.go(idea.plan()).expect("moves").launch.expect("starts");
+        let shown = old.title.as_ref().map(|title| title.title().clone());
+        assert_eq!(idea.title_beside(), shown, "{context}: before its launch");
+        idea.launches();
+        let activity = idea.w.store.activity(&session("stats"));
+        let activity = activity.expect("reads").expect("one");
+        assert_eq!(activity.prompt(), kept, "{context}");
+        let still_there = activity.transcript() == Some(&TranscriptRef::new(THEIRS));
+        let title = still_there.then_some(title);
+        assert!(!activity.has_taken_a_prompt(), "{context}");
+        let left = activity.earlier().contains_key(&old.current.at);
+        assert_eq!(
+            left,
+            activity.transcript() != Some(&old.current.at),
+            "{context}"
+        );
+        assert_eq!(
+            idea.title_beside(),
+            title.as_ref().map(|t| t.title().clone()),
+            "{context}"
+        );
+        assert_eq!(activity.current.expect("in one").title, title, "{context}");
+    }
 }
 
 #[test]
@@ -504,7 +589,7 @@ fn what_an_agent_reported_after_its_new_record_was_stored_goes_with_it_too() {
     let OwnConversation::Last { current, .. } = idea.launches().0 else {
         panic!("its own");
     };
-    assert_eq!(current.at, TranscriptRef::new("/t/late"));
+    assert_eq!(current.current.at, TranscriptRef::new("/t/late"));
 }
 
 #[test]
@@ -777,7 +862,7 @@ fn the_conversations_it_was_in_before_go_with_it_to_every_launch() {
         let OwnConversation::Last { current, earlier } = idea.launches().0 else {
             panic!("its own");
         };
-        assert_eq!(current.at, next, "{launch}");
+        assert_eq!(current.current.at, next, "{launch}");
         let known: Vec<_> = earlier.into_keys().collect();
         assert_eq!(known, [TranscriptRef::new(THEIRS)], "{launch}");
     }

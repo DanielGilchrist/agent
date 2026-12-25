@@ -88,8 +88,6 @@ fn repos_that_match_are_listed_after_the_new_one_which_is_chosen_first() {
     press(&mut m, KeyCode::Down);
     type_text(&mut m, "x");
     assert_eq!(shown(&m).1, 0, "another text starts over");
-    assert_eq!(rows(&mut m, "").0, []);
-    assert_eq!(rows(&mut m, "  ").0, []);
 }
 
 #[test]
@@ -374,4 +372,22 @@ fn escape_closes_the_form_and_n_opens_one_with_nothing_of_it() {
     assert_eq!(form.kind, FormKind::New);
     assert_eq!((form.task.as_str(), &form.default_repo), ("", &None));
     assert_eq!(m.derive(form).name, "");
+}
+
+#[test]
+fn an_empty_field_lists_every_repo_and_goes_on_in_the_highlighted_one() {
+    let mut m = selected();
+    let every = repos(&m);
+    assert!(every.len() > 1);
+    let listed: Vec<_> = every.iter().cloned().map(To::Repo).collect();
+    assert_eq!(rows(&mut m, ""), (listed.clone(), 0));
+    press(&mut m, KeyCode::Down);
+    assert_eq!(shown(&m), (listed, 1));
+    assert!(
+        press(&mut m, KeyCode::Enter).is_empty(),
+        "only a form opens"
+    );
+    assert!(matches!(form(&m).kind, FormKind::Continue { .. }));
+    let chosen = m.derive(form(&m)).repo_input.choice();
+    assert_eq!(chosen, Some(RepoChoice::Known(every[1].clone())));
 }

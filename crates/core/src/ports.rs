@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{
-    Activity, AgentId, Current, Launched, MainEvent, Move, Reported, Run, Standing, TaskId, ToolId,
-    TranscriptRef,
+    Activity, AgentId, Current, InConversation, Launched, MainEvent, Move, Reported, Run, Standing,
+    TaskId, ToolId, TranscriptRef,
 };
 use crate::command;
 use crate::contents::first_commit::{FirstCommitError, Listed};
@@ -2104,7 +2104,7 @@ pub enum Launches {
     /// of the agent it was moved from. What was reported under its name before
     /// is another agent's. An older binary can't read the record.
     Continuing {
-        current: Current,
+        current: InConversation,
         earlier: BTreeMap<TranscriptRef, SystemTime>,
     },
 }
@@ -2501,6 +2501,7 @@ pub enum Unlisting {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activity::Talk;
 
     fn facts(dirty: usize, ahead: usize, behind: usize) -> WorktreeFacts {
         let file = |n: usize| Change::untracked(format!("f{n}"), Added::Unread);
@@ -2646,6 +2647,29 @@ mod tests {
             Change::tracked("f", Lines::Unknown, TrackedState::Committed).count(),
             Count::Nothing
         );
+    }
+
+    #[test]
+    fn a_moved_record_from_before_it_carried_a_prompt_and_a_title_reads() {
+        let current = Current {
+            at: TranscriptRef::new("/t/a.jsonl"),
+            talk: Talk::Spoken,
+        };
+        let json = serde_json::json!({"continuing": {"current": current, "earlier": {}}});
+        let known = InConversation {
+            prompt: Some("go".into()),
+            title: "Graph".parse().ok(),
+            ..current.clone().into()
+        };
+        let continuing = |current| Launches::Continuing {
+            current,
+            earlier: BTreeMap::new(),
+        };
+        let read = |json| serde_json::from_value::<Launches>(json).expect("reads");
+        assert_eq!(read(json), continuing(current.into()));
+        let saved = serde_json::to_value(continuing(known.clone())).expect("writes");
+        assert_eq!(saved["continuing"]["current"]["talk"], "spoken");
+        assert_eq!(read(saved), continuing(known));
     }
 
     #[test]

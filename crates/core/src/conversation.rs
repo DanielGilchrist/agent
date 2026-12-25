@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
-use crate::activity::{Activity, Current, Talk, TranscriptRef};
+use crate::activity::{Activity, Current, InConversation, Talk, TranscriptRef};
 use crate::names::{GivenTitle, SessionName};
 use crate::ports::{Launches, Store, StoreError};
 
@@ -17,7 +17,7 @@ pub enum OwnConversation {
     /// The one it was last in, and when it left each of those before.
     #[non_exhaustive]
     Last {
-        current: Current,
+        current: InConversation,
         earlier: BTreeMap<TranscriptRef, SystemTime>,
     },
     /// An older binary launched it, and nothing says into which. `others` are
@@ -56,7 +56,11 @@ impl OwnConversation {
             if let Ok(Some(record)) = store.record(&other)
                 && let Launches::Into(at)
                 | Launches::Continuing {
-                    current: Current { at, .. },
+                    current:
+                        InConversation {
+                            current: Current { at, .. },
+                            ..
+                        },
                     ..
                 } = record.launches()
             {
@@ -69,7 +73,7 @@ impl OwnConversation {
 
 /// The conversation an agent whose record says `launches` was last in, if
 /// either says.
-fn current(launches: &Launches, activity: Option<&Activity>) -> Option<Current> {
+fn current(launches: &Launches, activity: Option<&Activity>) -> Option<InConversation> {
     let launched_into = match launches {
         Launches::Never => return None,
         Launches::Continuing { current, .. } => return Some(current.clone()),
@@ -78,17 +82,16 @@ fn current(launches: &Launches, activity: Option<&Activity>) -> Option<Current> 
     };
     let talk = Talk::Unspoken;
     activity
-        .and_then(|activity| Some(activity.current.as_ref()?.current.clone()))
-        .or(launched_into.map(|at| Current { at, talk }))
+        .and_then(|activity| activity.current.clone())
+        .or(launched_into.map(|at| Current { at, talk }.into()))
 }
 
-/// What its harness calls the conversation of an agent whose record says
-/// `launches`, once that was read.
-pub(crate) fn title<'a>(launches: &Launches, activity: &'a Activity) -> Option<&'a GivenTitle> {
-    match launches {
-        Launches::Never | Launches::Continuing { .. } => None,
-        Launches::Unrecorded | Launches::Into(_) => activity.current.as_ref()?.title.as_ref(),
-    }
+/// What its harness calls the conversation of `name`, once that was read. A
+/// record or an activity that can't be read costs the agent only that.
+pub(crate) fn title(store: &dyn Store, name: &SessionName) -> Option<GivenTitle> {
+    let record = store.record(name).ok()??;
+    let activity = store.activity(name).ok().flatten();
+    current(record.launches(), activity.as_ref())?.title
 }
 
 /// An agent other than `name` that was last in the conversation at `at` too.
@@ -106,6 +109,7 @@ pub(crate) fn also_in(
             Err(_) => Launches::Unrecorded,
         };
         other != name
-            && current(&launches, activities.get(other)).is_some_and(|theirs| theirs.at == *at)
+            && current(&launches, activities.get(other))
+                .is_some_and(|theirs| theirs.current.at == *at)
     }))
 }

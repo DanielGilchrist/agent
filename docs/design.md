@@ -42,7 +42,7 @@ One row: the mode, the key hints, then the status message, then how many agents 
 
 Names keep their start and paths keep their end. Times, counts and marks on the right are never cut, so names give way first.
 
-An agent with no repo, a one-off, is called by the title its harness gives the conversation, or by what was typed to start it until there is one, cut at the end: short in a status line, and to the room it has in a box. Its real name is for commands. The switcher adds it, or what was typed, when that is what matched, and a box about several marked agents always does, since two can start the same. One-offs are the last group, newest first, under how many there are.
+An agent with no repo, a one-off, is called by the title its harness gives the conversation, or by what was typed to start it until there is one, cut at the end: short in a status line, and to the room it has in a box. Its real name is for commands. The switcher adds it, or what was typed, when that is what matched, and a box about several marked agents always does, since two can start the same. A main checkout is called by its repo and branch, with its conversation's title dim after them, and after the pull request in [0], where there is room. One-offs are the last group, newest first, under how many there are.
 
 ## Colour
 

@@ -10,7 +10,7 @@ use crate::model::{
     Checkout, Entry, EntryKind, Head, HostedRepo, Hosting, OneOff, Repo, RepoKey, Snapshot,
     Worktree,
 };
-use crate::names::{NameError, NameLimit, SessionName, Title};
+use crate::names::{GivenTitle, NameError, NameLimit, SessionName, Title};
 use crate::ops::Services;
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Unlink, WorktreeState};
 use crate::ports::{AgentRecord, HostError, RepoWorktrees, SessionHost, SessionInfo, Store, Vcs};
@@ -134,12 +134,9 @@ pub struct SeenFolder {
 }
 
 impl SeenFolder {
-    /// A record or an activity that can't be read costs the agent only its
-    /// titles.
     fn look(store: &dyn Store, folder: OwnFolder) -> Self {
         let name = folder.name().session();
         let record = store.record(&name).ok().flatten();
-        let activity = store.activity(&name).ok().flatten();
         let metadata = std::fs::metadata(folder.path());
         let about = OneOff {
             made: metadata.and_then(|folder| folder.created()).ok(),
@@ -147,9 +144,7 @@ impl SeenFolder {
                 .as_ref()
                 .and_then(AgentRecord::task)
                 .and_then(Title::of),
-            given: record
-                .zip(activity)
-                .and_then(|(record, own)| conversation::title(record.launches(), &own).cloned()),
+            given: conversation::title(store, &name),
         };
         Self { folder, about }
     }
@@ -162,6 +157,8 @@ pub struct Observation {
     pub sessions: SessionListing,
     pub repos: Vec<(RepoRoot, RepoWorktrees)>,
     pub folders: Vec<SeenFolder>,
+    /// What the conversations of main checkouts are called.
+    pub titles: HashMap<SessionName, GivenTitle>,
     pub warnings: Vec<Warning>,
 }
 
@@ -229,8 +226,18 @@ pub fn observe(
         warnings.push(warning);
         Vec::new()
     });
+    let limit = host.name_limit();
+    let titles = repos
+        .iter()
+        .filter_map(|(root, _)| HostedRepo::admit(limit, root.clone()).ok())
+        .filter_map(|repo| {
+            let name = repo.host().session();
+            Some((name.clone(), conversation::title(store, name)?))
+        })
+        .collect();
     Ok(Observation {
         sessions,
+        titles,
         repos,
         folders: folders
             .into_iter()
@@ -431,6 +438,7 @@ pub fn assemble(
     let found = obs.in_repos(layout, limit, &mut warnings);
     let mut claims = Claims {
         limit,
+        titles: &obs.titles,
         holders: HashMap::new(),
         grouped: HashMap::new(),
         warnings,
@@ -573,11 +581,17 @@ impl Found<'_> {
         }
     }
 
-    fn shown(self, limit: NameLimit, session: Option<SessionInfo>) -> (RepoKey, EntryKind) {
+    fn shown(
+        self,
+        limit: NameLimit,
+        titles: &HashMap<SessionName, GivenTitle>,
+        session: Option<SessionInfo>,
+    ) -> (RepoKey, EntryKind) {
         match self {
             Self::Main { repo, head } => (
                 RepoKey::Root(repo.root().clone()),
                 EntryKind::Main {
+                    given: titles.get(repo.host().session()).cloned(),
                     repo,
                     head: head.clone(),
                     session,
@@ -679,14 +693,15 @@ fn placement(
 
 /// The session names taken so far and by which path, the entries that took
 /// them, and the clashes that hid a checkout.
-struct Claims {
+struct Claims<'a> {
     limit: NameLimit,
+    titles: &'a HashMap<SessionName, GivenTitle>,
     holders: HashMap<SessionName, PathBuf>,
     grouped: HashMap<RepoKey, Vec<Entry>>,
     warnings: Vec<Warning>,
 }
 
-impl Claims {
+impl Claims<'_> {
     /// Shows the site under its name, or hides it if the name is taken.
     fn claim(&mut self, found: Found<'_>, occupant: &Occupant) {
         let site = found.site();
@@ -698,7 +713,7 @@ impl Claims {
             }
             hash_map::Entry::Vacant(free) => {
                 free.insert(site.path().to_path_buf());
-                let (key, kind) = found.shown(self.limit, occupant.session());
+                let (key, kind) = found.shown(self.limit, self.titles, occupant.session());
                 self.add(key, Entry::new(name, kind));
             }
         }
@@ -830,8 +845,7 @@ mod tests {
         let obs = Observation {
             sessions: listing(sessions),
             repos,
-            folders: Vec::new(),
-            warnings: Vec::new(),
+            ..Observation::default()
         };
         let (snap, warnings) = assemble(&obs, &layout(), &[], NAME_LIMIT);
         for (session, _) in sessions {
@@ -1044,8 +1058,7 @@ mod tests {
         let obs = Observation {
             sessions: listing(&[live("fix", "/w/api/fix"), exited("api")]),
             repos: vec![repo("/src/api", &["/w/api/fix", "/w/api/idle"])],
-            folders: Vec::new(),
-            warnings: Vec::new(),
+            ..Observation::default()
         };
         let snap = snapshot(&obs, &[]);
         let repo = &snap.repos()[0];
@@ -1077,8 +1090,7 @@ mod tests {
         let obs = Observation {
             sessions: SessionListing::default(),
             repos: vec![repo("/src/api", &["/w/api/a-worktree-name-over-the-limit"])],
-            folders: Vec::new(),
-            warnings: Vec::new(),
+            ..Observation::default()
         };
         let snap = snapshot(&obs, &[]);
         let long = snap.repos()[0]
@@ -1135,8 +1147,7 @@ mod tests {
         let obs = Observation {
             sessions: listing(&[live("scratch", "/src/api/sub/dir")]),
             repos: vec![repo("/src/api", &[])],
-            folders: Vec::new(),
-            warnings: Vec::new(),
+            ..Observation::default()
         };
         let snap = snapshot(&obs, &[]);
         let entry = snap.repos()[0].entry(&name("scratch")).expect("succeeds");
@@ -1165,8 +1176,7 @@ mod tests {
         let obs = Observation {
             sessions: listing(&[exited("api")]),
             repos: vec![repo("/a/api", &[]), repo("/b/api", &[])],
-            folders: Vec::new(),
-            warnings: Vec::new(),
+            ..Observation::default()
         };
         let (snap, warnings) = assemble(&obs, &layout(), &[], NAME_LIMIT);
         assert_eq!(

@@ -891,7 +891,7 @@ fn plain_activity_body(
         rows.push(Line::styled(truncate_end(&failed, columns), error()));
         rows.push(Line::raw(""));
     }
-    if let Some(prompt) = m.activity(name).and_then(|a| a.prompt.as_ref()) {
+    if let Some(prompt) = m.activity(name).and_then(|a| a.prompt()) {
         for (i, row) in wrap(prompt, columns.saturating_sub(2))
             .into_iter()
             .enumerate()

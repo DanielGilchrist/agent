@@ -3,9 +3,9 @@
 use super::*;
 use crate::fixtures::{exited_one_off, fleet_doing, fleet_with};
 use crate::track::PROBE_EVERY;
-use agent_core::activity::{Current, State, Talk};
+use agent_core::activity::State;
 use agent_core::model::OneOff;
-use agent_core::ports::ReadTo;
+use agent_core::ports::{ReadTo, TitleRead};
 
 const STATS: &str = "stats";
 
@@ -15,19 +15,19 @@ fn conversation(file: &str) -> TranscriptRef {
 
 fn is_in(m: &mut Model, agent: &str, file: &str) {
     let mut activity = reported(State::Idle, 5);
-    let current = Current {
-        at: conversation(file),
-        talk: Talk::Spoken,
-    };
-    activity.current = Some(current.into());
+    let known = activity.current.as_mut().expect("in one");
+    known.current.at = conversation(file);
     let activities = m.activities.get_or_insert_default();
     activities.insert(name(agent), activity);
 }
 
-fn read(bytes: u64) -> ReadTo {
-    ReadTo {
-        file: "/t/a.jsonl".into(),
-        bytes,
+fn read(bytes: u64) -> TitleRead {
+    TitleRead {
+        newest: None,
+        to: ReadTo {
+            file: "/t/a.jsonl".into(),
+            bytes,
+        },
     }
 }
 
@@ -45,7 +45,7 @@ fn asked(effects: &[Effect]) -> Vec<(String, TranscriptRef, Option<u64>)> {
         .collect()
 }
 
-fn answer(m: &mut Model, file: &str, result: Result<Option<ReadTo>, Cause>) {
+fn answer(m: &mut Model, file: &str, result: Result<Option<TitleRead>, Cause>) {
     let (name, at) = (name(STATS), conversation(file));
     update(m, Msg::TitleRead { name, at, result });
 }
@@ -57,12 +57,22 @@ fn later(m: &mut Model) -> Vec<Effect> {
 
 fn live() -> Model {
     let mut m = fleet_doing(5, &[(STATS, None)]);
+    m.activities = None;
     is_in(&mut m, STATS, "/t/a.jsonl");
     m
 }
 
 #[test]
-fn only_an_agent_with_no_repo_is_read_and_goes_on_from_where_the_last_read_ended() {
+fn a_main_checkouts_conversation_is_read_and_a_worktrees_is_not() {
+    let mut m = fleet_doing(5, &[]);
+    is_in(&mut m, "helpcentre0", "/t/main.jsonl");
+    is_in(&mut m, "payroll-fix-3", "/t/worktree.jsonl");
+    let main = conversation("/t/main.jsonl");
+    assert_eq!(asked(&tick(&mut m)), [("helpcentre0".into(), main, None)]);
+}
+
+#[test]
+fn an_agent_with_no_repo_is_read_and_goes_on_from_where_the_last_read_ended() {
     let mut m = live();
     let a = || conversation("/t/a.jsonl");
     assert_eq!(asked(&tick(&mut m)), [(STATS.into(), a(), None)]);
@@ -70,6 +80,34 @@ fn only_an_agent_with_no_repo_is_read_and_goes_on_from_where_the_last_read_ended
     answer(&mut m, "/t/a.jsonl", Ok(Some(read(40))));
     assert_eq!(asked(&tick(&mut m)), [], "too soon");
     assert_eq!(asked(&later(&mut m)), [(STATS.into(), a(), Some(40))]);
+}
+
+#[test]
+fn a_conversation_is_read_from_the_start_once_its_activity_lost_the_title_that_was_found() {
+    let mut m = live();
+    let title: agent_core::names::GivenTitle = "Graph".parse().expect("a title");
+    let entitle = |m: &mut Model, title| {
+        let activity = m.activities.as_mut().and_then(|a| a.get_mut(&name(STATS)));
+        let known = activity.and_then(|a| a.current.as_mut()).expect("in one");
+        known.title = title;
+    };
+    tick(&mut m);
+    let found = TitleRead {
+        newest: Some(title.clone()),
+        ..read(40)
+    };
+    answer(&mut m, "/t/a.jsonl", Ok(Some(found)));
+    entitle(&mut m, Some(title.clone()));
+    let from = |effects: Vec<Effect>| asked(&effects).into_iter().map(|(_, _, from)| from);
+    assert!(from(later(&mut m)).eq([Some(40)]));
+    answer(&mut m, "/t/a.jsonl", Ok(Some(read(60))));
+    assert!(from(later(&mut m)).eq([Some(60)]), "none newer");
+    answer(&mut m, "/t/a.jsonl", Ok(Some(read(60))));
+    entitle(&mut m, None);
+    assert!(from(later(&mut m)).eq([None]));
+    answer(&mut m, "/t/a.jsonl", Ok(Some(read(80))));
+    entitle(&mut m, None);
+    assert!(from(later(&mut m)).eq([Some(80)]), "there is none to find");
 }
 
 #[test]

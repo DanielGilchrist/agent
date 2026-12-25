@@ -158,11 +158,9 @@ fn what_is_typed_is_read_against_what_the_box_opened_with() {
         assert!(matches!(m.overlay, Overlay::None), "{typed}");
     }
     press(&mut m, KeyCode::Char('M'));
-    for typed in ["", "~bob/x"] {
-        type_text(&mut m, typed);
-        assert!(press(&mut m, KeyCode::Enter).is_empty(), "{typed:?}");
-        assert_eq!(refusal(&m), None);
-    }
+    type_text(&mut m, "~bob/x");
+    assert!(press(&mut m, KeyCode::Enter).is_empty());
+    assert_eq!(refusal(&m), None);
 }
 
 #[test]
@@ -503,6 +501,19 @@ fn what_was_written_on_it_is_kept_until_its_new_row_shows() {
     listed_there(&mut m);
     assert_eq!(written_on(&m, NEW), ("old".into(), vec!["old".into()]));
     assert_eq!(m.mark(&name(NEW)), crate::marks::Mark::Marked);
+}
+
+#[test]
+fn a_title_still_asked_for_under_the_old_name_isnt_waited_for_under_the_new_one() {
+    let mut m = selected();
+    m.track(&name(OLD)).titled = Some(crate::track::Titled {
+        at: TranscriptRef::new("/t/a.jsonl"),
+        title: None,
+        reading: crate::track::TitleReading::Asked(None),
+    });
+    begin(&mut m);
+    listed_there(&mut m);
+    assert!(m.tracked(&name(NEW)).is_some_and(|t| t.titled.is_none()));
 }
 
 fn show_tab(m: &mut Model, view: View) {

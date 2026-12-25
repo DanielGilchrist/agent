@@ -6,14 +6,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_core::actions::{Action, CommandLine, Context, EventName, Invocation};
-use agent_core::activity::{Activity, AgentId, Hold, Standing, State, TranscriptRef};
+use agent_core::activity::{
+    Activity, AgentId, Hold, InConversation, Standing, State, TranscriptRef,
+};
 use agent_core::config::KeyField;
 use agent_core::model::{Checkout, Entry, EntryState, RepoKey, Snapshot, Startable, Unremovable};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
 use agent_core::ops::{Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed};
 use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path};
 use agent_core::ports::{
-    ActivityDetail, ClientId, Listing, Log, Observation, Probe, ReadTo, TranscriptStamp, Unlisted,
+    ActivityDetail, ClientId, Listing, Log, Observation, Probe, ReadTo, TitleRead, TranscriptStamp,
+    Unlisted,
 };
 use agent_core::tenancy::SessionFate;
 use agent_term::{CellPos, encode_key, encode_mouse};
@@ -505,7 +508,7 @@ fn on_title_read(
     m: &mut Model,
     name: &SessionName,
     at: &TranscriptRef,
-    result: Result<Option<ReadTo>, Cause>,
+    result: Result<Option<TitleRead>, Cause>,
 ) {
     let when = m.clock.mono();
     let Some(titled) = m.agents.get_mut(name).and_then(|t| t.titled.as_mut()) else {
@@ -516,7 +519,11 @@ fn on_title_read(
         _ => return,
     };
     match result {
-        Ok(to) => titled.reading = TitleReading::Read { to, when, asked },
+        Ok(read) => {
+            let (newest, to) = read.map_or((None, None), |read| (read.newest, Some(read.to)));
+            titled.title = newest.or(titled.title.take());
+            titled.reading = TitleReading::Read { to, when, asked };
+        }
         Err(why) => {
             titled.reading = TitleReading::Failed;
             let called = m.called(name);
@@ -526,31 +533,34 @@ fn on_title_read(
     }
 }
 
-/// Asks for a read of the conversation of each agent with no repo that may
-/// have a title not read yet.
+/// Asks for a read of the conversation of each agent that shows its title and
+/// may have one not read yet.
 fn read_titles(m: &mut Model) -> Vec<Effect> {
-    let Some(one_offs) = m.snapshot().and_then(|s| s.repo(&RepoKey::NoRepo)) else {
+    let Some(snapshot) = m.snapshot() else {
         return Vec::new();
     };
     let now = m.clock.mono();
-    let due: Vec<_> = one_offs
+    let due: Vec<_> = snapshot
         .entries()
-        .iter()
+        .map(|(_, entry)| entry)
+        .filter(|entry| entry.shows_its_title())
         .filter_map(|entry| {
             let name = entry.name();
-            let at = m.activity(name)?.transcript()?;
+            let InConversation { current, title, .. } = m.activity(name)?.current.as_ref()?;
+            let at = &current.at;
             let presence = entry.presence();
             let last = m.tracked(name).and_then(|t| t.titled.as_ref());
             let last = last.filter(|last| last.at == *at);
-            let from = last.and_then(Titled::read_to).cloned();
+            let from = last.and_then(|last| last.read_to(title.as_ref())).cloned();
             last.is_none_or(|last| last.due(presence, now))
-                .then(|| (name.clone(), at.clone(), presence, from))
+                .then(|| (name.clone(), at.clone(), title.clone(), presence, from))
         })
         .collect();
     due.into_iter()
-        .map(|(name, at, presence, from)| {
+        .map(|(name, at, title, presence, from)| {
             m.track(&name).titled = Some(Titled {
                 at: at.clone(),
+                title,
                 reading: TitleReading::Asked(presence),
             });
             Effect::ReadTitle { name, at, from }
@@ -4866,8 +4876,7 @@ mod tests {
                     },
                 ),
             ],
-            folders: Vec::new(),
-            warnings: Vec::new(),
+            ..Observation::default()
         };
         let pins: Vec<SessionName> = pins.iter().map(|p| name(p)).collect();
         assemble(
@@ -4903,8 +4912,7 @@ mod tests {
                     },
                 ),
             ],
-            folders: Vec::new(),
-            warnings: Vec::new(),
+            ..Observation::default()
         };
         for path in extra {
             obs.repos.push((
@@ -5177,8 +5185,7 @@ mod tests {
                     linked: vec![wt(&format!("/w/api/{long}"))],
                 },
             )],
-            folders: Vec::new(),
-            warnings: Vec::new(),
+            ..Observation::default()
         };
         let snapshot = assemble(
             &obs,
@@ -6487,8 +6494,7 @@ mod tests {
                     linked: vec![on_branch("/w/api/fix", "feature/x"), wt("/w/api/idle")],
                 },
             )],
-            folders: Vec::new(),
-            warnings: Vec::new(),
+            ..Observation::default()
         };
         let snapshot = assemble(
             &obs,
@@ -8210,8 +8216,7 @@ mod tests {
                 identity: Identity::Unidentified,
             }]),
             repos,
-            folders: Vec::new(),
-            warnings: Vec::new(),
+            ..Observation::default()
         };
         let pins = [name("api")];
         assemble(
@@ -8399,8 +8404,7 @@ mod tests {
                     )
                 })
                 .into(),
-            folders: Vec::new(),
-            warnings: Vec::new(),
+            ..Observation::default()
         };
         let snapshot = assemble(
             &observation,
@@ -8906,8 +8910,7 @@ mod tests {
                 "/w/helpcentre0/obs-layout-4",
             )]),
             repos: Vec::new(),
-            folders: Vec::new(),
-            warnings: Vec::new(),
+            ..Observation::default()
         };
         let layout = agent_core::paths::Layout::new("/w".into()).expect("absolute");
         let (snapshot, _) = agent_core::discover::assemble(

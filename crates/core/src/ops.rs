@@ -1528,9 +1528,11 @@ fn launch_spec(
     })?;
     let run = match read.launches() {
         Launches::Never => Run::First {
+            current: None,
             earlier: BTreeMap::new(),
         },
-        Launches::Continuing { earlier, .. } => Run::First {
+        Launches::Continuing { current, earlier } => Run::First {
+            current: Some(current.clone()),
             earlier: earlier.clone(),
         },
         Launches::Unrecorded | Launches::Into(_) => Run::Again,

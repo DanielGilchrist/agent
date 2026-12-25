@@ -286,18 +286,27 @@ pub struct Current {
     pub talk: Talk,
 }
 
-/// The conversation an agent is in, and what its harness calls it once that
-/// was read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The conversation an agent is in, and what is known of it. All of it goes
+/// when the agent leaves for another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InConversation {
+    #[serde(flatten)]
     pub current: Current,
+    /// The last one the user gave there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// What its harness calls it, once that was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<GivenTitle>,
 }
 
 impl From<Current> for InConversation {
     fn from(current: Current) -> Self {
-        let title = None;
-        Self { current, title }
+        Self {
+            current,
+            prompt: None,
+            title: None,
+        }
     }
 }
 
@@ -305,8 +314,10 @@ impl From<Current> for InConversation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Run {
     /// Whatever was reported under its name before is another agent's. One
-    /// that was moved brings the conversations it was in, and when it left.
+    /// that was moved brings the conversation it was in, and those before with
+    /// when it left.
     First {
+        current: Option<InConversation>,
         earlier: BTreeMap<TranscriptRef, SystemTime>,
     },
     Again,
@@ -403,13 +414,17 @@ impl Common {
 }
 
 impl Event {
-    /// What an agent launched for the first time brings.
-    fn first_launch(&self) -> Option<&BTreeMap<TranscriptRef, SystemTime>> {
+    /// The activity an agent launched for the first time starts from.
+    fn first_launch(&self, now: SystemTime) -> Option<Activity> {
         match self {
             Self::Main(MainEvent::Launched(Launched::Into {
-                run: Run::First { earlier },
+                run: Run::First { current, earlier },
                 ..
-            })) => Some(earlier),
+            })) => Some(Activity {
+                current: current.clone(),
+                earlier: earlier.clone(),
+                ..Activity::fresh(now)
+            }),
             _ => None,
         }
     }
@@ -1107,7 +1122,6 @@ impl Session {
 pub struct Activity {
     pub state: State,
     pub since: SystemTime,
-    pub prompt: Option<String>,
     /// How many prompts from the user the agent has taken, which tells one
     /// activity from the next whatever the words were.
     pub prompts: u64,
@@ -1268,6 +1282,15 @@ impl Activity {
         self.current.as_ref().map(|now| &now.current.at)
     }
 
+    /// The last prompt the user gave in the conversation it is in.
+    pub fn prompt(&self) -> Option<&str> {
+        self.current.as_ref()?.prompt.as_deref()
+    }
+
+    pub fn talk(&self) -> Option<Talk> {
+        self.current.as_ref().map(|now| now.current.talk)
+    }
+
     /// The transcripts it was in before the one it is in now, and when it
     /// left them.
     pub fn earlier(&self) -> &BTreeMap<TranscriptRef, SystemTime> {
@@ -1294,7 +1317,6 @@ impl Activity {
         Self {
             state: State::Working { tools: Vec::new() },
             since: now,
-            prompt: None,
             prompts: 0,
             prompt_event: 0,
             heard: now,
@@ -1317,8 +1339,7 @@ impl Activity {
     /// only restarts when the state itself changes, not when a working agent
     /// moves to its next tool or answers a question.
     pub fn next(previous: Option<Self>, reported: Reported, now: SystemTime) -> Self {
-        let brought = reported.event.first_launch().cloned();
-        let previous = previous.filter(|_| brought.is_none());
+        let previous = reported.event.first_launch(now).or(previous);
         let sender = previous
             .as_ref()
             .map_or(Sender::Current, |p| p.sender(&reported));
@@ -1333,18 +1354,18 @@ impl Activity {
                     .chain(was_in.clone())
                     .filter(|left| *left != to)
                     .collect(),
-                current: previous
-                    .current
-                    .map(|InConversation { current, title }| InConversation {
-                        current: Current { at: to, ..current },
-                        title,
-                    }),
+                current: previous.current.map(|known| InConversation {
+                    current: Current {
+                        at: to,
+                        ..known.current
+                    },
+                    ..known
+                }),
                 ..previous
             },
             (Some(previous), Sender::Current) => previous,
             (None, _) => Self::fresh(now),
         };
-        activity.earlier.extend(brought.into_iter().flatten());
         if matches!(reported.event, Event::Main(MainEvent::Launched(_))) {
             activity.left_behind.clear();
         } else if let Some(conversation) = &reported.conversation {
@@ -1379,14 +1400,17 @@ impl Activity {
             let known = known.filter(|known| known.current.at == opens.at);
             self.current = Some(InConversation {
                 current: opens.clone(),
-                title: known.and_then(|known| known.title),
+                ..known.unwrap_or_else(|| opens.clone().into())
             });
         } else if let Some(at) = at.filter(|at| self.transcript() != Some(at)) {
             let talk = Talk::Unspoken;
             self.current = Some(Current { at, talk }.into());
         }
-        if let (MainEvent::Prompted(_), Some(conversing)) = (event, &mut self.current) {
+        if let (MainEvent::Prompted(input), Some(conversing)) = (event, &mut self.current) {
             conversing.current.talk = Talk::Spoken;
+            if let Input::User(text) = input {
+                conversing.prompt = Some(text.clone().into());
+            }
         }
     }
 
@@ -1525,8 +1549,7 @@ impl Activity {
             }
             MainEvent::Compacted => state,
             MainEvent::Prompted(input) => {
-                if let Input::User(text) = input {
-                    self.prompt = Some(text.into());
+                if let Input::User(_) = input {
                     self.prompts += 1;
                     self.prompt_event = self.events + 1;
                     self.keep_background();
@@ -2070,16 +2093,18 @@ impl From<Activity> for Written {
             Join::Fresh(pid) => Some(pid.get()),
             Join::Untraced => None,
         };
-        let (transcript, talk, title) = match activity.current {
-            Some(InConversation { current, title }) => {
-                (Some(current.at), Some(current.talk), title)
-            }
-            None => (None, None, None),
+        let (transcript, talk, prompt, title) = match activity.current {
+            Some(InConversation {
+                current: Current { at, talk },
+                prompt,
+                title,
+            }) => (Some(at), Some(talk), prompt, title),
+            None => (None, None, None, None),
         };
         Self {
             state: activity.state,
             since: activity.since,
-            prompt: activity.prompt,
+            prompt,
             prompts: activity.prompts,
             prompt_event: activity.prompt_event,
             heard: activity.heard,
@@ -2236,14 +2261,13 @@ impl From<Stored> for Activity {
                 State::Working { tools: Vec::new() }
             }
         };
-        let talk = talk.unwrap_or(match prompts {
-            0 => Talk::Unspoken,
+        let talk = talk.unwrap_or(match (prompts, &prompt) {
+            (0, None) => Talk::Unspoken,
             _ => Talk::Spoken,
         });
         Self {
             state,
             since,
-            prompt,
             prompts,
             prompt_event,
             heard,
@@ -2258,6 +2282,7 @@ impl From<Stored> for Activity {
             session: session.unwrap_or_else(|| legacy_session(booting, launcher, launched)),
             current: transcript.map(|at| InConversation {
                 current: Current { at, talk },
+                prompt: prompt.filter(|_| talk == Talk::Spoken),
                 title,
             }),
             earlier: earlier
@@ -2313,6 +2338,10 @@ mod tests {
 
     fn main(event: impl Into<MainEvent>) -> Reported {
         Reported::main(event)
+    }
+
+    fn in_one(reported: Reported) -> Reported {
+        reported.at_transcript(Some(TranscriptRef::new("one")))
     }
 
     fn sub(id: &str, event: impl Into<SubagentEvent>) -> Reported {
@@ -2496,7 +2525,7 @@ mod tests {
     fn an_activity_works_through_tools_and_finishes_unseen() {
         let activity = run(vec![
             (0, main(MainEvent::Started)),
-            (10, main(user("fix it"))),
+            (10, in_one(main(user("fix it")))),
             (12, main(start("t1", "Bash"))),
             (40, main(end("t1"))),
         ]);
@@ -2506,7 +2535,7 @@ mod tests {
             at(10),
             "moving between tools isn't a new state"
         );
-        assert_eq!(activity.prompt.as_deref(), Some("fix it"));
+        assert_eq!(activity.prompt(), Some("fix it"));
         let done = Activity::next(
             Some(activity),
             main(MainEvent::Finished {
@@ -2703,14 +2732,14 @@ mod tests {
             "a start after the launch keeps when it began"
         );
         let handed_back = run(vec![
-            (0, main(user("review it"))),
+            (0, in_one(main(user("review it")))),
             (1, sub("a", launched("t"))),
             (3, main(finished(&["a"]))),
             (90, main(MainEvent::Prompted(Input::Notification))),
             (91, sub("a", stopped())),
         ]);
         assert_eq!(
-            handed_back.prompt.as_deref(),
+            handed_back.prompt(),
             Some("review it"),
             "a notification isn't the user's prompt"
         );
@@ -4104,11 +4133,11 @@ mod tests {
     fn the_next_prompt_after_an_interrupt_starts_a_new_activity() {
         let next = Activity::next(
             Some(interrupted(working_on_a_prompt())),
-            main(user("try again")),
+            in_one(main(user("try again"))),
             at(30),
         );
         assert!(matches!(next.state, State::Working { .. }));
-        assert_eq!(next.prompt.as_deref(), Some("try again"));
+        assert_eq!(next.prompt(), Some("try again"));
     }
 
     #[test]
@@ -4427,6 +4456,7 @@ mod tests {
                 join: Join::Untraced,
                 opens: unspoken("mine"),
                 run: Run::First {
+                    current: None,
                     earlier: BTreeMap::new(),
                 },
             })),
@@ -4466,6 +4496,7 @@ mod tests {
             join: Join::Fresh(pid(8)),
             opens: unspoken("mine"),
             run: Run::First {
+                current: None,
                 earlier: BTreeMap::new(),
             },
         });
@@ -4520,6 +4551,54 @@ mod tests {
         );
         let late = titled().entitled(&cleared, "Other".parse().expect("a title"));
         assert_eq!(late.current.expect("in one").title.map(String::from), graph);
+    }
+
+    #[test]
+    fn a_prompt_stays_with_the_conversation_it_was_given_in() {
+        let asked = || run(talking_in_the_old_transcript());
+        let after = |events: Vec<Reported>| {
+            events
+                .into_iter()
+                .fold(asked(), |a, event| Activity::next(Some(a), event, at(20)))
+        };
+        let notified = || main(MainEvent::Prompted(Input::Notification));
+        let cleared = || sent_by(7, "cleared", main(MainEvent::Started));
+        let moved = sent_by(99, "new", notified()).continuing(TranscriptRef::new("old"));
+        for kept in [
+            vec![sent_by(7, "old", notified())],
+            vec![main(launched_into("old", Join::Untraced))],
+            vec![moved],
+        ] {
+            assert_eq!(after(kept.clone()).prompt(), Some("go"), "{kept:?}");
+        }
+        for left in [
+            vec![cleared()],
+            vec![cleared(), sent_by(7, "cleared", notified())],
+            vec![main(launched_into("cleared", Join::Untraced))],
+        ] {
+            assert_eq!(after(left.clone()).prompt(), None, "{left:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_has_the_prompt_where_an_older_binary_does() {
+        let asked = run(talking_in_the_old_transcript());
+        let mut json = serde_json::to_value(&asked).expect("json");
+        assert_eq!(json["prompt"], "go");
+        let read = |json| serde_json::from_value::<Activity>(json).expect("reads");
+        assert_eq!(read(json.clone()), asked);
+        json["talk"] = "unspoken".into();
+        assert_eq!(read(json).prompt(), None, "kept from before a clear");
+    }
+
+    #[test]
+    fn a_prompt_kept_before_prompts_were_counted_is_still_read() {
+        let mut json = serde_json::to_value(run(talking_in_the_old_transcript())).expect("json");
+        let fields = json.as_object_mut().expect("an object");
+        fields.remove("talk").expect("talk");
+        fields.remove("prompts").expect("prompts");
+        let read = serde_json::from_value::<Activity>(json).expect("reads");
+        assert_eq!(read.prompt().map(ToString::to_string), Some("go".into()));
     }
 
     #[test]
@@ -5032,7 +5111,7 @@ mod tests {
     }
 
     fn json_with_commands(commands: serde_json::Value) -> serde_json::Value {
-        let a = run(vec![(10, main(user("go")))]);
+        let a = run(vec![(10, in_one(main(user("go"))))]);
         let mut json = serde_json::to_value(&a).expect("json");
         json.as_object_mut()
             .expect("object")
@@ -5062,7 +5141,7 @@ mod tests {
             let loaded: Activity =
                 serde_json::from_value(json_with_commands(block)).expect("still loads");
             assert_eq!(loaded.commands(), None);
-            assert_eq!(loaded.prompt.as_deref(), Some("go"));
+            assert_eq!(loaded.prompt(), Some("go"));
         }
     }
 
@@ -5077,7 +5156,7 @@ mod tests {
             let loaded: Activity =
                 serde_json::from_value(json_with_commands(block)).expect("still loads");
             assert_eq!(loaded.commands(), None, "{id:?}");
-            assert_eq!(loaded.prompt.as_deref(), Some("go"));
+            assert_eq!(loaded.prompt(), Some("go"));
         }
         assert!("\u{200b}".parse::<TaskId>().is_err());
         assert!("s1".parse::<TaskId>().is_ok());

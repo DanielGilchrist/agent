@@ -80,14 +80,11 @@ impl MoveBox {
         )
     }
 
-    /// What the text can mean, the new repo first. There is none where the user
-    /// has a repo already, or while the text ends in a `/`, which still needs
-    /// a name.
+    /// What the text can mean, the new repo first, and every repo the user has
+    /// while it is empty. There is no new one where the user has a repo already,
+    /// or while the text ends in a `/`, which still needs a name.
     pub fn rows(&self, m: &Model) -> Vec<To> {
         let typed = self.text.as_str().trim();
-        if typed.is_empty() {
-            return Vec::new();
-        }
         let repos = |query| repo_matches(m.snapshot(), &m.catalogue, query).into_iter();
         let to = self.destination(m).ok();
         let there = repos("").find(|repo| Some(repo.path()) == to.as_deref());

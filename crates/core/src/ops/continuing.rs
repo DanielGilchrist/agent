@@ -20,7 +20,7 @@ pub(super) fn inheritance(svc: Services<'_>, from: &Predecessor) -> Result<Inher
     }
     let folder = Some(from.folder.path()).filter(|path| path.is_dir());
     let conversation = match OwnConversation::of(svc.store, &name)? {
-        OwnConversation::Last { current, .. } => Some(current.at.path().to_path_buf()),
+        OwnConversation::Last { current, .. } => Some(current.current.at.path().to_path_buf()),
         OwnConversation::NotYet | OwnConversation::Unrecorded { .. } => None,
     };
     let left: Vec<_> = [

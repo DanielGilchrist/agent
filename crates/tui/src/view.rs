@@ -12,7 +12,7 @@ use agent_core::actions::Kind;
 use agent_core::config::KeyField;
 use agent_core::contents::{Contents, Held, RepoLoss, RepoWork, Tally, plural};
 use agent_core::model::{Called, Entry, Head, Repo, RepoKey, Running};
-use agent_core::names::{Checkout, NameLimit, SessionName};
+use agent_core::names::{Checkout, NameLimit, SessionName, Title};
 use agent_core::ops::{BackgroundFate, Deletes, DoomedBranch, RemovalPlan, counted_losses};
 use agent_core::ports::{BranchPullRequest, PullRequestState, SurvivorState};
 use agent_core::several::Several;
@@ -645,7 +645,9 @@ fn pane_title(m: &Model, width: usize) -> (Vec<Span<'static>>, Vec<Span<'static>
         .zip(repo.key().root())
         .and_then(|(branch, root)| m.pulls.for_branch(root, branch))
         .map(|p| pull_spans(p, dim()));
-    let title = with_work(title, branch_extra, pull, width.saturating_sub(6));
+    let room = width.saturating_sub(6);
+    let given = entry.and_then(Entry::title_beside);
+    let title = with_work(title, branch_extra, pull, given, room);
     let corner = if let Focus::Agent(c) = m.focus()
         && let Some(windows) = m.squished(&c.name)
     {
@@ -665,13 +667,15 @@ fn pane_title(m: &Model, width: usize) -> (Vec<Span<'static>>, Vec<Span<'static>
     (title, corner)
 }
 
-/// The title with the checkout's branch and pull request after it, in
-/// `room` columns. The title keeps its own columns first, then the pull
-/// request, and the branch takes what is left, cut with `…`.
+/// The title with the checkout's branch, pull request and conversation after
+/// it, in `room` columns. The title keeps its own columns first, then the pull
+/// request, then the branch, cut with `…`, and what the conversation is called
+/// takes what is left.
 fn with_work(
     mut title: Vec<Span<'static>>,
     branch: Option<String>,
     pull: Option<Vec<Span<'static>>>,
+    given: Option<&Title>,
     room: usize,
 ) -> Vec<Span<'static>> {
     let left = room.saturating_sub(line_width(&title));
@@ -679,15 +683,25 @@ fn with_work(
     if line_width(&title) > room || pull_width > left {
         return fit(title, room);
     }
-    let for_branch = left - pull_width;
-    if let Some(branch) = branch
-        && for_branch >= WORK_SEPARATOR.chars().count() + BRANCH_MIN
-    {
-        let text = truncate_end(&branch, for_branch - WORK_SEPARATOR.chars().count());
-        title.push(Span::styled(format!("{WORK_SEPARATOR}{text}"), dim()));
+    if let Some(branch) = branch {
+        put_beside(&mut title, &branch, room - pull_width);
     }
     title.extend(pull.into_iter().flatten());
+    if let Some(given) = given {
+        put_beside(&mut title, given.as_str(), room);
+    }
     title
+}
+
+/// Adds `text` to what is in `room` columns, cut with `…`, or nothing when too
+/// little of it would show.
+fn put_beside(line: &mut Vec<Span<'static>>, text: &str, room: usize) {
+    let separator = WORK_SEPARATOR.width();
+    let left = room.saturating_sub(line_width(line));
+    if left >= separator + CUT_MIN {
+        let text = truncate_end(text, left - separator);
+        line.push(Span::styled(format!("{WORK_SEPARATOR}{text}"), dim()));
+    }
 }
 
 const WORK_SEPARATOR: &str = " · ";
@@ -1225,7 +1239,7 @@ fn switcher_row<'a>(
     if let Some(branch) = found.branch {
         let room = width.saturating_sub(line_width(&left) + 1 + beside);
         let branch = truncate_end(branch.as_str(), room);
-        if room >= BRANCH_MIN {
+        if room >= CUT_MIN {
             left.push(Span::raw(" "));
             left.extend(match field {
                 SearchField::Branch => highlighted(&branch, query, Style::new())
@@ -1253,8 +1267,8 @@ fn around(text: &str, query: &str, width: usize) -> String {
     }
 }
 
-/// Columns a branch needs to be worth showing cut.
-const BRANCH_MIN: usize = 4;
+/// Columns a branch or a title needs to be worth showing cut.
+const CUT_MIN: usize = 4;
 
 /// Every row says where its repo is (DIM), since a name alone can't tell
 /// two clones apart, and a listed row its live count before that. A typed

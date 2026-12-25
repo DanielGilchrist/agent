@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use agent_core::activity::{Liveness, Subagent, TaskId};
+use agent_core::activity::{Activity, Liveness, Subagent, Talk, TaskId};
 use agent_core::model::{Called, Entry, EntryKind, Head, Repo, RepoKey, Snapshot};
 use agent_core::names::SessionName;
 use agent_core::ports::{Compared, DiffStat, Edit, FileState, WorktreeFacts};
@@ -22,9 +22,9 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     COMMAND_GLYPH, NAME_MIN, accent, ago, at_least, bold, dim, error, fit, glyph, justify,
-    line_width, name_style, nothing_listed, palette, panel, repo_heading, scroll, sidebar_count,
-    sidebar_focused, sidebar_title, spinner, success, truncate_end, truncate_start, warning,
-    with_others_open,
+    line_width, name_style, nothing_listed, palette, panel, put_beside, repo_heading, scroll,
+    sidebar_count, sidebar_focused, sidebar_title, spinner, success, truncate_end, truncate_start,
+    warning, with_others_open,
 };
 use crate::cause::Cause;
 use crate::model::{
@@ -556,14 +556,15 @@ impl<'m> Deck<'m> {
             time.clear();
         }
         let right = right(&repo, &time);
-        let named = match entry.called() {
+        let beside = line_width(&running) + line_width(&right) + usize::from(!right.is_empty());
+        let room = self.content.saturating_sub(fixed + beside);
+        let mut named = match entry.called() {
             Called::Name(_) => named,
-            Called::Title(_) => {
-                let beside =
-                    line_width(&running) + line_width(&right) + usize::from(!right.is_empty());
-                fit(named, self.content.saturating_sub(fixed + beside))
-            }
+            Called::Title(_) => fit(named, room),
         };
+        if let Some(given) = entry.title_beside() {
+            put_beside(&mut named, given.as_str(), room);
+        }
         left.extend(named);
         left.extend(running);
         justify(left, right, self.content)
@@ -640,7 +641,7 @@ impl<'m> Deck<'m> {
         };
         let on = keys.as_ref().map(|_| list.cursor());
         let mut lines = vec![Line::raw(activity_row(
-            activity.prompt.as_deref(),
+            activity,
             self.content,
             on == Some(Spot::Main),
         ))];
@@ -739,10 +740,14 @@ impl ActivityRows {
 
 /// The activity row: `› ` and the prompt's first line, cut to `width`. The mark
 /// for the cursor takes the place of the panel's padding.
-fn activity_row(prompt: Option<&str>, width: usize, selected: bool) -> String {
-    let first = prompt
+fn activity_row(activity: &Activity, width: usize, selected: bool) -> String {
+    let first = activity
+        .prompt()
         .and_then(|p| p.lines().map(str::trim).find(|l| !l.is_empty()))
-        .unwrap_or("no prompt yet");
+        .unwrap_or(match activity.talk() {
+            Some(Talk::Spoken) => "last prompt not known",
+            Some(Talk::Unspoken) | None => "no prompt yet",
+        });
     let row = truncate_end(&format!("› {first}"), width);
     if selected {
         format!("{GUTTER}{row}")
@@ -4127,19 +4132,18 @@ mod tests {
         found: Vec<agent_core::ports::BranchPullRequest>,
     ) -> Model {
         let mut m = crate::fixtures::on_branches();
-        let now = m.clock;
-        crate::update::tick_at(&mut m, now);
-        crate::update::update(
-            &mut m,
-            crate::worker::Msg::PullRequests {
-                repo: agent_core::paths::RepoRoot::new("/src/api".into()).expect("absolute"),
-                result: Ok(found),
-            },
-        );
+        find_pulls(&mut m, found);
         let mut switcher = crate::switcher::Switcher::default();
         switcher.query.set_text(query.into());
         m.overlay = Overlay::Switcher(switcher);
         m
+    }
+
+    fn find_pulls(m: &mut Model, found: Vec<agent_core::ports::BranchPullRequest>) {
+        crate::fixtures::tick(m);
+        let repo = agent_core::paths::RepoRoot::new("/src/api".into()).expect("absolute");
+        let result = Ok(found);
+        crate::update::update(m, crate::worker::Msg::PullRequests { repo, result });
     }
 
     fn switcher_line(m: &mut Model, size: (u16, u16), holding: &str) -> String {
@@ -5349,7 +5353,10 @@ mod tests {
             for (typed, says) in [
                 (
                     "",
-                    ["a name in /src, a path, or a repo you have", "Esc close"],
+                    [
+                        "a name in /src, a path, or a repo you have",
+                        "▌agent-tui0  /src/agent-tui0",
+                    ],
                 ),
                 ("ideas", ["▌new repo  /src/ideas", "⏎ check"]),
                 ("../x", ["▌new repo  /x", "⏎ check"]),
@@ -5748,7 +5755,8 @@ mod tests {
             };
             let context = format!("{size:?}");
             let empty = shown("");
-            assert_says(&empty, &["to ›  a repo you have  ", "Esc close"], &context);
+            let says = ["to ›  a repo you have  ", "▌agent-tui0", "⏎ continue"];
+            assert_says(&empty, &says, &context);
             assert_says(&shown("/a/"), &[refused], &context);
             let new = shown("ideas");
             assert_says(&new, &[refused, "new repo", "Esc close"], &context);
@@ -5756,9 +5764,8 @@ mod tests {
             assert_says(&repo, &["⏎ continue"], &context);
             assert!(!repo.contains(refused), "{repo}");
             assert!(!repo.contains("⏎ check"), "{repo}");
-            for screen in [empty, new] {
-                assert!(!screen.contains("⏎"), "{screen}");
-            }
+            assert!(!empty.contains(refused), "{empty}");
+            assert!(!new.contains("⏎"), "{new}");
         }
     }
 
@@ -6989,6 +6996,96 @@ mod tests {
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty())
             .collect()
+    }
+
+    #[test]
+    fn a_one_offs_row_names_move_and_remove_in_the_footer_and_no_other_row_gives_way() {
+        for (agent, state) in [
+            ("stats", Some(State::Idle)),
+            ("stats", None),
+            ("idle", None),
+        ] {
+            for width in [80, 120] {
+                let mut m = crate::fixtures::fleet_with(8, &[("stats", None)], &[("idle", None)]);
+                if let Some(state) = state.clone() {
+                    let activities = m.activities.get_or_insert_default();
+                    activities.insert(name(agent), crate::fixtures::reported(state, 5));
+                }
+                m.set_cursor(Cursor::Entry(name(agent)));
+                let footer = footer_of(&mut m, (width, 40));
+                for hint in ["⏎ ", "D remove", "M move", "? keys"] {
+                    assert!(footer.contains(hint), "{hint} at {width}: {footer}");
+                }
+            }
+        }
+        for agent in ["payroll-fix-3", "helpcentre0"] {
+            let mut m = fleet(8);
+            m.set_cursor(Cursor::Entry(name(agent)));
+            let footer = footer_of(&mut m, (80, 40));
+            for hint in ["⏎ enter", "s send", "Space switch"] {
+                assert!(footer.contains(hint), "{hint}: {footer}");
+            }
+            assert!(!footer.contains("D remove"), "{footer}");
+        }
+    }
+
+    const GRAPH: &str = "Merged PRs graph";
+
+    #[test]
+    fn a_main_checkout_is_shown_with_its_conversations_title_beside_where_it_is() {
+        let mut m = crate::fixtures::main_checkout_called(Some(GRAPH));
+        assert_eq!(m.called(&name("api")).to_string(), "api");
+        crate::fixtures::connect(&mut m, "api", crate::model::Mode::Nav);
+        let rows = screen(&render(&mut m, (160, 40)));
+        let text = rows.join("\n");
+        let beside = format!("api chore/enums · {GRAPH}");
+        assert!(rows[0].contains(&format!("[0] {beside}")), "{text}");
+        assert!(rows[1..].iter().any(|row| row.contains(&beside)), "{text}");
+        let narrow = screen(&render(&mut m, (80, 24)));
+        assert!(narrow[1..].join("\n").contains("api"), "{narrow:?}");
+    }
+
+    #[test]
+    fn the_title_of_a_conversation_gives_way_to_the_pull_request() {
+        use agent_core::ports::PullRequestState::Merged;
+        let mut m = crate::fixtures::main_checkout_called(Some(GRAPH));
+        m.set_cursor(Cursor::Entry(name("api")));
+        let merged = crate::fixtures::pull_request(69181, "chore/enums", false, Merged, "done");
+        find_pulls(&mut m, vec![merged]);
+        let mut seen = HashSet::new();
+        for width in 50..=140 {
+            let row = screen(&render(&mut m, (width, 30)))
+                .into_iter()
+                .find(|row| row.contains("[0] "))
+                .unwrap_or_else(|| panic!("a title at {width}"));
+            let title = &row[row.find("[0] ").expect("found")..];
+            let shows = [title.contains("#69181 merged"), title.contains(" · ")];
+            assert_ne!(shows, [false, true], "{width}: {title}");
+            seen.insert(shows);
+        }
+        assert_eq!(seen.len(), 3, "neither, the pull request, both: {seen:?}");
+    }
+
+    #[test]
+    fn an_activity_says_there_was_no_prompt_only_while_nothing_was_said() {
+        use agent_core::activity::{Current, Talk, TranscriptRef};
+        for (talk, says) in [
+            (Some(Talk::Spoken), "› last prompt not known"),
+            (Some(Talk::Unspoken), "› no prompt yet"),
+            (None, "› no prompt yet"),
+        ] {
+            let mut m = fleet(8);
+            m.set_cursor(Cursor::Entry(name("helpcentre0")));
+            let mut activity = crate::fixtures::reported(State::Idle, 5);
+            let at = TranscriptRef::new("/t/a.jsonl");
+            activity.current = talk.map(|talk| Current { at, talk }.into());
+            let activities = m.activities.get_or_insert_default();
+            activities.insert(name("helpcentre0"), activity);
+            for size in [(80, 24), (120, 40)] {
+                let text = screen(&render(&mut m, size)).join("\n");
+                assert!(text.contains(says), "{talk:?} {size:?}\n{text}");
+            }
+        }
     }
 
     #[test]
@@ -10650,7 +10747,7 @@ mod tests {
                 .as_mut()
                 .and_then(|a| a.get_mut(&who))
                 .expect("reports");
-            activity.prompt = None;
+            activity.current = None;
             activity.state = State::Idle;
             m.set_activity(&who, Ok(None));
             let rows = page(&mut m, (100, 30));
