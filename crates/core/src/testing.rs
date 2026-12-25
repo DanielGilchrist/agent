@@ -1,7 +1,7 @@
 //! In-memory ports for exercising use cases without git, a session host or a disk store.
 
-use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsStr;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::{OsStr, OsString};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,7 +13,7 @@ use crate::activity::{
     Activity, Current, Event, Input, Launched, MainEvent, Move, Reported, Standing, Talk, TaskId,
     ToolId, TranscriptRef,
 };
-use crate::contents::first_commit::FirstCommitError;
+use crate::contents::first_commit::{FirstCommitError, Listed};
 use crate::contents::{NestedRepo, Unsaved, Work};
 use crate::conversation::OwnConversation;
 use crate::model::{self, Head, HostedWorktree, ListedSession, Running, Startable, Worktree};
@@ -47,15 +47,106 @@ pub enum Step {
 
 /// Shared by the fakes of one test.
 #[derive(Debug, Clone, Default)]
-pub struct Journal(Arc<Mutex<Vec<Step>>>);
+pub struct Journal {
+    steps: Arc<Mutex<Vec<Step>>>,
+    due: Arc<Mutex<Option<(usize, Mishap)>>>,
+    meanwhile: Meanwhile,
+    changes: Arc<Mutex<usize>>,
+}
+
+/// What someone else does, told each time which change is about to be made.
+#[derive(Clone, Default)]
+struct Meanwhile(Arc<Mutex<Option<Does>>>);
+
+type Does = Box<dyn FnMut(usize) + Send>;
+
+impl std::fmt::Debug for Meanwhile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Meanwhile")
+    }
+}
+
+/// What goes wrong as a fake is about to change something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mishap {
+    /// The change fails.
+    Fails,
+    /// The process is killed, which unwinds with this. Nothing it holds is
+    /// kept, and nothing more is done.
+    CutShort,
+}
 
 impl Journal {
     pub fn push(&self, step: Step) {
-        self.0.lock().expect("lock").push(step);
+        self.steps.lock().expect("lock").push(step);
     }
 
     pub fn steps(&self) -> Vec<Step> {
-        self.0.lock().expect("lock").clone()
+        self.steps.lock().expect("lock").clone()
+    }
+
+    /// `mishap` befalls the change after the next `changes`.
+    pub fn goes_wrong_after(&self, changes: usize, mishap: Mishap) {
+        *self.due.lock().expect("lock") = Some((changes, mishap));
+    }
+
+    /// `does` is called before each change from here on, with how many were
+    /// made since.
+    pub fn meanwhile(&self, does: impl FnMut(usize) + Send + 'static) {
+        *self.meanwhile.0.lock().expect("lock") = Some(Box::new(does));
+        *self.changes.lock().expect("lock") = 0;
+    }
+
+    /// Nobody does anything [`meanwhile`](Self::meanwhile) any more.
+    pub fn alone(&self) {
+        self.meanwhile.0.clear_poison();
+        let does = self.meanwhile.0.lock().expect("lock").take();
+        drop(does);
+    }
+
+    /// Whether what was to go wrong hasn't yet, which it then won't.
+    pub fn went_well(&self) -> bool {
+        self.due.lock().expect("lock").take().is_some()
+    }
+
+    fn change(&self) -> std::io::Result<()> {
+        let nth = {
+            let mut changes = self.changes.lock().expect("lock");
+            *changes += 1;
+            *changes - 1
+        };
+        if let Some(does) = &mut *self.meanwhile.0.lock().expect("lock") {
+            does(nth);
+        }
+        let mut due = self.due.lock().expect("lock");
+        match due.take() {
+            None => Ok(()),
+            Some((0, mishap)) => {
+                drop(due);
+                match mishap {
+                    Mishap::Fails => Err(std::io::Error::other("a mishap")),
+                    Mishap::CutShort => std::panic::resume_unwind(Box::new(mishap)),
+                }
+            }
+            Some((left, mishap)) => {
+                *due = Some((left - 1, mishap));
+                Ok(())
+            }
+        }
+    }
+
+    fn change_store(&self) -> Result<(), StoreError> {
+        self.change().map_err(|source| StoreError::Io {
+            path: "/state".into(),
+            source,
+        })
+    }
+
+    fn change_host(&self) -> Result<(), HostError> {
+        self.change().map_err(|source| HostError::Io {
+            context: "asking the host".into(),
+            source,
+        })
     }
 }
 
@@ -97,6 +188,70 @@ pub struct FakeVcs {
     pub branch_names: Mutex<Branches>,
     /// Origin's default branch.
     pub trunk: Mutex<Option<RemoteRef>>,
+    pub journal: Journal,
+}
+
+/// A repo whose files are those there are, with nothing ignored.
+struct FakeStarted {
+    folder: PathBuf,
+    journal: Journal,
+}
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("lists") {
+        let path = entry.expect("reads").path();
+        if path.is_dir() {
+            found.extend(files_in(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+impl StartedRepo for FakeStarted {
+    fn list(&self) -> Result<Vec<(PathBuf, Listed)>, FirstCommitError> {
+        let ignores = std::fs::read_to_string(self.folder.join(".gitignore")).unwrap_or_default();
+        let listed = files_in(&self.folder).into_iter().map(|path| {
+            let inside = path.strip_prefix(&self.folder).expect("inside").to_owned();
+            let line = format!("/{}", inside.display());
+            let ignored = ignores.lines().any(|ignored| ignored == line);
+            (
+                inside,
+                if ignored {
+                    Listed::Ignored
+                } else {
+                    Listed::File
+                },
+            )
+        });
+        Ok(listed.collect())
+    }
+
+    fn ignore(&self, file: &Path, lines: &BTreeSet<OsString>) -> Result<(), FirstCommitError> {
+        self.changes("ignoring")?;
+        let lines: Vec<_> = lines.iter().map(|line| line.to_string_lossy()).collect();
+        std::fs::write(self.folder.join(file), lines.join("\n")).expect("writes");
+        Ok(())
+    }
+
+    fn commit(self: Box<Self>, _: &BTreeSet<PathBuf>) -> Result<(), FirstCommitError> {
+        self.changes("committing")?;
+        std::fs::create_dir(self.folder.join(".git")).expect("creates");
+        Ok(())
+    }
+}
+
+impl FakeStarted {
+    fn changes(&self, context: &str) -> Result<(), FirstCommitError> {
+        self.journal
+            .change()
+            .map_err(|source| FirstCommitError::Io {
+                context: context.into(),
+                source,
+            })
+    }
 }
 
 impl FakeVcs {
@@ -123,6 +278,7 @@ impl FakeVcs {
             listing_fails: Mutex::default(),
             branch_names: Mutex::default(),
             trunk: Mutex::default(),
+            journal: Journal::default(),
         }
     }
 
@@ -195,7 +351,7 @@ impl Vcs for FakeVcs {
             .collect();
         Ok(RepoWorktrees {
             main: Worktree {
-                path: self.root.path().into(),
+                path: repo.path().into(),
                 head: Head::Detached,
             },
             linked,
@@ -346,6 +502,16 @@ impl Vcs for FakeVcs {
         }
     }
 
+    fn check_whole(&self, repo: &NestedRepo) -> Result<(), CommandError> {
+        match self.nested.lock().expect("lock").get(repo.path()) {
+            Some(None) => Err(CommandError::Parse {
+                command: "git rev-parse".into(),
+                detail: "not a git repository".into(),
+            }),
+            Some(Some(_)) | None => Ok(()),
+        }
+    }
+
     fn facts(&self, _: &model::Checkout) -> Result<WorktreeFacts, CommandError> {
         Ok(WorktreeFacts::unchanged(Compared::NoBase {
             checkout: Checkout::Detached("0000000".into()),
@@ -393,10 +559,13 @@ impl Vcs for FakeVcs {
 
     fn start_repo(
         &self,
-        _: &OwnFolder,
+        folder: &OwnFolder,
         _: &RepoRoot,
     ) -> Result<Box<dyn StartedRepo>, FirstCommitError> {
-        Err(FirstCommitError::NoIdentity)
+        Ok(Box::new(FakeStarted {
+            folder: folder.path().to_path_buf(),
+            journal: self.journal.clone(),
+        }))
     }
 
     fn branch_age(
@@ -718,6 +887,7 @@ impl SessionHost for FakeHost {
                 source: std::io::Error::other("no host"),
             });
         }
+        self.journal.change_host()?;
         let name = name.session();
         if let Some(SessionStatus::Live { .. }) = self.status(name) {
             return Err(HostError::Live(name.clone()));
@@ -769,6 +939,7 @@ impl SessionHost for FakeHost {
                 (SessionStatus::Live { .. }, _) => {}
             },
         }
+        self.journal.change_host()?;
         self.journal.push(Step::Kill(name.clone()));
         if *self.kill_fails.lock().expect("lock") {
             return Err(HostError::Io {
@@ -857,6 +1028,7 @@ struct FakeReserved<'a> {
 impl Reserved for FakeReserved<'_> {
     fn delete(self: Box<Self>) -> Result<(), HostError> {
         let Self { host, name } = &*self;
+        host.journal.change_host()?;
         host.journal.push(Step::Delete(name.clone()));
         host.deleted.lock().expect("lock").push(name.clone());
         host.sessions
@@ -991,6 +1163,7 @@ impl Store for MemStore {
     }
 
     fn pin(&self, name: &SessionName) -> Result<(), StoreError> {
+        self.journal.change_store()?;
         let mut pins = self.pins.lock().expect("lock");
         if !pins.contains(name) {
             pins.push(name.clone());
@@ -1020,6 +1193,7 @@ impl Store for MemStore {
         before: Option<&AgentRecord>,
         record: &AgentRecord,
     ) -> Result<Replaced, StoreError> {
+        self.journal.change_store()?;
         let mut records = self.records.lock().expect("lock");
         if let Some(theirs) = self.overtaking.lock().expect("lock").take() {
             records.insert(name.clone(), theirs);
@@ -1031,11 +1205,28 @@ impl Store for MemStore {
         Ok(Replaced::Done)
     }
 
+    fn replace_record_from(
+        &self,
+        from: &Deletable,
+        name: &SessionName,
+        before: Option<&AgentRecord>,
+        record: &AgentRecord,
+    ) -> Result<Replaced, StoreError> {
+        self.journal.change_store()?;
+        let mut records = self.records.lock().expect("lock");
+        if records.get(from.name()) != from.record() || records.get(name) != before {
+            return Ok(Replaced::Changed);
+        }
+        records.insert(name.clone(), record.clone());
+        Ok(Replaced::Done)
+    }
+
     fn recorded(&self) -> Result<Vec<SessionName>, StoreError> {
         Ok(self.records.lock().expect("lock").keys().cloned().collect())
     }
 
     fn forget(&self, session: &Deletable) -> Result<Replaced, StoreError> {
+        self.journal.change_store()?;
         let name = session.name();
         let mut records = self.records.lock().expect("lock");
         if let Some(theirs) = self.overtaking.lock().expect("lock").take() {
@@ -1073,6 +1264,20 @@ impl Store for MemStore {
             }))
     }
 
+    fn move_scratch(&self, from: &Deletable, to: &SessionName) -> Result<(), StoreError> {
+        self.journal.change_store()?;
+        let Some(path) = self.existing_scratch(from.name())? else {
+            return Ok(());
+        };
+        if self.scratches_in.lock().expect("lock").is_some() {
+            std::fs::rename(&path, path.with_file_name(to.as_str())).expect("renames");
+        }
+        let mut scratches = self.scratches.lock().expect("lock");
+        scratches.retain(|name| name != from.name());
+        scratches.push(to.clone());
+        Ok(())
+    }
+
     fn remove_scratch(&self, own: &OwnName) -> Result<(), StoreError> {
         if self.scratch_fails.load(Ordering::SeqCst) {
             return Err(StoreError::Io {
@@ -1088,6 +1293,7 @@ impl Store for MemStore {
     }
 
     fn report(&self, name: &SessionName, event: Reported) -> Result<(), StoreError> {
+        self.journal.change_store()?;
         self.journal.push(Step::Report(name.clone()));
         let marking = matches!(
             event.event,
@@ -1135,6 +1341,7 @@ impl Store for MemStore {
     }
 
     fn list_repo(&self, repo: &RepoRoot) -> Result<Listing, StoreError> {
+        self.journal.change_store()?;
         let mut repos = self.repos.lock().expect("lock");
         if repos.contains(repo) {
             return Ok(Listing::AlreadyListed);
@@ -1492,8 +1699,11 @@ impl World {
                 ..FakeHost::with(journal.clone())
             },
             store,
-            harnesses: FakeHarnesses(FakeHarness::with(journal)),
-            vcs: FakeVcs::new(&root),
+            harnesses: FakeHarnesses(FakeHarness::with(journal.clone())),
+            vcs: FakeVcs {
+                journal,
+                ..FakeVcs::new(&root)
+            },
             forge: FakeForge::default(),
             layout: Layout::new(base.join("w")).expect("absolute"),
             exe: "/bin/agent".into(),

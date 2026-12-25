@@ -1,0 +1,628 @@
+//! Moving an agent with no repo to a new one: its folder becomes the repo, and
+//! the agent the one of its main checkout.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use super::background::{BackgroundFate, beside};
+use super::no_repo::is_taken;
+use super::restart::{Seen, Stops, would_stop};
+use super::stop::{StoppedAgent, Stopping, reserve};
+use super::{
+    Error, Home, Installed, Launch, Own, Patience, Planned, Result, Services, harness_of, io_error,
+    listable, repo_for, start, start_settled,
+};
+use crate::brand::says;
+use crate::contents::Inode;
+use crate::contents::first_commit::{self, Committed};
+use crate::model::{HostedRepo, Hosting, Presence, Startable, ToStop};
+use crate::names::SessionName;
+use crate::paths::{OwnFolder, RepoRoot};
+use crate::ports::{AgentRecord, HostError, Moving, Replaced, StoreError};
+use crate::sentence::Sentence;
+use crate::tenancy::{Holder, Leaving, SessionFate, ShownHolder};
+
+/// Why an agent can't be moved, or how far it got.
+#[derive(Debug, thiserror::Error)]
+pub enum MoveError {
+    #[error("{} isn't a directory to make a repo in", .0.display())]
+    NoParent(PathBuf),
+    #[error("{} is in the repo {}", .at.display(), .repo.path().display())]
+    InRepo { at: PathBuf, repo: RepoRoot },
+    #[error("{} is {}", .0.display(), says("among the agent worktrees"))]
+    AmongAgents(PathBuf),
+    #[error("{} is on another disk, and the folder can only be renamed", .0.display())]
+    OtherDisk(PathBuf),
+    #[error("the name {0} is taken")]
+    NameTaken(SessionName),
+    #[error("{}", self.told())]
+    NotItsOwn(SessionName),
+    #[error("{}", self.told())]
+    Elsewhere { name: SessionName, to: PathBuf },
+    #[error("{}", self.told())]
+    Unfinished {
+        name: SessionName,
+        to: PathBuf,
+        why: Box<Error>,
+    },
+}
+
+impl MoveError {
+    pub fn told(&self) -> Sentence {
+        match self {
+            Self::NotItsOwn(name) => Sentence::opening(
+                name,
+                " can't be moved, since something else may have its name",
+            ),
+            Self::Elsewhere { name, to } => {
+                Sentence::opening(name, format!(" was moved to {}", to.display()))
+            }
+            Self::Unfinished { name, to, why } => {
+                let next = match **why {
+                    // The same is in the way of a start.
+                    Error::Move(_) => "",
+                    _ => ". Starting it there finishes it",
+                };
+                let to = to.display();
+                let after =
+                    format!("'s folder is now {to}, but the move isn't finished: {why}{next}");
+                Sentence::opening(name, after)
+            }
+            Self::NoParent(_)
+            | Self::InRepo { .. }
+            | Self::AmongAgents(_)
+            | Self::OtherDisk(_)
+            | Self::NameTaken(_) => self.to_string().into(),
+        }
+    }
+}
+
+/// Where a repo can be made of `folder`, which is `inode`. Whether its own name
+/// is free there is up to its [`Holder`].
+fn destination(
+    svc: Services<'_>,
+    folder: &OwnFolder,
+    inode: Inode,
+    to: &Path,
+) -> Result<HostedRepo> {
+    let given = RepoRoot::new(to.to_path_buf())?;
+    let no_parent = || MoveError::NoParent(to.parent().unwrap_or(to).to_path_buf());
+    let parent = to.parent().and_then(|dir| dir.canonicalize().ok());
+    let parent = parent.ok_or_else(no_parent)?;
+    let at = parent.join(given.path().file_name().unwrap_or_default());
+    let found = std::fs::metadata(&parent).map_err(|_| no_parent())?;
+    if !found.is_dir() {
+        return Err(no_parent().into());
+    }
+    refuse_occupied(&at)?;
+    if at.starts_with(svc.layout.root()) {
+        return Err(MoveError::AmongAgents(at).into());
+    }
+    if let Some(repo) = repo_for(svc, &parent)? {
+        return Err(MoveError::InRepo { at, repo }.into());
+    }
+    if !inode.is_on_the_disk_of(&found) {
+        return Err(MoveError::OtherDisk(at).into());
+    }
+    let repo = listable(svc, &RepoRoot::new(at)?)?;
+    let name = repo.host().session();
+    if *name != folder.name().session() && is_taken(svc, name, Some(repo.root()))? {
+        return Err(MoveError::NameTaken(name.clone()).into());
+    }
+    Ok(repo)
+}
+
+fn refuse_occupied(at: &Path) -> Result<()> {
+    match at.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_error(format!("reading {}", at.display()))(e)),
+        Ok(_) => Err(Error::Occupied(at.to_path_buf())),
+    }
+}
+
+/// A move whose folder is at its destination, with the rest still to do. From
+/// here it only goes forward.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Landed {
+    folder: OwnFolder,
+    to: HostedRepo,
+    by: Moving,
+}
+
+/// How far the move of the agent `name` got: `None` when it has none, or when
+/// its folder is still where it was and nothing has happened to it. A record
+/// that can't be read says nothing of one.
+pub(super) fn landed(svc: Services<'_>, name: &SessionName) -> Option<Landed> {
+    let folder = svc.layout.own_folder(name.as_str().parse().ok()?);
+    let record = svc.store.record(name).ok().flatten()?;
+    let by = record.leaving().filter(|by| by.has_landed())?;
+    Some(Landed {
+        to: listable(svc, by.to()).ok()?,
+        by: by.clone(),
+        folder,
+    })
+}
+
+/// [`landed`] for the agent whose folder is now at `path`.
+fn landed_at(svc: Services<'_>, path: &Path) -> Result<Option<Landed>> {
+    let mut found = svc.store.recorded()?.into_iter();
+    Ok(found.find_map(|name| landed(svc, &name).filter(|to| to.to.root().path() == path)))
+}
+
+/// The name of an agent with no landed move left to finish.
+pub(super) struct Unmoved<'a>(&'a SessionName);
+
+impl Unmoved<'_> {
+    pub(super) fn name(&self) -> &SessionName {
+        self.0
+    }
+}
+
+/// Refused when the agent `name` was moved and the rest is still to do: its
+/// record is all that says where its conversation goes on, and it can be
+/// neither removed nor launched where it was.
+pub(super) fn unmoved<'a>(svc: Services<'_>, name: &'a SessionName) -> Result<Unmoved<'a>> {
+    match landed(svc, name) {
+        Some(landed) => Err(landed.elsewhere().into()),
+        None => Ok(Unmoved(name)),
+    }
+}
+
+/// Drops the destination of a move that failed from the list, also when it was
+/// listed before. Another agent's move can have landed there.
+fn unlist_if_empty(svc: Services<'_>, to: &RepoRoot) {
+    if refuse_occupied(to.path()).is_ok()
+        && let Err(e) = svc.store.unlist_repo(to)
+    {
+        let note = format!("unlisting {}: {e}", to.path().display());
+        svc.store.note(&note);
+    }
+}
+
+/// Where an agent starts, with no landed move left to finish there or under
+/// its name. A start takes one, so what it reads is what a move handed over.
+#[derive(Debug)]
+pub(super) struct Settled(Startable);
+
+impl Settled {
+    pub(super) fn at(&self) -> &Startable {
+        &self.0
+    }
+
+    pub(super) fn into_startable(self) -> Startable {
+        self.0
+    }
+}
+
+/// Finishes the moves that landed under the name of `at` or in its directory.
+/// An agent that was in the folder `at` is started where that is now.
+pub(super) fn settle(svc: Services<'_>, at: Startable) -> Result<Settled> {
+    let mut at = Settled(at);
+    if let Some(landed) = landed(svc, &at.0.name()) {
+        let was_there = landed.folder.path() == at.0.cwd();
+        let arrived = landed.finish(svc)?;
+        if was_there {
+            at = arrived;
+        }
+    }
+    if let Some(landed) = landed_at(svc, at.0.cwd())? {
+        landed.finish(svc)?;
+    }
+    Ok(at)
+}
+
+impl Landed {
+    /// Moves the folder, which is what makes it land. A rename can only
+    /// replace a directory that is empty.
+    fn by_rename(begun: &Begun<'_>, to: &HostedRepo) -> Result<Self> {
+        let at = to.root().path();
+        begun.check_folder()?;
+        refuse_occupied(at)?;
+        let context = format!("moving the folder to {}", at.display());
+        std::fs::rename(begun.folder.path(), at).map_err(io_error(context))?;
+        Ok(Self {
+            folder: begun.folder.clone(),
+            to: to.clone(),
+            by: begun.by.clone(),
+        })
+    }
+
+    /// The name of the agent in the repo.
+    pub(crate) fn session(&self) -> &SessionName {
+        self.to.host().session()
+    }
+
+    pub(crate) fn by(&self) -> &Moving {
+        &self.by
+    }
+
+    fn elsewhere(&self) -> MoveError {
+        MoveError::Elsewhere {
+            name: self.folder.name().session(),
+            to: self.to.root().path().to_path_buf(),
+        }
+    }
+
+    pub(super) fn finish(self, svc: Services<'_>) -> Result<Settled> {
+        let home = Home::Folder(self.folder.clone());
+        let leaving = Holder::look(svc, &home)
+            .and_then(|holder| reserve(svc, &home, holder))
+            .and_then(|doomed| doomed.leaving(&home.name().session(), &self.by));
+        self.finish_with(svc, leaving)
+    }
+
+    /// The repo is listed again, since another move there that failed can have
+    /// taken it off the list.
+    fn finish_with(self, svc: Services<'_>, leaving: Result<Leaving<'_>>) -> Result<Settled> {
+        let listed = svc.store.list_repo(self.to.root()).map_err(Error::from);
+        listed
+            .and(leaving)
+            .and_then(|leaving| leaving.hand_over(svc.store, &self))
+            .map_err(|why| MoveError::Unfinished {
+                name: self.folder.name().session(),
+                to: self.to.root().path().to_path_buf(),
+                why: Box::new(why),
+            })?;
+        Ok(Settled(Startable::main(self.to)))
+    }
+}
+
+/// What moving an agent with no repo to a new one would do, as seen when it
+/// was planned.
+#[derive(Debug)]
+pub struct MovePlan(Stage);
+
+#[derive(Debug)]
+enum Stage {
+    Whole(Box<Whole>),
+    Rest(Landed),
+}
+
+#[derive(Debug)]
+struct Whole {
+    folder: OwnFolder,
+    inode: Inode,
+    to: HostedRepo,
+    makes: first_commit::Plan,
+    shown: ShownHolder,
+    stops: Option<Stops>,
+    background: BackgroundFate,
+}
+
+/// What moving the agent the caller runs in would do, which can't be done from
+/// inside it.
+#[derive(Debug)]
+pub struct OwnMove(MovePlan);
+
+impl OwnMove {
+    pub fn shown(&self) -> &MovePlan {
+        &self.0
+    }
+}
+
+impl MovePlan {
+    fn to(&self) -> &HostedRepo {
+        match &self.0 {
+            Stage::Whole(whole) => &whole.to,
+            Stage::Rest(landed) => &landed.to,
+        }
+    }
+
+    pub fn destination(&self) -> &RepoRoot {
+        self.to().root()
+    }
+
+    /// What the agent is called once it is there.
+    pub fn session(&self) -> &SessionName {
+        self.to().host().session()
+    }
+
+    pub fn does(&self) -> Does<'_> {
+        match &self.0 {
+            Stage::Whole(whole) => Does::Move {
+                makes: &whole.makes,
+                stops: whole.stops.as_ref(),
+                background: &whole.background,
+            },
+            Stage::Rest(_) => Does::Finish,
+        }
+    }
+}
+
+/// What carrying out a [`MovePlan`] does.
+#[derive(Debug)]
+pub enum Does<'a> {
+    Move {
+        /// How its folder becomes a repo.
+        makes: &'a first_commit::Plan,
+        /// What the agent is doing that is stopped.
+        stops: Option<&'a Stops>,
+        background: &'a BackgroundFate,
+    },
+    /// Its folder is at the destination already, from a move that was cut
+    /// short.
+    Finish,
+}
+
+/// What moving the agent of `folder` to `to` would do, or why it can't be. One
+/// that was cut short after the folder was moved is planned as what is left of
+/// it. It can take seconds.
+pub fn plan_move(
+    svc: Services<'_>,
+    folder: &OwnFolder,
+    to: &Path,
+) -> Result<Planned<MovePlan, OwnMove>> {
+    let name = folder.name().session();
+    if let Some(landed) = landed(svc, &name) {
+        let there = landed.to.root().path();
+        if there.canonicalize().ok() != to.canonicalize().ok() {
+            return Err(landed.elsewhere().into());
+        }
+        return Ok(Planned::Elsewhere(MovePlan(Stage::Rest(landed))));
+    }
+    let (whole, to_stop) = Whole::look(svc, folder, to)?;
+    let plan = MovePlan(Stage::Whole(Box::new(whole)));
+    Ok(match to_stop {
+        ToStop::Caller => Planned::Own(Own::new(name, OwnMove(plan))),
+        ToStop::Kill(_) | ToStop::Nothing => Planned::Elsewhere(plan),
+    })
+}
+
+/// An agent that is now the one of its repo's main checkout.
+#[derive(Debug)]
+pub struct Moved {
+    pub repo: RepoRoot,
+    pub committed: Committed,
+    pub background: BackgroundFate,
+    /// An agent that didn't start is started as any main checkout's is.
+    pub launch: Result<Launch>,
+}
+
+/// Moves the agent as planned and starts it there. One that fails before its
+/// folder is moved is started again where it was if it was running. Stopping
+/// it can take seconds.
+pub fn move_to_repo(svc: Services<'_>, plan: MovePlan) -> Result<Moved> {
+    move_within(svc, plan, Patience::SETTLE)
+}
+
+/// [`move_to_repo`], waiting `patience` for a background session to be gone.
+pub(super) fn move_within(
+    svc: Services<'_>,
+    MovePlan(stage): MovePlan,
+    patience: Patience,
+) -> Result<Moved> {
+    match stage {
+        Stage::Whole(whole) => whole.carry_out(svc, patience),
+        Stage::Rest(landed) => {
+            let repo = landed.to.root().clone();
+            let arrived = landed.finish(svc)?;
+            Ok(Moved {
+                repo,
+                committed: Committed::Earlier,
+                background: BackgroundFate::NoneFound,
+                launch: start_settled(svc, &arrived, svc.harnesses.default_harness(), None),
+            })
+        }
+    }
+}
+
+/// A move that is on the agent's record and hasn't landed.
+struct Begun<'a> {
+    svc: Services<'a>,
+    folder: OwnFolder,
+    inode: Inode,
+    at: Startable,
+    by: Moving,
+    stored: AgentRecord,
+}
+
+impl<'a> Begun<'a> {
+    /// Stored first, so that wherever this is cut short the disk says whether
+    /// the folder was moved.
+    fn store(svc: Services<'a>, whole: &Whole) -> Result<Self> {
+        let folder = whole.folder.clone();
+        let at = Hosting::admit(svc.host.name_limit(), folder.clone()).startable()?;
+        let name = at.name();
+        let record = svc.store.record(&name)?;
+        let record = record.ok_or_else(|| Error::NoRecord(name.clone()))?;
+        let by = Moving::now(whole.to.root().clone(), whole.inode.number());
+        let stored = record.clone().set_out(by.clone());
+        match svc.store.replace_record(&name, Some(&record), &stored)? {
+            Replaced::Done => {
+                let replaced = record.leaving().filter(|before| before.to() != by.to());
+                if let Some(before) = replaced {
+                    unlist_if_empty(svc, before.to());
+                }
+                Ok(Self {
+                    svc,
+                    folder,
+                    inode: whole.inode,
+                    at,
+                    by,
+                    stored,
+                })
+            }
+            Replaced::Changed => Err(Error::Changed(name)),
+        }
+    }
+
+    fn check_folder(&self) -> Result<()> {
+        if Inode::of(self.svc.layout, &self.folder)? == self.inode {
+            Ok(())
+        } else {
+            Err(Error::Changed(self.at.name()))
+        }
+    }
+
+    /// Puts back an agent whose move failed, and starts it again when it
+    /// `was` running. One that was removed, moved or started by someone else
+    /// meanwhile is theirs. The failure is what the user is told, and the
+    /// agent is listed as exited when this fails too.
+    fn give_up(self, was: Presence) {
+        unlist_if_empty(self.svc, self.by.to());
+        let name = self.at.name();
+        let put_back = self.take_back().map_err(Error::from).and_then(|back| {
+            match (back, was, self.check_folder()) {
+                (Replaced::Done, Presence::Live, Ok(())) => {
+                    let harness = self.svc.harnesses.default_harness();
+                    start(self.svc, &self.at, harness, None).map(drop)
+                }
+                (Replaced::Done | Replaced::Changed, _, _) => Ok(()),
+            }
+        });
+        match put_back {
+            Ok(()) | Err(Error::Host(HostError::Live(_))) => {}
+            Err(e) => self
+                .svc
+                .store
+                .note(&format!("{name}: not put back after its move failed: {e}")),
+        }
+    }
+
+    /// Takes the move off the record, also when another start has rewritten
+    /// it. `Done` when it was still the one stored.
+    fn take_back(&self) -> Result<Replaced, StoreError> {
+        let name = self.at.name();
+        let mut read = self.stored.clone();
+        let mut found = Replaced::Done;
+        loop {
+            let without = read.clone().staying();
+            match self
+                .svc
+                .store
+                .replace_record(&name, Some(&read), &without)?
+            {
+                Replaced::Done => return Ok(found),
+                Replaced::Changed => found = Replaced::Changed,
+            }
+            match self.svc.store.record(&name)? {
+                Some(theirs) if theirs.leaving() == Some(&self.by) => read = theirs,
+                Some(_) | None => return Ok(found),
+            }
+        }
+    }
+}
+
+/// An agent whose folder was just moved, which can't be started under its old
+/// name.
+struct Left<'a> {
+    landed: Landed,
+    leaving: Leaving<'a>,
+    committed: Committed,
+    background: BackgroundFate,
+}
+
+impl Whole {
+    fn look(svc: Services<'_>, folder: &OwnFolder, to: &Path) -> Result<(Self, ToStop)> {
+        let name = folder.name().session();
+        let home = Home::Folder(folder.clone());
+        let inode = Inode::of(svc.layout, folder)?;
+        let record = svc.store.record(&name)?;
+        let record = record.ok_or_else(|| Error::NoRecord(name.clone()))?;
+        Installed::find(harness_of(svc, &record)?)?;
+        let to = destination(svc, folder, inode, to)?;
+        let holder = Holder::look(svc, &home)?;
+        let shown = holder.shown();
+        match shown.fate {
+            SessionFate::Goes | SessionFate::GoesButScratch => {}
+            SessionFate::GoesAlone(_) | SessionFate::Stays(_) => {
+                return Err(MoveError::NotItsOwn(name).into());
+            }
+        }
+        let presence = holder.presence();
+        let background = beside(svc, &name, holder.conversant(&home), presence)?;
+        let activity = svc.store.activities()?.remove(&name);
+        let seen = match presence {
+            Presence::Live => Seen::Live {
+                stoppable: background.stops(),
+            },
+            Presence::Exited => Seen::Exited {
+                process: background.stops(),
+            },
+        };
+        let whole = Self {
+            makes: first_commit::Plan::of(svc.vcs, svc.layout, folder, to.root())?,
+            folder: folder.clone(),
+            inode,
+            to,
+            shown,
+            stops: would_stop(activity.as_ref(), seen),
+            background,
+        };
+        Ok((whole, holder.to_stop(&home, svc.own)))
+    }
+
+    /// Refuses when moving it now would do more than was shown.
+    fn look_again(&self, svc: Services<'_>) -> Result<()> {
+        let name = self.folder.name().session();
+        let (now, to_stop) = Self::look(svc, &self.folder, self.to.root().path())?;
+        if let ToStop::Caller = to_stop {
+            return Err(Error::OwnSession(name));
+        }
+        if let Some(stops) = now
+            .stops
+            .and_then(|stops| stops.beyond(self.stops.as_ref()))
+        {
+            return Err(Error::WouldStop {
+                name,
+                stops: Box::new(stops),
+            });
+        }
+        let same = now.inode == self.inode
+            && now.to == self.to
+            && self.shown.covers(&now.shown)
+            && now.background.stops() <= self.background.stops()
+            && self.makes.covers(&now.makes);
+        if same {
+            Ok(())
+        } else {
+            Err(Error::Changed(name))
+        }
+    }
+
+    fn carry_out(self, svc: Services<'_>, patience: Patience) -> Result<Moved> {
+        self.look_again(svc)?;
+        let home = Home::Folder(self.folder.clone());
+        let stopping = Stopping::look(svc, &home, &self.shown)?;
+        let was = stopping.presence();
+        let begun = Begun::store(svc, &self)?;
+        let repo = self.to.root().clone();
+        let left = stopping
+            .stop(svc, &self.background, patience)
+            .and_then(|stopped| self.leave(&begun, stopped));
+        let left = match left {
+            Ok(left) => left,
+            Err(why) => {
+                begun.give_up(was);
+                return Err(why);
+            }
+        };
+        let arrived = left.landed.finish_with(svc, Ok(left.leaving))?;
+        Ok(Moved {
+            repo,
+            committed: left.committed,
+            background: left.background,
+            launch: start_settled(svc, &arrived, svc.harnesses.default_harness(), None),
+        })
+    }
+
+    /// Makes the folder of the stopped agent a repo and moves it. An error
+    /// leaves it where it was.
+    fn leave<'a>(self, begun: &Begun<'a>, stopped: StoppedAgent<'_>) -> Result<Left<'a>> {
+        let svc = begun.svc;
+        let committed = self.makes.carry_out(svc.vcs, svc.layout)?;
+        let doomed = stopped.reserve(svc)?;
+        let leaving = doomed.leaving(&begun.at.name(), &begun.by)?;
+        let to = self.to.root();
+        // Listed before it is there, so its files are never somewhere no agent
+        // is shown for.
+        svc.store.list_repo(to)?;
+        let landed = Landed::by_rename(begun, &self.to)?;
+        Ok(Left {
+            landed,
+            leaving,
+            committed,
+            background: stopped.into_background(),
+        })
+    }
+}

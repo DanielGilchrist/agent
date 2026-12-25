@@ -1,5 +1,5 @@
 use crate::brand::says;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 use crate::activity::{
-    Activity, Hold, Launched, MainEvent, Move, Reported, Run, Standing, TaskId, TranscriptRef,
+    Activity, AgentId, Hold, Launched, Lineage, MainEvent, Move, Reported, Run, Standing, TaskId,
+    TranscriptRef,
 };
 use crate::contents::first_commit::FirstCommitError;
 use crate::conversation::OwnConversation;
@@ -22,9 +23,9 @@ use crate::names::{
 use crate::paths::{AgentWorktree, Layout, OwnFolder, PathError, RepoRoot, WorktreeState};
 use crate::ports::{
     ActivityDetail, AgentRecord, Attachment, BranchPullRequest, CommandOutput, Fetch, Forge,
-    Harness, HarnessError, HarnessId, Harnesses, HostError, LaunchCtx, ListError, Listing, Probe,
-    SessionHost, SessionInfo, SessionStatus, Store, StoreError, TranscriptStamp, Unlisting, Vcs,
-    WhenDown, Word, WorktreeStart,
+    Harness, HarnessError, HarnessId, Harnesses, HostError, LaunchCtx, Launches, ListError,
+    Listing, Log, Probe, SessionHost, SessionInfo, SessionStatus, Store, StoreError,
+    TranscriptStamp, Unlisting, Vcs, WhenDown, Word, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec, can_run};
 use crate::sentence::Sentence;
@@ -48,6 +49,8 @@ pub enum Error {
     Harness(#[from] HarnessError),
     #[error(transparent)]
     FirstCommit(#[from] FirstCommitError),
+    #[error(transparent)]
+    Move(#[from] MoveError),
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -234,7 +237,7 @@ impl Error {
             }
             Self::OwnSession(name) => Sentence::opening(
                 name,
-                " is the session this runs in. Remove it from somewhere else",
+                " is the session this runs in. Do it from somewhere else",
             ),
             Self::Changed(name) => {
                 Sentence::opening(name, " changed since it was shown. Check it again")
@@ -281,6 +284,7 @@ impl Error {
             ),
             Self::Host(error) => error.told(),
             Self::StartFailed(error) => error.told(),
+            Self::Move(error) => error.told(),
             Self::Name(_)
             | Self::Prompt(_)
             | Self::Path(_)
@@ -635,6 +639,9 @@ enum Plan {
         worktree: HostedWorktree,
         repo: RepoRoot,
     },
+    /// Its folder is a repo somewhere else by now, and the rest of the move is
+    /// still to do.
+    FinishMove(Landed),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -658,6 +665,7 @@ impl AttachPlan {
             Plan::Start(Start::New { worktree, .. }) | Plan::Recreate { worktree, .. } => {
                 worktree.host().session().clone()
             }
+            Plan::FinishMove(landed) => landed.session().clone(),
         }
     }
 
@@ -743,6 +751,9 @@ pub(crate) fn plan_attach(facts: &AttachFacts<'_>) -> Result<AttachPlan> {
 /// How to reach a session that is no agent worktree, such as a repo's own
 /// session. Nothing is created: it is attached or it isn't there.
 pub fn plan_session(svc: Services<'_>, name: &SessionName) -> Result<AttachPlan> {
+    if let Some(landed) = moving::landed(svc, name) {
+        return Ok(AttachPlan(Plan::FinishMove(landed)));
+    }
     let session = find_session(svc, name)?.ok_or_else(|| Error::NotFound(name.clone()))?;
     let cwd = match &session.status {
         SessionStatus::Live { cwd } | SessionStatus::Exited { cwd } => cwd.clone(),
@@ -756,6 +767,9 @@ pub fn plan_session(svc: Services<'_>, name: &SessionName) -> Result<AttachPlan>
 
 /// Gathers the facts for `name` and plans how to reach it.
 pub fn plan(svc: Services<'_>, name: &AgentName, repo: Option<&RepoRoot>) -> Result<AttachPlan> {
+    if let Some(landed) = moving::landed(svc, &name.session()) {
+        return Ok(AttachPlan(Plan::FinishMove(landed)));
+    }
     let session = find_session(svc, &name.session())?;
     let existing = find_home(svc, name, session.as_ref())?;
     plan_attach(&AttachFacts {
@@ -921,7 +935,7 @@ fn harness_of<'a>(svc: Services<'a>, record: &AgentRecord) -> Result<&'a dyn Har
 pub fn check_installed(svc: Services<'_>, plan: &AttachPlan, harness: &dyn Harness) -> Result<()> {
     match &plan.0 {
         Plan::Start(_) => Installed::for_agent(svc, &plan.session(), harness).map(|_| ()),
-        Plan::Attach { .. } | Plan::Recreate { .. } => Ok(()),
+        Plan::Attach { .. } | Plan::Recreate { .. } | Plan::FinishMove(_) => Ok(()),
     }
 }
 
@@ -949,6 +963,43 @@ pub fn activity_detail(
 ) -> Result<Option<ActivityDetail>> {
     let own = OwnConversation::of(svc.store, name)?;
     Ok(harness_for(svc, name)?.activity_detail(workdir, &own)?)
+}
+
+/// What subagent `id` of `name`, working in `workdir`, was told and has done.
+pub fn subagent(
+    svc: Services<'_>,
+    name: &SessionName,
+    workdir: &Path,
+    id: &AgentId,
+) -> Result<Option<Log>> {
+    let own = OwnConversation::of(svc.store, name)?;
+    Ok(harness_for(svc, name)?.subagent(workdir, &own, id)?)
+}
+
+/// Records what a hook `payload` from the `harness` of `name` means, if it is
+/// anything, as reported by a process of `lineage`.
+pub fn report(
+    store: &dyn Store,
+    harness: &dyn Harness,
+    name: &SessionName,
+    payload: &str,
+    lineage: impl FnOnce() -> Lineage,
+) -> Result<()> {
+    let activity = store.activity(name).ok().flatten();
+    let current = activity.as_ref().and_then(Activity::transcript);
+    let earlier = activity.iter().flat_map(|known| known.earlier().keys());
+    let known: Vec<_> = current.into_iter().chain(earlier).collect();
+    let Some(event) = harness.event(payload, &known) else {
+        return Ok(());
+    };
+    let said = event.conversation.as_ref().map(|said| &said.at);
+    let went_on =
+        |from: &&TranscriptRef| said.is_some_and(|to| to != *from && harness.continued(from, to));
+    let event = match current.filter(went_on) {
+        Some(from) => event.continuing(from.clone()),
+        None => event,
+    };
+    Ok(store.report(name, event.from_lineage(lineage()))?)
 }
 
 /// Reads `name`'s transcript for what `standing` asks, and records the move
@@ -1035,6 +1086,10 @@ pub fn resurrect(svc: Services<'_>, session: &SessionName) -> Result<Launch> {
 fn resurrect_in(svc: Services<'_>, session: &SessionName, cwd: Option<PathBuf>) -> Result<Launch> {
     if is_live(svc, session)? {
         return join_in(svc, session, None, cwd);
+    }
+    if let Some(landed) = moving::landed(svc, session) {
+        let at = landed.finish(svc)?;
+        return start_settled(svc, &at, svc.harnesses.default_harness(), None);
     }
     let mark = mark_resurrection(svc, session)?;
     let word = svc.host.start_detached(session).map_err(Error::from);
@@ -1124,14 +1179,19 @@ pub fn execute(
             Ok(launch_to(svc, &session, cwd, Word::Never, delivery))
         }
         Plan::Start(Start::New { worktree, repo }) => {
+            let at = settle(svc, worktree.clone().into())?;
             let installed = Installed::for_agent(svc, &session, harness)?;
             create_worktree(svc, &repo, &worktree, &WorktreeStart::DefaultBase)?;
             let before = svc.store.record(&session)?;
             let opened = AgentRecord::in_new_worktree(installed.0.id().clone());
             recorded::replace(svc, &session, before.as_ref(), &opened)?;
-            start_found(svc, &worktree.into(), installed, task.cloned())
+            start_found(svc, &at, installed, task.cloned())
         }
         Plan::Start(Start::Existing(at)) => start(svc, &at, harness, task.cloned()),
+        Plan::FinishMove(landed) => {
+            let at = landed.finish(svc)?;
+            start_settled(svc, &at, harness, task.cloned())
+        }
     }
 }
 
@@ -1174,13 +1234,22 @@ pub fn start(
     harness: &dyn Harness,
     prompt: Option<Prompt>,
 ) -> Result<Launch> {
-    let installed = Installed::for_agent(svc, &at.name(), harness)?;
+    start_settled(svc, &settle(svc, at.clone())?, harness, prompt)
+}
+
+fn start_settled(
+    svc: Services<'_>,
+    at: &Settled,
+    harness: &dyn Harness,
+    prompt: Option<Prompt>,
+) -> Result<Launch> {
+    let installed = Installed::for_agent(svc, &at.at().name(), harness)?;
     start_found(svc, at, installed, prompt)
 }
 
 fn start_found(
     svc: Services<'_>,
-    at: &Startable,
+    at: &Settled,
     installed: Installed<'_>,
     prompt: Option<Prompt>,
 ) -> Result<Launch> {
@@ -1188,6 +1257,7 @@ fn start_found(
     let recorded = Recorded::store(svc, at, harness, prompt)?;
     let delivery = recorded.delivery();
     let word = recorded.create()?;
+    let at = at.at();
     let cwd = Some(at.cwd().to_path_buf());
     Ok(launch_to(svc, &at.name(), cwd, word, delivery))
 }
@@ -1198,8 +1268,11 @@ fn start_found(
 /// Refused when the session of that name was launched in another directory.
 pub fn open_repo(svc: Services<'_>, repo: &RepoRoot, harness: &dyn Harness) -> Result<Launch> {
     let hosted = listable(svc, repo)?;
+    // Before the session is looked at, since the one of the name can be what
+    // is left of the move.
+    let at = settle(svc, Startable::main(hosted.clone()))?;
     let name = hosted.host().session().clone();
-    let occupant: Occupant = match tenancy(svc, &Site::Main(hosted.clone()))? {
+    let occupant: Occupant = match tenancy(svc, &Site::Main(hosted))? {
         Tenancy::Theirs { at } => return Err(Error::SessionElsewhere { name, path: at }),
         Tenancy::Ours(session) => session.into(),
         Tenancy::Unplaced(session) => session.into(),
@@ -1207,7 +1280,7 @@ pub fn open_repo(svc: Services<'_>, repo: &RepoRoot, harness: &dyn Harness) -> R
     };
     let launch = match occupant.presence() {
         Some(Presence::Live) => join_in(svc, &name, None, Some(repo.path().to_path_buf()))?,
-        Some(Presence::Exited) | None => start(svc, &Startable::main(hosted), harness, None)?,
+        Some(Presence::Exited) | None => start_settled(svc, &at, harness, None)?,
     };
     svc.store.list_repo(repo)?;
     Ok(launch)
@@ -1247,8 +1320,9 @@ pub fn exec<T, E: From<Error>>(
     workdir: &Path,
     run: impl FnOnce(LaunchSpec) -> Result<T, E>,
 ) -> Result<T, E> {
-    let mark = mark_launch(svc, name).ok();
-    let ran = launch_spec(svc, name, workdir)
+    let name = moving::unmoved(svc, name)?;
+    let mark = mark_launch(svc, name.name()).ok();
+    let ran = launch_spec(svc, &name, workdir)
         .map_err(E::from)
         .and_then(run);
     match mark {
@@ -1273,7 +1347,12 @@ fn drop_seen(
     }
 }
 
-fn launch_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<LaunchSpec> {
+fn launch_spec(
+    svc: Services<'_>,
+    name: &moving::Unmoved<'_>,
+    workdir: &Path,
+) -> Result<LaunchSpec> {
+    let name = name.name();
     let read = svc
         .store
         .record(name)?
@@ -1301,9 +1380,14 @@ fn launch_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<
         report: svc.exe,
         scratch: scratch.as_deref(),
     })?;
-    let run = match own {
-        OwnConversation::NotYet => Run::First,
-        OwnConversation::Last { .. } | OwnConversation::Unrecorded { .. } => Run::Again,
+    let run = match read.launches() {
+        Launches::Never => Run::First {
+            earlier: BTreeMap::new(),
+        },
+        Launches::Continuing { earlier, .. } => Run::First {
+            earlier: earlier.clone(),
+        },
+        Launches::Unrecorded | Launches::Into(_) => Run::Again,
     };
     let spec = launching
         .recorded(svc.store, name, run, read, record)?
@@ -1413,6 +1497,7 @@ fn checkout_from(
         });
     }
     let new = HostedWorktree::admit(svc.host.name_limit(), at)?;
+    settle(svc, new.clone().into())?;
     checkout_session(svc, new.host().session())?;
     Installed::for_agent(svc, new.host().session(), harness)?;
     let start = match fetch {
@@ -1540,6 +1625,10 @@ mod background;
 pub use background::{BackgroundFate, Kill, kill};
 mod launch;
 pub use launch::{Delivery, Launch, Reached, StartFailed};
+mod moving;
+pub(crate) use moving::Landed;
+pub use moving::{Does, MoveError, MovePlan, Moved, OwnMove, move_to_repo, plan_move};
+use moving::{Settled, settle};
 mod no_repo;
 pub use no_repo::{make_no_repo, start_no_repo};
 mod recorded;
@@ -1556,6 +1645,8 @@ pub use restart::{
     RestartApproval, RestartPlan, Restarted, StopPolicy, Stops, WouldStop, plan_restart,
     plan_restarts, restart, restart_within,
 };
+
+mod stop;
 
 #[cfg(test)]
 mod tests;

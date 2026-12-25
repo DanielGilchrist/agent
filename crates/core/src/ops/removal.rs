@@ -5,6 +5,8 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use super::background::{BackgroundFate, Halted, Kill, Shown, beside, halt};
+use super::moving::unmoved;
+use super::stop::{Stopping, holder_as_shown};
 use super::{
     Error, Home, Own, Patience, Planned, Result, Services, find_home, find_session, io_error,
 };
@@ -735,6 +737,7 @@ impl RemovalPlan {
 /// What `name` refers to for removal: its agent worktree or folder if it has one,
 /// otherwise its session.
 pub fn removable(svc: Services<'_>, name: &SessionName) -> Result<Removable> {
+    unmoved(svc, name)?;
     let session = find_session(svc, name)?;
     if let Ok(agent) = name.as_str().parse::<AgentName>()
         && let Some(home) = find_home(svc, &agent, session.as_ref())?
@@ -793,6 +796,12 @@ pub fn plan_removal(
     svc: Services<'_>,
     target: Removable,
 ) -> Result<Planned<RemovalPlan, OwnRemoval>> {
+    let name = match &target {
+        Removable::Session(listed) => listed.name.clone(),
+        Removable::Worktree(worktree) => worktree.name().session(),
+        Removable::Folder(folder) => folder.name().session(),
+    };
+    unmoved(svc, &name)?;
     let Seen {
         target,
         to_stop,
@@ -850,17 +859,6 @@ pub enum Removed {
     },
 }
 
-/// Whose the agent's name is now, refused when that or a session isn't
-/// what was `shown`.
-fn holder_as_shown(svc: Services<'_>, home: &Home, shown: &ShownHolder) -> Result<Holder> {
-    let holder = Holder::look(svc, home)?;
-    if shown.covers(&holder.shown()) {
-        Ok(holder)
-    } else {
-        Err(Error::Changed(home.name().session()))
-    }
-}
-
 fn look_again(svc: Services<'_>, picked: &Picked) -> Result<Picked> {
     match picked.look_again(svc.host, svc.own)? {
         Relook::Same(session) => Ok(session),
@@ -914,7 +912,7 @@ pub(super) fn remove_within(
     patience: Patience,
 ) -> Result<Removed> {
     let Approved { plan, agreed } = approved;
-    let name = plan.name();
+    unmoved(svc, &plan.name())?;
     let (estate, shown) = match plan.target {
         Target::Session { picked, scratch } => {
             return remove_session(svc, &picked, scratch, &plan.background, patience);
@@ -923,40 +921,18 @@ pub(super) fn remove_within(
     };
     let home = estate.home();
 
-    // Stop the agent (resurrectably) and its background session, which works
-    // in the same directory, so nothing changes under the final check. Only
-    // once the directory is safely in the trash is the session deleted for
-    // good.
-    let holder = holder_as_shown(svc, &home, &shown)?;
-    let running = match holder.to_stop(&home, svc.own) {
-        ToStop::Caller => return Err(Error::OwnSession(name)),
-        ToStop::Kill(running) => Some(running),
-        ToStop::Nothing => None,
-    };
-    let agent = holder.conversant(&home);
-    let halted = halt(
-        svc,
-        &name,
-        agent,
-        running.as_ref(),
-        &plan.background,
-        patience,
-    )?;
+    // Only once the directory is safely in the trash is the session deleted
+    // for good.
+    let stopping = Stopping::look(svc, &home, &shown)?;
+    let stopped = stopping.stop(svc, &plan.background, patience)?;
     // The reflogs that name the agent's branches go with the worktree's
     // admin dir when it is pruned, so the last look is before the move.
-    estate.look_again(svc, &shown.fate, agreed, &halted)?;
+    estate.look_again(svc, &shown.fate, agreed, stopped.halted())?;
 
     let trash = svc.layout.trash();
     std::fs::create_dir_all(&trash).map_err(io_error(format!("creating {}", trash.display())))?;
     let slot = svc.layout.trash_slot(home.name());
-    // The name can have changed hands since the kill, or the session be running
-    // again and have written files since the survey. An exited session can't
-    // be started from here on. With none, one can be, and then keeps what is
-    // under its name but not its directory.
-    let doomed = holder_as_shown(svc, &home, &holder.shown().killed())?
-        .stopped(&home)
-        .ok_or(Error::Changed(name))?
-        .reserve(svc.host)?;
+    let doomed = stopped.reserve(svc)?;
     std::fs::rename(home.path(), slot.path()).map_err(io_error(format!(
         "moving {} to the trash",
         home.path().display()
@@ -981,7 +957,7 @@ pub(super) fn remove_within(
             return Ok(Removed::Folder {
                 folder,
                 session: shown.fate,
-                background: halted.into_background(),
+                background: stopped.into_background(),
                 warnings,
             });
         }
@@ -1005,7 +981,7 @@ pub(super) fn remove_within(
         trashed: slot,
         branches,
         session: shown.fate,
-        background: halted.into_background(),
+        background: stopped.into_background(),
         warnings,
     })
 }

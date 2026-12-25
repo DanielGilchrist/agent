@@ -205,6 +205,21 @@ impl FsStore {
         write_atomic(&self.repos_path(), contents.as_bytes())?;
         Ok(true)
     }
+
+    /// The store lock has to be held.
+    fn write_record_if(
+        &self,
+        name: &SessionName,
+        before: Option<&AgentRecord>,
+        record: &AgentRecord,
+    ) -> Result<Replaced, StoreError> {
+        if self.record(name)?.as_ref() != before {
+            return Ok(Replaced::Changed);
+        }
+        let json = serde_json::to_vec_pretty(record).expect("records serialize");
+        write_atomic(&self.record_path(name), &json)?;
+        Ok(Replaced::Done)
+    }
 }
 
 /// How large `errors.log` grows before it is set aside.
@@ -334,12 +349,21 @@ impl Store for FsStore {
         record: &AgentRecord,
     ) -> Result<Replaced, StoreError> {
         let _lock = self.lock()?;
-        if self.record(name)?.as_ref() != before {
+        self.write_record_if(name, before, record)
+    }
+
+    fn replace_record_from(
+        &self,
+        from: &Deletable,
+        name: &SessionName,
+        before: Option<&AgentRecord>,
+        record: &AgentRecord,
+    ) -> Result<Replaced, StoreError> {
+        let _lock = self.lock()?;
+        if self.record(from.name())?.as_ref() != from.record() {
             return Ok(Replaced::Changed);
         }
-        let json = serde_json::to_vec_pretty(record).expect("records serialize");
-        write_atomic(&self.record_path(name), &json)?;
-        Ok(Replaced::Done)
+        self.write_record_if(name, before, record)
     }
 
     fn recorded(&self) -> Result<Vec<SessionName>, StoreError> {
@@ -415,6 +439,14 @@ impl Store for FsStore {
             Ok(_) => Ok(None),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(io_err(&path)(e)),
+        }
+    }
+
+    fn move_scratch(&self, from: &Deletable, to: &SessionName) -> Result<(), StoreError> {
+        let to = self.scratch_path(to.as_str())?;
+        match self.existing_scratch(from.name())? {
+            Some(path) => std::fs::rename(&path, &to).map_err(io_err(&to)),
+            None => Ok(()),
         }
     }
 
@@ -691,6 +723,33 @@ mod tests {
         }
     }
 
+    fn a_record_is_written_for_another_only_while_both_are_as_read(store: &dyn Store) {
+        let (old, new, later) = (asking("old"), asking("new"), asking("later"));
+        put(store, "a", &old);
+        let from = Deletable::for_testing(name("a"), Some(old.clone()));
+        let write = |before: Option<&AgentRecord>, record| {
+            store
+                .replace_record_from(&from, &name("b"), before, record)
+                .expect("writes")
+        };
+        assert_eq!(write(Some(&new), &later), Replaced::Changed);
+        assert_eq!(write(None, &new), Replaced::Done);
+        forget(store, Some(&old));
+        assert_eq!(write(Some(&new), &later), Replaced::Changed);
+        assert_eq!(store.record(&name("b")).expect("reads"), Some(new));
+    }
+
+    #[test]
+    fn neither_store_writes_a_record_for_one_that_was_forgotten() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        a_record_is_written_for_another_only_while_both_are_as_read(&FsStore::new(
+            dir.path().to_path_buf(),
+        ));
+        a_record_is_written_for_another_only_while_both_are_as_read(
+            &agent_core::testing::MemStore::default(),
+        );
+    }
+
     fn forgetting_unpins_and_drops_only_the_record_that_was_read(store: &dyn Store) {
         let record = AgentRecord::new("claude".parse().expect("parses"), None);
         put(store, "a", &record);
@@ -730,6 +789,24 @@ mod tests {
         store
             .remove_scratch(&own)
             .expect("nothing left is nothing to delete");
+    }
+
+    #[test]
+    fn a_scratch_directory_is_moved_once_and_never_onto_one_in_use() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = FsStore::new(dir.path().to_path_buf());
+        let from = Deletable::for_testing(name("a"), None);
+        let made = store.scratch(&name("a")).expect("succeeds");
+        std::fs::write(made.join("notes"), "").expect("writes");
+        for _ in 0..2 {
+            store.move_scratch(&from, &name("b")).expect("succeeds");
+            assert_eq!(store.existing_scratch(&name("a")).expect("reads"), None);
+            let moved = store.existing_scratch(&name("b")).expect("reads");
+            assert!(moved.expect("moved").join("notes").exists());
+        }
+        store.scratch(&name("a")).expect("succeeds");
+        assert!(store.move_scratch(&from, &name("b")).is_err());
+        assert!(store.existing_scratch(&name("a")).expect("reads").is_some());
     }
 
     #[test]

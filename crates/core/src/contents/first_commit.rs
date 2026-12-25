@@ -25,6 +25,10 @@ pub enum FirstCommitError {
     Elsewhere,
     #[error("its folder is a bare repo, which has no files to work on")]
     Bare,
+    #[error("git doesn't take its folder for a repo of its own: {0}")]
+    NotWhole(CommandError),
+    #[error("its repo has other worktrees, which moving it would break. Remove them first")]
+    Worktrees,
     #[error("not all of its folder can be read: {0}")]
     Unreadable(String),
     #[error("{} isn't a plain file", .0.display())]
@@ -269,13 +273,27 @@ impl Selection {
 /// How a folder becomes a repo.
 #[derive(Debug)]
 pub enum Plan {
-    /// It is one, whole or not, and stays as it is. With what no remote has.
-    Already(Option<RepoWork>),
+    /// It is one, and stays as it is.
+    Already {
+        repo: NestedRepo,
+        /// What no remote has.
+        work: Option<RepoWork>,
+    },
     Commit(FirstCommit),
 }
 
+/// What was committed as a folder was moved.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Committed {
+    Now(Selection),
+    WasARepo,
+    /// By a move that was cut short, whose rest was done.
+    Earlier,
+}
+
 impl Plan {
-    /// Leaves nothing changed. It can take seconds. Git can still refuse a
+    /// Refuses a repo that wouldn't work once it is moved. Leaves nothing
+    /// changed. It can take seconds. Git can still refuse a
     /// file's content when it is staged (encoding, filters).
     pub fn of(
         vcs: &dyn Vcs,
@@ -285,16 +303,15 @@ impl Plan {
     ) -> Result<Self, Error> {
         let inode = Inode::of(layout, folder)?;
         let root = folder.path();
-        if let Some(found) = git_dir(folder)? {
-            if !found.is_dir() {
-                return Err(FirstCommitError::Elsewhere.into());
-            }
+        if git_dir(root)?.is_some() {
             let repo = NestedRepo {
                 path: root.to_path_buf(),
                 folder: root.to_path_buf(),
                 scratch: None,
             };
-            return Ok(Self::Already(RepoWork::of(vcs, &repo)));
+            check_movable(vcs, &repo)?;
+            let work = RepoWork::of(vcs, &repo);
+            return Ok(Self::Already { repo, work });
         }
         if is_bare(root) {
             return Err(FirstCommitError::Bare.into());
@@ -306,6 +323,40 @@ impl Plan {
             inode,
             selection: Selection::of(repo.as_ref(), root)?,
         }))
+    }
+
+    /// Whether a plan made `now` commits nothing this one left out.
+    pub(crate) fn covers(&self, now: &Self) -> bool {
+        match (self, now) {
+            (Self::Already { .. }, Self::Already { .. }) => true,
+            (Self::Commit(shown), Self::Commit(now)) => {
+                !now.selection.has_any_left_out_of(&shown.selection)
+            }
+            (Self::Already { .. }, Self::Commit(_)) | (Self::Commit(_), Self::Already { .. }) => {
+                false
+            }
+        }
+    }
+
+    pub(crate) fn carry_out(self, vcs: &dyn Vcs, layout: &Layout) -> Result<Committed, Error> {
+        match self {
+            Self::Already { repo, .. } => check_movable(vcs, &repo).map(|()| Committed::WasARepo),
+            Self::Commit(first) => first.carry_out(vcs, layout).map(Committed::Now),
+        }
+    }
+}
+
+/// Refuses a repo that breaks when its directory is renamed.
+fn check_movable(vcs: &dyn Vcs, repo: &NestedRepo) -> Result<(), Error> {
+    if !git_dir(repo.path())?.is_some_and(|found| found.is_dir()) {
+        return Err(FirstCommitError::Elsewhere.into());
+    }
+    vcs.check_whole(repo).map_err(FirstCommitError::NotWhole)?;
+    let linked = repo.path().join(".git/worktrees");
+    let entries = there(std::fs::read_dir(&linked)).map_err(reading(&linked))?;
+    match entries.and_then(|mut entries| entries.next()) {
+        Some(_) => Err(FirstCommitError::Worktrees.into()),
+        None => Ok(()),
     }
 }
 
@@ -331,7 +382,7 @@ impl FirstCommit {
         let changed = || Error::Changed(self.folder.name().session());
         let root = self.folder.path();
         if Inode::of(layout, &self.folder)? != self.inode
-            || git_dir(&self.folder)?.is_some()
+            || git_dir(root)?.is_some()
             || is_bare(root)
         {
             return Err(changed());
@@ -357,8 +408,8 @@ impl FirstCommit {
     }
 }
 
-fn git_dir(folder: &OwnFolder) -> Result<Option<std::fs::Metadata>, Error> {
-    let at = folder.path().join(".git");
+fn git_dir(folder: &Path) -> Result<Option<std::fs::Metadata>, Error> {
+    let at = folder.join(".git");
     there(at.symlink_metadata()).map_err(reading(&at))
 }
 

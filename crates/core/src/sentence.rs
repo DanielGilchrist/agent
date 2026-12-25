@@ -81,7 +81,7 @@ impl fmt::Display for Sentence {
 
 #[cfg(test)]
 mod tests {
-    use crate::ops::Error;
+    use crate::ops::{Error, MoveError};
     use crate::ports::HostError;
 
     #[test]
@@ -123,7 +123,7 @@ mod tests {
             ),
             (
                 Error::OwnSession(name()),
-                "zebrafish is the session this runs in. Remove it from somewhere else",
+                "zebrafish is the session this runs in. Do it from somewhere else",
             ),
             (
                 Error::Changed(name()),
@@ -159,10 +159,51 @@ mod tests {
                 "zebrafish is gone or was started again since",
             ),
         ];
+        assert_told(cases);
+    }
+
+    fn assert_told(cases: impl IntoIterator<Item = (Error, &'static str)>) {
         for (error, said) in cases {
             assert_eq!(error.to_string(), said);
             let told = error.told().says(|_| "pull stats".to_owned());
             assert_eq!(told, said.replace("zebrafish", "pull stats"));
         }
+    }
+
+    #[test]
+    fn a_move_that_failed_names_its_agent_and_says_to_start_it_only_when_that_helps() {
+        let name = || "zebrafish".parse().expect("parses");
+        let path = || "/w/web".into();
+        assert_told([
+            (
+                Error::Move(MoveError::NotItsOwn(name())),
+                "zebrafish can't be moved, since something else may have its name",
+            ),
+            (
+                Error::Move(MoveError::Elsewhere {
+                    name: name(),
+                    to: path(),
+                }),
+                "zebrafish was moved to /w/web",
+            ),
+            (
+                Error::Move(MoveError::Unfinished {
+                    name: name(),
+                    to: path(),
+                    why: Box::new(Error::NoRepo),
+                }),
+                "zebrafish's folder is now /w/web, but the move isn't finished: not inside a git \
+                 repository (pass --repo). Starting it there finishes it",
+            ),
+            (
+                Error::Move(MoveError::Unfinished {
+                    name: name(),
+                    to: path(),
+                    why: Box::new(MoveError::NameTaken("web".parse().expect("parses")).into()),
+                }),
+                "zebrafish's folder is now /w/web, but the move isn't finished: the name web is \
+                 taken",
+            ),
+        ]);
     }
 }

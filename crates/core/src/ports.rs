@@ -14,7 +14,7 @@ use crate::activity::{
     TranscriptRef,
 };
 use crate::contents::first_commit::{FirstCommitError, Listed};
-use crate::contents::{NestedRepo, Unsaved};
+use crate::contents::{FileNumber, NestedRepo, Unsaved};
 use crate::conversation::OwnConversation;
 use crate::model::{self, Head, Presence, Running, Worktree};
 use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName};
@@ -605,6 +605,9 @@ pub trait Vcs: Send + Sync {
     /// stashes kept in a git directory outside that one aren't lost. Commits
     /// only a remote on this machine has are, since that can go too.
     fn unsaved(&self, repo: &NestedRepo) -> Result<Option<Unsaved>, CommandError>;
+    /// Fails unless git takes the directory of `repo` for a main worktree that
+    /// keeps its commits in its own `.git`.
+    fn check_whole(&self, repo: &NestedRepo) -> Result<(), CommandError>;
     /// A new repo for the files of `folder`, kept beside `destination` so the
     /// user's git config applies as it will there. Fails before making
     /// anything when that doesn't say who they are.
@@ -1388,8 +1391,10 @@ pub trait Harness: Send + Sync {
     /// any, is sent as the next prompt.
     fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<Launching, HarnessError>;
     /// What a hook payload reported through `agent event` means, if it's
-    /// anything the TUI shows.
-    fn event(&self, _payload: &str) -> Option<Reported> {
+    /// anything the TUI shows. `known` are the conversations the agent was in,
+    /// the last first, for a harness that can say where one will be before it
+    /// is there. Reads files.
+    fn event(&self, _payload: &str, _known: &[&TranscriptRef]) -> Option<Reported> {
         None
     }
     /// Whether the conversation recorded at `from` went on at `to`, for a
@@ -1434,8 +1439,13 @@ pub trait Harness: Send + Sync {
     /// What subagent `id` of the agent working in `workdir` was told and has
     /// done, or `None` when the harness keeps no record of it (yet). Reads
     /// files: call it off the UI thread.
-    fn subagent(&self, workdir: &Path, id: &AgentId) -> Result<Option<Log>, HarnessError> {
-        let _ = (workdir, id);
+    fn subagent(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+        id: &AgentId,
+    ) -> Result<Option<Log>, HarnessError> {
+        let _ = (workdir, own, id);
         Ok(None)
     }
     /// The agent's current activity, cut at its last prompt, or `None` when the
@@ -1910,6 +1920,10 @@ enum Opening {
     Intro,
     /// The user's task, behind the intro.
     Task,
+    /// All an agent was asked before it was moved, which its new conversation
+    /// hasn't seen. Another prompt joins it. An older binary can't read the
+    /// record.
+    Moved,
 }
 
 /// How an agent is told to begin in the directory made for it.
@@ -1996,6 +2010,19 @@ impl PendingPrompt {
         }
     }
 
+    /// As it goes to the repo its agent is moved to.
+    fn moved(&self) -> Self {
+        let words = String::from(UsersWords::from(self.prompt.as_str()));
+        Self {
+            prompt: match self.opening {
+                Some(_) => words.parse().unwrap_or_else(|_| self.prompt.clone()),
+                None => self.prompt.clone(),
+            },
+            since: self.since,
+            opening: self.opening.map(|_| Opening::Moved),
+        }
+    }
+
     /// Whether any of it is the user's.
     pub fn has_a_task(&self) -> bool {
         self.opening != Some(Opening::Intro)
@@ -2011,6 +2038,63 @@ pub enum Launches {
     #[default]
     Unrecorded,
     Into(TranscriptRef),
+    /// It was never launched under its name, and goes on in the conversation
+    /// of the agent it was moved from. What was reported under its name before
+    /// is another agent's. An older binary can't read the record.
+    Continuing {
+        current: Current,
+        earlier: BTreeMap<TranscriptRef, SystemTime>,
+    },
+}
+
+/// The move of an agent's folder to a new repo, stored before anything is
+/// done. It says nothing of how far that got: the disk does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Moving {
+    to: RepoRoot,
+    folder: FileNumber,
+    since: SystemTime,
+}
+
+impl Moving {
+    pub(crate) fn now(to: RepoRoot, folder: FileNumber) -> Self {
+        Self {
+            to,
+            folder,
+            since: SystemTime::now(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn but_to(&self, to: RepoRoot) -> Self {
+        Self { to, ..self.clone() }
+    }
+
+    pub(crate) fn to(&self) -> &RepoRoot {
+        &self.to
+    }
+
+    /// Whether the folder is there under its new name. Until it is, nothing
+    /// was moved. Something can have made another where it was since.
+    pub(crate) fn has_landed(&self) -> bool {
+        FileNumber::of(self.to.path()) == Some(self.folder)
+    }
+
+    /// Whether a main checkout listed at the destination is only what this
+    /// move listed or made.
+    pub(crate) fn accounts_for_its_repo(&self) -> bool {
+        let found = self.to.path().symlink_metadata();
+        found.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) || self.has_landed()
+    }
+}
+
+/// Which side of a move a record is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Side {
+    Leaving(Moving),
+    /// Made by the move for the agent in the new repo.
+    Arrived(Moving),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2026,6 +2110,9 @@ pub struct AgentRecord {
     /// ignores it and drops it when it rewrites the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task: Option<Prompt>,
+    /// An older binary drops it as it does `task`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moved: Option<Side>,
 }
 
 impl AgentRecord {
@@ -2035,6 +2122,70 @@ impl AgentRecord {
             pending: prompt.map(PendingPrompt::now),
             launches: Launches::Never,
             task: None,
+            moved: None,
+        }
+    }
+
+    /// The move its folder is on, or was when that was cut short.
+    pub(crate) fn leaving(&self) -> Option<&Moving> {
+        match &self.moved {
+            Some(Side::Leaving(moving)) => Some(moving),
+            Some(Side::Arrived(_)) | None => None,
+        }
+    }
+
+    pub(crate) fn has_arrived_by(&self, moving: &Moving) -> bool {
+        matches!(&self.moved, Some(Side::Arrived(by)) if by == moving)
+    }
+
+    pub(crate) fn set_out(self, moving: Moving) -> Self {
+        Self {
+            moved: Some(Side::Leaving(moving)),
+            ..self
+        }
+    }
+
+    pub(crate) fn staying(self) -> Self {
+        Self {
+            moved: None,
+            ..self
+        }
+    }
+
+    /// The record the agent of this one gets in the repo that `by` moved its
+    /// folder to. An agent whose conversation isn't known gets its whole task
+    /// again.
+    pub(crate) fn arriving(&self, by: &Moving, own: &OwnConversation) -> Self {
+        let waiting = self.pending.as_ref().map(PendingPrompt::moved);
+        let (launches, pending) = match own {
+            OwnConversation::Last { current, earlier } => (
+                Launches::Continuing {
+                    current: current.clone(),
+                    earlier: earlier.clone(),
+                },
+                waiting,
+            ),
+            OwnConversation::NotYet | OwnConversation::Unrecorded { .. } => {
+                let waiting = waiting.map(|pending| pending.prompt);
+                let prompt = match (self.task.clone(), waiting) {
+                    (Some(task), Some(waiting)) if waiting != task => Some(task.then(&waiting)),
+                    (Some(task), _) => Some(task),
+                    (None, waiting) => waiting,
+                };
+                let pending = prompt.map(|prompt| PendingPrompt {
+                    prompt,
+                    since: by.since,
+                    opening: Some(Opening::Moved),
+                });
+                (Launches::Never, pending)
+            }
+        };
+        Self {
+            harness: self.harness.clone(),
+            pending,
+            launches,
+            task: None,
+            moved: Some(Side::Arrived(by.clone())),
         }
     }
 
@@ -2056,20 +2207,26 @@ impl AgentRecord {
     }
 
     /// This agent's record for another launch. A new prompt replaces the
-    /// pending one, behind the intro while that is still pending. Without one
-    /// the pending prompt stays.
+    /// pending one, behind the intro while that is still pending, and joins one
+    /// that was moved. Without one the pending prompt stays.
     #[must_use]
     pub fn relaunched(self, prompt: Option<Prompt>) -> Self {
         let Some(prompt) = prompt else {
             return self;
         };
-        let opens = self.pending.as_ref().is_some_and(|p| p.opening.is_some());
-        Self {
-            pending: Some(if opens {
+        let waiting = self.pending.as_ref().map(|p| (&p.prompt, p.opening));
+        let pending = match waiting {
+            Some((_, Some(Opening::Intro | Opening::Task))) => {
                 PendingPrompt::opening(self.intro(), Some(&prompt))
-            } else {
-                PendingPrompt::now(prompt)
-            }),
+            }
+            Some((moved, Some(Opening::Moved))) => PendingPrompt {
+                opening: Some(Opening::Moved),
+                ..PendingPrompt::now(moved.clone().then(&prompt))
+            },
+            Some((_, None)) | None => PendingPrompt::now(prompt),
+        };
+        Self {
+            pending: Some(pending),
             ..self
         }
     }
@@ -2184,6 +2341,16 @@ pub trait Store: Send + Sync {
         before: Option<&AgentRecord>,
         record: &AgentRecord,
     ) -> Result<Replaced, StoreError>;
+    /// [`replace_record`](Self::replace_record), which also writes nothing
+    /// unless the record of `from` is still the one it was made with, in the
+    /// same step.
+    fn replace_record_from(
+        &self,
+        from: &Deletable,
+        name: &SessionName,
+        before: Option<&AgentRecord>,
+        record: &AgentRecord,
+    ) -> Result<Replaced, StoreError>;
     /// Drops the session's pin, record and activity if its record is still
     /// the one `session` was made with. Otherwise nothing is dropped.
     fn forget(&self, session: &Deletable) -> Result<Replaced, StoreError>;
@@ -2194,6 +2361,9 @@ pub trait Store: Send + Sync {
     /// `name`'s scratch directory if one has been made, never making one, so
     /// a read can't bring back one that removal deleted.
     fn existing_scratch(&self, name: &SessionName) -> Result<Option<PathBuf>, StoreError>;
+    /// Keeps the scratch directory of `from` under `to` instead. Nothing when
+    /// `from` has none, and an error when `to` has one with something in it.
+    fn move_scratch(&self, from: &Deletable, to: &SessionName) -> Result<(), StoreError>;
     /// Deletes the scratch directory kept under the name and everything in it.
     /// One never made is nothing to delete.
     fn remove_scratch(&self, own: &OwnName) -> Result<(), StoreError>;

@@ -4,6 +4,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::command;
 use crate::complete::{SOURCE_BUDGET, bounded};
 use crate::names::AgentName;
@@ -103,8 +105,23 @@ fn absolute(path: PathBuf) -> Result<PathBuf, PathError> {
 }
 
 /// The main worktree of a git repository: the identity of a repo.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "PathBuf", into = "PathBuf")]
 pub struct RepoRoot(PathBuf);
+
+impl TryFrom<PathBuf> for RepoRoot {
+    type Error = PathError;
+
+    fn try_from(path: PathBuf) -> Result<Self, PathError> {
+        Self::new(path)
+    }
+}
+
+impl From<RepoRoot> for PathBuf {
+    fn from(root: RepoRoot) -> Self {
+        root.0
+    }
+}
 
 impl RepoRoot {
     pub fn new(path: PathBuf) -> Result<Self, PathError> {

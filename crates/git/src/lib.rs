@@ -1028,6 +1028,10 @@ impl Vcs for Git {
         }))
     }
 
+    fn check_whole(&self, repo: &NestedRepo) -> Result<(), CommandError> {
+        NestedGit::check_whole(repo)
+    }
+
     fn start_repo(
         &self,
         folder: &OwnFolder,

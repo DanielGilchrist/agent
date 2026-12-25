@@ -1,8 +1,8 @@
 use std::time::{Duration, SystemTime};
 
 use super::{
-    Error, Installed, Own, Planned, Reached, Result, Services, find_session, is_live, snapshot,
-    start_found,
+    Error, Installed, Own, Planned, Reached, Result, Services, find_session, is_live, settle,
+    snapshot, start_found,
 };
 use crate::activity::{Activity, BackgroundCommands, Busy, counted_commands};
 use crate::conversation::OwnConversation;
@@ -141,7 +141,7 @@ impl Stops {
     /// What `self`, as found at restart time, would stop beyond what the
     /// user was `shown`, or nothing when that covers it. Any activity covers
     /// any activity, and commands are covered one by one.
-    fn beyond(&self, shown: Option<&Self>) -> Option<Self> {
+    pub(super) fn beyond(&self, shown: Option<&Self>) -> Option<Self> {
         let Some(shown) = shown else {
             return Some(self.clone());
         };
@@ -370,7 +370,7 @@ fn survivor_interrupts(state: Option<SurvivorState>) -> Option<Interrupts> {
 /// Where an agent's harness process is looked for, which decides what
 /// stopping it takes down.
 #[derive(Debug, Clone, Copy)]
-enum Seen {
+pub(super) enum Seen {
     Live { stoppable: Option<SurvivorState> },
     Exited { process: Option<SurvivorState> },
 }
@@ -394,7 +394,7 @@ impl Seen {
 
 /// What restarting would stop, the one rule for planning and for the
 /// recheck. An exited agent with no process has no commands to lose.
-fn would_stop(activity: Option<&Activity>, seen: Seen) -> Option<Stops> {
+pub(super) fn would_stop(activity: Option<&Activity>, seen: Seen) -> Option<Stops> {
     let commands = || activity.and_then(Activity::commands).cloned();
     match seen {
         Seen::Live { stoppable } => Stops::of(
@@ -486,12 +486,14 @@ fn plan_for(
 }
 
 /// What restarting `at` would do. An agent that already exited is started
-/// again. Sessions `agent` didn't start have no record and are refused.
+/// again. Sessions `agent` didn't start have no record and are refused. A move
+/// that landed there is finished, since there is no record before.
 pub fn plan_restart(
     svc: Services<'_>,
     at: Startable,
     asked: Asked,
 ) -> Result<Planned<RestartApproval, OwnRestart>> {
+    let at = settle(svc, at)?.into_startable();
     plan_for(svc, at, asked, OnExited::Start)
 }
 
@@ -510,7 +512,8 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
         Consented::Clear(plan) => (plan, None),
         Consented::Shown(plan, stops) => (plan, Some(stops)),
     };
-    let name = plan.at.name();
+    let at = settle(svc, plan.at.clone())?;
+    let name = at.at().name();
     let harness = svc.harness(&plan.harness)?;
     let end = plan.end();
     let installed = match end {
@@ -522,7 +525,7 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
     }
     let own = OwnConversation::of(svc.store, &name)?;
     let activity = svc.store.activities()?.remove(&name);
-    let looked = || match harness.survivor(Some(plan.at.cwd()), &own)? {
+    let looked = || match harness.survivor(Some(at.at().cwd()), &own)? {
         Lookup::Elsewhere => Err(Error::OpenElsewhere {
             name: name.clone(),
             label: plan.label,
@@ -548,7 +551,7 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
     }
     clear(&name, plan.label, looked, patience)?;
     if let Some(installed) = installed {
-        match start_found(svc, &plan.at, installed, None)?.wait()? {
+        match start_found(svc, &at, installed, None)?.wait()? {
             Reached::Running => {}
             Reached::Late => return Err(Error::NotStartedYet(name)),
         }

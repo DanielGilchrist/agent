@@ -552,7 +552,9 @@ fn a_first_launch_that_cannot_report_its_conversation_fails_and_the_next_starts_
 fn a_failed_start_takes_its_prompt_back_from_a_record_its_launch_rewrote() {
     let w = World::new();
     let at = w.exited("fix");
-    let recorded = Recorded::store(w.svc(), &at, w.harness(), Some(prompt("go"))).expect("stores");
+    let settled = settle(w.svc(), at.clone()).expect("settles");
+    let recorded =
+        Recorded::store(w.svc(), &settled, w.harness(), Some(prompt("go"))).expect("stores");
     exec_fix(&w);
     let rewritten = stored(&w);
     create_fails(&w, true);
@@ -593,8 +595,9 @@ fn an_agent_whose_conversation_was_never_recorded_is_told_which_are_the_others()
 fn a_failed_start_leaves_a_record_that_changed_after_it_was_stored() {
     let w = World::new();
     let at = w.exited("fix");
+    let settled = settle(w.svc(), at.clone()).expect("settles");
     let recorded =
-        Recorded::store(w.svc(), &at, w.harness(), Some(prompt("loser"))).expect("stores");
+        Recorded::store(w.svc(), &settled, w.harness(), Some(prompt("loser"))).expect("stores");
     start_fix(&w, &at, Some("winner")).expect("starts");
     let winners = stored(&w);
     create_fails(&w, true);
@@ -2497,6 +2500,7 @@ fn a_start_found_after_the_command_asked_again_leaves_the_newer_question_open() 
 
 mod folder;
 mod launch;
+mod moving;
 mod no_repo;
 mod removal;
 mod restart;

@@ -4,6 +4,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use agent_core::contents::NestedRepo;
+use agent_core::paths::resolved;
 use agent_core::process::{self, CommandError};
 
 use crate::{Command, Git, Uncommitted, git, parse_error, query};
@@ -24,6 +25,21 @@ impl<'a> NestedGit<'a> {
         nested.refuse_own_filters()?;
         nested.refuse_other_work_tree()?;
         Ok(nested)
+    }
+
+    /// As [`Vcs::check_whole`](agent_core::ports::Vcs::check_whole). What it
+    /// asks runs no filter, so a repo with its own is fine.
+    pub fn check_whole(repo: &'a NestedRepo) -> Result<(), CommandError> {
+        let nested = Self { repo };
+        nested.refuse_other_work_tree()?;
+        let kept_in = nested.common_dir()?;
+        if resolved(&kept_in) == resolved(&repo.path().join(".git")) {
+            return Ok(());
+        }
+        Err(CommandError::Parse {
+            command: "git rev-parse --git-common-dir".into(),
+            detail: format!("its commits are kept in {}", kept_in.display()),
+        })
     }
 
     /// One whose `.git` is damaged isn't taken for the repo above it.

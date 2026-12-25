@@ -10,6 +10,8 @@ use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::ops::{Error, Services};
 use crate::paths::{Layout, OwnFolder};
 use crate::ports::{Harness, Maker, Vcs};
@@ -309,15 +311,29 @@ pub enum Held<'a> {
 /// Which directory is at an agent's folder, so another one put there since is
 /// told apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Inode {
+pub(crate) struct Inode {
     device: u64,
-    number: u64,
+    number: FileNumber,
+}
+
+/// What a disk knows a directory by, which renaming it doesn't change. It says
+/// nothing of which disk, since that can be numbered anew when it is mounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FileNumber(u64);
+
+impl FileNumber {
+    /// Of the directory at `path`, if there is one.
+    pub(crate) fn of(path: &Path) -> Option<Self> {
+        let found = std::fs::symlink_metadata(path).ok()?;
+        found.is_dir().then(|| Self(found.ino()))
+    }
 }
 
 impl Inode {
     /// Refused when `folder` isn't a directory in the own folders, which a
     /// link anywhere on the way there would make it.
-    fn of(layout: &Layout, folder: &OwnFolder) -> Result<Self, Error> {
+    pub(crate) fn of(layout: &Layout, folder: &OwnFolder) -> Result<Self, Error> {
         let changed = || Error::Changed(folder.name().session());
         let folders = layout.own_folders();
         let folders = folders.map_err(reading(&layout.own_folders_dir()))?;
@@ -330,8 +346,16 @@ impl Inode {
         let found = found.ok_or_else(changed)?;
         Ok(Self {
             device: found.dev(),
-            number: found.ino(),
+            number: FileNumber(found.ino()),
         })
+    }
+
+    pub(crate) fn number(self) -> FileNumber {
+        self.number
+    }
+
+    pub(crate) fn is_on_the_disk_of(self, other: &std::fs::Metadata) -> bool {
+        self.device == other.dev()
     }
 }
 
@@ -807,7 +831,7 @@ mod tests {
             let contents = Contents {
                 inode: Inode {
                     device: 0,
-                    number: 0,
+                    number: FileNumber(0),
                 },
                 top: None,
                 folder: walk(root.path(), folder).listing,

@@ -279,17 +279,20 @@ pub enum Talk {
 }
 
 /// The conversation an agent is in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Current {
     pub at: TranscriptRef,
     pub talk: Talk,
 }
 
 /// Which of an agent's launches this is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Run {
-    /// Whatever was reported under its name before is another agent's.
-    First,
+    /// Whatever was reported under its name before is another agent's. One
+    /// that was moved brings the conversations it was in, and when it left.
+    First {
+        earlier: BTreeMap<TranscriptRef, SystemTime>,
+    },
     Again,
 }
 
@@ -384,14 +387,15 @@ impl Common {
 }
 
 impl Event {
-    fn is_first_launch(&self) -> bool {
-        matches!(
-            self,
+    /// What an agent launched for the first time brings.
+    fn first_launch(&self) -> Option<&BTreeMap<TranscriptRef, SystemTime>> {
+        match self {
             Self::Main(MainEvent::Launched(Launched::Into {
-                run: Run::First,
+                run: Run::First { earlier },
                 ..
-            }))
-        )
+            })) => Some(earlier),
+            _ => None,
+        }
     }
 
     /// Whether a conversation the agent left has been gone back to, by the
@@ -1287,7 +1291,8 @@ impl Activity {
     /// only restarts when the state itself changes, not when a working agent
     /// moves to its next tool or answers a question.
     pub fn next(previous: Option<Self>, reported: Reported, now: SystemTime) -> Self {
-        let previous = previous.filter(|_| !reported.event.is_first_launch());
+        let brought = reported.event.first_launch().cloned();
+        let previous = previous.filter(|_| brought.is_none());
         let sender = previous
             .as_ref()
             .map_or(Sender::Current, |p| p.sender(&reported));
@@ -1310,6 +1315,7 @@ impl Activity {
             (Some(previous), Sender::Current) => previous,
             (None, _) => Self::fresh(now),
         };
+        activity.earlier.extend(brought.into_iter().flatten());
         if matches!(reported.event, Event::Main(MainEvent::Launched(_))) {
             activity.left_behind.clear();
         } else if let Some(conversation) = &reported.conversation {
@@ -4372,7 +4378,9 @@ mod tests {
             main(MainEvent::Launched(Launched::Into {
                 join: Join::Untraced,
                 opens: unspoken("mine"),
-                run: Run::First,
+                run: Run::First {
+                    earlier: BTreeMap::new(),
+                },
             })),
         )]);
         let asks = || Common::Asked {
@@ -4409,7 +4417,9 @@ mod tests {
         let first = MainEvent::Launched(Launched::Into {
             join: Join::Fresh(pid(8)),
             opens: unspoken("mine"),
-            run: Run::First,
+            run: Run::First {
+                earlier: BTreeMap::new(),
+            },
         });
         reports.push((21, main(first.clone())));
         assert_eq!(run(reports), run(vec![(21, main(first))]));

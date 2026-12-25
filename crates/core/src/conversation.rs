@@ -34,8 +34,12 @@ impl OwnConversation {
             None => return Ok(Self::NotYet),
             Some(record) => record.launches().clone(),
         };
-        if let Launches::Never = launches {
-            return Ok(Self::NotYet);
+        match launches {
+            Launches::Never => return Ok(Self::NotYet),
+            Launches::Continuing { current, earlier } => {
+                return Ok(Self::Last { current, earlier });
+            }
+            Launches::Unrecorded | Launches::Into(_) => {}
         }
         let mut activities = store.activities()?;
         let own = activities.remove(name);
@@ -50,7 +54,11 @@ impl OwnConversation {
             .collect();
         for other in store.recorded()? {
             if let Ok(Some(record)) = store.record(&other)
-                && let Launches::Into(at) = record.launches()
+                && let Launches::Into(at)
+                | Launches::Continuing {
+                    current: Current { at, .. },
+                    ..
+                } = record.launches()
             {
                 others.insert(at.clone());
             }
@@ -64,6 +72,7 @@ impl OwnConversation {
 fn current(launches: &Launches, activity: Option<&Activity>) -> Option<Current> {
     let launched_into = match launches {
         Launches::Never => return None,
+        Launches::Continuing { current, .. } => return Some(current.clone()),
         Launches::Unrecorded => None,
         Launches::Into(at) => Some(at.clone()),
     };

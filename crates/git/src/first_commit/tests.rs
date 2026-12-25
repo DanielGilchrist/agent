@@ -3,8 +3,9 @@ use std::os::unix::fs::{MetadataExt, symlink};
 use agent_core::contents::RepoWork;
 use agent_core::contents::first_commit::{FirstCommit, LeftOut, Plan, Selection};
 use agent_core::discover;
-use agent_core::ops::Error;
+use agent_core::ops::{self, Error, Services};
 use agent_core::paths::Layout;
+use agent_core::testing::World;
 
 use super::*;
 use crate::Git;
@@ -107,7 +108,7 @@ impl Idea {
     fn planned(&self) -> FirstCommit {
         match self.plan().expect("plans") {
             Plan::Commit(first) => first,
-            Plan::Already(work) => panic!("a repo with {work:?}"),
+            Plan::Already { work, .. } => panic!("a repo with {work:?}"),
         }
     }
 
@@ -579,7 +580,13 @@ fn a_folder_that_is_a_repo_stays_byte_for_byte_and_runs_nothing() {
              git config filter.x.clean \"$run\" && git config gpg.program \"$run\"");
     let before = made.everything();
     let plan = made.plan().expect("plans");
-    assert!(matches!(plan, Plan::Already(Some(RepoWork::Unknown))));
+    assert!(matches!(
+        plan,
+        Plan::Already {
+            work: Some(RepoWork::Unknown),
+            ..
+        }
+    ));
     assert_eq!(made.everything(), before);
 
     let made = Idea::with(&[("a", "x")]);
@@ -588,16 +595,40 @@ fn a_folder_that_is_a_repo_stays_byte_for_byte_and_runs_nothing() {
     let plan = made.plan().expect("plans");
     assert!(matches!(
         plan,
-        Plan::Already(Some(RepoWork::Unsaved(unsaved))) if unsaved.to_string() == "1 uncommitted file"
+        Plan::Already { work: Some(RepoWork::Unsaved(unsaved)), .. }
+            if unsaved.to_string() == "1 uncommitted file"
     ));
     assert_eq!(made.everything(), before);
 
-    let made = Idea::with(&[("a", "x"), (".git/x", "x")]);
-    let plan = made.plan().expect("plans");
-    assert!(matches!(plan, Plan::Already(Some(RepoWork::Unknown))));
-
     let made = Idea::with(&[("a", "x"), (".git", "gitdir: ../other\n")]);
     made.assert_no_plan(|e| matches!(e, FirstCommitError::Elsewhere));
+}
+
+#[test]
+fn a_repo_that_wouldnt_work_once_its_folder_is_moved_has_no_plan() {
+    if again_with(ME) {
+        return;
+    }
+    let not_whole: fn(&FirstCommitError) -> bool = |e| matches!(e, FirstCommitError::NotWhole(_));
+    let made = Idea::with(&[("a", "x"), (".git/x", "x")]);
+    made.assert_no_plan(not_whole);
+
+    let made = Idea::with(&[("a", "x")]);
+    made.sh("git init -q && git config core.worktree /");
+    made.assert_no_plan(not_whole);
+    made.sh("git config --unset core.worktree && git config core.bare true");
+    made.assert_no_plan(not_whole);
+    made.sh(
+        "git config core.bare false && mv .git ../kept && mkdir .git && \
+             cp ../kept/HEAD .git && echo ../../kept > .git/commondir",
+    );
+    made.assert_no_plan(not_whole);
+
+    let made = Idea::with(&[("a", "x")]);
+    made.sh("git init -q && git add a && git commit -qm one && git worktree add -q ../../fix");
+    made.assert_no_plan(|e| matches!(e, FirstCommitError::Worktrees));
+    made.sh("git worktree remove ../../fix");
+    assert!(matches!(made.plan().expect("plans"), Plan::Already { .. }));
 }
 
 #[test]
@@ -720,4 +751,40 @@ fn a_commit_is_signed_with_the_users_key_when_they_sign_theirs() {
     made.carry_out(made.planned()).expect("commits");
     let commit = made.git(&["cat-file", "commit", "HEAD"]);
     assert!(commit.contains("BEGIN SSH SIGNATURE"), "{commit}");
+}
+
+#[test]
+fn an_agent_with_no_repo_moves_to_one_that_git_finds_with_its_files_committed() {
+    if again_with(ME) {
+        return;
+    }
+    let w = World::new();
+    let svc = Services {
+        vcs: &Git,
+        ..w.svc()
+    };
+    let task = "pull stats".parse().expect("parses");
+    let started = ops::start_no_repo(svc, &task, w.harness()).expect("starts");
+    let name = started.session.as_str().parse().expect("parses");
+    let folder = w.layout.own_folder(name);
+    std::fs::write(folder.path().join("notes.md"), "mine").expect("writes");
+    let repos = w.layout.root().with_file_name("repos");
+    std::fs::create_dir(&repos).expect("creates");
+    let to = repos.join("stats");
+
+    let plan = ops::plan_move(svc, &folder, &to).expect("plans");
+    let plan = plan.elsewhere().expect("not own");
+    let moved = ops::move_to_repo(svc, plan).expect("moves");
+    assert_eq!(moved.launch.expect("starts").session.as_str(), "stats");
+    assert!(!folder.path().exists());
+    let git = |args: &[&str]| crate::tests::run_git(&to, args);
+    assert_eq!(git(&["ls-files"]).trim(), "notes.md");
+    assert_eq!(git(&["status", "--porcelain"]).trim(), "");
+    let found = ops::repo_for(svc, &to).expect("asks");
+    assert_eq!(found, Some(RepoRoot::new(to.clone()).expect("absolute")));
+    let (snapshot, _) = ops::snapshot(svc).expect("discovers");
+    let names: Vec<_> = snapshot.entries().map(|(_, e)| e.name().as_str()).collect();
+    assert_eq!(names, ["stats"]);
+    let beside = std::fs::read_dir(&repos).expect("lists").count();
+    assert_eq!(beside, 1);
 }

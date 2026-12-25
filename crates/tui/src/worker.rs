@@ -724,8 +724,7 @@ fn spawn_subagent_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Sub
             vec![Msg::Subagent {
                 name: name.clone(),
                 id: id.clone(),
-                detail: ops::harness_for(backend.services(), name)
-                    .and_then(|harness| Ok(harness.subagent(&workdir, id)?))
+                detail: ops::subagent(backend.services(), name, &workdir, id)
                     .map_err(|e| Cause::of(&e)),
             }]
         },

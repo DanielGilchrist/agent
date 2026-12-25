@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use agent_core::activity::{Reported, TranscriptRef};
 use agent_core::brand::{self, says};
 use agent_core::command;
 use agent_core::config::Config;
@@ -1379,27 +1378,9 @@ fn event(svc: Services<'_>, name: &SessionName) {
         _ => None,
     }
     .unwrap_or_else(|| svc.harnesses.default_harness());
-    if let Some(event) = harness.event(&payload) {
-        let lineage = lineage::of(std::process::id(), lineage::process_table());
-        let event = match continued_from(svc, name, harness, &event) {
-            Some(from) => event.continuing(from),
-            None => event,
-        };
-        let _ = svc.store.report(name, event.from_lineage(lineage));
-    }
-}
-
-/// The transcript on record for `name`, when the conversation in it went on
-/// in the one `reported` came from.
-fn continued_from(
-    svc: Services<'_>,
-    name: &SessionName,
-    harness: &dyn Harness,
-    reported: &Reported,
-) -> Option<TranscriptRef> {
-    let to = &reported.conversation.as_ref()?.at;
-    let from = svc.store.activity(name).ok()??.current?.at;
-    (from != *to && harness.continued(&from, to)).then_some(from)
+    let _ = ops::report(svc.store, harness, name, &payload, || {
+        lineage::of(std::process::id(), lineage::process_table())
+    });
 }
 
 fn sweep(svc: Services<'_>, paths: &[PathBuf]) -> Result<()> {

@@ -290,7 +290,12 @@ impl Claude {
     }
 
     /// The transcript of subagent `id` in any of `workdir`'s sessions.
-    fn subagent_file(&self, workdir: &Path, id: &AgentId) -> io::Result<Option<PathBuf>> {
+    fn subagent_file(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+        id: &AgentId,
+    ) -> io::Result<Option<PathBuf>> {
         let id = id.as_str();
         if id.is_empty()
             || !id
@@ -299,22 +304,34 @@ impl Claude {
         {
             return Ok(None);
         }
-        let entries = match std::fs::read_dir(self.project_dir(workdir)) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        let mut projects = BTreeSet::from([self.project_dir(workdir)]);
+        // Those of an agent whose folder was moved stay where they were.
+        if let OwnConversation::Last {
+            current, earlier, ..
+        } = own
+        {
+            let transcripts = std::iter::once(&current.at).chain(earlier.keys());
+            let dirs = transcripts.filter_map(|at| at.path().parent());
+            projects.extend(dirs.filter(|dir| self.is_project(dir)).map(PathBuf::from));
+        }
         let mut newest: Option<(SystemTime, PathBuf)> = None;
-        for entry in entries {
-            let candidate = entry?
-                .path()
-                .join("subagents")
-                .join(format!("agent-{id}.jsonl"));
-            let Ok(modified) = std::fs::metadata(&candidate).and_then(|m| m.modified()) else {
-                continue;
+        for project in projects {
+            let entries = match std::fs::read_dir(project) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
             };
-            if newest.as_ref().is_none_or(|(at, _)| modified > *at) {
-                newest = Some((modified, candidate));
+            for entry in entries {
+                let candidate = entry?
+                    .path()
+                    .join("subagents")
+                    .join(format!("agent-{id}.jsonl"));
+                let Ok(modified) = std::fs::metadata(&candidate).and_then(|m| m.modified()) else {
+                    continue;
+                };
+                if newest.as_ref().is_none_or(|(at, _)| modified > *at) {
+                    newest = Some((modified, candidate));
+                }
             }
         }
         Ok(newest.map(|(_, path)| path))
@@ -849,8 +866,21 @@ impl Harness for Claude {
         }
     }
 
-    fn event(&self, payload: &str) -> Option<Reported> {
-        claude_event(payload).map(Reported::interrupted_in_transcript)
+    /// Claude Code resumes a session in another directory where its transcript
+    /// is, but its `SessionStart` names one in the project of the new
+    /// directory, which it never writes.
+    fn event(&self, payload: &str, known: &[&TranscriptRef]) -> Option<Reported> {
+        let mut reported = claude_event(payload)?.interrupted_in_transcript();
+        if let Some(said) = &mut reported.conversation
+            && !said.at.path().exists()
+        {
+            let session = session_of(said.at.path());
+            let mut known = known.iter();
+            if let Some(at) = known.find(|at| session_of(at.path()) == session) {
+                said.at = (*at).clone();
+            }
+        }
+        Some(reported)
     }
 
     fn continued(&self, from: &TranscriptRef, to: &TranscriptRef) -> bool {
@@ -901,13 +931,18 @@ impl Harness for Claude {
     /// Claude Code writes each subagent's transcript beside the session's,
     /// in `<session>/subagents/agent-<id>.jsonl`. The hooks name the
     /// subagent but not the session, so the project's sessions are searched.
-    fn subagent(&self, workdir: &Path, id: &AgentId) -> Result<Option<Log>, HarnessError> {
+    fn subagent(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+        id: &AgentId,
+    ) -> Result<Option<Log>, HarnessError> {
         let workdir = workdir
             .canonicalize()
             .unwrap_or_else(|_| workdir.to_path_buf());
         let context = || format!("reading the transcript of subagent {}", id.as_str());
         let Some(file) = self
-            .subagent_file(&workdir, id)
+            .subagent_file(&workdir, own, id)
             .map_err(|source| HarnessError {
                 context: context(),
                 source,
@@ -1836,9 +1871,9 @@ fn background_commands(tasks: &[Lenient<BackgroundTask>]) -> Vec<ListedCommand> 
 
 #[cfg(test)]
 mod tests {
-    use agent_core::activity::Activity;
-    use agent_core::ports::{CallState, LogEntry};
-    use agent_core::testing::{last_in, never_launched, unrecorded};
+    use agent_core::activity::{Activity, Join, Launched, Lineage, Run};
+    use agent_core::ports::{CallState, LogEntry, Store};
+    use agent_core::testing::{MemStore, last_in, never_launched, unrecorded};
 
     use super::*;
 
@@ -3249,12 +3284,88 @@ mod tests {
     #[test]
     fn claude_tells_of_an_interrupt_only_in_its_transcript() {
         let reported = Claude::with_program(Path::new("/h"), "/usr/bin/true".into())
-            .event(r#"{"hook_event_name":"Stop"}"#)
+            .event(r#"{"hook_event_name":"Stop"}"#, &[])
             .expect("an event");
         assert_eq!(
             reported.interrupts,
             agent_core::activity::InterruptSignal::Transcript
         );
+    }
+
+    #[test]
+    fn a_conversation_resumed_in_a_moved_folder_stays_at_the_transcript_it_has() {
+        let home = tempfile::tempdir().expect("a temp dir");
+        let claude = Claude::with_program(home.path(), "/usr/bin/true".into());
+        let projects = home.path().join(".claude/projects");
+        let old = projects.join("-w--no-repo-stats");
+        std::fs::create_dir_all(&old).expect("creates");
+        for session in ["s0", "s1"] {
+            crate::fixtures::write_at(&old, session, &[crate::fixtures::user_line()], 0);
+        }
+        let real = |session: &str| transcript_ref(&old.join(format!("{session}.jsonl")));
+        let new = projects.join("-repos-stats");
+        let promised = |session: &str| transcript_ref(&new.join(format!("{session}.jsonl")));
+
+        let store = MemStore::default();
+        let name = "stats".parse().expect("parses");
+        let launched = Launched::Into {
+            join: Join::Untraced,
+            opens: Current {
+                at: real("s1"),
+                talk: Talk::Spoken,
+            },
+            run: Run::First {
+                earlier: BTreeMap::from([(real("s0"), SystemTime::UNIX_EPOCH)]),
+            },
+        };
+        let launched = Reported::main(MainEvent::Launched(launched));
+        store.report(&name, launched).expect("reports");
+        let hook = |hook: &str, session: &str, at: &TranscriptRef| {
+            let at = at.as_str();
+            let payload = format!(
+                r#"{{"session_id":"{session}","transcript_path":"{at}","hook_event_name":{hook}}}"#
+            );
+            agent_core::ops::report(&store, &claude, &name, &payload, || Lineage::Untraced)
+                .expect("reports");
+            let activity = store.activity(&name).expect("reads").expect("one");
+            let earlier: Vec<_> = activity.earlier().keys().cloned().collect();
+            (activity.transcript().cloned().expect("in one"), earlier)
+        };
+        let resumed = r#""SessionStart","source":"resume""#;
+        for (event, at) in [
+            (resumed, promised("s1")),
+            (r#""UserPromptSubmit","prompt":"more""#, real("s1")),
+            (r#""Stop""#, real("s1")),
+        ] {
+            let now = hook(event, "s1", &at);
+            assert_eq!(now, (real("s1"), vec![real("s0")]), "{event}");
+        }
+        let back = hook(resumed, "s0", &promised("s0"));
+        assert_eq!(back, (real("s0"), vec![real("s1")]));
+        let cleared = hook(r#""SessionStart","source":"clear""#, "s2", &promised("s2"));
+        assert_eq!(cleared, (promised("s2"), vec![real("s0"), real("s1")]));
+    }
+
+    #[test]
+    fn the_subagents_of_a_moved_agent_are_beside_the_conversations_it_was_in() {
+        let home = tempfile::tempdir().expect("a temp dir");
+        let work = tempfile::tempdir().expect("a temp dir");
+        let claude = Claude::with_program(home.path(), "/usr/bin/true".into());
+        let old = home.path().join(".claude/projects/-w--no-repo-stats");
+        let id = AgentId::new("a1");
+        let dir = old.join("s1/subagents");
+        std::fs::create_dir_all(&dir).expect("creates");
+        std::fs::write(dir.join("agent-a1.jsonl"), PROMPT_LINE).expect("writes");
+        let find = |own: &OwnConversation| claude.subagent(work.path(), own, &id).expect("reads");
+        let was_in = |transcript: &Path| {
+            let at = transcript_ref(transcript);
+            let talk = Talk::Spoken;
+            last_in(Current { at, talk }, [])
+        };
+        assert!(find(&was_in(&old.join("s1.jsonl"))).is_some());
+        assert_eq!(find(&never_launched()), None);
+        let outside = home.path().join("s1.jsonl");
+        assert_eq!(find(&was_in(&outside)), None);
     }
 
     #[test]
@@ -3465,18 +3576,28 @@ mod tests {
         let claude = Claude::with_program(home.path(), "/usr/bin/true".into());
         let work_path = work.path().canonicalize().expect("exists");
         let id = AgentId::new("a1");
-        assert_eq!(claude.subagent(&work_path, &id).expect("no project"), None);
+        assert_eq!(
+            claude
+                .subagent(&work_path, &never_launched(), &id)
+                .expect("no project"),
+            None
+        );
 
         let dir = claude.project_dir(&work_path).join("sess1/subagents");
         std::fs::create_dir_all(&dir).expect("creates");
-        assert_eq!(claude.subagent(&work_path, &id).expect("no file"), None);
+        assert_eq!(
+            claude
+                .subagent(&work_path, &never_launched(), &id)
+                .expect("no file"),
+            None
+        );
 
         let transcript = dir.join("agent-a1.jsonl");
         std::fs::write(&transcript, format!("{PROMPT_LINE}\n{CALL_LINE}\n{{\"type"))
             .expect("writes");
         std::fs::write(dir.join("agent-a1.meta.json"), r#"{"finished":true}"#).expect("writes");
         let detail = claude
-            .subagent(&work_path, &id)
+            .subagent(&work_path, &never_launched(), &id)
             .expect("reads")
             .expect("found");
         assert_eq!(
@@ -3488,7 +3609,7 @@ mod tests {
 
         std::fs::write(&transcript, "").expect("writes");
         let empty = claude
-            .subagent(&work_path, &id)
+            .subagent(&work_path, &never_launched(), &id)
             .expect("reads")
             .expect("found");
         assert_eq!(empty.prompt, None);
@@ -3496,7 +3617,9 @@ mod tests {
 
         let hostile = AgentId::new("../x");
         assert_eq!(
-            claude.subagent(&work_path, &hostile).expect("refused"),
+            claude
+                .subagent(&work_path, &never_launched(), &hostile)
+                .expect("refused"),
             None
         );
     }
@@ -3557,7 +3680,7 @@ mod tests {
         write("aaa-new", 5);
         write("mmm-older", 0);
         let found = claude
-            .subagent_file(&work_path, &AgentId::new("a1"))
+            .subagent_file(&work_path, &never_launched(), &AgentId::new("a1"))
             .expect("reads")
             .expect("found");
         assert!(found.to_string_lossy().contains("aaa-new"));

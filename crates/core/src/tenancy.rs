@@ -12,10 +12,11 @@ use crate::model::{
     Checkout, EntryKind, Head, HostedRepo, ListedSession, Presence, Running, ToStop,
 };
 use crate::names::SessionName;
-use crate::ops::{self, Home};
+use crate::ops::{self, Home, Landed};
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, WorktreeState, resolved};
 use crate::ports::{
-    AgentRecord, HostError, Replaced, Reserved, SessionHost, SessionInfo, SessionStatus, Store,
+    AgentRecord, HostError, Launches, Moving, Replaced, Reserved, SessionHost, SessionInfo,
+    SessionStatus, Store,
 };
 use crate::process::parallel_map;
 
@@ -831,7 +832,8 @@ pub(crate) enum Claim {
     Shared(Keeper),
 }
 
-/// What a removal of a worktree or folder was shown to do to the sessions of its agent.
+/// What removing a worktree or folder, or moving a folder, was shown to do to
+/// the session of its agent and what is kept under its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShownHolder {
     pub(crate) fate: SessionFate,
@@ -876,8 +878,9 @@ impl KeptUnder {
     }
 }
 
-/// What goes with an agent that is removed, and proof that no session of its
-/// own was running. Nothing can be deleted before it is reserved.
+/// What goes with an agent that is removed, or on to the repo it is moved to,
+/// and proof that no session of its own was running. Nothing can be done to it
+/// before it is reserved.
 #[derive(Debug)]
 pub(crate) struct Stopped {
     session: Option<DeletableSession>,
@@ -901,7 +904,7 @@ pub(crate) struct Doomed<'a> {
     kept: Option<KeptUnder>,
 }
 
-impl Doomed<'_> {
+impl<'a> Doomed<'a> {
     /// The session goes last, so it is listed for another try when a step
     /// fails. With no session, only a changed record tells of a start since
     /// the look, and then nothing is deleted.
@@ -919,6 +922,96 @@ impl Doomed<'_> {
             session.delete()?;
         }
         Ok(())
+    }
+
+    /// Refused unless all that is kept is the agent's own and its record is of
+    /// the move `by`, so nothing is in the way once its folder was moved.
+    pub(crate) fn leaving(
+        self,
+        name: &SessionName,
+        by: &Moving,
+    ) -> Result<Leaving<'a>, ops::Error> {
+        let Some(KeptUnder { record: old, .. }) = self.kept else {
+            return Err(ops::MoveError::NotItsOwn(name.clone()).into());
+        };
+        match old.record().filter(|record| record.leaving() == Some(by)) {
+            Some(record) => Ok(Leaving {
+                session: self.session,
+                record: Box::new(record.clone()),
+                old,
+            }),
+            None => Err(ops::Error::Changed(name.clone())),
+        }
+    }
+}
+
+/// A [`Doomed`] agent that becomes the one of the repo its folder is moved to.
+pub(crate) struct Leaving<'a> {
+    session: Option<Box<dyn Reserved + 'a>>,
+    old: Deletable,
+    record: Box<AgentRecord>,
+}
+
+impl Leaving<'_> {
+    /// Gives all that is kept under the old name to the agent in the repo,
+    /// but for the activity. The old record goes last, since it alone says
+    /// there was a move, so this can be done again wherever it was cut short.
+    pub(crate) fn hand_over(self, store: &dyn Store, landed: &Landed) -> Result<(), ops::Error> {
+        let Self {
+            session,
+            old,
+            record,
+        } = self;
+        let to = landed.session();
+        let own = OwnConversation::of(store, &old.name)?;
+        let new = record.arriving(landed.by(), &own);
+        let keeps_its_name = *to == old.name;
+        if !keeps_its_name {
+            arrive(store, &old, landed, &new)?;
+            store.move_scratch(&old, to)?;
+            if store.pinned()?.contains(&old.name) {
+                store.pin(to)?;
+            }
+        }
+        if let Some(session) = session {
+            session.delete()?;
+        }
+        let done = if keeps_its_name {
+            store.replace_record(to, old.record(), &new)?
+        } else {
+            store.forget(&old)?
+        };
+        match done {
+            Replaced::Done => Ok(()),
+            Replaced::Changed => Err(ops::Error::Changed(old.name)),
+        }
+    }
+}
+
+/// Stores `new` in the repo, in place of what the same move stored before. The
+/// old agent can have reported another conversation since. Nothing is stored
+/// once another run has forgotten the old record, since `new` was then made
+/// from less than that run had.
+fn arrive(
+    store: &dyn Store,
+    old: &Deletable,
+    landed: &Landed,
+    new: &AgentRecord,
+) -> Result<(), ops::Error> {
+    let to = landed.session();
+    let before = store.record(to)?;
+    if let Some(before) = &before {
+        if !before.has_arrived_by(landed.by()) {
+            return Err(ops::MoveError::NameTaken(to.clone()).into());
+        }
+        // Another run finished the move and started it.
+        if let Launches::Into(_) = before.launches() {
+            return Err(ops::Error::Changed(to.clone()));
+        }
+    }
+    match store.replace_record_from(old, to, before.as_ref(), new)? {
+        Replaced::Done => Ok(()),
+        Replaced::Changed => Err(ops::Error::Changed(to.clone())),
     }
 }
 
@@ -943,7 +1036,18 @@ impl Holder {
                 }));
             }
         };
-        let claim = match Kept::of(svc, &name, |other, _| *other == site)? {
+        let its_repo = match (home, &record) {
+            (Home::Folder(_), Ok(Some(record))) => record
+                .leaving()
+                .filter(|by| by.accounts_for_its_repo())
+                .map(Moving::to),
+            (Home::Folder(_), Ok(None) | Err(_)) | (Home::Worktree(_), _) => None,
+        };
+        let is_it = |other: &Site, _| match other {
+            Site::Main(repo) => Some(repo.root()) == its_repo,
+            Site::Agent(_) | Site::NoRepo(_) => *other == site,
+        };
+        let claim = match Kept::of(svc, &name, is_it)? {
             Kept::Own => Claim::Own {
                 record: record?.map(Box::new),
                 scratch: OwnScratch::look(svc, &name)?,

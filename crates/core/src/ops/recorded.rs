@@ -1,4 +1,4 @@
-use super::{Delivery, Error, Result, Services, drop_seen, is_live, mark_launch};
+use super::{Delivery, Error, Result, Services, Settled, drop_seen, is_live, mark_launch};
 use crate::conversation::OwnConversation;
 use crate::model::Startable;
 use crate::names::{Prompt, SessionName};
@@ -23,10 +23,11 @@ impl<'a> Recorded<'a> {
     /// launched by this one. Closing that needs a lock held across the create.
     pub(super) fn store(
         svc: Services<'a>,
-        at: &'a Startable,
+        at: &'a Settled,
         harness: &dyn Harness,
         prompt: Option<Prompt>,
     ) -> Result<Self> {
+        let at = at.at();
         if is_live(svc, &at.name())? {
             return Err(HostError::Live(at.name()).into());
         }
