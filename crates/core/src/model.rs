@@ -1,8 +1,9 @@
 use std::borrow::Cow;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use crate::names::{BranchName, HostName, NameError, NameLimit, SessionName, Title};
+use crate::names::{BranchName, GivenTitle, HostName, NameError, NameLimit, SessionName, Title};
 use crate::paths::{AgentDir, AgentWorktree, OwnFolder, RepoRoot};
 use crate::ports::{Identity, SessionInfo};
 
@@ -84,10 +85,32 @@ pub enum EntryKind {
     /// An agent with no repo, named after the folder it works in.
     NoRepo {
         folder: Hosting<OwnFolder>,
-        /// `None` when its record is lost or has no task.
-        title: Option<Title>,
+        about: OneOff,
         session: Option<SessionInfo>,
     },
+}
+
+/// What is known of an agent with no repo beyond where it works.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OneOff {
+    /// When its folder was made. Not every filesystem keeps that.
+    pub made: Option<SystemTime>,
+    /// `None` when its record is lost or has no task.
+    pub typed: Option<Title>,
+    /// Of the conversation it is in, once its harness gives one.
+    pub given: Option<GivenTitle>,
+}
+
+impl OneOff {
+    fn title(&self) -> Option<&Title> {
+        let given = self.given.as_ref().map(GivenTitle::title);
+        given.or(self.typed.as_ref())
+    }
+
+    /// What was typed, when it goes by another title.
+    pub fn typed_beside(&self) -> Option<&Title> {
+        self.given.as_ref().and(self.typed.as_ref())
+    }
 }
 
 /// An agent's directory and the session name the host takes for it.
@@ -320,7 +343,8 @@ impl Pin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Called<'a> {
     Name(&'a SessionName),
-    /// Anything typed, so it can be far longer than a name.
+    /// What was typed to start it, or what its harness calls it. It can be far
+    /// longer than a name.
     Title(&'a Title),
 }
 
@@ -515,16 +539,14 @@ impl Entry {
     }
 
     pub fn called(&self) -> Called<'_> {
-        match &self.kind {
-            EntryKind::NoRepo {
-                title: Some(title), ..
-            } => Called::Title(title),
-            EntryKind::NoRepo { title: None, .. }
-            | EntryKind::Main { .. }
+        let title = match &self.kind {
+            EntryKind::NoRepo { about, .. } => about.title(),
+            EntryKind::Main { .. }
             | EntryKind::Agent { .. }
             | EntryKind::Adopted { .. }
-            | EntryKind::Orphan { .. } => Called::Name(&self.name),
-        }
+            | EntryKind::Orphan { .. } => None,
+        };
+        title.map_or(Called::Name(&self.name), Called::Title)
     }
 
     /// The main checkout reads best as its branch.
@@ -536,18 +558,30 @@ impl Entry {
     }
 
     /// Pinned first (in pin order), then the main checkout, then live,
-    /// exited and idle entries, then by name.
-    fn sort_key(&self) -> (bool, Option<Pin>, bool, u8, String) {
-        let state = match self.presence() {
-            Some(Presence::Live) => 0,
-            Some(Presence::Exited) => 1,
-            None => 2,
+    /// exited and idle entries, then by name. Agents with no repo are newest
+    /// first whatever their state, then those whose folder's age isn't known.
+    fn sort_key(
+        &self,
+    ) -> (
+        bool,
+        Option<Pin>,
+        bool,
+        u8,
+        Reverse<Option<SystemTime>>,
+        String,
+    ) {
+        let (state, made) = match (&self.kind, self.presence()) {
+            (EntryKind::NoRepo { about, .. }, _) => (0, about.made),
+            (_, Some(Presence::Live)) => (0, None),
+            (_, Some(Presence::Exited)) => (1, None),
+            (_, None) => (2, None),
         };
         (
             self.pin.is_none(),
             self.pin,
             !self.is_main(),
             state,
+            Reverse(made),
             self.name.as_str().to_lowercase(),
         )
     }
@@ -563,11 +597,12 @@ pub enum RepoKey {
 }
 
 impl RepoKey {
-    pub fn name(&self) -> Cow<'_, str> {
+    /// `None` for the agents with no repo.
+    pub fn name(&self) -> Option<Cow<'_, str>> {
         match self {
-            Self::Root(root) => root.name(),
-            Self::Orphan(name) => Cow::Borrowed(name.as_str()),
-            Self::NoRepo => Cow::Borrowed("no repo"),
+            Self::Root(root) => Some(root.name()),
+            Self::Orphan(name) => Some(Cow::Borrowed(name.as_str())),
+            Self::NoRepo => None,
         }
     }
 
@@ -632,7 +667,7 @@ impl Repo {
         &self.key
     }
 
-    pub fn name(&self) -> Cow<'_, str> {
+    pub fn name(&self) -> Option<Cow<'_, str>> {
         self.key.name()
     }
 
@@ -708,6 +743,13 @@ impl Snapshot {
 
     pub fn entry(&self, name: &SessionName) -> Option<(&Repo, &Entry)> {
         self.entries().find(|(_, e)| &e.name == name)
+    }
+
+    /// The entry of an agent called `name`, ignoring case, as a new one's name
+    /// is compared.
+    pub fn namesake(&self, name: &str) -> Option<&Entry> {
+        let mut entries = self.entries().map(|(_, entry)| entry);
+        entries.find(|entry| entry.name.as_str().eq_ignore_ascii_case(name))
     }
 
     /// Pinned entries in pin order.

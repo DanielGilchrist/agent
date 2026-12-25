@@ -93,7 +93,7 @@ fn a_repo_row_cant_be_marked() {
         .expect("loaded")
         .repos()
         .iter()
-        .find(|r| r.name() == "helpcentre0")
+        .find(|r| r.name().as_deref() == Some("helpcentre0"))
         .expect("a repo")
         .key()
         .clone();

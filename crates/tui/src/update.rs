@@ -13,7 +13,7 @@ use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, Sess
 use agent_core::ops::{Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed};
 use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path};
 use agent_core::ports::{
-    ActivityDetail, ClientId, Listing, Observation, Probe, TranscriptStamp, Unlisted,
+    ActivityDetail, ClientId, Listing, Log, Observation, Probe, ReadTo, TranscriptStamp, Unlisted,
 };
 use agent_core::tenancy::SessionFate;
 use agent_term::{CellPos, encode_key, encode_mouse};
@@ -41,7 +41,7 @@ use crate::switcher::{
     self, PULLS_REFRESH, PULLS_STALE_ON_OPEN, PullAsk, SwitchRow, Switcher, Unavailable,
 };
 use crate::touched::Baseline;
-use crate::track::{Compose, Found, ImagePaste, Probed, Seen, Starting};
+use crate::track::{Compose, Found, ImagePaste, Probed, Seen, Starting, TitleReading, Titled};
 use crate::tree::ChangesView;
 use crate::typed::{Columns, Message};
 use crate::worker::{
@@ -171,6 +171,12 @@ pub enum Effect {
         /// The file as the last read found it, so nothing is read while it is
         /// unchanged.
         seen: Option<TranscriptStamp>,
+    },
+    /// Read the conversation at `at` past `from` for its title.
+    ReadTitle {
+        name: SessionName,
+        at: TranscriptRef,
+        from: Option<ReadTo>,
     },
     /// Attach to an existing session (resurrecting it if it exited).
     Attach {
@@ -341,16 +347,26 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             on_probed(m, &name, &standing, result);
             Vec::new()
         }
-        Msg::Subagent { name, id, detail } => {
-            if let Some(watched) = m
-                .agents
-                .get_mut(&name)
-                .and_then(|t| t.subagents.get_mut(&id))
-            {
-                watched.watch.log = Some(detail);
-            }
+        Msg::TitleRead { name, at, result } => {
+            on_title_read(m, &name, &at, result);
             Vec::new()
         }
+        Msg::Subagent { name, id, detail } => {
+            on_subagent(m, &name, &id, detail);
+            Vec::new()
+        }
+    }
+}
+
+fn on_subagent(
+    m: &mut Model,
+    name: &SessionName,
+    id: &AgentId,
+    detail: Result<Option<Log>, Cause>,
+) {
+    let tracked = m.agents.get_mut(name);
+    if let Some(watched) = tracked.and_then(|t| t.subagents.get_mut(id)) {
+        watched.watch.log = Some(detail);
     }
 }
 
@@ -476,6 +492,65 @@ fn probe_transcripts(m: &mut Model) -> Vec<Effect> {
                 standing,
                 seen,
             }
+        })
+        .collect()
+}
+
+/// A conversation was read for its title. One found is kept already, and shows
+/// with the next snapshot.
+fn on_title_read(
+    m: &mut Model,
+    name: &SessionName,
+    at: &TranscriptRef,
+    result: Result<Option<ReadTo>, Cause>,
+) {
+    let when = m.clock.mono();
+    let Some(titled) = m.agents.get_mut(name).and_then(|t| t.titled.as_mut()) else {
+        return;
+    };
+    let asked = match titled.reading {
+        TitleReading::Asked(presence) if titled.at == *at => presence,
+        _ => return,
+    };
+    match result {
+        Ok(to) => titled.reading = TitleReading::Read { to, when, asked },
+        Err(why) => {
+            titled.reading = TitleReading::Failed;
+            let called = m.called(name);
+            let why = why.says(m);
+            m.error(format!("couldn't read {called}'s title: {why}"));
+        }
+    }
+}
+
+/// Asks for a read of the conversation of each agent with no repo that may
+/// have a title not read yet.
+fn read_titles(m: &mut Model) -> Vec<Effect> {
+    let Some(one_offs) = m.snapshot().and_then(|s| s.repo(&RepoKey::NoRepo)) else {
+        return Vec::new();
+    };
+    let now = m.clock.mono();
+    let due: Vec<_> = one_offs
+        .entries()
+        .iter()
+        .filter_map(|entry| {
+            let name = entry.name();
+            let at = m.activity(name)?.transcript()?;
+            let presence = entry.presence();
+            let last = m.tracked(name).and_then(|t| t.titled.as_ref());
+            let last = last.filter(|last| last.at == *at);
+            let from = last.and_then(Titled::read_to).cloned();
+            last.is_none_or(|last| last.due(presence, now))
+                .then(|| (name.clone(), at.clone(), presence, from))
+        })
+        .collect();
+    due.into_iter()
+        .map(|(name, at, presence, from)| {
+            m.track(&name).titled = Some(Titled {
+                at: at.clone(),
+                reading: TitleReading::Asked(presence),
+            });
+            Effect::ReadTitle { name, at, from }
         })
         .collect()
 }
@@ -903,6 +978,7 @@ fn tick_effects(m: &mut Model) -> Vec<Effect> {
     effects.extend(read_activity(m));
     effects.extend(read_command_output(m));
     effects.extend(probe_transcripts(m));
+    effects.extend(read_titles(m));
     effects.extend(read_document(m));
     effects.extend(check_dir(m));
     effects
@@ -3122,17 +3198,10 @@ fn view_key(m: &mut Model, key: &KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::BackTab | KeyCode::Char('h') => return Some(cycle_panel(m, Direction::Back)),
         KeyCode::Char('+') => m.screen = Screen::Full,
         KeyCode::Char('_') => m.screen = Screen::Split,
-        KeyCode::Char('.') if m.view == View::Pinned => {
-            m.info(says(
-                "pinned lists every pin · . filters the repo and agents tabs",
-            ));
-        }
-        KeyCode::Char('.') if matches!(m.view, View::NeedsYou(_)) => {
-            m.info(says(
-                "the inbox lists every waiting agent · . filters the repo and agents tabs",
-            ));
-        }
-        KeyCode::Char('.') => m.visibility = m.visibility.toggled(),
+        KeyCode::Char('.') => match m.unfiltered() {
+            Some(why) => m.info(says(why)),
+            None => m.visibility = m.visibility.toggled(),
+        },
         _ => return None,
     }
     Some(Vec::new())
@@ -3689,7 +3758,7 @@ fn edit_query(query: &mut Query, key: &KeyEvent, len: usize, keys: &Sendable) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pick {
     /// A repo the sidebar shows: ⏎ focuses it.
-    Listed(RepoKey),
+    Listed(RepoRoot),
     /// A catalogue repo the sidebar doesn't show: ⏎ lists it.
     Found(RepoRoot),
     /// A typed path: ⏎ lists the repo holding it. Whether it is one is
@@ -3751,12 +3820,12 @@ pub fn picker_matches(m: &Model, query: &str) -> Picks {
         .map(|s| {
             s.repos()
                 .iter()
-                .filter(|r| r.key().root().is_some())
-                .filter(|r| fuzzy_match(query, &r.name()).is_some())
-                .map(|r| {
+                .filter_map(|r| r.key().root())
+                .filter(|root| fuzzy_match(query, &root.name()).is_some())
+                .map(|root| {
                     (
-                        match_rank(&r.name(), &query_lower),
-                        Pick::Listed(r.key().clone()),
+                        match_rank(&root.name(), &query_lower),
+                        Pick::Listed(root.clone()),
                     )
                 })
                 .collect()
@@ -4182,8 +4251,8 @@ fn on_picker_key(m: &mut Model, mut query: Query, key: &KeyEvent) -> Vec<Effect>
     match key.code {
         KeyCode::Esc | KeyCode::Tab => return Vec::new(),
         KeyCode::Enter => match query.pick(rows).cloned() {
-            Some(Pick::Listed(key)) => {
-                m.select_repo(&key);
+            Some(Pick::Listed(root)) => {
+                m.select_repo(&RepoKey::Root(root));
                 return Vec::new();
             }
             Some(Pick::Found(root)) => {
@@ -4693,7 +4762,7 @@ mod tests {
         let obs = Observation {
             folders: vec![agent_core::discover::SeenFolder {
                 folder: folder.clone(),
-                title: None,
+                about: agent_core::model::OneOff::default(),
             }],
             ..Observation::default()
         };
@@ -4861,8 +4930,8 @@ mod tests {
         assert_eq!(
             picker_matches(&m, ""),
             Picks::Rows(vec![
-                Pick::Listed(RepoKey::Root(root("/src/api"))),
-                Pick::Listed(RepoKey::Root(root("/src/web"))),
+                Pick::Listed(root("/src/api")),
+                Pick::Listed(root("/src/web")),
                 Pick::Found(root("/srv/code/tools")),
             ]),
             "api isn't offered twice"
@@ -4885,7 +4954,7 @@ mod tests {
         assert_eq!(
             picker_matches(&m, "api"),
             Picks::Rows(vec![
-                Pick::Listed(RepoKey::Root(root("/src/api"))),
+                Pick::Listed(root("/src/api")),
                 Pick::Found(root("/srv/api")),
                 Pick::Found(root("/srv/apis")),
             ])
@@ -6412,7 +6481,7 @@ mod tests {
         type_text(&mut m, "web");
         assert!(matches!(
             derived(&m).submission,
-            Submission::Blocked(Blocked::InAnotherRepo(repo)) if repo == "api"
+            Submission::Blocked(Blocked::InAnotherRepo(repo)) if repo.name().as_deref() == Some("api")
         ));
     }
 
@@ -6544,6 +6613,19 @@ mod tests {
     }
 
     #[test]
+    fn a_name_an_agent_has_in_another_case_is_never_offered_or_submitted() {
+        let mut m = model(&[]);
+        open_form(&mut m);
+        type_text(&mut m, "FIX");
+        assert!(derived(&m).name.eq_ignore_ascii_case("fix-2"));
+        update(&mut m, key(KeyCode::Tab));
+        type_text(&mut m, "Fix");
+        let taken = NameCheck::OtherCase(name("fix"));
+        assert_eq!(derived(&m).check, taken);
+        assert!(update(&mut m, key(KeyCode::Enter)).is_empty());
+    }
+
+    #[test]
     fn overlong_names_cant_be_submitted() {
         let mut m = model(&[]);
         open_form(&mut m);
@@ -6592,7 +6674,7 @@ mod tests {
             let mut activities = HashMap::new();
             for (agent, state) in states {
                 let mut activity = reported(state.clone(), 5);
-                activity.current = Some(current());
+                activity.current = Some(current().into());
                 activity.interrupts = InterruptSignal::Transcript;
                 activities.insert(name(agent), activity);
             }
@@ -6640,7 +6722,7 @@ mod tests {
 
         fn newer(m: &mut Model) {
             let mut newer = reported(working(), 0);
-            newer.current = Some(current());
+            newer.current = Some(current().into());
             newer.interrupts = InterruptSignal::Transcript;
             newer.events = 2;
             update(m, Msg::Activities(HashMap::from([(name(WORKER), newer)])));
@@ -7145,7 +7227,7 @@ mod tests {
         assert!(matches!(&derived(&m).check, NameCheck::Idle { .. }));
         update(&mut m, key_with(KeyCode::Char('u'), KeyModifiers::CONTROL));
         type_text(&mut m, "web");
-        assert!(matches!(&derived(&m).check, NameCheck::MainCheckout { .. }));
+        assert!(matches!(&derived(&m).check, NameCheck::MainCheckout(_)));
         assert!(update(&mut m, key(KeyCode::Enter)).is_empty());
     }
 
@@ -7156,7 +7238,7 @@ mod tests {
         type_text(&mut m, "go");
         update(&mut m, key(KeyCode::Tab));
         type_text(&mut m, "api");
-        assert!(matches!(derived(&m).check, NameCheck::MainCheckout { .. }));
+        assert!(matches!(derived(&m).check, NameCheck::MainCheckout(_)));
         assert!(update(&mut m, key(KeyCode::Enter)).is_empty());
     }
 
@@ -11410,4 +11492,5 @@ mod tests {
     mod pull_requests;
     mod restart;
     mod send_edit;
+    mod titles;
 }

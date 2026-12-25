@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::ffi::OsStr;
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -10,11 +11,11 @@ use agent_core::brand::{self, says};
 use agent_core::command;
 use agent_core::config::Config;
 use agent_core::editor::{Editor, EditorError, Target};
-use agent_core::model::{Entry, ListedSession, Presence, Removable, RepoKey};
+use agent_core::model::{Entry, ListedSession, Presence, Removable};
 use agent_core::names::{AgentName, BranchName, Checkout, InvalidPrompt, Prompt, SessionName};
 use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, Consent, Deletes, Delivery, DoomedBranch, Hazard,
-    Hazardous, Launch, Own, OwnRemoval, Planned, Reached, RemovalPlan, Removed, Services,
+    Hazardous, Launch, MadeIn, Own, OwnRemoval, Planned, Reached, RemovalPlan, Removed, Services,
 };
 use agent_core::paths::{self, Layout, RepoRoot, WorktreeState};
 use agent_core::ports::{
@@ -114,7 +115,8 @@ enum Cmd {
         /// Start without a prompt and without opening $EDITOR
         #[arg(long)]
         no_prompt: bool,
-        /// Repo for a new worktree (defaults to the one containing the cwd)
+        /// Repo for a new worktree (defaults to the one containing the cwd). Refuses the name of
+        /// a one-off
         #[arg(long)]
         repo: Option<PathBuf>,
         /// Print `headless_session:`, `headless_cwd:` and a `headless_arg:` line per argument of
@@ -122,7 +124,7 @@ enum Cmd {
         #[arg(long)]
         headless: bool,
     },
-    /// Start an agent with no repo, in an empty folder of its own.
+    /// Start a one-off, an agent in an empty folder of its own.
     ///
     /// It is named after its task. It waits up to 30 seconds for the harness, and says why if that
     /// can't run. With no terminal to attach, it then returns
@@ -602,11 +604,14 @@ fn dir_arg(path: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 fn repo_arg(svc: Services<'_>, repo: Option<PathBuf>) -> Result<Option<RepoRoot>> {
-    let dir = match repo {
-        Some(repo) => repo,
-        None => cwd()?,
-    };
-    Ok(ops::repo_for(svc, &dir)?)
+    match repo {
+        Some(path) => asked_repo(svc, path).map(Some),
+        None => Ok(ops::repo_for(svc, &cwd()?)?),
+    }
+}
+
+fn asked_repo(svc: Services<'_>, path: PathBuf) -> Result<RepoRoot> {
+    Ok(ops::repo_for(svc, &path)?.ok_or(ops::Error::NotARepo(path))?)
 }
 
 /// The session for the agent worktree, own folder or repo checkout containing
@@ -803,12 +808,20 @@ fn attach(
     svc: Services<'_>,
     name: &Attachable,
     seed: Seed,
-    repo: Option<&RepoRoot>,
+    repo: Option<PathBuf>,
     frontend: Frontend,
     harness: &dyn Harness,
 ) -> Result<()> {
+    let (asked, here);
+    let made_in = if let Some(path) = repo {
+        asked = asked_repo(svc, path)?;
+        MadeIn::Asked(&asked)
+    } else {
+        here = repo_arg(svc, None)?;
+        MadeIn::Here(here.as_ref())
+    };
     let plan = match name {
-        Attachable::Agent(agent) => ops::plan(svc, agent, repo)?,
+        Attachable::Agent(agent) => ops::plan(svc, agent, made_in)?,
         Attachable::Session(session) => ops::plan_session(svc, session)?,
     };
     let task = match (seed, frontend, plan.new_worktree()) {
@@ -1296,10 +1309,7 @@ fn ls(svc: Services<'_>) -> Result<()> {
             let path = e
                 .path()
                 .map_or_else(|| "-".into(), |p| p.display().to_string());
-            let group = match repo.key() {
-                RepoKey::Root(_) | RepoKey::Orphan(_) => repo.name().into_owned(),
-                RepoKey::NoRepo => "-".into(),
-            };
+            let group = repo.name().map_or_else(|| "-".into(), Cow::into_owned);
             [group, e.name().to_string(), state.into(), pin, path]
         })
         .collect();
@@ -1622,17 +1632,14 @@ fn run(command: Cmd, harness: Option<&HarnessId>) -> Result<()> {
             no_prompt,
             repo,
             headless,
-        } => {
-            let repo = repo_arg(svc, repo)?;
-            attach(
-                svc,
-                &name,
-                Seed::from_args(prompt, seed, no_prompt, editor),
-                repo.as_ref(),
-                Frontend::from_flag(headless),
-                harness,
-            )
-        }
+        } => attach(
+            svc,
+            &name,
+            Seed::from_args(prompt, seed, no_prompt, editor),
+            repo,
+            Frontend::from_flag(headless),
+            harness,
+        ),
         Cmd::New { task, file } => new_command(
             svc,
             task,

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 use crate::activity::{Activity, Current, Talk, TranscriptRef};
-use crate::names::SessionName;
+use crate::names::{GivenTitle, SessionName};
 use crate::ports::{Launches, Store, StoreError};
 
 /// Which conversation is an agent's own. Several agents can work in one
@@ -78,8 +78,17 @@ fn current(launches: &Launches, activity: Option<&Activity>) -> Option<Current> 
     };
     let talk = Talk::Unspoken;
     activity
-        .and_then(|activity| activity.current.clone())
+        .and_then(|activity| Some(activity.current.as_ref()?.current.clone()))
         .or(launched_into.map(|at| Current { at, talk }))
+}
+
+/// What its harness calls the conversation of an agent whose record says
+/// `launches`, once that was read.
+pub(crate) fn title<'a>(launches: &Launches, activity: &'a Activity) -> Option<&'a GivenTitle> {
+    match launches {
+        Launches::Never | Launches::Continuing { .. } => None,
+        Launches::Unrecorded | Launches::Into(_) => activity.current.as_ref()?.title.as_ref(),
+    }
 }
 
 /// An agent other than `name` that was last in the conversation at `at` too.

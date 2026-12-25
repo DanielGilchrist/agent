@@ -17,7 +17,7 @@ use crate::contents::first_commit::{FirstCommitError, Listed};
 use crate::contents::{NestedRepo, Unsaved, Work};
 use crate::conversation::OwnConversation;
 use crate::model::{self, Head, HostedWorktree, ListedSession, Running, Startable, Worktree};
-use crate::names::{BranchName, HostName, NameLimit, Prompt, PullRequest, SessionName};
+use crate::names::{BranchName, GivenTitle, HostName, NameLimit, Prompt, PullRequest, SessionName};
 use crate::ops::{Backend, Services};
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Searchable};
 use crate::ports::{
@@ -25,10 +25,11 @@ use crate::ports::{
     CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase,
     Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError, HarnessId, Harnesses, Hint,
     HostError, Identity, LaunchCtx, LaunchId, Launching, ListError, Listing, Liveness, LocalBranch,
-    Lookup, Maker, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, RemoteBranch,
-    RemoteRef, Rendering, Replaced, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo,
-    SessionStatus, StartedRepo, Stop, Store, StoreError, Survivor, SurvivorState, TranscriptStamp,
-    Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
+    Lookup, Maker, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, ReadTo,
+    RemoteBranch, RemoteRef, Rendering, Replaced, RepoWorktrees, Reserved, Seen, SessionHost,
+    SessionInfo, SessionStatus, StartedRepo, Stop, Store, StoreError, Survivor, SurvivorState,
+    TitleRead, TranscriptStamp, Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts,
+    WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
@@ -1328,6 +1329,18 @@ impl Store for MemStore {
         Ok(())
     }
 
+    fn entitle(
+        &self,
+        name: &SessionName,
+        at: &TranscriptRef,
+        title: &GivenTitle,
+    ) -> Result<(), StoreError> {
+        if let Some(activity) = self.activities.lock().expect("lock").get_mut(name) {
+            *activity = activity.clone().entitled(at, title.clone());
+        }
+        Ok(())
+    }
+
     fn activity(&self, name: &SessionName) -> Result<Option<Activity>, StoreError> {
         Ok(self.activities.lock().expect("lock").get(name).cloned())
     }
@@ -1430,6 +1443,8 @@ pub struct FakeHarness {
     /// What a probe of a transcript finds, unless it asks about any of the
     /// calls in `calls`.
     pub probe: Mutex<Probe>,
+    /// The title every conversation is given.
+    pub title: Mutex<Option<GivenTitle>>,
     /// The calls its transcript shows, and how far they got.
     pub calls: Mutex<BTreeMap<ToolId, CallSeen>>,
     /// Processes left running after their session was killed, by workdir.
@@ -1463,6 +1478,7 @@ impl FakeHarness {
             id: "fake".parse().expect("parses"),
             active: AtomicBool::new(false),
             probe: Mutex::new(Probe::NoTranscript),
+            title: Mutex::default(),
             calls: Mutex::default(),
             survivors: Lurkers::default(),
             stop: Arc::new(Mutex::new(Stopping::Works)),
@@ -1649,6 +1665,19 @@ impl Harness for FakeHarness {
             Some(seen) => Probe::Calls(TranscriptStamp::new(10, None), seen),
             None => self.probe.lock().expect("lock").clone(),
         })
+    }
+
+    fn title(
+        &self,
+        at: &TranscriptRef,
+        _: Option<&ReadTo>,
+    ) -> Result<Option<TitleRead>, HarnessError> {
+        let newest = self.title.lock().expect("lock").clone();
+        let to = ReadTo {
+            file: at.path().into(),
+            bytes: 10,
+        };
+        Ok(Some(TitleRead { newest, to }))
     }
 }
 

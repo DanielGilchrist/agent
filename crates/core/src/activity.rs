@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::names::GivenTitle;
 use crate::ports::UsersWords;
 
 mod standing;
@@ -283,6 +284,21 @@ pub enum Talk {
 pub struct Current {
     pub at: TranscriptRef,
     pub talk: Talk,
+}
+
+/// The conversation an agent is in, and what its harness calls it once that
+/// was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InConversation {
+    pub current: Current,
+    pub title: Option<GivenTitle>,
+}
+
+impl From<Current> for InConversation {
+    fn from(current: Current) -> Self {
+        let title = None;
+        Self { current, title }
+    }
 }
 
 /// Which of an agent's launches this is.
@@ -1117,7 +1133,7 @@ pub struct Activity {
     stopped_early: BTreeMap<AgentId, SystemTime>,
     pub session: Session,
     /// The one the harness was launched into or last reported from.
-    pub current: Option<Current>,
+    pub current: Option<InConversation>,
     /// The transcripts the conversation left when it moved to processes that
     /// weren't launched for it, until the agent is seen back in one. What the
     /// processes it left still report no longer speaks for the agent.
@@ -1249,13 +1265,23 @@ impl Activity {
     }
 
     pub fn transcript(&self) -> Option<&TranscriptRef> {
-        self.current.as_ref().map(|current| &current.at)
+        self.current.as_ref().map(|now| &now.current.at)
     }
 
     /// The transcripts it was in before the one it is in now, and when it
     /// left them.
     pub fn earlier(&self) -> &BTreeMap<TranscriptRef, SystemTime> {
         &self.earlier
+    }
+
+    /// With `title` for the conversation at `at`. One it isn't in any more
+    /// changes nothing.
+    #[must_use]
+    pub fn entitled(mut self, at: &TranscriptRef, title: GivenTitle) -> Self {
+        if let Some(conversing) = self.current.as_mut().filter(|now| now.current.at == *at) {
+            conversing.title = Some(title);
+        }
+        self
     }
 
     /// Whether the user has given the agent a prompt.
@@ -1309,7 +1335,10 @@ impl Activity {
                     .collect(),
                 current: previous
                     .current
-                    .map(|current| Current { at: to, ..current }),
+                    .map(|InConversation { current, title }| InConversation {
+                        current: Current { at: to, ..current },
+                        title,
+                    }),
                 ..previous
             },
             (Some(previous), Sender::Current) => previous,
@@ -1328,7 +1357,7 @@ impl Activity {
         }
         if was_in.as_ref() != activity.transcript() {
             activity.earlier.extend(was_in.map(|left| (left, now)));
-            if let Some(current) = &activity.current {
+            if let Some(InConversation { current, .. }) = &activity.current {
                 activity.earlier.remove(&current.at);
             }
         }
@@ -1346,13 +1375,18 @@ impl Activity {
     /// Follows the agent to the conversation `event` came from.
     fn converse(&mut self, event: &MainEvent, at: Option<TranscriptRef>) {
         if let MainEvent::Launched(Launched::Into { opens, .. }) = event {
-            self.current = Some(opens.clone());
+            let known = self.current.take();
+            let known = known.filter(|known| known.current.at == opens.at);
+            self.current = Some(InConversation {
+                current: opens.clone(),
+                title: known.and_then(|known| known.title),
+            });
         } else if let Some(at) = at.filter(|at| self.transcript() != Some(at)) {
             let talk = Talk::Unspoken;
-            self.current = Some(Current { at, talk });
+            self.current = Some(Current { at, talk }.into());
         }
-        if let (MainEvent::Prompted(_), Some(current)) = (event, &mut self.current) {
-            current.talk = Talk::Spoken;
+        if let (MainEvent::Prompted(_), Some(conversing)) = (event, &mut self.current) {
+            conversing.current.talk = Talk::Spoken;
         }
     }
 
@@ -1986,6 +2020,8 @@ struct Stored {
     #[serde(default)]
     talk: Option<Talk>,
     #[serde(default)]
+    title: Option<GivenTitle>,
+    #[serde(default)]
     left_behind: BTreeSet<TranscriptRef>,
     #[serde(default)]
     earlier: Option<BTreeMap<TranscriptRef, SystemTime>>,
@@ -2018,6 +2054,8 @@ struct Written {
     session: Session,
     transcript: Option<TranscriptRef>,
     talk: Option<Talk>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<GivenTitle>,
     left_behind: BTreeSet<TranscriptRef>,
     earlier: BTreeMap<TranscriptRef, SystemTime>,
     interrupts: InterruptSignal,
@@ -2032,7 +2070,12 @@ impl From<Activity> for Written {
             Join::Fresh(pid) => Some(pid.get()),
             Join::Untraced => None,
         };
-        let (transcript, talk) = activity.current.map(|c| (c.at, c.talk)).unzip();
+        let (transcript, talk, title) = match activity.current {
+            Some(InConversation { current, title }) => {
+                (Some(current.at), Some(current.talk), title)
+            }
+            None => (None, None, None),
+        };
         Self {
             state: activity.state,
             since: activity.since,
@@ -2048,6 +2091,7 @@ impl From<Activity> for Written {
             session: activity.session,
             transcript,
             talk,
+            title,
             left_behind: activity.left_behind,
             earlier: activity.earlier,
             interrupts: activity.interrupts,
@@ -2172,6 +2216,7 @@ impl From<Stored> for Activity {
             session,
             transcript,
             talk,
+            title,
             left_behind,
             earlier,
             interrupts,
@@ -2211,7 +2256,10 @@ impl From<Stored> for Activity {
             commands,
             stopped_early,
             session: session.unwrap_or_else(|| legacy_session(booting, launcher, launched)),
-            current: transcript.map(|at| Current { at, talk }),
+            current: transcript.map(|at| InConversation {
+                current: Current { at, talk },
+                title,
+            }),
             earlier: earlier
                 .unwrap_or_else(|| left_behind.iter().map(|at| (at.clone(), heard)).collect()),
             left_behind,
@@ -3345,7 +3393,7 @@ mod tests {
         ] {
             let with = |interrupts, transcript: Option<&TranscriptRef>| Activity {
                 interrupts,
-                current: transcript.map(|at| unspoken(at.as_str())),
+                current: transcript.map(|at| unspoken(at.as_str()).into()),
                 ..activity.clone()
             };
             assert_eq!(
@@ -4427,7 +4475,7 @@ mod tests {
 
     #[test]
     fn a_conversation_is_spoken_in_once_prompted_and_a_move_carries_that() {
-        let talk = |reports| run(reports).current.expect("in one").talk;
+        let talk = |reports| run(reports).current.expect("in one").current.talk;
         assert_eq!(talk(vec![(10, main(fresh(7)))]), Talk::Unspoken);
         assert_eq!(talk(talking_in_the_old_transcript()), Talk::Spoken);
         let mut moved = talking_in_the_old_transcript();
@@ -4437,6 +4485,41 @@ mod tests {
         let mut cleared = talking_in_the_old_transcript();
         cleared.push((20, sent_by(7, "cleared", main(MainEvent::Started))));
         assert_eq!(talk(cleared), Talk::Unspoken);
+    }
+
+    #[test]
+    fn a_title_stays_with_its_conversation_through_a_save_and_a_restart_and_no_further() {
+        let old = TranscriptRef::new("old");
+        let titled = || {
+            let titled = run(talking_in_the_old_transcript());
+            let titled = titled.entitled(&old, "Graph".parse().expect("a title"));
+            let saved = serde_json::to_vec(&titled).expect("writes");
+            serde_json::from_slice::<Activity>(&saved).expect("reads")
+        };
+        let after = |event: Reported| {
+            let next = Activity::next(Some(titled()), event, at(20));
+            let now = next.current.expect("in one");
+            (now.current.at, now.title.map(String::from))
+        };
+        let graph = Some("Graph".to_string());
+        assert_eq!(titled().events, run(talking_in_the_old_transcript()).events);
+        assert_eq!(
+            after(Reported::main(launched_into("old", Join::Untraced))),
+            (old.clone(), graph.clone())
+        );
+        let moved = sent_by(99, "new", main(finished(&[]))).continuing(old.clone());
+        assert_eq!(after(moved), (TranscriptRef::new("new"), graph.clone()));
+        let cleared = TranscriptRef::new("cleared");
+        assert_eq!(
+            after(sent_by(7, "cleared", main(MainEvent::Started))),
+            (cleared.clone(), None)
+        );
+        assert_eq!(
+            after(Reported::main(launched_into("cleared", Join::Untraced))),
+            (cleared.clone(), None)
+        );
+        let late = titled().entitled(&cleared, "Other".parse().expect("a title"));
+        assert_eq!(late.current.expect("in one").title.map(String::from), graph);
     }
 
     #[test]

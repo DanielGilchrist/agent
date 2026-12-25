@@ -112,7 +112,7 @@ agent prompt fix-login "Add a test for that too"
 agent rm fix-login
 ```
 
-#### Without a repo
+#### One-offs
 `agent new` starts an agent in an empty folder of its own, for a task that doesn't need a repo. `agent rm` removes it with its folder, and refuses if there are files in it. In the TUI, `N` starts one and `D` removes it
 ```sh
 agent new "Pull last week's GitHub stats and rank them"

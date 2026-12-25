@@ -83,18 +83,22 @@ impl LaunchDir {
 pub(crate) fn own_folder(session: &SessionInfo, layout: &Layout) -> Option<OwnFolder> {
     match LaunchDir::look(session.cwd()?.to_path_buf(), layout) {
         LaunchDir::Known {
-            launched,
-            real,
-            now: Now::Standing,
-        } => [launched, real]
-            .iter()
-            .find_map(|path| layout.enclosing_folder(path)),
+            now: Now::Standing, ..
+        } => launch_folder(session, layout),
         LaunchDir::Known {
             now: Now::RemovedAgent | Now::Gone,
             ..
         }
         | LaunchDir::Unknown => None,
     }
+}
+
+/// As [`own_folder`], whether or not that directory still stands.
+pub(crate) fn launch_folder(session: &SessionInfo, layout: &Layout) -> Option<OwnFolder> {
+    let launched = session.cwd()?;
+    layout
+        .enclosing_folder(launched)
+        .or_else(|| layout.enclosing_folder(&resolved(launched)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4,14 +4,13 @@
 //! nothing is read through a path: a path is opened once, checked on the
 //! handle, and only that [`OutputFile`] is read.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Seek, SeekFrom};
+use std::ops::Range;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use agent_core::activity::TaskId;
@@ -21,7 +20,7 @@ use nix::fcntl::OFlag;
 use nix::unistd::Uid;
 use serde_json::Value;
 
-use crate::{LinePrefixes, Window, read_window, resolved_inside, text_of};
+use crate::{Window, contains, read_whole_lines, read_window, resolved_inside, text_of};
 
 /// How much of the end of a command's output is read.
 pub(crate) const OUTPUT_BYTES: u64 = 64 * 1024;
@@ -392,7 +391,7 @@ struct Session {
 impl Locations {
     /// Where the transcript, or one of its subagents' beside it, says `task`
     /// writes. A request reads at most [`SEARCH_BYTES`] of what hasn't been
-    /// searched, and says `Searching` when that left some. A second request
+    /// searched, but for the end of its last line, and says `Searching` when that left some. A second request
     /// for a session waits for the first and goes on from what it searched.
     pub(crate) fn of(&self, transcript: &Path, task: &TaskId) -> io::Result<Located> {
         let session = {
@@ -445,11 +444,10 @@ impl Session {
                 continue;
             }
             let until = len.min(*done + budget);
-            let mut announced = Vec::new();
-            let (searched, read) = search_lines(&file, *done, until, &mut announced)?;
-            *done = searched;
-            budget = budget.saturating_sub(read);
-            unfinished |= until < len;
+            let (announced, next) = search_lines(&file, *done..until)?;
+            budget = budget.saturating_sub(next - *done);
+            *done = next;
+            unfinished |= (until..len).contains(&next);
             for (id, path) in announced {
                 self.found.entry(id).or_insert(path);
             }
@@ -465,58 +463,16 @@ impl Session {
     }
 }
 
-/// Searches the whole lines of `file` from `from` up to `until`, pushing what
-/// they announce. Gives how far whole lines went, and how much was read. A
-/// last line still being written is left for the next time.
-fn search_lines(
-    file: &Path,
-    from: u64,
-    until: u64,
-    announced: &mut Vec<(String, PathBuf)>,
-) -> io::Result<(u64, u64)> {
+/// Searches the whole lines of `file` that start in `within`, and gives what
+/// they announce and where the next search starts.
+fn search_lines(file: &Path, within: Range<u64>) -> io::Result<(Vec<(String, PathBuf)>, u64)> {
     let mut file = File::open(file)?;
-    file.seek(SeekFrom::Start(from))?;
-    let consumed = Rc::new(Cell::new(0));
-    let reader = Counting {
-        inner: BufReader::new(file.take(until - from)),
-        consumed: Rc::clone(&consumed),
-    };
-    let mut done = from;
-    for line in LinePrefixes::new(reader, RECORD_BYTES) {
-        let line = line?;
-        let whole = line.last() == Some(&b'\n') || line.len() as u64 >= RECORD_BYTES;
-        if !whole {
-            break;
-        }
-        done = from + consumed.get();
-        announced.extend(announcement(&line));
-    }
-    Ok((done, consumed.get()))
-}
-
-/// A reader that counts what its reader consumed.
-struct Counting<R> {
-    inner: R,
-    consumed: Rc<Cell<u64>>,
-}
-
-impl<R: Read> Read for Counting<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.inner.read(buf)?;
-        self.consumed.set(self.consumed.get() + read as u64);
-        Ok(read)
-    }
-}
-
-impl<R: BufRead> BufRead for Counting<R> {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        self.inner.fill_buf()
-    }
-
-    fn consume(&mut self, amount: usize) {
-        self.consumed.set(self.consumed.get() + amount as u64);
-        self.inner.consume(amount);
-    }
+    file.seek(SeekFrom::Start(within.start))?;
+    let mut announced = Vec::new();
+    let next = read_whole_lines(BufReader::new(file), within, RECORD_BYTES, |line| {
+        announced.extend(announcement(line));
+    })?;
+    Ok((announced, next))
 }
 
 /// The transcripts of the subagents of the session `transcript` belongs to.
@@ -551,10 +507,7 @@ fn subagent_transcripts(transcript: &Path) -> io::Result<Vec<PathBuf>> {
 /// starts with what Claude Code says when it moves a command to the
 /// background, and whose `backgroundTaskId`, if it has one, is that task.
 fn announcement(line: &[u8]) -> Option<(String, PathBuf)> {
-    if !line
-        .windows(OUTPUT_MARKER.len())
-        .any(|window| window == OUTPUT_MARKER.as_bytes())
-    {
+    if !contains(line, OUTPUT_MARKER.as_bytes()) {
         return None;
     }
     let record: Value = serde_json::from_slice(line).ok()?;
@@ -1258,6 +1211,20 @@ mod tests {
             locations.of(&file, &task("b1")).expect("reads"),
             at(WHERE_IT_WRITES)
         );
+    }
+
+    #[test]
+    fn the_end_of_a_long_line_still_being_written_is_never_taken_for_a_line() {
+        let long = " ".repeat(usize::try_from(RECORD_BYTES).expect("fits") + 1);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("session.jsonl");
+        std::fs::write(&file, format!("{long}x")).expect("write");
+        let locations = Locations::default();
+        let find = || locations.of(&file, &task("b1")).expect("reads");
+        assert_eq!(find(), Located::Nowhere);
+        let line = announcement_line("b1", Path::new(WHERE_IT_WRITES), "");
+        std::fs::write(&file, format!("{long}x{line}\n")).expect("write");
+        assert_eq!(find(), Located::Nowhere);
     }
 
     #[test]

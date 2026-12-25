@@ -18,7 +18,9 @@ use crate::contents::first_commit::{FirstCommitError, Listed};
 use crate::contents::{FileNumber, NestedRepo, Unsaved};
 use crate::conversation::OwnConversation;
 use crate::model::{self, Head, Presence, Running, Worktree};
-use crate::names::{BranchName, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName};
+use crate::names::{
+    BranchName, GivenTitle, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName,
+};
 use crate::paths::{AgentWorktree, OwnFolder, RepoRoot, Searchable};
 use crate::predecessor::Inheritance;
 use crate::process::{CommandError, LaunchSpec};
@@ -1494,6 +1496,17 @@ pub trait Harness: Send + Sync {
         let _ = (at, standing, seen);
         Ok(Probe::NoTranscript)
     }
+    /// The newest title written in the conversation at `at` past `from`, or
+    /// anywhere in it without one, for a harness that gives them. `None` when
+    /// there is no transcript. Reads files: call it off the UI thread.
+    fn title(
+        &self,
+        at: &TranscriptRef,
+        from: Option<&ReadTo>,
+    ) -> Result<Option<TitleRead>, HarnessError> {
+        let _ = (at, from);
+        Ok(None)
+    }
 }
 
 /// What a background command has printed, as far as its harness can say.
@@ -1630,6 +1643,20 @@ impl TranscriptStamp {
     pub fn new(len: u64, modified: Option<SystemTime>) -> Self {
         Self { len, modified }
     }
+}
+
+/// How far into which file a transcript was read for its title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadTo {
+    pub file: PathBuf,
+    pub bytes: u64,
+}
+
+/// What [`Harness::title`] read, and where the next read starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleRead {
+    pub newest: Option<GivenTitle>,
+    pub to: ReadTo,
 }
 
 /// What reading the end of an agent's transcript found about the activity a
@@ -2416,6 +2443,14 @@ pub trait Store: Send + Sync {
     /// Applies what `name`'s transcript showed to its activity. One that has
     /// moved on since `to` was proved is left alone.
     fn apply(&self, name: &SessionName, to: &Move) -> Result<(), StoreError>;
+    /// Keeps `title` with `name`'s activity while it is still in the
+    /// conversation at `at`.
+    fn entitle(
+        &self,
+        name: &SessionName,
+        at: &TranscriptRef,
+        title: &GivenTitle,
+    ) -> Result<(), StoreError>;
     /// The sessions that have a record, without reading the records.
     fn recorded(&self) -> Result<Vec<SessionName>, StoreError>;
     /// `name`'s latest activity, if it has any.

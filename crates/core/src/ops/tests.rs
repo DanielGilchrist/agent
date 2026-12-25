@@ -1687,11 +1687,11 @@ fn a_listed_repo_shows_with_nothing_running_until_its_forgotten() {
     let repo = &snap.repos()[0];
     assert_eq!(
         (
-            repo.name().as_ref(),
+            repo.name().as_deref(),
             repo.entries().len(),
             repo.first().presence()
         ),
-        ("api", 1, None)
+        (Some("api"), 1, None)
     );
     assert_eq!(
         unlist_repo(svc, &root).expect("succeeds").unlisting,
@@ -2506,6 +2506,7 @@ mod no_repo;
 mod removal;
 mod restart;
 mod start_no_repo;
+mod taken;
 
 fn branches(names: &[&str]) -> BTreeSet<BranchName> {
     names.iter().map(|n| branch(n)).collect()

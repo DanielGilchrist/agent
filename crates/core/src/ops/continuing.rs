@@ -7,9 +7,9 @@ use crate::names::Title;
 use crate::ports::AgentRecord;
 use crate::predecessor::{Inheritance, Predecessor};
 
-/// What there is of `from` now. Refused when nothing is left, or when the first
-/// line of the task on its record isn't the one shown, which a record that went
-/// or was replaced changes.
+/// What there is of `from` now. Refused when nothing is left, or when what was
+/// typed to start it, by its record, isn't what `from` has, which a record that
+/// went or was replaced changes.
 pub(super) fn inheritance(svc: Services<'_>, from: &Predecessor) -> Result<Inheritance> {
     let name = from.name();
     moving::unmoved(svc, &name)?;

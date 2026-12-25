@@ -8,7 +8,7 @@ use agent_core::activity::{
     Session, State, Subagent, Tool, ToolId, TranscriptRef,
 };
 use agent_core::discover::{Observation, SeenFolder, assemble};
-use agent_core::model::{Head, Worktree};
+use agent_core::model::{Head, OneOff, Worktree};
 use agent_core::names::{SessionName, Title};
 use agent_core::paths::{Layout, RepoRoot};
 use agent_core::ports::{
@@ -662,7 +662,10 @@ pub fn fleet_with(
             .chain(idle)
             .map(|(folder, task)| SeenFolder {
                 folder: layout.own_folder(folder.parse().expect("parses")),
-                title: task.and_then(|task| Title::of(&task.parse().expect("parses"))),
+                about: OneOff {
+                    typed: task.and_then(|task| Title::of(&task.parse().expect("parses"))),
+                    ..OneOff::default()
+                },
             })
             .collect(),
         warnings: Vec::new(),
@@ -690,11 +693,20 @@ pub fn fleet_with(
 /// An agent with no repo that was started to do `task` and isn't running, with
 /// the cursor on it.
 pub fn exited_with_no_repo(agent: &str, task: &str) -> Model {
+    let about = OneOff {
+        typed: Title::of(&task.parse().expect("parses")),
+        ..OneOff::default()
+    };
+    exited_one_off(agent, about)
+}
+
+/// An exited agent with no repo, with the cursor on it.
+pub fn exited_one_off(agent: &str, about: OneOff) -> Model {
     let layout = Layout::new("/w".into()).expect("absolute");
     let observation = Observation {
         folders: vec![SeenFolder {
             folder: layout.own_folder(agent.parse().expect("parses")),
-            title: Title::of(&task.parse().expect("parses")),
+            about,
         }],
         sessions: agent_core::testing::standing(vec![SessionInfo {
             status: SessionStatus::Exited {
@@ -907,6 +919,42 @@ pub fn main_checkout_on_a_feature_branch() -> Model {
     .0;
     let mut m = model("/elsewhere");
     update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+    m
+}
+
+/// `api`'s agent `auth`, and `stats` with no repo, which was started to do
+/// `task`. Both are pinned and asking.
+pub fn pinned_with_and_without_a_repo(task: &str) -> Model {
+    let layout = Layout::new("/w".into()).expect("absolute");
+    let observation = Observation {
+        sessions: agent_core::testing::standing(vec![
+            live("auth", "/w/api/auth"),
+            live("stats", "/w/.no-repo/stats"),
+        ]),
+        repos: vec![(
+            RepoRoot::new("/src/api".into()).expect("absolute"),
+            RepoWorktrees {
+                main: wt("/src/api"),
+                linked: vec![wt("/w/api/auth")],
+            },
+        )],
+        folders: vec![SeenFolder {
+            folder: layout.own_folder("stats".parse().expect("parses")),
+            about: OneOff {
+                typed: Title::of(&task.parse().expect("parses")),
+                ..OneOff::default()
+            },
+        }],
+        warnings: Vec::new(),
+    };
+    let pins = [name("auth"), name("stats")];
+    let limit = agent_core::testing::NAME_LIMIT;
+    let snapshot = assemble(&observation, &layout, &pins, limit).0;
+    let mut m = model("/elsewhere");
+    update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+    let asking = |name| (name, asking("Bash", 65));
+    m.activities = Some(pins.map(asking).into());
+    m.revalidate();
     m
 }
 

@@ -16,12 +16,12 @@ pub(super) fn open(m: &mut Model) {
     let Some(entry) = m.selected_entry().filter(|_| m.marks().is_none()) else {
         return;
     };
-    let EntryKind::NoRepo { folder, title, .. } = entry.kind() else {
+    let EntryKind::NoRepo { folder, about, .. } = entry.kind() else {
         return;
     };
     let from = Predecessor {
         folder: folder.at().clone(),
-        title: title.clone(),
+        title: about.typed.clone(),
     };
     let name = entry.name().clone();
     if m.removals.as_ref().is_some_and(|r| r.removing(&name)) {

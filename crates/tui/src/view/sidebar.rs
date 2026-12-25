@@ -2,6 +2,7 @@
 //! cards, [2] the selected agent's activity, [3] its work in git.
 
 use agent_core::brand::{Symbol, symbol};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -21,8 +22,9 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     COMMAND_GLYPH, NAME_MIN, accent, ago, at_least, bold, dim, error, fit, glyph, justify,
-    line_width, name_style, nothing_listed, palette, panel, scroll, sidebar_count, sidebar_focused,
-    sidebar_title, spinner, success, truncate_end, truncate_start, warning, with_others_open,
+    line_width, name_style, nothing_listed, palette, panel, repo_heading, scroll, sidebar_count,
+    sidebar_focused, sidebar_title, spinner, success, truncate_end, truncate_start, warning,
+    with_others_open,
 };
 use crate::cause::Cause;
 use crate::model::{
@@ -362,11 +364,12 @@ enum Title {
     Label,
     /// By its label, indented under its open repo.
     Child,
-    /// By its label, with its repo on the right, as in the Needs you tab.
-    Inbox(String),
-    /// By its label, with its repo on the right, as in the Pinned tab,
+    /// By its label, with any repo it has on the right, as in the Needs you
+    /// tab.
+    Inbox(Option<String>),
+    /// By its label, with any repo it has on the right, as in the Pinned tab,
     /// where every card is pinned.
-    Pinned(String),
+    Pinned(Option<String>),
     /// By its repo, standing in for a repo with no other entry, or a
     /// repo's main checkout outside its repo's group.
     Repo(String),
@@ -503,10 +506,10 @@ impl<'m> Deck<'m> {
                     named.push(Span::styled(format!(" {branch}"), dim()));
                 }
             }
-            Title::Inbox(name) | Title::Pinned(name) => {
+            Title::Inbox(whose) | Title::Pinned(whose) => {
                 named.push(Span::styled(entry.label().to_string(), style));
                 repo = match self.form {
-                    Form::Long => Some(name),
+                    Form::Long => whose,
                     Form::Short => None,
                 };
             }
@@ -579,7 +582,7 @@ impl<'m> Deck<'m> {
             (counts.exited, symbol(Symbol::Exited), dim()),
         ];
         let name = Span::styled(
-            repo.name().into_owned(),
+            repo_heading(repo).into_owned(),
             if selected { bold() } else { Style::new() },
         );
         let arrow = match fold {
@@ -1245,16 +1248,19 @@ fn list(deck: &Deck<'_>, snapshot: &Snapshot, rows: &[Row], cursor: Option<&Curs
                 let Some((repo, entry)) = snapshot.entry(name) else {
                     continue;
                 };
-                let repo_name = repo.name().into_owned();
-                let beside = repo_name != entry.name().as_str();
-                let title = match place {
-                    Placement::Nested if entry.is_main() => Title::MainChild(repo_name),
-                    _ if entry.is_main() => Title::Repo(repo_name),
-                    Placement::Solo => Title::Repo(repo_name),
-                    Placement::Pinned if beside => Title::Pinned(repo_name),
-                    Placement::Inbox if beside => Title::Inbox(repo_name),
-                    Placement::Nested => Title::Child,
-                    Placement::Alone | Placement::Pinned | Placement::Inbox => Title::Label,
+                let named = repo.name().map(Cow::into_owned);
+                let beside = named.as_deref() != Some(entry.name().as_str());
+                let title = match (place, named) {
+                    (Placement::Nested, Some(repo)) if entry.is_main() => Title::MainChild(repo),
+                    (_, Some(repo)) if entry.is_main() => Title::Repo(repo),
+                    (Placement::Solo, Some(repo)) => Title::Repo(repo),
+                    (Placement::Pinned, repo) if beside => Title::Pinned(repo),
+                    (Placement::Inbox, repo) if beside => Title::Inbox(repo),
+                    (Placement::Nested, _) => Title::Child,
+                    (
+                        Placement::Solo | Placement::Alone | Placement::Pinned | Placement::Inbox,
+                        _,
+                    ) => Title::Label,
                 };
                 let (lines, shown) = deck.card(entry, title, selected);
                 if selected {
@@ -1538,7 +1544,7 @@ impl Vacancy<'_> {
             Self::Reading => "reading git…".to_string(),
             Self::NotRead => "git not read yet".to_string(),
             Self::NoCheckout => "no checkout".to_string(),
-            Self::NoRepo => RepoKey::NoRepo.name().into_owned(),
+            Self::NoRepo => "no repo".to_string(),
             Self::Unreadable(why) => format!("git: {}", gist_of(&why.says(m)).0),
         }
     }
@@ -2786,10 +2792,31 @@ mod tests {
                 m.set_cursor(Cursor::Entry(name("pull-stats")));
                 let listed = texts(&laid(&mut m, size).list.lines);
                 let context = format!("{size:?}, {agents} agents: {listed:?}");
-                let heading = listed.iter().position(|l| l.contains("▾ no repo"));
+                let heading = listed.iter().position(|l| l.contains("▾ 1 one-off"));
                 let heading = heading.expect(&context);
                 assert!(listed[heading + 1].contains("pull-stats"), "{context}");
                 assert!(!listed[heading + 1..].iter().any(|l| l.contains('▾')));
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_with_no_repo_goes_by_how_many_are_in_it() {
+        for size in SIZES {
+            for (folders, says) in [(&["a"][..], "1 one-off"), (&["a", "b", "c"], "3 one-offs")] {
+                let mut m = fleet_beside(1, folders);
+                m.show_view(Tab::Overview);
+                m.set_cursor(Cursor::Repo(RepoKey::NoRepo));
+                let shown = screen(&render(&mut m, size));
+                let context = format!("{size:?}: {shown:?}");
+                assert!(shown[0].contains(&format!("[0] {says}")), "{context}");
+                assert!(
+                    shown.iter().any(|row| row.contains(&format!("▾ {says}"))),
+                    "{context}"
+                );
+                m.show_view(Tab::Focus);
+                let tabs = &screen(&render(&mut m, (200, 50)))[0];
+                assert!(tabs.contains(&format!(" · {says} · ")), "{tabs}");
             }
         }
     }
@@ -2847,27 +2874,30 @@ mod tests {
 
     #[test]
     fn a_title_has_no_repo_beside_it_where_others_have_their_repo() {
-        for (view, beside) in [
-            (Tab::NeedsYou, true),
-            (Tab::Pinned, true),
-            (Tab::Overview, false),
+        for (view, whose) in [
+            (Tab::NeedsYou, &["api"][..]),
+            (Tab::Pinned, &["api"]),
+            (Tab::Overview, &[]),
         ] {
-            let mut m = titled(5, "pull stats\nfor every repo");
+            let task = "pull stats\nfor every repo";
+            let mut m = crate::fixtures::pinned_with_and_without_a_repo(task);
             m.show_view(view);
             let lines = texts(&laid(&mut m, (200, 50)).list.lines);
-            let row = lines.iter().find(|l| l.contains("pull stats"));
-            let row = row.expect("listed");
-            assert_eq!(row.contains("no repo"), beside, "{view:?}: {row}");
-            assert!(!row.contains("every"), "only the first line: {row}");
+            let beside = |called: &str| {
+                let mut rows = lines.iter().filter_map(|line| line.split_once(called));
+                let (_, right) = rows.next().expect("listed");
+                let words = right.split_whitespace().filter(|word| *word != PINNED);
+                words.map(str::to_string).collect::<Vec<_>>()
+            };
+            assert_eq!(beside("pull stats"), ["1m"], "{view:?}: {lines:?}");
+            let agent = [whose, &["1m"]].concat();
+            assert_eq!(beside(" auth"), agent, "{view:?}: {lines:?}");
         }
     }
 
     #[test]
     fn a_title_and_a_name_are_told_apart_in_the_panes_title() {
-        for (task, shown) in [
-            (Some("pull stats"), "[0] no repo / pull stats"),
-            (None, "[0] no repo / stats"),
-        ] {
+        for (task, shown) in [(Some("pull stats"), "[0] pull stats"), (None, "[0] stats")] {
             let mut m = crate::fixtures::fleet_doing(1, &[("stats", task)]);
             m.set_cursor(Cursor::Entry(name("stats")));
             let screen = screen(&render(&mut m, (100, 30)));
@@ -4323,21 +4353,26 @@ mod tests {
             let mut m = titled(1, LONG);
             m.set_cursor(Cursor::Entry(name("stats")));
             let shown = screen(&render(&mut m, size));
-            assert!(shown[0].contains("no repo / pull"), "{shown:?}");
+            assert!(shown[0].contains("[0] pull"), "{shown:?}");
             let below = shown.iter().any(|row| row.contains("/w/.no-repo/stats─╯"));
             assert!(below, "{size:?}: {shown:?}");
         }
     }
 
-    fn switcher_row_for(title: &str, query: &str, size: (u16, u16)) -> (String, Vec<String>) {
-        let mut m = titled(1, title);
+    /// The switcher's row that says `called`, and what is bold in it.
+    fn switcher_row(
+        m: &mut Model,
+        called: &str,
+        query: &str,
+        size: (u16, u16),
+    ) -> (String, Vec<String>) {
         let mut switcher = crate::switcher::Switcher::default();
         switcher.query.set_text(query.into());
         m.overlay = Overlay::Switcher(switcher);
-        let terminal = render(&mut m, size);
+        let terminal = render(m, size);
         let row = screen(&terminal)
             .iter()
-            .position(|row| row.contains("│ ▌") && row.contains("pull last"))
+            .position(|row| row.contains("│ ▌") && row.contains(called))
             .expect("found");
         let width = usize::from(size.0);
         let cells = &terminal.backend().buffer().content()[row * width..][..width];
@@ -4349,18 +4384,69 @@ mod tests {
         (cells.iter().map(Cell::symbol).collect(), bold)
     }
 
+    fn switcher_row_for(title: &str, query: &str, size: (u16, u16)) -> (String, Vec<String>) {
+        switcher_row(&mut titled(1, title), "pull last", query, size)
+    }
+
+    /// What a switcher's row says right of `after`, up to its border.
+    fn right_of(row: &str, after: &str) -> String {
+        let (_, right) = row.split_once(after).expect("in the row");
+        let (right, _) = right.split_once('│').expect("a border");
+        right.trim().to_string()
+    }
+
     #[test]
     fn the_switcher_adds_a_titled_agents_name_only_when_that_is_what_matched() {
         for size in SIZES {
             let (row, _) = switcher_row_for(LONG, "stats", size);
-            assert!(row.contains("… stats"), "{size:?}: {row}");
-            assert!(row.contains("no repo"), "{size:?}: {row}");
+            assert_eq!(right_of(&row, "…"), "stats", "{size:?}: {row}");
             let (row, _) = switcher_row_for(LONG, "last week", size);
-            assert!(!row.contains("… stats"), "{size:?}: {row}");
-            assert!(row.contains('…') && row.contains("no repo"), "{row}");
+            assert_eq!(right_of(&row, "…"), "", "{size:?}: {row}");
+            let mut m = crate::fixtures::pinned_with_and_without_a_repo("pull stats");
+            let (row, _) = switcher_row(&mut m, "pull stats", "pull", size);
+            assert_eq!(right_of(&row, "pull stats"), "", "{size:?}: {row}");
+            let (row, _) = switcher_row(&mut m, "auth", "auth", size);
+            assert_eq!(right_of(&row, "auth"), "api", "{size:?}: {row}");
             let joined = format!("pull last 👩‍💻 ❤️ {LONG}");
             let (row, _) = switcher_row_for(&joined, "pull", size);
             assert!(row.contains("pull last 👩‍💻  ❤️"), "{size:?}: {row}");
+        }
+    }
+
+    #[test]
+    fn the_switcher_adds_what_was_typed_only_when_that_is_what_matched() {
+        let about = |given: &str| agent_core::model::OneOff {
+            typed: agent_core::names::Title::of(&LONG.parse().expect("parses")),
+            given: given.parse().ok(),
+            made: None,
+        };
+        for size in SIZES {
+            for given in ["Merged PRs graph", &"Merged PRs graph ".repeat(9)] {
+                let mut m = crate::fixtures::exited_one_off("stats", about(given));
+                let mut row = |query| switcher_row(&mut m, "Merged PRs", query, size);
+                for query in ["pull last", "message to"] {
+                    let (shown, bold) = row(query);
+                    let context = format!("{size:?}, {query}: {shown}");
+                    assert!(shown.contains(query), "{context}");
+                    assert!(bold.concat().contains(query), "{context}");
+                }
+                let (shown, _) = row("graph");
+                assert!(!shown.contains("pull"), "{size:?}: {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn dot_is_offered_and_does_something_only_where_it_filters() {
+        let mut m = fleet_beside(5, &["a"]);
+        m.visibility = Visibility::All;
+        m.show_view(Tab::Focus);
+        for (on, filters) in [("a", false), ("helpcentre0", true)] {
+            m.set_cursor(Cursor::Entry(name(on)));
+            let footer = footer_of(&mut m, (400, 24));
+            assert_eq!(footer.contains(". active only"), filters, "{footer}");
+            press(&mut m, crossterm::event::KeyCode::Char('.'));
+            assert_eq!(m.visibility == Visibility::Active, filters, "{on}");
         }
     }
 
@@ -6576,7 +6662,7 @@ mod tests {
             .expect("loaded")
             .repos()
             .iter()
-            .find(|r| r.name() == "helpcentre0")
+            .find(|r| r.name().as_deref() == Some("helpcentre0"))
             .expect("a repo")
             .key()
             .clone();
@@ -6760,7 +6846,7 @@ mod tests {
             for text in ["pull stats", &format!("{} the end", "word ".repeat(400))] {
                 let mut m = fleet(8);
                 let shown = errand_box(&mut m, not_started(text), size).join("\n");
-                for part in ["New agent, no repo", NOT_INSTALLED, "⏎ start", "Esc close"] {
+                for part in ["New one-off", NOT_INSTALLED, "⏎ start", "Esc close"] {
                     assert!(shown.contains(part), "{size:?} {part}\n{shown}");
                 }
                 let end = &text[text.len() - 5..];
@@ -6781,7 +6867,7 @@ mod tests {
                 ticket: m.ticket(),
             };
             let starting = errand_box(&mut m, starting, size).join("\n");
-            assert!(starting.contains("Starting, no repo…"), "{starting}");
+            assert!(starting.contains("Starting one-off…"), "{starting}");
             assert!(starting.contains("pull stats"), "{starting}");
             assert!(!starting.contains("newline"), "{starting}");
         }
@@ -6791,7 +6877,7 @@ mod tests {
     fn an_empty_list_offers_an_agent_with_no_repo() {
         for size in SIZES {
             let shown = screen(&render(&mut fleet(0), size)).join("\n");
-            assert!(shown.contains("n new agent   N no repo"), "{shown}");
+            assert!(shown.contains("n new agent   N one-off"), "{shown}");
         }
     }
 
@@ -6809,11 +6895,11 @@ mod tests {
                 footer_of(&mut m, (width, 24))
             };
             let wide = footer(400);
-            assert!(wide.contains("N no repo"), "{wide}");
+            assert!(wide.contains("N one-off"), "{wide}");
             let every = hint_words(&wide).len();
             for width in 80..400 {
                 let shown = footer(width);
-                if shown.contains("N no repo") {
+                if shown.contains("N one-off") {
                     assert!(hint_words(&shown).len() + 1 >= every, "{width}: {shown}");
                 }
             }

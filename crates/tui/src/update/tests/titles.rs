@@ -1,0 +1,152 @@
+//! What an agent with no repo is called, and reading its harness's title.
+
+use super::*;
+use crate::fixtures::{exited_one_off, fleet_doing, fleet_with};
+use crate::track::PROBE_EVERY;
+use agent_core::activity::{Current, State, Talk};
+use agent_core::model::OneOff;
+use agent_core::ports::ReadTo;
+
+const STATS: &str = "stats";
+
+fn conversation(file: &str) -> TranscriptRef {
+    TranscriptRef::new(file)
+}
+
+fn is_in(m: &mut Model, agent: &str, file: &str) {
+    let mut activity = reported(State::Idle, 5);
+    let current = Current {
+        at: conversation(file),
+        talk: Talk::Spoken,
+    };
+    activity.current = Some(current.into());
+    let activities = m.activities.get_or_insert_default();
+    activities.insert(name(agent), activity);
+}
+
+fn read(bytes: u64) -> ReadTo {
+    ReadTo {
+        file: "/t/a.jsonl".into(),
+        bytes,
+    }
+}
+
+fn asked(effects: &[Effect]) -> Vec<(String, TranscriptRef, Option<u64>)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::ReadTitle { name, at, from } => Some((
+                name.to_string(),
+                at.clone(),
+                from.as_ref().map(|from| from.bytes),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn answer(m: &mut Model, file: &str, result: Result<Option<ReadTo>, Cause>) {
+    let (name, at) = (name(STATS), conversation(file));
+    update(m, Msg::TitleRead { name, at, result });
+}
+
+fn later(m: &mut Model) -> Vec<Effect> {
+    let due = m.clock.after(PROBE_EVERY);
+    tick_at(m, due)
+}
+
+fn live() -> Model {
+    let mut m = fleet_doing(5, &[(STATS, None)]);
+    is_in(&mut m, STATS, "/t/a.jsonl");
+    m
+}
+
+#[test]
+fn only_an_agent_with_no_repo_is_read_and_goes_on_from_where_the_last_read_ended() {
+    let mut m = live();
+    let a = || conversation("/t/a.jsonl");
+    assert_eq!(asked(&tick(&mut m)), [(STATS.into(), a(), None)]);
+    assert_eq!(asked(&later(&mut m)), [], "not answered yet");
+    answer(&mut m, "/t/a.jsonl", Ok(Some(read(40))));
+    assert_eq!(asked(&tick(&mut m)), [], "too soon");
+    assert_eq!(asked(&later(&mut m)), [(STATS.into(), a(), Some(40))]);
+}
+
+#[test]
+fn another_conversation_is_read_whole_and_an_answer_about_the_last_is_dropped() {
+    let mut m = live();
+    tick(&mut m);
+    is_in(&mut m, STATS, "/t/b.jsonl");
+    let b = || conversation("/t/b.jsonl");
+    assert_eq!(asked(&tick(&mut m)), [(STATS.into(), b(), None)]);
+    answer(&mut m, "/t/a.jsonl", Ok(Some(read(40))));
+    assert_eq!(asked(&later(&mut m)), [], "b isn't answered yet");
+    answer(&mut m, "/t/b.jsonl", Ok(None));
+    assert_eq!(asked(&later(&mut m)), [(STATS.into(), b(), None)]);
+}
+
+#[test]
+fn an_agent_that_exited_is_read_once_more_and_then_left() {
+    let mut m = live();
+    tick(&mut m);
+    answer(&mut m, "/t/a.jsonl", Ok(Some(read(40))));
+    let exited = fleet_with(5, &[], &[(STATS, None)]);
+    let snapshot = exited.snapshot().expect("loaded").clone();
+    update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+    assert_eq!(asked(&later(&mut m)).len(), 1);
+    answer(&mut m, "/t/a.jsonl", Ok(Some(read(60))));
+    assert_eq!(asked(&later(&mut m)), []);
+}
+
+#[test]
+fn a_title_that_cant_be_read_is_said_once() {
+    let mut m = live();
+    tick(&mut m);
+    let denied = std::io::Error::other("denied");
+    answer(&mut m, "/t/a.jsonl", Err(Cause::of(&denied)));
+    let said = m.status.as_ref().expect("said").text.clone();
+    assert_eq!(said, "couldn't read stats's title: denied");
+    assert_eq!(asked(&later(&mut m)), []);
+}
+
+#[test]
+fn moving_a_titled_agent_still_names_it_by_what_was_typed() {
+    let typed = "pull the weekly stats".parse().expect("parses");
+    let mut m = exited_one_off(
+        STATS,
+        OneOff {
+            typed: agent_core::names::Title::of(&typed),
+            given: "Merged PRs graph".parse().ok(),
+            made: None,
+        },
+    );
+    assert_eq!(m.called(&name(STATS)).to_string(), "Merged PRs graph");
+    update(&mut m, key(KeyCode::Char('M')));
+    let Overlay::Move(open) = &m.overlay else {
+        panic!("the box is open");
+    };
+    let kept = open.from.title.as_ref().expect("kept");
+    assert_eq!(kept.as_str(), typed.as_str());
+}
+
+#[test]
+fn dot_never_leaves_out_or_counts_an_agent_with_no_repo() {
+    let mut m = fleet_with(1, &[], &[("a", None), ("b", None)]);
+    m.show_view(crate::model::Tab::Overview);
+    m.set_cursor(Cursor::Entry(name("helpcentre0")));
+    m.visibility = Visibility::Active;
+    m.areas.sidebar = ratatui::layout::Rect::new(0, 0, 40, 30);
+    m.revalidate();
+    let listed = |m: &Model| {
+        let rows = m.rows();
+        rows.iter()
+            .filter(
+                |row| matches!(row, Row::Entry { name, .. } if ["a", "b"].contains(&name.as_str())),
+            )
+            .count()
+    };
+    assert_eq!((listed(&m), m.hidden()), (2, 0));
+    m.set_cursor(Cursor::Repo(RepoKey::NoRepo));
+    m.show_view(crate::model::Tab::Focus);
+    assert_eq!((listed(&m), m.hidden()), (2, 0));
+}

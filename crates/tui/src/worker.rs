@@ -20,8 +20,8 @@ use agent_core::ops::{
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
     ActivityDetail, BranchPullRequest, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint,
-    HostError, Log, Observation, Place, Probe, PullRequestHead, Rendering, SessionInfo, Sighting,
-    TranscriptStamp,
+    HostError, Log, Observation, Place, Probe, PullRequestHead, ReadTo, Rendering, SessionInfo,
+    Sighting, TranscriptStamp,
 };
 use agent_core::process::LaunchSpec;
 use crossterm::event::{KeyEvent, MouseEvent};
@@ -45,6 +45,10 @@ const SUBAGENT_READERS: NonZeroUsize = NonZeroUsize::MIN;
 
 /// Threads reading transcripts for what the user did.
 const PROBERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
+
+/// Threads reading transcripts for their titles. The first read of a long one
+/// takes a while, and mustn't hold up a prober.
+const TITLE_READERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
 /// Threads reading diffs and branch logs.
 const DOCUMENT_READERS: usize = 2;
@@ -208,6 +212,13 @@ pub enum Msg {
         name: SessionName,
         standing: Standing,
         result: Result<Probe, Cause>,
+    },
+    /// The conversation at `at` was read for its title, as far as `result`
+    /// says. `None` is no transcript.
+    TitleRead {
+        name: SessionName,
+        at: TranscriptRef,
+        result: Result<Option<ReadTo>, Cause>,
     },
 }
 
@@ -462,6 +473,7 @@ pub struct Workers {
     activities: Arc<ActivityReader>,
     outputs: Arc<OutputReader>,
     probers: Arc<Prober>,
+    titles: Arc<Titles>,
     documents: Arc<DocumentReader>,
     namer: Arc<Namer>,
     heads: Arc<HeadLookups>,
@@ -519,6 +531,12 @@ impl Workers {
         seen: Option<TranscriptStamp>,
     ) {
         self.probers.request(name, Probing { at, standing, seen });
+    }
+
+    /// Reads what the harness calls the conversation at `at`, going on from
+    /// `from`, and records it.
+    pub fn read_title(&self, name: SessionName, at: TranscriptRef, from: Option<ReadTo>) {
+        self.titles.request(name, (at, from));
     }
 
     /// Asks which windows besides this TUI's show any session, on threads of
@@ -856,6 +874,23 @@ fn probe(backend: &Backend, name: &SessionName, probing: &Probing) -> Vec<Msg> {
     msgs
 }
 
+type Titles = Queue<SessionName, (TranscriptRef, Option<ReadTo>)>;
+
+fn read_title(
+    backend: &Backend,
+    name: &SessionName,
+    (at, from): (TranscriptRef, Option<ReadTo>),
+) -> Vec<Msg> {
+    let read = ops::read_title(backend.services(), name, &at, from.as_ref());
+    vec![Msg::TitleRead {
+        name: name.clone(),
+        at,
+        result: read
+            .map(|read| read.map(|read| read.to))
+            .map_err(|e| Cause::of(&e)),
+    }]
+}
+
 /// Asks the model to name prompts on one thread, one at a time. A model
 /// call takes seconds, so the form's typing pauses must not each start one.
 type Namer = Queue<(), (Prompt, HarnessId, PromptEdit)>;
@@ -1030,6 +1065,7 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
     let probers = spawn_readers(&backend, &msgs, PROBERS, |backend, name, probing| {
         probe(backend, name, &probing)
     });
+    let titles = spawn_readers(&backend, &msgs, TITLE_READERS, read_title);
     let documents = spawn_document_readers(&backend, &msgs);
     let lookouts = spawn_lookouts(&host_scan(&backend), &msgs);
     let namer = {
@@ -1076,6 +1112,7 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
         activities,
         outputs,
         probers,
+        titles,
         documents,
         namer,
         heads,

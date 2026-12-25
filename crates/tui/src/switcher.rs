@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use agent_core::model::{Called, Entry, Repo};
+use agent_core::model::{Called, Entry, EntryKind, Repo};
 use agent_core::names::{BranchName, Checkout, PullRequest, SessionName, Title};
 use agent_core::paths::RepoRoot;
 use agent_core::ports::{BranchPullRequest, Unlisted};
@@ -25,8 +25,10 @@ pub const PULLS_REFRESH: Duration = Duration::from_mins(5);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchField {
     Name,
-    /// What an agent with no repo was started to do.
+    /// What an agent with no repo is called.
     Title,
+    /// What was typed to start it, where its title is another.
+    Typed,
     Repo,
     Branch,
     /// The number of the pull request from its branch, `#` optional.
@@ -56,9 +58,10 @@ enum Matcher {
 }
 
 impl SearchField {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Name,
         Self::Title,
+        Self::Typed,
         Self::Repo,
         Self::Branch,
         Self::Number,
@@ -69,7 +72,7 @@ impl SearchField {
     fn rank(self) -> Rank {
         match self {
             Self::Name | Self::Title | Self::Repo => Rank::Identity,
-            Self::Branch | Self::Number => Rank::Work,
+            Self::Typed | Self::Branch | Self::Number => Rank::Work,
             Self::PullTitle | Self::Url => Rank::Detail,
         }
     }
@@ -78,17 +81,18 @@ impl SearchField {
         match self {
             Self::Name | Self::Repo | Self::Branch => Matcher::Fuzzy,
             Self::Number => Matcher::Number,
-            Self::Title | Self::PullTitle | Self::Url => Matcher::Contains,
+            Self::Title | Self::Typed | Self::PullTitle | Self::Url => Matcher::Contains,
         }
     }
 
     fn text<'a>(self, of: &Searchable<'a>) -> Option<Cow<'a, str>> {
         match self {
             Self::Name => Some(Cow::Borrowed(of.name)),
-            Self::Repo => Some(of.repo.clone()),
+            Self::Repo => of.repo.clone(),
             Self::Branch => of.branch.map(|b| Cow::Borrowed(b.as_str())),
             Self::Number => of.pull.map(|p| Cow::Owned(p.pr.number.to_string())),
             Self::Title => of.title.map(|t| Cow::Borrowed(t.as_str())),
+            Self::Typed => of.typed.map(|t| Cow::Borrowed(t.as_str())),
             Self::PullTitle => of.pull.map(|p| Cow::Borrowed(p.title.as_str())),
             Self::Url => of.pull.map(|p| Cow::Borrowed(p.url.as_str())),
         }
@@ -129,7 +133,8 @@ pub fn found_in(query: &str, text: &str) -> Vec<usize> {
 pub struct Searchable<'a> {
     pub name: &'a str,
     pub title: Option<&'a Title>,
-    pub repo: Cow<'a, str>,
+    pub typed: Option<&'a Title>,
+    pub repo: Option<Cow<'a, str>>,
     pub branch: Option<&'a BranchName>,
     pub pull: Option<&'a BranchPullRequest>,
 }
@@ -142,6 +147,10 @@ impl<'a> Searchable<'a> {
             title: match entry.called() {
                 Called::Title(title) => Some(title),
                 Called::Name(_) => None,
+            },
+            typed: match entry.kind() {
+                EntryKind::NoRepo { about, .. } => about.typed_beside(),
+                _ => None,
             },
             repo: repo.name(),
             branch,
@@ -471,6 +480,8 @@ impl PullIndex {
 
 #[cfg(test)]
 mod tests {
+    use agent_core::model::OneOff;
+
     use super::*;
 
     fn searchable<'a>(
@@ -481,7 +492,8 @@ mod tests {
         Searchable {
             name,
             title: None,
-            repo: Cow::Borrowed("api"),
+            typed: None,
+            repo: Some(Cow::Borrowed("api")),
             branch,
             pull,
         }
@@ -536,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_with_no_repo_is_found_by_its_name_its_title_and_no_repo() {
+    fn an_agent_with_no_repo_is_found_by_its_name_and_its_title() {
         let m = crate::fixtures::fleet_doing(1, &[("stats", Some("Pull last week's PRs"))]);
         let (repo, entry) = m
             .snapshot()
@@ -545,8 +557,27 @@ mod tests {
         let s = Searchable::of(&m, repo, entry);
         assert_eq!(s.best("stats"), Some(SearchField::Name));
         assert_eq!(s.best("LAST week"), Some(SearchField::Title));
-        assert_eq!(s.best("no repo"), Some(SearchField::Repo));
+        assert_eq!(s.best("no repo"), None);
         assert_eq!(s.best("plwk"), None, "a title matches whole words");
+    }
+
+    #[test]
+    fn what_was_typed_finds_an_agent_with_another_title_after_every_title() {
+        let about = |typed: &str, given: &str| OneOff {
+            typed: Title::of(&typed.parse().expect("parses")),
+            given: given.parse().ok(),
+            made: None,
+        };
+        let best = |about, query: &str| {
+            let m = crate::fixtures::exited_one_off("x", about);
+            let (repo, entry) = m.snapshot()?.entries().next()?;
+            Searchable::of(&m, repo, entry).best(query)
+        };
+        let titled = || about("count the PRs", "Merged PRs graph");
+        assert_eq!(best(titled(), "count the"), Some(SearchField::Typed));
+        assert_eq!(best(titled(), "prs"), Some(SearchField::Title));
+        assert_eq!(best(about("count", ""), "count"), Some(SearchField::Title));
+        assert!(SearchField::Title.rank() < SearchField::Typed.rank());
     }
 
     #[test]

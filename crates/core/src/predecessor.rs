@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::names::{Prompt, SessionName, Title};
 use crate::paths::OwnFolder;
 
-/// The agent with no repo that another is to continue, as it was shown.
+/// The agent with no repo that another is to continue. `title` is what was
+/// typed to start it, whatever it is shown as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Predecessor {
     pub folder: OwnFolder,

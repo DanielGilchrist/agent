@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -12,11 +13,11 @@ use agent_core::activity::{
 };
 use agent_core::config::HarnessTables;
 use agent_core::conversation::OwnConversation;
-use agent_core::names::Prompt;
+use agent_core::names::{GivenTitle, Prompt};
 use agent_core::ports::{
     ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, Harnesses, LaunchCtx,
-    Launching, Log, Lookup, Maker, Outcome, PendingPrompt, Probe, Seen, TranscriptStamp,
-    UsersWords, ends_with_report,
+    Launching, Log, Lookup, Maker, Outcome, PendingPrompt, Probe, ReadTo, Seen, TitleRead,
+    TranscriptStamp, UsersWords, ends_with_report,
 };
 use agent_core::process::{LaunchSpec, quiet};
 use serde::Deserialize;
@@ -1068,6 +1069,21 @@ impl Harness for Claude {
         }
     }
 
+    fn title(
+        &self,
+        at: &TranscriptRef,
+        from: Option<&ReadTo>,
+    ) -> Result<Option<TitleRead>, HarnessError> {
+        let context = |source| HarnessError {
+            context: "reading the conversation's title".into(),
+            source,
+        };
+        let kept = self.kept(at).map_err(context)?;
+        kept.and_then(|kept| self.transcript_file(&kept.transcript()))
+            .map(|file| read_title(file, from).map_err(context))
+            .transpose()
+    }
+
     /// Bracketed paste keeps a multi-line prompt as one message. Enter submits it.
     fn submit(&self, prompt: &Prompt) -> Vec<u8> {
         format!("\x1b[200~{prompt}\x1b[201~\r").into_bytes()
@@ -1136,6 +1152,21 @@ fn verdict(last: transcript::Last, after: SystemTime, stamp: TranscriptStamp) ->
 /// whole file or tool result, and what is searched for comes first.
 const LINE_PREFIX_BYTES: u64 = 64 * 1024;
 
+/// The start of a line, and how it ended.
+struct LinePrefix {
+    text: Vec<u8>,
+    /// The bytes of the whole line, with its line break.
+    len: u64,
+    ended: Ended,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    AtLineBreak,
+    /// The file ended first, so it may still be being written.
+    AtTheEnd,
+}
+
 /// The first `max` bytes of each line of `reader`, so a line of any length
 /// costs at most that much memory.
 struct LinePrefixes<R> {
@@ -1148,40 +1179,79 @@ impl<R: BufRead> LinePrefixes<R> {
         Self { reader, max }
     }
 
-    fn skip_rest_of_line(&mut self) -> io::Result<()> {
+    fn skip_rest_of_line(&mut self) -> io::Result<(u64, Ended)> {
+        let mut skipped = 0;
         loop {
             let buf = self.reader.fill_buf()?;
             let end = buf.iter().position(|b| *b == b'\n').map(|at| at + 1);
             let used = end.unwrap_or(buf.len());
             self.reader.consume(used);
-            if end.is_some() || used == 0 {
-                return Ok(());
+            skipped += used as u64;
+            if end.is_some() {
+                return Ok((skipped, Ended::AtLineBreak));
+            }
+            if used == 0 {
+                return Ok((skipped, Ended::AtTheEnd));
             }
         }
+    }
+
+    fn read(&mut self) -> io::Result<LinePrefix> {
+        let mut text = Vec::new();
+        let read = (&mut self.reader)
+            .take(self.max)
+            .read_until(b'\n', &mut text)? as u64;
+        let (skipped, ended) = if text.ends_with(b"\n") {
+            (0, Ended::AtLineBreak)
+        } else if read == self.max {
+            self.skip_rest_of_line()?
+        } else {
+            (0, Ended::AtTheEnd)
+        };
+        Ok(LinePrefix {
+            text,
+            len: read + skipped,
+            ended,
+        })
     }
 }
 
 impl<R: BufRead> Iterator for LinePrefixes<R> {
-    type Item = io::Result<Vec<u8>>;
+    type Item = io::Result<LinePrefix>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut line = Vec::new();
-        match (&mut self.reader)
-            .take(self.max)
-            .read_until(b'\n', &mut line)
-        {
-            Ok(0) => None,
-            Err(e) => Some(Err(e)),
-            Ok(_) => {
-                let cut = line.last() != Some(&b'\n') && line.len() as u64 == self.max;
-                Some(if cut {
-                    self.skip_rest_of_line().map(|()| line)
-                } else {
-                    Ok(line)
-                })
+        self.read()
+            .map(|line| (line.len > 0).then_some(line))
+            .transpose()
+    }
+}
+
+/// Gives `each` the first `max` bytes of every whole line of `reader` that
+/// starts in `within`, where `reader` is at its start. Returns where the first
+/// line that wasn't read starts. One still being written is not read, nor is
+/// anything written after it while this reads.
+fn read_whole_lines(
+    reader: impl BufRead,
+    within: Range<u64>,
+    max: u64,
+    mut each: impl FnMut(&[u8]),
+) -> io::Result<u64> {
+    let mut lines = LinePrefixes::new(reader, max);
+    let mut at = within.start;
+    while at < within.end {
+        match lines.next().transpose()? {
+            Some(line) if line.ended == Ended::AtLineBreak => {
+                each(&line.text);
+                at += line.len;
             }
+            Some(_) | None => break,
         }
     }
+    Ok(at)
+}
+
+fn contains(line: &[u8], marker: &[u8]) -> bool {
+    line.windows(marker.len()).any(|window| window == marker)
 }
 
 /// Whether the user has said anything in the transcript at `path`. The
@@ -1190,11 +1260,60 @@ fn has_user_prompt(path: &Path) -> io::Result<bool> {
     const MARKER: &[u8] = br#""type":"user""#;
     let file = std::fs::File::open(path)?;
     for line in LinePrefixes::new(io::BufReader::new(file), LINE_PREFIX_BYTES) {
-        if line?.windows(MARKER.len()).any(|w| w == MARKER) {
+        if contains(&line?.text, MARKER) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// The newest title in the transcript `file` past `from`, or anywhere in it
+/// when `from` is of another file or past the end. A last line still being
+/// written is left for the next read.
+fn read_title(file: PathBuf, from: Option<&ReadTo>) -> io::Result<TitleRead> {
+    let mut opened = std::fs::File::open(&file)?;
+    let len = opened.metadata()?.len();
+    let start = from
+        .filter(|from| from.file == file && from.bytes <= len)
+        .map_or(0, |from| from.bytes);
+    opened.seek(io::SeekFrom::Start(start))?;
+    let session = session_of(&file);
+    let mut newest = None;
+    let lines = io::BufReader::new(opened);
+    let bytes = read_whole_lines(lines, start..u64::MAX, LINE_PREFIX_BYTES, |line| {
+        if let Some(title) = title_in(line, session.as_ref()) {
+            newest = Some(title);
+        }
+    })?;
+    Ok(TitleRead {
+        newest,
+        to: ReadTo { file, bytes },
+    })
+}
+
+/// The title `line` gives the conversation of `session`. A transcript can hold
+/// lines copied from another one.
+fn title_in(line: &[u8], session: Option<&SessionId>) -> Option<GivenTitle> {
+    #[derive(Deserialize)]
+    #[serde(tag = "type")]
+    enum Line {
+        #[serde(rename = "ai-title", rename_all = "camelCase")]
+        Title {
+            ai_title: String,
+            session_id: String,
+        },
+    }
+    const MARKER: &[u8] = br#""ai-title""#;
+    if !contains(line, MARKER) {
+        return None;
+    }
+    let Line::Title {
+        ai_title,
+        session_id,
+    } = serde_json::from_slice(line).ok()?;
+    (SessionId::parse(&session_id).as_ref() == session)
+        .then(|| ai_title.parse().ok())
+        .flatten()
 }
 
 /// A subagent's prompt, log and outcome, from its transcript and the
@@ -3423,9 +3542,11 @@ mod tests {
     #[test]
     fn line_prefixes_bound_a_long_line_and_keep_the_ones_after() {
         let text = format!("{}\nshort\nlast", "x".repeat(50));
-        let lines: Vec<Vec<u8>> = LinePrefixes::new(text.as_bytes(), 10)
-            .collect::<io::Result<_>>()
-            .expect("reads");
+        let read = |text: &[u8], max| -> Vec<Vec<u8>> {
+            let lines = LinePrefixes::new(text, max).map(|line| Ok(line?.text));
+            lines.collect::<io::Result<_>>().expect("reads")
+        };
+        let lines = read(text.as_bytes(), 10);
         assert_eq!(
             lines,
             [
@@ -3434,10 +3555,34 @@ mod tests {
                 b"last".to_vec()
             ]
         );
-        let exact: Vec<Vec<u8>> = LinePrefixes::new(&b"abcd"[..], 4)
-            .collect::<io::Result<_>>()
-            .expect("reads");
-        assert_eq!(exact, [b"abcd".to_vec()]);
+        assert_eq!(read(b"abcd", 4), [b"abcd".to_vec()]);
+    }
+
+    /// Gives one part at a time, with the end of the file after each.
+    struct Growing(Vec<&'static [u8]>, bool);
+
+    impl Read for Growing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.1 = !self.1;
+            if !self.1 || self.0.is_empty() {
+                return Ok(0);
+            }
+            let part = self.0.remove(0);
+            buf[..part.len()].copy_from_slice(part);
+            Ok(part.len())
+        }
+    }
+
+    #[test]
+    fn whole_lines_stop_at_one_being_written_even_if_it_is_finished_meanwhile() {
+        for max in [2, 100] {
+            let growing = Growing(vec![b"one\ntwo", b"-and-half\nthree\n"], false);
+            let mut seen = Vec::new();
+            let each = |line: &[u8]| seen.push(line.to_vec());
+            let next = read_whole_lines(io::BufReader::new(growing), 5..u64::MAX, max, each);
+            assert_eq!(next.expect("reads"), 5 + 4, "{max}");
+            assert_eq!(seen.len(), 1, "{max}: {seen:?}");
+        }
     }
 
     #[test]
@@ -4285,6 +4430,121 @@ mod tests {
                 panic!("has text")
             };
             assert_eq!(tail.changed(), Some(long_ago));
+        }
+    }
+
+    mod titles {
+        use super::*;
+
+        const SESSION: &str = "3f0c5a52-0000-4000-8000-000000000001";
+        const OTHER: &str = "3f0c5a52-0000-4000-8000-000000000002";
+
+        fn title(text: &str, session: &str) -> String {
+            format!(r#"{{"type":"ai-title","aiTitle":"{text}","sessionId":"{session}"}}"#) + "\n"
+        }
+
+        struct Written {
+            _home: tempfile::TempDir,
+            claude: Claude,
+            file: PathBuf,
+        }
+
+        impl Written {
+            fn new(text: &str) -> Self {
+                let home = tempfile::tempdir().expect("a temp dir");
+                let claude = Claude::with_program(home.path(), "/usr/bin/true".into());
+                let dir = claude.projects.join("proj");
+                std::fs::create_dir_all(&dir).expect("creates");
+                let file = dir.join(format!("{SESSION}.jsonl"));
+                std::fs::write(&file, text).expect("writes");
+                Self {
+                    _home: home,
+                    claude,
+                    file,
+                }
+            }
+
+            fn append(&self, text: &str) {
+                let now = std::fs::read_to_string(&self.file).expect("reads");
+                std::fs::write(&self.file, now + text).expect("writes");
+            }
+
+            fn read(&self, from: Option<&ReadTo>) -> (Option<String>, ReadTo) {
+                let at = TranscriptRef::new(self.file.to_string_lossy());
+                let read = self.claude.title(&at, from).expect("reads").expect("there");
+                (read.newest.map(String::from), read.to)
+            }
+        }
+
+        #[test]
+        fn the_newest_title_of_the_conversation_itself_is_read() {
+            let long = format!(r#"{{"type":"user","pad":"{}"}}"#, "x".repeat(200_000)) + "\n";
+            let quoted = r#"{"type":"user","text":"{\"type\":\"ai-title\"}","is":"ai-title"}"#;
+            let written = Written::new(
+                &[
+                    &title("First", SESSION),
+                    &long,
+                    &title("Newest", SESSION),
+                    quoted,
+                    "\n",
+                    &title("Copied", OTHER),
+                    &title("", SESSION),
+                ]
+                .map(str::to_string)
+                .concat(),
+            );
+            let (newest, to) = written.read(None);
+            assert_eq!(newest.as_deref(), Some("Newest"));
+            assert_eq!(to.bytes, written.file.metadata().expect("there").len());
+        }
+
+        #[test]
+        fn only_what_was_written_since_is_read_and_an_unfinished_line_is_left() {
+            let written = Written::new(&title("First", SESSION));
+            let (_, to) = written.read(None);
+            assert_eq!(written.read(Some(&to)), (None, to.clone()));
+            let second = title("Second", SESSION);
+            let (start, rest) = second.split_at(30);
+            written.append(start);
+            assert_eq!(written.read(Some(&to)), (None, to.clone()));
+            written.append(rest);
+            assert_eq!(written.read(Some(&to)).0.as_deref(), Some("Second"));
+        }
+
+        #[test]
+        fn a_long_unfinished_line_is_read_from_its_start_next_time() {
+            let written = Written::new(&title("First", SESSION));
+            let (_, whole) = written.read(None);
+            written.append(&"x".repeat(200_000));
+            let (_, to) = written.read(None);
+            assert_eq!(to, whole);
+            written.append(&title("Quoted", SESSION));
+            assert_eq!(written.read(Some(&to)).0, None);
+        }
+
+        #[test]
+        fn a_shorter_or_another_file_is_read_whole() {
+            let written = Written::new(&title("First", SESSION));
+            let (_, whole) = written.read(None);
+            let past = ReadTo {
+                bytes: whole.bytes + 1,
+                ..whole
+            };
+            let other = ReadTo {
+                file: "/t/other.jsonl".into(),
+                bytes: 5,
+            };
+            for from in [past, other] {
+                assert_eq!(written.read(Some(&from)).0.as_deref(), Some("First"));
+            }
+        }
+
+        #[test]
+        fn a_conversation_with_no_transcript_has_no_title() {
+            let written = Written::new("");
+            std::fs::remove_file(&written.file).expect("removes");
+            let at = TranscriptRef::new(written.file.to_string_lossy());
+            assert_eq!(written.claude.title(&at, None).expect("looks"), None);
         }
     }
 

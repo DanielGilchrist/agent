@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use agent_core::activity::{AgentId, Standing, Subagent, TaskId};
-use agent_core::ports::{ActivityDetail, Log, TranscriptStamp, WorktreeFacts};
+use agent_core::activity::{AgentId, Standing, Subagent, TaskId, TranscriptRef};
+use agent_core::model::Presence;
+use agent_core::ports::{ActivityDetail, Log, ReadTo, TranscriptStamp, WorktreeFacts};
 
 use crate::cause::Cause;
 use crate::log::Nav;
@@ -129,6 +130,9 @@ pub struct Tracked {
     pub activity_view: ActivityWatch,
     /// Where reading its transcript stands.
     pub probed: Option<Probed>,
+    /// Where reading its transcript for a title stands. Only asked of an agent
+    /// with no repo.
+    pub titled: Option<Titled>,
     /// Its changed files when that activity began.
     pub baseline: Baseline,
     pub mark: crate::marks::Mark,
@@ -244,7 +248,51 @@ impl Probed {
     }
 }
 
-/// How often an agent's transcript is read for what its user did.
+/// Where reading the conversation at `at` for its title stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Titled {
+    pub at: TranscriptRef,
+    pub reading: TitleReading,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TitleReading {
+    /// Asked while its session was so.
+    Asked(Option<Presence>),
+    /// Read so far at `when`, with nowhere to go on from when there was no
+    /// transcript.
+    Read {
+        to: Option<ReadTo>,
+        when: Instant,
+        asked: Option<Presence>,
+    },
+    /// The user was told. It isn't read again.
+    Failed,
+}
+
+impl Titled {
+    /// Whether a read is due at `now`. An agent that has exited is read once
+    /// more, since it can write until then.
+    pub fn due(&self, presence: Option<Presence>, now: Instant) -> bool {
+        match &self.reading {
+            TitleReading::Read { when, asked, .. } => {
+                let live = Some(Presence::Live);
+                (presence == live || *asked == live) && now >= *when + PROBE_EVERY
+            }
+            TitleReading::Asked(_) | TitleReading::Failed => false,
+        }
+    }
+
+    pub fn read_to(&self) -> Option<&ReadTo> {
+        match &self.reading {
+            TitleReading::Read { to, .. } => to.as_ref(),
+            TitleReading::Asked(_) | TitleReading::Failed => None,
+        }
+    }
+}
+
+/// How often an agent's transcript is read for what its user did, and for its
+/// title.
 pub const PROBE_EVERY: Duration = Duration::from_secs(2);
 
 /// What is known about an agent's current activity, and how far the user had

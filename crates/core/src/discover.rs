@@ -5,8 +5,10 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::conversation;
 use crate::model::{
-    Checkout, Entry, EntryKind, Head, HostedRepo, Hosting, Repo, RepoKey, Snapshot, Worktree,
+    Checkout, Entry, EntryKind, Head, HostedRepo, Hosting, OneOff, Repo, RepoKey, Snapshot,
+    Worktree,
 };
 use crate::names::{NameError, NameLimit, SessionName, Title};
 use crate::ops::Services;
@@ -124,22 +126,32 @@ impl fmt::Display for Warning {
     }
 }
 
-/// The folder of an agent with no repo, and what its record says it is for
+/// The folder of an agent with no repo, and what else is known of it.
 #[derive(Debug, Clone)]
 pub struct SeenFolder {
     pub folder: OwnFolder,
-    pub title: Option<Title>,
+    pub about: OneOff,
 }
 
 impl SeenFolder {
-    /// A record that can't be read costs the agent only its title.
+    /// A record or an activity that can't be read costs the agent only its
+    /// titles.
     fn look(store: &dyn Store, folder: OwnFolder) -> Self {
-        let record = store.record(&folder.name().session()).ok().flatten();
-        let title = record
-            .as_ref()
-            .and_then(AgentRecord::task)
-            .and_then(Title::of);
-        Self { folder, title }
+        let name = folder.name().session();
+        let record = store.record(&name).ok().flatten();
+        let activity = store.activity(&name).ok().flatten();
+        let metadata = std::fs::metadata(folder.path());
+        let about = OneOff {
+            made: metadata.and_then(|folder| folder.created()).ok(),
+            typed: record
+                .as_ref()
+                .and_then(AgentRecord::task)
+                .and_then(Title::of),
+            given: record
+                .zip(activity)
+                .and_then(|(record, own)| conversation::title(record.launches(), &own).cloned()),
+        };
+        Self { folder, about }
     }
 }
 
@@ -583,11 +595,11 @@ impl Found<'_> {
                     session,
                 },
             ),
-            Self::NoRepo(SeenFolder { folder, title }) => (
+            Self::NoRepo(SeenFolder { folder, about }) => (
                 RepoKey::NoRepo,
                 EntryKind::NoRepo {
                     folder: Hosting::admit(limit, folder),
-                    title,
+                    about,
                     session,
                 },
             ),
@@ -728,6 +740,7 @@ mod tests {
     use crate::ports::{Identity, SessionStatus};
     use crate::tenancy::Now;
     use crate::testing::NAME_LIMIT;
+    use std::time::{Duration, SystemTime};
 
     fn layout() -> Layout {
         Layout::new("/w".into()).expect("absolute")
@@ -1319,13 +1332,46 @@ mod tests {
     }
 
     #[test]
+    fn agents_with_no_repo_are_newest_first_whatever_their_state() {
+        let made = |secs| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+        let folder = |(name, made): (&str, _)| SeenFolder {
+            folder: layout().own_folder(name.parse().expect("parses")),
+            about: OneOff {
+                made,
+                ..OneOff::default()
+            },
+        };
+        let obs = Observation {
+            sessions: listing(&[
+                live("old", "/w/.no-repo/old"),
+                live("b", "/w/.no-repo/b"),
+                standing("new", Presence::Exited, "/w/.no-repo/new"),
+            ]),
+            folders: [
+                ("old", made(1)),
+                ("b", None),
+                ("newest", made(3)),
+                ("a", None),
+                ("pinned", made(0)),
+                ("new", made(2)),
+            ]
+            .map(folder)
+            .into(),
+            ..Observation::default()
+        };
+        let (snapshot, _) = assemble(&obs, &layout(), &[name("pinned")], NAME_LIMIT);
+        let listed: Vec<_> = snapshot.entries().map(|(_, e)| e.name().as_str()).collect();
+        assert_eq!(listed, ["pinned", "newest", "new", "old", "a", "b"]);
+    }
+
+    #[test]
     fn no_agent_worktree_or_own_folder_on_disk_withholds_the_pruning() {
         let mut obs = api_with(&[]);
         let found = checked(&obs, &[name("gone")], &Catalogue::default());
         assert_eq!(vanished(&found), [] as [&str; 0]);
         obs.folders = vec![SeenFolder {
             folder: layout().own_folder("stats".parse().expect("parses")),
-            title: None,
+            about: OneOff::default(),
         }];
         let found = checked(&obs, &[name("gone"), name("stats")], &Catalogue::default());
         assert_eq!(vanished(&found), ["gone"]);

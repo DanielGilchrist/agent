@@ -1,10 +1,12 @@
 //! Starting an agent with no repo.
 
+use super::taken::{KEPT, SITES, Take};
 use super::*;
-use crate::ports::{Began, Reason};
+use crate::activity::{Current, Join, Talk};
+use crate::ports::{Began, Reason, Replaced};
 
 const TASK: &str = "pull stats\nand rank them";
-const NAME: &str = "no-repo-pull-stats";
+const NAME: &str = "pull-stats-rank-them";
 
 fn new(w: &World) -> Result<Launch> {
     start_no_repo(w.svc(), &prompt(TASK), w.harness())
@@ -18,8 +20,6 @@ fn folders(w: &World) -> Vec<String> {
 fn folder(w: &World) -> PathBuf {
     w.layout.own_folder(agent(NAME)).path().to_path_buf()
 }
-
-type Take = fn(&World, &str);
 
 #[test]
 fn it_starts_in_a_folder_of_its_own_with_its_whole_task_on_the_record_first() {
@@ -46,61 +46,35 @@ fn it_starts_in_a_folder_of_its_own_with_its_whole_task_on_the_record_first() {
 
 #[test]
 fn a_name_anything_has_in_any_case_is_passed_over() {
-    let other_case = "No-Repo-Pull-Stats";
-    let report: Take = |w, name| {
-        let ended = Reported::main(MainEvent::Ended);
-        w.store.report(&session(name), ended).expect("reports");
+    let other_case = "Pull-Stats-Rank-Them";
+    let file: Take = |w, name| {
+        let dir = w.layout.own_folders_dir();
+        std::fs::create_dir_all(&dir).expect("creates");
+        std::fs::write(dir.join(name), "").expect("writes");
     };
-    let takes: [(&str, Take); 8] = [
-        ("a session", |w, name| {
-            w.add_session(name, SessionStatus::Exited { cwd: None });
-        }),
-        ("a record", |w, name| w.records(name)),
-        ("an activity", report),
-        ("a pin", |w, name| {
-            w.store.pin(&session(name)).expect("pins");
-        }),
-        ("a worktree", |w, name| {
-            w.existing_worktree(name);
-        }),
-        ("a listed repo", |w, name| {
-            let root = RepoRoot::new(Path::new("/src").join(name)).expect("absolute");
-            w.store.list_repo(&root).expect("lists");
-        }),
-        ("a folder", |w, name| {
-            w.own_folder(name);
-        }),
-        ("a file", |w, name| {
-            let dir = w.layout.own_folders_dir();
-            std::fs::create_dir_all(&dir).expect("creates");
-            std::fs::write(dir.join(name), "").expect("writes");
-        }),
-    ];
-    for (what, take) in takes {
-        for name in [NAME, other_case] {
-            if what == "a file" && name == other_case {
-                continue;
-            }
-            let w = World::new();
-            take(&w, name);
-            let launch = new(&w).expect("starts");
-            assert_eq!(launch.session.as_str(), "no-repo-pull-stats-2", "{what}");
-        }
+    let in_either_case = KEPT.into_iter().chain(SITES);
+    let takes =
+        in_either_case.flat_map(|(what, take)| [(what, take, NAME), (what, take, other_case)]);
+    for (what, take, name) in takes.chain([("a file", file, NAME)]) {
+        let w = World::new();
+        take(&w, name);
+        let launch = new(&w).expect("starts");
+        assert_eq!(launch.session.as_str(), "pull-stats-rank-2", "{what}");
     }
 }
 
 #[test]
 fn a_name_with_a_main_checkout_or_a_scratch_directory_is_passed_over() {
     let mut w = World::new();
-    let root = w.layout.root().with_file_name("No-Repo-Pull-Stats");
+    let root = w.layout.root().with_file_name("Pull-Stats-Rank-Them");
     std::fs::create_dir_all(&root).expect("creates");
     w.vcs = crate::testing::FakeVcs::new(&root);
     w.add_session("other", SessionStatus::Live { cwd: Some(root) });
     w.store
-        .scratch(&session("no-repo-pull-stats-2"))
+        .scratch(&session("pull-stats-rank-2"))
         .expect("makes one");
     let launch = new(&w).expect("starts");
-    assert_eq!(launch.session.as_str(), "no-repo-pull-stats-3");
+    assert_eq!(launch.session.as_str(), "pull-stats-rank-3");
 }
 
 #[test]
@@ -167,7 +141,7 @@ fn a_start_that_fails_leaves_a_listed_agent_that_is_sent_its_task_when_started_a
     for (step, fail) in fails {
         let w = World::new();
         let failed = fail(&w).to_string();
-        let opens = "no-repo-pull-stats didn't start: ";
+        let opens = "pull-stats-rank-them didn't start: ";
         assert!(failed.starts_with(opens), "{step}: {failed}");
         let kept = ". Its prompt is sent when it starts";
         assert!(failed.ends_with(kept), "{step}: {failed}");
@@ -226,12 +200,43 @@ fn it_isnt_started_past_a_link() {
 }
 
 #[test]
+fn it_is_called_what_its_harness_calls_its_conversation_once_that_is_read() {
+    let w = World::new();
+    let launch = new(&w).expect("starts");
+    let called = || {
+        let (snapshot, _) = snapshot(w.svc()).expect("discovers");
+        let (_, entry) = snapshot.entry(&launch.session).expect("listed");
+        entry.called().as_str().to_string()
+    };
+    let at = TranscriptRef::new("/t/s.jsonl");
+    let made = w.store.record(&launch.session).expect("reads");
+    let launched = made.clone().expect("kept").launched_into(at.clone());
+    let replaced = w
+        .store
+        .replace_record(&launch.session, made.as_ref(), &launched);
+    assert_eq!(replaced.expect("writes"), Replaced::Done);
+    let opened = MainEvent::Launched(Launched::Into {
+        join: Join::Untraced,
+        opens: Current {
+            at: at.clone(),
+            talk: Talk::Unspoken,
+        },
+        run: Run::Again,
+    });
+    let report = |event| w.store.report(&launch.session, Reported::main(event));
+    report(opened).expect("reports");
+    let read = || read_title(w.svc(), &launch.session, &at, None).expect("reads");
+    read();
+    assert_eq!(called(), "pull stats");
+    *w.harnesses.0.title.lock().expect("lock") = "Weekly stats".parse().ok();
+    read();
+    assert_eq!(called(), "Weekly stats");
+}
+
+#[test]
 fn a_task_of_any_length_or_of_symbols_alone_starts_an_agent_titled_by_it() {
     let long = "stats ".repeat(5000);
-    for (task, name) in [
-        (long.trim(), "no-repo-stats-stats"),
-        ("?!", "no-repo-agent"),
-    ] {
+    for (task, name) in [(long.trim(), "stats-stats-stats"), ("?!", "one-off")] {
         let w = World::new();
         let launch = start_no_repo(w.svc(), &prompt(task), w.harness()).expect("starts");
         assert_eq!(launch.session.as_str(), name);

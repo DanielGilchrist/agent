@@ -15,8 +15,7 @@ use crate::document::Hover;
 use crate::keyspec::Sendable;
 use crate::marks::Mark;
 use crate::model::{
-    ChangesList, Focus, LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab, Underway, View,
-    Visibility,
+    ChangesList, Focus, LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab, Underway, Visibility,
 };
 use crate::tree::{ChangesScope, ChangesView, Node};
 use agent_core::config::KeyField;
@@ -254,7 +253,7 @@ pub enum Feed {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toggle {
-    /// The pinned and needs you tabs list theirs whatever the filter.
+    /// The tab lists what it does whatever the filter.
     Absent,
     Offered(&'static str),
     /// Worth a footer slot of its own: something is hidden, or everything is shown.
@@ -501,7 +500,7 @@ impl Situation {
     }
 
     fn toggle(m: &Model) -> Toggle {
-        if matches!(m.view, View::Pinned | View::NeedsYou(_)) {
+        if m.unfiltered().is_some() {
             return Toggle::Absent;
         }
         let label = match m.visibility {
@@ -757,11 +756,11 @@ pub const BINDINGS: &[Binding] = &[
         AGENTS,
         at(9),
         By(|s| match &s.selected {
-            Selected::Repo => Some("focus repo"),
+            Selected::Repo => Some("focus"),
             Selected::Agent(keys) => keys.enter,
             Selected::Nothing => None,
         }),
-        "On an agent: enter it (the nav key does the same, and leaves an agent's terminal again), so your keys go to its terminal (starts or resurrects the session first if needed, and enters when it is up if you are still on its row). On an agent open in another window: move here, which attaches and then closes that window, from [1] on the banner row only. On a repo: show that repo's agents.",
+        "On an agent: enter it (the nav key does the same, and leaves an agent's terminal again), so your keys go to its terminal (starts or resurrects the session first if needed, and enters when it is up if you are still on its row). On an agent open in another window: move here, which attaches and then closes that window, from [1] on the banner row only. On a repo or the one-offs: show those agents alone.",
     )
     .with(&["{nav}"]),
     Binding::new(
@@ -992,7 +991,7 @@ pub const BINDINGS: &[Binding] = &[
             Toggle::Absent => None,
             Toggle::Offered(label) | Toggle::Worth(label) => Some(label),
         }),
-        "Show every checkout, or only those with a session. The pinned tab always lists every pin, and needs you every agent waiting.",
+        "Show every checkout, or only those with a session. One-offs are always listed, and their own tab doesn't take the key. The pinned tab always lists every pin, and needs you every agent waiting.",
     ),
     Binding::new(
         &["Esc"],
@@ -1240,8 +1239,8 @@ pub const BINDINGS: &[Binding] = &[
         &["N"],
         PANELS,
         SPARE,
-        Say("no repo"),
-        "New agent with no repo, in an empty folder of its own. Type what you want and Enter starts it. The keys that edit the text are those of s. Esc keeps it for the next N.",
+        Say("one-off"),
+        "New one-off, an agent with no repo in an empty folder of its own. Type what you want and Enter starts it. The keys that edit the text are those of s. Esc keeps it for the next N.",
     ),
     Binding::new(
         &["+", "_"],

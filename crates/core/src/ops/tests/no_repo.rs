@@ -24,7 +24,7 @@ fn groups(w: &World) -> Vec<RepoKey> {
 }
 
 fn plan_for(w: &World, name: &str) -> Result<AttachPlan> {
-    plan(w.svc(), &agent(name), Some(&w.vcs.root))
+    plan(w.svc(), &agent(name), MadeIn::Here(Some(&w.vcs.root)))
 }
 
 fn starts_at<D: AgentDir + Clone>(dir: &D) -> Plan
@@ -250,7 +250,8 @@ fn initialise(w: &World, name: &str) {
     std::fs::write(admin.join("locked"), "initializing").expect("writes");
 }
 
-/// Why the worktree `fix` can't be reached by name, and what makes it so.
+/// What may keep the worktree `fix` from being reached by name, and what makes it
+/// so.
 type Spoiled = (&'static str, fn(&World));
 
 #[test]
@@ -562,6 +563,73 @@ fn folders_that_cant_be_read_stop_no_checkout_and_keep_what_is_shared() {
     mode(0o755).expect("changes");
     assert!(matches!(keeper, Some(Keeper::Unread(_))), "{keeper:?}");
     assert!(w.store.record(&session("fix")).expect("reads").is_some());
+}
+
+fn asked_for_in_the_repo(w: &World, name: &str) -> Result<Plan> {
+    plan(w.svc(), &agent(name), MadeIn::Asked(&w.vcs.root)).map(|plan| plan.0)
+}
+
+#[test]
+fn naming_a_repo_reaches_a_worktree_agent_whatever_is_among_the_folders() {
+    let spoils: [Spoiled; 3] = [
+        ("a folder of its name", |w| {
+            w.own_folder("fix");
+        }),
+        ("a link", |w| {
+            let outside = w.vcs.root.path();
+            std::os::unix::fs::symlink(outside, w.layout.own_folders_dir()).expect("links");
+        }),
+        ("unreadable", |w| {
+            let dir = w.layout.own_folders_dir();
+            std::fs::create_dir(&dir).expect("creates");
+            let none = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(&dir, none).expect("changes");
+        }),
+    ];
+    for (what, spoil) in spoils {
+        let w = World::new();
+        let worktree = w.existing_worktree("fix");
+        spoil(&w);
+        let planned = asked_for_in_the_repo(&w, "fix").expect(what);
+        let whole = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(w.layout.own_folders_dir(), whole).expect("changes");
+        assert_eq!(planned, starts_at(&worktree), "{what}");
+    }
+}
+
+#[test]
+fn naming_a_repo_never_reaches_an_agent_with_no_repo() {
+    for status in [None, Some(LAUNCHED[0]), Some(LAUNCHED[1])] {
+        let w = World::new();
+        let folder = w.own_folder("stats");
+        if let Some(status) = status {
+            w.add_session("stats", status(Some(folder.path().into())));
+        }
+        let refused = asked_for_in_the_repo(&w, "stats");
+        assert!(
+            matches!(&refused, Err(Error::InOwnFolder { folder: at, .. }) if *at == folder),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn naming_a_repo_never_reaches_an_agent_whose_folder_is_gone() {
+    for status in LAUNCHED {
+        for beside_a_worktree in [false, true] {
+            let w = World::new();
+            if beside_a_worktree {
+                w.existing_worktree("stats");
+            }
+            let gone = w.layout.own_folder(agent("stats"));
+            w.add_session("stats", status(Some(gone.path().into())));
+            let refused = asked_for_in_the_repo(&w, "stats");
+            assert!(
+                matches!(&refused, Err(Error::InOwnFolder { folder: at, .. }) if *at == gone),
+                "{refused:?}"
+            );
+        }
+    }
 }
 
 #[test]

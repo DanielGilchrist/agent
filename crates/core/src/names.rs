@@ -318,8 +318,9 @@ impl Prompt {
     }
 }
 
-/// What an agent with no repo is shown as: the first line of its task that has
-/// anything to see on it, on one line.
+/// What was typed to start an agent with no repo, as one line: the first of its
+/// task that has anything to see on it. It is shown by this until its harness
+/// gives a [`GivenTitle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Title(String);
 
@@ -335,6 +336,53 @@ impl Title {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// What a harness calls a conversation, cleaned and cut. Kept apart from the
+/// user's own [`Title`], which says which agent they meant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct GivenTitle(Title);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("not a title")]
+pub struct InvalidTitle;
+
+impl GivenTitle {
+    const MAX_CHARS: usize = 200;
+
+    pub fn title(&self) -> &Title {
+        &self.0
+    }
+}
+
+impl FromStr for GivenTitle {
+    type Err = InvalidTitle;
+
+    fn from_str(text: &str) -> Result<Self, InvalidTitle> {
+        let cleaned = clean(text, CarriageReturn::Newline, None);
+        let cleaned: Prompt = cleaned.parse().map_err(|_| InvalidTitle)?;
+        let Title(line) = Title::of(&cleaned).ok_or(InvalidTitle)?;
+        let cut: String = line.chars().take(Self::MAX_CHARS).collect();
+        if !has_visible(&cut) {
+            return Err(InvalidTitle);
+        }
+        Ok(Self(Title(cut.trim_end().to_string())))
+    }
+}
+
+impl TryFrom<String> for GivenTitle {
+    type Error = InvalidTitle;
+
+    fn try_from(text: String) -> Result<Self, InvalidTitle> {
+        text.parse()
+    }
+}
+
+impl From<GivenTitle> for String {
+    fn from(GivenTitle(Title(text)): GivenTitle) -> Self {
+        text
     }
 }
 
@@ -415,6 +463,40 @@ impl FromStr for Checkout {
 mod tests {
     use super::*;
     use crate::testing::NAME_LIMIT;
+
+    #[test]
+    fn a_given_title_is_one_clean_line_of_a_set_length() {
+        let given = |text: &str| {
+            let title = text.parse::<GivenTitle>().ok()?;
+            Some(title.title().as_str().to_string())
+        };
+        for (text, shown) in [
+            ("Merged PRs graph", "Merged PRs graph"),
+            ("  Merged\tPRs\u{202e} \x07graph\nmore", "Merged PRs graph"),
+            ("\r\n\n Merged", "Merged"),
+        ] {
+            assert_eq!(given(text).as_deref(), Some(shown), "{text:?}");
+        }
+        for blank in ["", " \n\t", "\u{200b}", "\x1b"] {
+            assert_eq!(given(blank), None, "{blank:?}");
+        }
+        let long = given(&"週".repeat(9000)).expect("a title");
+        assert_eq!(long, "週".repeat(GivenTitle::MAX_CHARS));
+    }
+
+    #[test]
+    fn a_given_title_parses_back_from_what_is_stored() {
+        let blanks = |count| "\u{2800}".repeat(count);
+        let max = GivenTitle::MAX_CHARS;
+        assert!(format!("{}x", blanks(max)).parse::<GivenTitle>().is_err());
+        for text in [
+            format!("{}xy", blanks(max - 1)),
+            format!("{} y", "x".repeat(max - 1)),
+        ] {
+            let title: GivenTitle = text.parse().expect("a title");
+            assert_eq!(String::from(title.clone()).parse(), Ok(title), "{text:?}");
+        }
+    }
 
     #[test]
     fn the_first_line_skips_blank_ones_and_is_trimmed() {

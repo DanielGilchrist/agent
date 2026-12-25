@@ -5,8 +5,8 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use agent_core::activity::{Activity, Move, Reported};
-use agent_core::names::SessionName;
+use agent_core::activity::{Activity, Move, Reported, TranscriptRef};
+use agent_core::names::{GivenTitle, SessionName};
 use agent_core::paths::{PathError, RepoRoot, home};
 use agent_core::ports::{AgentRecord, Hint, Listing, Replaced, Store, StoreError, Unlisting};
 use agent_core::tenancy::{Deletable, OwnName};
@@ -482,6 +482,15 @@ impl Store for FsStore {
         self.rewrite(name, |activity| activity.moved(to, SystemTime::now()))
     }
 
+    fn entitle(
+        &self,
+        name: &SessionName,
+        at: &TranscriptRef,
+        title: &GivenTitle,
+    ) -> Result<(), StoreError> {
+        self.rewrite(name, |activity| activity.entitled(at, title.clone()))
+    }
+
     fn activity(&self, name: &SessionName) -> Result<Option<Activity>, StoreError> {
         Self::read_activity(&self.activity_path(name))
     }
@@ -559,6 +568,23 @@ mod tests {
         let read = store.record(&name("stats")).expect("loads").expect("kept");
         assert_eq!(read, again);
         assert_eq!(read.task(), Some(&task));
+    }
+
+    #[test]
+    fn a_title_is_kept_with_an_activity_and_makes_none() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = FsStore::new(dir.path().to_path_buf());
+        let stats = name("stats");
+        let title: GivenTitle = "Graph".parse().expect("a title");
+        let at = TranscriptRef::new("/t/a.jsonl");
+        store.entitle(&stats, &at, &title).expect("runs");
+        assert_eq!(store.activity(&stats).expect("reads"), None);
+
+        let started = Reported::main(MainEvent::Started).at_transcript(Some(at.clone()));
+        store.report(&stats, started).expect("reports");
+        store.entitle(&stats, &at, &title).expect("writes");
+        let kept = store.activity(&stats).expect("reads").expect("kept");
+        assert_eq!(kept.current.expect("in one").title, Some(title));
     }
 
     #[test]

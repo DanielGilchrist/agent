@@ -6,9 +6,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::background::{BackgroundFate, beside};
-use super::no_repo::is_taken;
 use super::restart::{Seen, Stops, would_stop};
 use super::stop::{StoppedAgent, Stopping, reserve};
+use super::taken::is_taken;
 use super::{
     Error, Home, Installed, Launch, Own, Patience, Planned, Result, Services, harness_of, io_error,
     listable, repo_for, snapshot, start, start_settled,

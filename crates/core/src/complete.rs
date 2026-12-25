@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use crate::config::Sources;
 use crate::discover;
-use crate::model::RepoKey;
 use crate::names::SessionName;
 use crate::ops::{self, Services};
 use crate::ports::Liveness;
@@ -174,9 +173,7 @@ fn agents_within(svc: Services<'_>, budget: Duration) -> Completion {
     let scanned = bounded("reading the folders", budget, move || layout.own_folders())
         .map_err(|slow| slow.to_string());
     for folder in done.settle(scanned.and_then(|r| r.map_err(|e| e.to_string()))) {
-        known
-            .entry(folder.name().session())
-            .or_insert(Some(RepoKey::NoRepo.name().into_owned()));
+        known.entry(folder.name().session()).or_insert(None);
     }
     for repo in done.settle(svc.store.repos()) {
         let name = repo.name().into_owned();
@@ -408,7 +405,7 @@ mod tests {
                 "recorded\tlive".to_string(),
                 "stray\texited".to_string(),
                 format!("{repo}\tno session · {repo}"),
-                "stats\tno session · no repo".to_string(),
+                "stats\tno session".to_string(),
             ]
         );
     }

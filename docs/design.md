@@ -4,7 +4,7 @@ The rules a change to the TUI has to follow. What each key does is in `crates/tu
 
 ## Principles
 
-1. **Agents never move because of their state.** An agent stays in its repo, or under "no repo", and its card shows that it needs you. Only the inbox lists agents by who needs you, and its rows hold still while you are in it.
+1. **Agents never move because of their state.** An agent stays in its repo, or with the one-offs, and its card shows that it needs you. Only the inbox lists agents by who needs you, and its rows hold still while you are in it.
 2. **Only the user's keys move the cursor, change the tab or change what has the keys.** Nothing an agent does takes a diff away from someone reading it.
 3. **Typing into an agent is always deliberate.** `⏎`, `i`, the nav key and `focus_right` enter an agent. Everything else that goes to one (`0`, `a`, the switcher, a click, a finished launch) only shows it. The switcher starts one that isn't running and then shows it. If you move away while a session is starting, it isn't entered. What the `n` or `N` box started is selected and shown if you wait. Once that box is closed, any key, click, scroll or paste keeps your selection where it is. An agent `M` moves stays selected if you are still on it when its row changes.
 4. **Leaving is free.** The key that leaves an agent enters it again.
@@ -41,7 +41,7 @@ One row: the mode, the key hints, then the status message, then how many agents 
 
 Names keep their start and paths keep their end. Times, counts and marks on the right are never cut, so names give way first.
 
-An agent with no repo is named by what was typed to start it, cut at the end: short in a status line, and to the room it has in a box. Its real name is for commands. The switcher adds it when that is what matched, and a box about several marked agents always does, since two can start the same.
+An agent with no repo, a one-off, is called by the title its harness gives the conversation, or by what was typed to start it until there is one, cut at the end: short in a status line, and to the room it has in a box. Its real name is for commands. The switcher adds it, or what was typed, when that is what matched, and a box about several marked agents always does, since two can start the same. One-offs are the last group, newest first, under how many there are.
 
 ## Colour
 
@@ -121,5 +121,5 @@ A session has one size, so one window owns it at a time. While another window ha
 
 - Panels have borders. Free-floating rules, and titles set into rules, were considered and rejected.
 - There is one key to leave an agent. A one-shot mode with a second Ctrl key was tried and dropped, because no second Ctrl key was easier to reach.
-- Agents can't be hidden. `.` shows or leaves out the ones with no session, which is enough.
+- Agents can't be hidden. `.` shows or leaves out the ones with no session, which is enough. It never leaves out a one-off, since no repo is there to find it under.
 - Sending a message can't tell that a `/` or `!` command has a menu open, or that a permission prompt hasn't been reported yet, so a message sent then can pick an option. This is a known risk, not a new bug.

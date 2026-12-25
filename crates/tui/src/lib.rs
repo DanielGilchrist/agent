@@ -561,6 +561,7 @@ impl Runtime {
                     standing,
                     seen,
                 } => self.workers.probe(name, at, standing, seen),
+                Effect::ReadTitle { name, at, from } => self.workers.read_title(name, at, from),
                 Effect::SuggestName {
                     prompt,
                     harness,
@@ -703,7 +704,7 @@ impl Runtime {
         };
         let name = match to {
             model::Recipient::Agent(name) => name.as_str(),
-            model::Recipient::NoRepo => "no-repo",
+            model::Recipient::NoRepo => "one-off",
         };
         let dropped = update::dropped(m, to);
         match write_transcript(&format!("{name}-message"), &lost, Document::Markdown) {

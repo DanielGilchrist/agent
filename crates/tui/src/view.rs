@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use agent_core::actions::Kind;
 use agent_core::config::KeyField;
 use agent_core::contents::{Contents, Held, RepoLoss, RepoWork, Tally, plural};
-use agent_core::model::{Called, Entry, Head, Repo, Running};
+use agent_core::model::{Called, Entry, Head, Repo, RepoKey, Running};
 use agent_core::names::{Checkout, NameLimit, SessionName};
 use agent_core::ops::{BackgroundFate, Deletes, DoomedBranch, RemovalPlan, counted_losses};
 use agent_core::ports::{BranchPullRequest, PullRequestState, SurvivorState};
@@ -505,6 +505,14 @@ fn panel<'a>(
         .title_bottom(Line::from(corner).right_aligned())
 }
 
+/// What a repo's row and tab say: its name, or how many agents have no repo.
+fn repo_heading(repo: &Repo) -> Cow<'_, str> {
+    repo.name().unwrap_or_else(|| match repo.entries().len() {
+        1 => "1 one-off".into(),
+        n => format!("{n} one-offs").into(),
+    })
+}
+
 /// `Inbox`, `Agents`, `Pinned` and the three ` · ` between the four tabs.
 fn fixed_tabs() -> usize {
     "Inbox".len() + says("Agents").width() + "Pinned".len() + 3 * " · ".width()
@@ -518,7 +526,7 @@ fn sidebar_title(m: &Model, width: usize) -> Vec<Span<'static>> {
     let Some(_) = m.snapshot() else {
         return vec![Span::raw("[1] "), Span::styled("Loading…", dim())];
     };
-    let repo = m.selected().map(|(repo, _)| repo.name().into_owned());
+    let repo = m.selected().map(|(repo, _)| repo_heading(repo));
     let waiting = m.needs_you().len();
     let name = |tab: Tab, room: usize| match tab {
         Tab::NeedsYou if waiting > 0 => Some(format!("Inbox {waiting}")),
@@ -606,13 +614,14 @@ fn pane_title(m: &Model, width: usize) -> (Vec<Span<'static>>, Vec<Span<'static>
         return (Vec::new(), Vec::new());
     };
     let identifier = bold();
-    let repo_name = repo.name().into_owned();
     let mut title = vec![Span::raw("[0] ")];
     let mut branch_extra = None;
-    match entry {
-        Some(e) if e.name().as_str() != repo_name => {
-            title.push(Span::styled(repo_name, dim()));
-            title.push(Span::styled(" / ", dim()));
+    match (entry, repo.name()) {
+        (Some(e), repo_name) if repo_name.as_deref() != Some(e.name().as_str()) => {
+            if let Some(repo_name) = repo_name {
+                title.push(Span::styled(repo_name.into_owned(), dim()));
+                title.push(Span::styled(" / ", dim()));
+            }
             title.push(Span::styled(e.called().as_str().to_owned(), identifier));
             branch_extra = e
                 .head()
@@ -620,13 +629,13 @@ fn pane_title(m: &Model, width: usize) -> (Vec<Span<'static>>, Vec<Span<'static>
                 .filter(|b| b.as_str() != e.name().as_str())
                 .map(|b| b.as_str().to_owned());
         }
-        Some(e) => {
-            title.push(Span::styled(repo_name, identifier));
+        (Some(e), _) => {
+            title.push(Span::styled(e.name().to_string(), identifier));
             if let Some(Head::Branch(branch)) = e.head() {
                 title.push(Span::styled(format!(" {branch}"), dim()));
             }
         }
-        None => title.push(Span::styled(repo_name, identifier)),
+        (None, _) => title.push(Span::styled(repo_heading(repo).into_owned(), identifier)),
     }
     let pull = entry
         .and_then(Entry::head)
@@ -731,12 +740,12 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
             || {
                 let mut line = action("n", says("new agent").into_owned());
                 line.spans.push(Span::raw("   "));
-                line.extend(action("N", "no repo".to_string()));
+                line.extend(action("N", "one-off".to_string()));
                 line
             },
             |said| Line::styled(said, dim()),
         ),
-        (_, _, Some((repo, None))) => action("⏎", format!("focus {}", repo.name())),
+        (_, _, Some((repo, None))) => action("⏎", format!("focus {}", repo_heading(repo))),
         (_, _, Some((_, Some(entry)))) => match m.reach(entry) {
             Reach::Own => Line::styled("this TUI runs here", dim()),
             Reach::Busy(underway) => Line::styled(
@@ -1124,7 +1133,7 @@ fn draw_query_list(
 /// yields first when the row is short. The field the query matched is
 /// marked: the matched characters of the name, title or branch, or the number for a
 /// match on the pull request. A match on the name of an agent shown by its
-/// title adds the name, DIM.
+/// title, or on what was typed to start it, adds that, DIM.
 fn draw_switcher(frame: &mut Frame<'_>, m: &Model, switcher: &Switcher) -> Option<usize> {
     let snapshot = m.snapshot()?;
     let query = &switcher.query;
@@ -1175,8 +1184,10 @@ fn switcher_row<'a>(
         };
         pull_spans(p, style)
     });
-    let right: Vec<Span<'a>> = (repo.name() != entry.name().as_str())
-        .then(|| Span::styled(repo.name().into_owned(), dim()))
+    let right: Vec<Span<'a>> = repo
+        .name()
+        .filter(|repo| repo != entry.name().as_str())
+        .map(|repo| Span::styled(repo, dim()))
         .into_iter()
         .collect();
     let beside = line_width(&number) + line_width(&right) + usize::from(!right.is_empty());
@@ -1186,20 +1197,27 @@ fn switcher_row<'a>(
         }
         (Called::Name(name), _) => left.push(Span::styled(name.as_str(), name_style)),
         (Called::Title(title), _) => {
-            let name = match field {
-                SearchField::Name if !query.is_empty() => {
+            let room = width.saturating_sub(line_width(&left) + beside);
+            let extra = match (field, found.typed) {
+                (SearchField::Name, _) if !query.is_empty() => {
                     highlighted(&format!(" {}", entry.name()), query, dim())
+                }
+                (SearchField::Typed, Some(typed)) => {
+                    let spare = room.saturating_sub(title.as_str().width() + 1);
+                    let shown = around(typed.as_str(), query, spare.max(room / 2));
+                    let shown = format!(" {shown}");
+                    marked(&shown, &found_in(query, &shown), dim())
                 }
                 _ => Vec::new(),
             };
-            let taken = line_width(&left) + line_width(&name) + beside;
+            let taken = line_width(&left) + line_width(&extra) + beside;
             let shown = truncate_end(title.as_str(), width.saturating_sub(taken));
             let matched = match field {
                 SearchField::Title => found_in(query, &shown),
                 _ => Vec::new(),
             };
             left.extend(marked(&shown, &matched, name_style));
-            left.extend(name);
+            left.extend(extra);
         }
     }
     if let Some(branch) = found.branch {
@@ -1218,6 +1236,19 @@ fn switcher_row<'a>(
     }
     left.extend(number);
     (left, right)
+}
+
+/// `text` cut to `width` at the end, and at the start too when what `query` is
+/// in it would be cut off.
+fn around(text: &str, query: &str, width: usize) -> String {
+    let found = found_in(query, text);
+    let shown = truncate_end(text, width);
+    match (found.first(), found.last()) {
+        (Some(first), Some(last)) if *last >= shown.trim_end_matches('…').len() => {
+            truncate_end(&format!("…{}", &text[*first..]), width)
+        }
+        _ => shown,
+    }
 }
 
 /// Columns a branch needs to be worth showing cut.
@@ -1242,40 +1273,33 @@ fn draw_picker(frame: &mut Frame<'_>, m: &Model, query: &Query) -> usize {
     };
     let mut items: Vec<Item<'_>> = rows
         .iter()
-        .filter_map(|pick| {
-            Some(match pick {
-                Pick::Listed(key) => {
-                    let repo = m.snapshot()?.repo(key)?;
-                    let live = repo.counts().live;
-                    let mut right = Vec::new();
-                    if live > 0 {
-                        right.push(Span::raw(format!("{} {live}  ", symbol(Symbol::Idle))));
-                    }
-                    right.push(Span::styled(
-                        repo.key()
-                            .root()
-                            .map(|r| place(r.path()))
-                            .unwrap_or_default(),
-                        dim(),
-                    ));
-                    (highlighted(&repo.name(), &query.text, Style::new()), right)
+        .map(|pick| match pick {
+            Pick::Listed(root) => {
+                let key = RepoKey::Root(root.clone());
+                let repo = m.snapshot().and_then(|snapshot| snapshot.repo(&key));
+                let live = repo.map_or(0, |repo| repo.counts().live);
+                let mut right = Vec::new();
+                if live > 0 {
+                    right.push(Span::raw(format!("{} {live}  ", symbol(Symbol::Idle))));
                 }
-                Pick::Found(root) => (
-                    highlighted(&root.name(), &query.text, Style::new()),
-                    vec![Span::styled(place(root.path()), dim())],
-                ),
-                Pick::Path(path) => {
-                    let right = Span::styled("add its repo", dim());
-                    let room = width.saturating_sub(right.width() + 1);
-                    (
-                        vec![Span::raw(truncate_start(
-                            &display_path(path, m.home.as_deref()),
-                            room,
-                        ))],
-                        vec![right],
-                    )
-                }
-            })
+                right.push(Span::styled(place(root.path()), dim()));
+                (highlighted(&root.name(), &query.text, Style::new()), right)
+            }
+            Pick::Found(root) => (
+                highlighted(&root.name(), &query.text, Style::new()),
+                vec![Span::styled(place(root.path()), dim())],
+            ),
+            Pick::Path(path) => {
+                let right = Span::styled("add its repo", dim());
+                let room = width.saturating_sub(right.width() + 1);
+                (
+                    vec![Span::raw(truncate_start(
+                        &display_path(path, m.home.as_deref()),
+                        room,
+                    ))],
+                    vec![right],
+                )
+            }
         })
         .collect();
     match matches {
@@ -1478,7 +1502,10 @@ fn name_message(
         )),
         (_, None, NameCheck::Invalid(why)) => Some((why.clone(), red)),
         (_, None, NameCheck::Own) => Some(("this TUI runs in that session".into(), yellow)),
-        (_, None, NameCheck::MainCheckout { repo }) => Some((
+        (_, None, NameCheck::OtherCase(other)) => {
+            Some((format!("{other} has that name: pick another"), yellow))
+        }
+        (_, None, NameCheck::MainCheckout(repo)) => Some((
             match form.kind {
                 FormKind::New => {
                     format!("{repo}'s main checkout: select it in the list and press ⏎")
@@ -1503,7 +1530,11 @@ fn name_message(
                     yellow,
                 ),
                 Submission::Blocked(Blocked::InAnotherRepo(repo)) => {
-                    (format!("{} {repo}", says("already an agent in")), red)
+                    let why = match repo.name() {
+                        Some(repo) => format!("{} {repo}", says("already an agent in")),
+                        None => says("already an agent with no repo").into_owned(),
+                    };
+                    (why, red)
                 }
                 Submission::Blocked(Blocked::NotNew) => (
                     says("already an agent: pick another name").into_owned(),
@@ -3063,12 +3094,12 @@ fn draw_errand(frame: &mut Frame<'_>, m: &Model) {
     let area = centred(frame, TALK_WIDTH, height);
     clear_around(frame, area);
     let (title, keys) = if sending {
-        ("Starting, no repo…".into(), hints(&[("Esc", "close")]))
+        (says("Starting one-off…"), hints(&[("Esc", "close")]))
     } else {
         let start = (!text.is_blank()).then_some(("⏎", "start"));
         let rest = [("alt-⏎", "newline"), ("⌃E", "edit"), ("Esc", "close")];
         let keys: Vec<_> = start.into_iter().chain(rest).collect();
-        (says("New agent, no repo"), hints(&keys))
+        (says("New one-off"), hints(&keys))
     };
     let block = overlay_block(&title, keys, dim());
     let inside = block.inner(area);

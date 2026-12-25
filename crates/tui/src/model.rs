@@ -2208,10 +2208,10 @@ pub struct Extent {
     pub live: usize,
 }
 
-/// Which checkouts [1]'s repo and agents tabs list.
+/// Which agents [1]'s repo and agents tabs list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Visibility {
-    /// Those with a live session, and the selected one.
+    /// Those with a live session or no repo, and the selected one.
     #[default]
     Active,
     All,
@@ -2222,7 +2222,10 @@ impl Visibility {
     pub fn lists(self, entry: &Entry) -> bool {
         match self {
             Self::All => true,
-            Self::Active => matches!(entry.state(), EntryState::Live),
+            Self::Active => {
+                matches!(entry.kind(), EntryKind::NoRepo { .. })
+                    || matches!(entry.state(), EntryState::Live)
+            }
         }
     }
 
@@ -4276,6 +4279,22 @@ impl Model {
         (alone && (only.is_main() || repo.entries().len() == 1)).then_some(only)
     }
 
+    /// Why `.` changes nothing in the current tab, where it doesn't.
+    pub fn unfiltered(&self) -> Option<&'static str> {
+        match self.view {
+            View::Pinned => Some("pinned lists every pin · . filters the repo and agents tabs"),
+            View::NeedsYou(_) => {
+                Some("the inbox lists every waiting agent · . filters the repo and agents tabs")
+            }
+            View::Focus => {
+                let (repo, _) = self.selected()?;
+                (*repo.key() == RepoKey::NoRepo)
+                    .then_some("one-offs are always listed · . filters the repo and agents tabs")
+            }
+            View::Overview => None,
+        }
+    }
+
     /// How many entries the filter leaves out of the current tab: what `.`
     /// would add to it.
     pub fn hidden(&self) -> usize {
@@ -5086,23 +5105,20 @@ pub enum NameCheck {
     /// The session the TUI runs in.
     Own,
     /// A repo's main checkout without a session. Start it from the list.
-    MainCheckout {
-        repo: String,
-    },
+    MainCheckout(AgentName),
+    /// Something listed has the name in another case.
+    OtherCase(SessionName),
     /// Running: ⏎ shows it and types the task in.
     Live {
         name: AgentName,
-        repo: String,
     },
     /// Exited: ⏎ resurrects it, which can't carry a task.
     Exited {
         name: AgentName,
-        repo: String,
     },
     /// An agent worktree or folder with no session: ⏎ starts it with the task.
     Idle {
         name: AgentName,
-        repo: String,
         at: Startable,
     },
     Free(AgentName),
@@ -5137,21 +5153,24 @@ impl NameCheck {
         if own == Some(session) {
             return Self::Own;
         }
-        let Some((repo, entry)) = snapshot.and_then(|s| s.entry(session)) else {
-            return Self::Free(name);
+        let Some((_, entry)) = snapshot.and_then(|s| s.entry(session)) else {
+            let namesake = snapshot.and_then(|s| s.namesake(name.as_str()));
+            return match namesake {
+                Some(other) => Self::OtherCase(other.name().clone()),
+                None => Self::Free(name),
+            };
         };
-        let repo = repo.name().into_owned();
         match (entry.kind(), entry.state()) {
-            (_, EntryState::Live) => Self::Live { name, repo },
-            (_, EntryState::Exited(Revival::Resurrect)) => Self::Exited { name, repo },
+            (_, EntryState::Live) => Self::Live { name },
+            (_, EntryState::Exited(Revival::Resurrect)) => Self::Exited { name },
             (
                 EntryKind::Agent { .. } | EntryKind::NoRepo { .. },
                 EntryState::Idle(at) | EntryState::Exited(Revival::Restart(at)),
-            ) => Self::Idle { name, repo, at },
+            ) => Self::Idle { name, at },
             (
                 EntryKind::Main { .. } | EntryKind::Adopted { .. } | EntryKind::Orphan { .. },
                 EntryState::Exited(Revival::Restart(_)) | EntryState::Idle(_),
-            ) => Self::MainCheckout { repo },
+            ) => Self::MainCheckout(name),
             (_, EntryState::Unhostable(why)) => Self::Invalid(why.to_string()),
         }
     }
@@ -5274,7 +5293,7 @@ pub enum Blocked {
     /// so the checkout can't attach to it.
     OnAnotherBranch(Option<BranchName>),
     /// The name is an agent in another repo, whose branches are its own.
-    InAnotherRepo(String),
+    InAnotherRepo(RepoKey),
     NoRepo,
     /// The typed repo path is still being looked at.
     Checking,
@@ -5335,7 +5354,7 @@ impl Submission {
                 if let (Some((in_repo, _)), Some(chosen)) = (existing, chosen)
                     && in_repo.key().root() != Some(&chosen)
                 {
-                    return Self::Blocked(Blocked::InAnotherRepo(in_repo.name().into_owned()));
+                    return Self::Blocked(Blocked::InAnotherRepo(in_repo.key().clone()));
                 }
                 let head = existing.and_then(|(_, e)| e.head());
                 if let (Checkout::Branch(branch), Some(head)) = (&target, head)
@@ -5349,7 +5368,8 @@ impl Submission {
             | NameCheck::TooLong { .. }
             | NameCheck::Invalid(_)
             | NameCheck::Own
-            | NameCheck::MainCheckout { .. } => return Self::Blocked(Blocked::Name),
+            | NameCheck::MainCheckout(_)
+            | NameCheck::OtherCase(_) => return Self::Blocked(Blocked::Name),
         };
         match repo.choice() {
             Some(repo) => Self::Ready(Launchable::Checkout {
@@ -5392,7 +5412,8 @@ impl Submission {
             | NameCheck::TooLong { .. }
             | NameCheck::Invalid(_)
             | NameCheck::Own
-            | NameCheck::MainCheckout { .. } => Self::Blocked(Blocked::Name),
+            | NameCheck::MainCheckout(_)
+            | NameCheck::OtherCase(_) => Self::Blocked(Blocked::Name),
         }
     }
 
@@ -5424,7 +5445,8 @@ impl Submission {
                 | NameCheck::TooLong { .. }
                 | NameCheck::Invalid(_)
                 | NameCheck::Own
-                | NameCheck::MainCheckout { .. },
+                | NameCheck::MainCheckout(_)
+                | NameCheck::OtherCase(_),
                 Ok(_),
             ) => Self::Blocked(Blocked::Name),
         }
@@ -5931,8 +5953,8 @@ fn free_name(
     own: Option<&SessionName>,
 ) -> String {
     let taken = |name: &str| {
-        name.parse::<SessionName>()
-            .is_ok_and(|s| own == Some(&s) || snapshot.is_some_and(|snap| snap.entry(&s).is_some()))
+        own.is_some_and(|own| own.as_str().eq_ignore_ascii_case(name))
+            || snapshot.is_some_and(|snapshot| snapshot.namesake(name).is_some())
     };
     if !taken(base.as_str()) {
         return base.to_string();
@@ -6112,6 +6134,14 @@ mod tests {
         assert_eq!(Back.next_start(&starts, 2), None);
         assert_eq!(Back.next_start(&starts, 0), None);
         assert_eq!(Forward.next_start(&[], 3), None);
+    }
+
+    #[test]
+    fn a_name_taken_in_another_case_is_numbered() {
+        let own = "FIX".parse().expect("parses");
+        let limit = agent_core::testing::NAME_LIMIT;
+        let name = free_name(&"fix".parse().expect("parses"), limit, None, Some(&own));
+        assert_eq!(name, "fix-2");
     }
 
     #[test]

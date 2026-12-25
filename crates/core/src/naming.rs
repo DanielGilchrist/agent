@@ -255,11 +255,9 @@ pub fn suggest(prompt: &str, limit: NameLimit) -> Option<Suggestion> {
         })
 }
 
-const NO_REPO: &str = "no-repo";
-
-/// The `nth` name to try for an agent with no repo that does `task`:
-/// `no-repo-` and the words [`suggest`] picks, or `agent` when it picks none,
-/// then the same ending in `-2`, `-3` and so on, all within `limit`.
+/// The `nth` name to try for an agent with no repo that does `task`: the words
+/// [`suggest`] picks, or `one-off` when it picks none, then the same ending in
+/// `-2`, `-3` and so on, all within `limit`.
 pub fn for_no_repo(
     task: &Prompt,
     nth: NonZeroUsize,
@@ -269,11 +267,10 @@ pub fn for_no_repo(
         1 => String::new(),
         n => format!("-{n}"),
     };
-    let around = NO_REPO.len() + "-".len() + ending.len();
-    let words = NonZeroUsize::new(limit.bytes().saturating_sub(around))
+    let words = NonZeroUsize::new(limit.bytes().saturating_sub(ending.len()))
         .and_then(|room| suggest(task.as_str(), NameLimit::new(room)))
-        .map_or_else(|| "agent".into(), |suggested| suggested.name.to_string());
-    limit.agent(&format!("{NO_REPO}-{words}{ending}"))
+        .map_or_else(|| "one-off".into(), |suggested| suggested.name.to_string());
+    limit.agent(&format!("{words}{ending}"))
 }
 
 /// The name for an agent checking `target` out: the branch cut to fit, or
@@ -417,29 +414,19 @@ mod tests {
         };
         let long = "pull last week's github stats ".repeat(400);
         for (task, nth, bytes, name) in [
-            ("pull the github stats", 1, 48, "no-repo-pull-github-stats"),
-            (
-                "pull the github stats",
-                12,
-                48,
-                "no-repo-pull-github-stats-12",
-            ),
-            ("pull the github stats", 2, 21, "no-repo-pull-github-2"),
-            ("pull the github stats", 2, 20, "no-repo-pull-2"),
-            ("?! ... 日本", 1, 48, "no-repo-agent"),
-            ("what is this", 3, 48, "no-repo-agent-3"),
-            (
-                &long,
-                1,
-                48,
-                "no-repo-pull-last-week-github-stats-pull-last",
-            ),
-            (&"x".repeat(9000), 2, 20, "no-repo-xxxxxxxxxx-2"),
-            ("ENG-42: fix it", 1, 48, "no-repo-eng-42-fix"),
+            ("pull the github stats", 1, 48, "pull-github-stats"),
+            ("pull the github stats", 12, 48, "pull-github-stats-12"),
+            ("pull the github stats", 2, 13, "pull-github-2"),
+            ("pull the github stats", 2, 12, "pull-2"),
+            ("?! ... 日本", 1, 48, "one-off"),
+            ("what is this", 3, 48, "one-off-3"),
+            (&long, 1, 27, "pull-last-week-github-stats"),
+            (&"x".repeat(9000), 2, 12, "xxxxxxxxxx-2"),
+            ("ENG-42: fix it", 1, 48, "eng-42-fix"),
         ] {
             assert_eq!(named(task, nth, bytes).as_deref(), Ok(name), "{task:.40}");
         }
-        assert!(named("pull stats", 1, 8).is_err());
+        assert!(named("pull stats", 2, 2).is_err());
     }
 
     #[test]

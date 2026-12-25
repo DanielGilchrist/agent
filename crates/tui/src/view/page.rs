@@ -22,8 +22,8 @@ use super::sidebar::{
     subagent_rows,
 };
 use super::{
-    accent, age, ago, bold, dim, error, fit, justify, line_width, spinner, success, truncate_end,
-    truncate_start, warning, with_others_open, wrap,
+    accent, age, ago, bold, dim, error, fit, justify, line_width, repo_heading, spinner, success,
+    truncate_end, truncate_start, warning, with_others_open, wrap,
 };
 use crate::cause::Cause;
 use crate::document::{
@@ -766,7 +766,7 @@ fn repo_body(m: &Model, key: &RepoKey, columns: usize) -> Option<Body> {
     }
     let mut title = vec![
         Span::raw("[0] "),
-        Span::styled(repo.name().into_owned(), bold()),
+        Span::styled(repo_heading(repo).into_owned(), bold()),
     ];
     if let Some(branch) = branch {
         title.push(Span::styled(format!(" {branch}"), dim()));

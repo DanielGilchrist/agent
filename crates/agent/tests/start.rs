@@ -288,9 +288,9 @@ fn a_new_agent_runs_in_an_empty_folder_of_its_own_and_is_told_its_task() {
     std::fs::write(&task, format!("{STATS}\nand rank them\n")).expect("writes");
     let from_file = ["new", "--file", task.to_str().expect("UTF-8")];
     for (args, agent) in [
-        (&["new", STATS][..], "no-repo-pull-github-stats"),
-        (&from_file, "no-repo-pull-github-stats-rank-them"),
-        (&["new", STATS], "no-repo-pull-github-stats-2"),
+        (&["new", STATS][..], "pull-github-stats"),
+        (&from_file, "pull-github-stats-rank-them"),
+        (&["new", STATS], "pull-github-stats-2"),
     ] {
         assert_runs(&scratch.agent(args), agent);
         let launched = scratch.launched_with();
@@ -311,14 +311,14 @@ fn a_new_agent_runs_in_an_empty_folder_of_its_own_and_is_told_its_task() {
 fn a_new_agent_whose_harness_couldnt_be_run_is_listed_and_sent_its_task_when_started_again() {
     let scratch = Scratch::new();
     scratch.cant_be_run();
-    let first = "no-repo-pull-github-stats";
+    let first = "pull-github-stats";
     assert_fails(
         &scratch.agent(&["new", STATS]),
         &(not_run(&scratch, first) + KEPT),
     );
     assert_eq!(scratch.state_of(first), "exited");
 
-    let second = "no-repo-pull-github-stats-2";
+    let second = "pull-github-stats-2";
     let shown = scratch.agent_in_a_terminal(&["new", STATS]);
     let why = not_run(&scratch, second) + KEPT;
     let started = format!("agent: starting {second}\r\nError: {why}");
@@ -332,6 +332,65 @@ fn a_new_agent_whose_harness_couldnt_be_run_is_listed_and_sent_its_task_when_sta
     let removed = scratch.agent(&["rm", second]);
     assert!(removed.status.success(), "{}", said(&removed.stderr));
     assert!(!scratch.path("wt/.no-repo").join(second).exists());
+}
+
+#[test]
+fn naming_a_repo_never_types_into_an_agent_with_no_repo_of_that_name() {
+    let scratch = Scratch::new();
+    scratch.runs();
+    let agent = "pull-github-stats";
+    assert_runs(&scratch.agent(&["new", STATS]), agent);
+    let work = scratch.work();
+    let work = work.to_str().expect("UTF-8");
+    let refused = scratch.agent(&["attach", agent, "-e", "go on", "--repo", work]);
+    assert!(!refused.status.success());
+    let why = said(&refused.stderr);
+    assert!(why.contains("is already the session for"), "{why}");
+}
+
+#[test]
+fn a_path_given_as_the_repo_that_is_in_none_is_refused_for_a_new_name_and_an_existing_agent() {
+    let scratch = Scratch::new();
+    scratch.runs();
+    assert_runs(&scratch.agent(&["attach", "fix", "--no-prompt"]), "fix");
+    let nowhere = scratch.path("nowhere");
+    std::fs::create_dir(&nowhere).expect("creates");
+    let nowhere = nowhere.to_str().expect("UTF-8");
+    for name in ["new", "fix"] {
+        assert_fails(
+            &scratch.agent(&["attach", name, "--no-prompt", "--repo", nowhere]),
+            &format!("{nowhere} is not inside a git repository"),
+        );
+    }
+}
+
+#[test]
+fn a_worktree_agent_never_takes_over_what_is_kept_under_its_name_in_another_case() {
+    let scratch = Scratch::new();
+    scratch.runs();
+    let one_off = "pull-github-stats";
+    assert_runs(&scratch.agent(&["new", STATS]), one_off);
+    let record = scratch.path(&format!("state/agent/records/{one_off}.json"));
+    let before = std::fs::read_to_string(&record).expect("reads");
+
+    let attach = |name| scratch.agent(&["attach", name, "--no-prompt"]);
+    let refused = attach("Pull-GitHub-Stats");
+    assert!(!refused.status.success());
+    let why = said(&refused.stderr);
+    let whose = format!("{one_off} is already the session for ");
+    assert!(why.contains(&whose), "{why}");
+    assert_eq!(std::fs::read_to_string(&record).expect("reads"), before);
+
+    let scratches = scratch.path("state/agent/scratch");
+    std::fs::create_dir_all(scratches.join("Left")).expect("creates");
+    let ignores_case = scratches.join("left").exists();
+    let made = attach("left");
+    assert_eq!(
+        made.status.success(),
+        !ignores_case,
+        "{}",
+        said(&made.stderr)
+    );
 }
 
 #[test]

@@ -27,8 +27,8 @@ use terminal::in_a_terminal;
 const AGENT: &str = env!("CARGO_BIN_EXE_agent");
 
 /// A listed repo `repos/api`, and a harness that reports it is idle, then
-/// runs until `stop-<session>` is there. The agent `no-repo-busy` then reports
-/// a prompt, and `no-repo-self` moves itself to the name `selfmade` once `go`
+/// runs until `stop-<session>` is there. The agent `busy` then reports
+/// a prompt, and `self` moves itself to the name `selfmade` once `go`
 /// is there.
 struct Scratch(HostDir);
 
@@ -53,11 +53,11 @@ impl Scratch {
             &format!(
                 "#!/bin/sh\n[ \"$1\" = -p ] && exit 1\n\
                  echo '{{\"hook_event_name\":\"Stop\"}}' | '{AGENT}' event \"$AGENT_SESSION\"\n\
-                 case \"$PWD\" in */.no-repo/no-repo-busy)\n\
+                 case \"$PWD\" in */.no-repo/busy)\n\
                  echo '{{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"go\"}}' | '{AGENT}' event \"$AGENT_SESSION\" ;;\n\
                  esac\n\
                  : > \"{at}up-$AGENT_SESSION\"\n\
-                 case \"$PWD\" in */.no-repo/no-repo-self)\n\
+                 case \"$PWD\" in */.no-repo/self)\n\
                  while [ ! -f '{at}go' ]; do sleep 0.05; done\n\
                  cd /\n\
                  '{AGENT}' move selfmade < /dev/null > '{at}self' 2>&1\n\
@@ -103,12 +103,12 @@ impl Scratch {
         text(&output.stderr)
     }
 
-    /// Starts the agent `no-repo-<task>` and gives its folder.
+    /// Starts the agent `<task>` and gives its folder.
     fn new_agent(&self, task: &str) -> PathBuf {
         self.ran(&["new", task]);
-        let up = self.path(&format!("up-no-repo-{task}"));
+        let up = self.path(&format!("up-{task}"));
         assert!(eventually(WAIT, || up.exists()));
-        self.path("wt/.no-repo").join(format!("no-repo-{task}"))
+        self.path("wt/.no-repo").join(task)
     }
 
     fn errors(&self) -> String {
@@ -155,17 +155,17 @@ fn a_move_says_what_goes_where_and_the_agent_runs_in_the_new_repo() {
     let to = scratch.path("repos/stats");
     let dest = to.to_str().expect("utf-8");
 
-    let said = scratch.ran(&["move", "no-repo-stats", dest]);
+    let said = scratch.ran(&["move", "stats", dest]);
 
     assert_eq!(
         said,
         format!(
-            "agent move: no-repo-stats to {dest}, as stats\n\
+            "agent move: stats to {dest}\n\
              \x20 first commit, 2 files, 8 bytes\n\
              \x20 left out:\n\
              \x20   .env: looks like a secret\n\
              \x20 stops its session\n\
-             agent move: no-repo-stats is now in {dest}, as stats\n\
+             agent move: stats is now in {dest}\n\
              agent: stats is running. Attach with `agent attach stats`\n\
              agent move: Claude Code will ask you to trust the new folder"
         )
@@ -200,10 +200,10 @@ fn a_name_alone_goes_where_the_listed_repos_are_and_a_long_left_out_list_is_coun
         write(&folder, &[&format!(".env.{at}")]);
     }
 
-    let said = scratch.ran(&["move", "no-repo-stats", "named"]);
+    let said = scratch.ran(&["move", "stats", "named"]);
 
     let to = scratch.path("repos/named");
-    let first = format!("agent move: no-repo-stats to {}, as named\n", to.display());
+    let first = format!("agent move: stats to {}, as named\n", to.display());
     assert!(said.starts_with(&first), "{said}");
     assert!(said.contains("\n  first commit, no files\n"), "{said}");
     assert!(said.contains(".env.19: looks like a secret\n    and 2 more\n"));
@@ -217,7 +217,7 @@ fn a_destination_that_exists_an_agent_with_a_repo_and_no_usual_directory_are_ref
     let folder = scratch.new_agent("stats");
     let taken = scratch.path("repos/api");
 
-    let exists = scratch.refused(&["move", "no-repo-stats", taken.to_str().expect("utf-8")]);
+    let exists = scratch.refused(&["move", "stats", taken.to_str().expect("utf-8")]);
     let why = format!("{} already exists. Move it aside first", taken.display());
     assert_eq!(exists, format!("Error: {why}"));
     assert!(scratch.errors().contains(&format!("agent move: {why}")));
@@ -226,7 +226,7 @@ fn a_destination_that_exists_an_agent_with_a_repo_and_no_usual_directory_are_ref
     assert_eq!(has_repo, "Error: api already has a repo");
 
     scratch.ran(&["forget", taken.to_str().expect("utf-8")]);
-    let no_repos = scratch.refused(&["move", "no-repo-stats", "named"]);
+    let no_repos = scratch.refused(&["move", "stats", "named"]);
     assert_eq!(
         no_repos,
         "Error: can't tell which directory to put \"named\" in. Give a path"
@@ -239,14 +239,14 @@ fn a_working_agent_is_only_interrupted_with_force() {
     let scratch = Scratch::new();
     let folder = scratch.new_agent("busy");
 
-    let refused = scratch.refused(&["move", "no-repo-busy", "named"]);
+    let refused = scratch.refused(&["move", "busy", "named"]);
     assert_eq!(
         refused,
-        "Error: not moving no-repo-busy: it is working (re-run with --force to interrupt it)"
+        "Error: not moving busy: it is working (re-run with --force to interrupt it)"
     );
     assert!(folder.exists());
 
-    let said = scratch.ran(&["move", "no-repo-busy", "named", "--force"]);
+    let said = scratch.ran(&["move", "busy", "named", "--force"]);
     assert!(
         said.contains("stops its session, and it is working"),
         "{said}"
@@ -259,12 +259,12 @@ fn in_a_terminal_it_asks_unless_forced() {
     let scratch = Scratch::new();
     let folder = scratch.new_agent("stats");
 
-    let (shown, moved) = scratch.in_a_terminal(&["move", "no-repo-stats", "named"], "n");
+    let (shown, moved) = scratch.in_a_terminal(&["move", "stats", "named"], "n");
     assert!(!moved && shown.contains("Move it? [y/N] "), "{shown}");
-    assert!(shown.contains("not moving no-repo-stats"), "{shown}");
+    assert!(shown.contains("not moving stats"), "{shown}");
     assert!(folder.exists());
 
-    let (shown, moved) = scratch.in_a_terminal(&["move", "no-repo-stats", "named", "-f"], "n");
+    let (shown, moved) = scratch.in_a_terminal(&["move", "stats", "named", "-f"], "n");
     assert!(moved && !shown.contains("[y/N]"), "{shown}");
     assert!(!folder.exists());
 }
@@ -282,13 +282,10 @@ fn an_agent_moves_itself_through_a_process_that_outlives_its_session() {
     let to = scratch.path("repos/selfmade");
     let said = std::fs::read_to_string(scratch.path("self")).unwrap_or_default();
     assert!(
-        said.contains(&format!("no-repo-self to {}, as selfmade\n", to.display())),
+        said.contains(&format!("self to {}, as selfmade\n", to.display())),
         "{said}"
     );
-    assert!(
-        said.contains("moving no-repo-self in the background"),
-        "{said}"
-    );
+    assert!(said.contains("moving self in the background"), "{said}");
     assert!(said.contains("trust the new folder"), "{said}");
     assert!(!folder.exists() && to.join("notes.md").exists());
     assert_eq!(scratch.errors(), "");
@@ -300,7 +297,7 @@ fn an_agent_that_doesnt_start_where_it_was_moved_is_said_with_why() {
     scratch.new_agent("stats");
     claude::stand_in(&scratch.path(""), "#!/no/such/interpreter\n");
 
-    let output = scratch.agent(&["move", "no-repo-stats", "named"]);
+    let output = scratch.agent(&["move", "stats", "named"]);
 
     assert!(!output.status.success());
     let said = text(&output.stdout);
@@ -319,11 +316,11 @@ fn an_agent_that_doesnt_start_where_it_was_moved_is_said_with_why() {
 fn finishing_a_move_that_was_cut_short_says_only_that() {
     let scratch = Scratch::new();
     let folder = scratch.new_agent("stats");
-    std::fs::write(scratch.path("stop-no-repo-stats"), "").expect("writes");
+    std::fs::write(scratch.path("stop-stats"), "").expect("writes");
     let exited = || scratch.ran(&["ls"]).contains("exited");
     assert!(eventually(WAIT, exited));
     let to = scratch.path("repos/named");
-    let record = scratch.path("state/agent/records/no-repo-stats.json");
+    let record = scratch.path("state/agent/records/stats.json");
     let text = std::fs::read_to_string(&record).expect("reads");
     let mut json: serde_json::Value = serde_json::from_str(&text).expect("parses");
     json["moved"] = serde_json::json!({ "leaving": {
@@ -334,13 +331,13 @@ fn finishing_a_move_that_was_cut_short_says_only_that() {
     std::fs::write(&record, json.to_string()).expect("writes");
     std::fs::rename(&folder, &to).expect("renames");
     git_at(&to, 60, &["init", "-q"]);
-    std::fs::remove_file(scratch.path("stop-no-repo-stats")).expect("removes");
+    std::fs::remove_file(scratch.path("stop-stats")).expect("removes");
 
-    let said = scratch.ran(&["move", "no-repo-stats", to.to_str().expect("utf-8")]);
+    let said = scratch.ran(&["move", "stats", to.to_str().expect("utf-8")]);
 
     let first = format!(
-        "agent move: finishing the move of no-repo-stats to {to}, as named\n\
-         agent move: no-repo-stats is now in {to}, as named\n",
+        "agent move: finishing the move of stats to {to}, as named\n\
+         agent move: stats is now in {to}, as named\n",
         to = to.display()
     );
     assert!(said.starts_with(&first), "{said}");
