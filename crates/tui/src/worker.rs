@@ -100,6 +100,10 @@ pub enum Msg {
         finish: Finish,
     },
     Done(Result<Outcome, Cause>),
+    Removed {
+        name: SessionName,
+        result: Result<Gone, Cause>,
+    },
     /// The message sent under `ticket` was typed into `to`, or wasn't.
     Sent {
         to: SessionName,
@@ -210,11 +214,6 @@ pub enum Outcome {
         name: SessionName,
         background: BackgroundFate,
     },
-    Removed {
-        name: SessionName,
-        background: BackgroundFate,
-        warnings: Vec<Cause>,
-    },
     Pinned(SessionName),
     Unpinned(SessionName),
     /// A repo was asked into the list.
@@ -223,6 +222,13 @@ pub enum Outcome {
     Started(String),
     /// It exited successfully.
     Finished(String),
+}
+
+/// What a removal that went through left to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gone {
+    pub background: BackgroundFate,
+    pub warnings: Vec<Cause>,
 }
 
 /// A request to make an agent with no repo, which isn't started.
@@ -1347,7 +1353,10 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
                 .and_then(ops::Planned::elsewhere)
                 .map_err(err),
         },
-        Job::Remove(approved) => Msg::Done(remove(svc, approved)),
+        Job::Remove(approved) => Msg::Removed {
+            name: approved.name(),
+            result: remove(svc, approved),
+        },
         Job::PlanRestart { at, shown, ticket } => Msg::RestartPlanned {
             ticket,
             result: ops::plan_restart(svc, at, ops::Asked::Shown(shown))
@@ -1462,12 +1471,9 @@ fn stop(svc: ops::Services<'_>, kill: &Kill) -> ops::Result<Outcome> {
     Ok(Outcome::Killed { name, background })
 }
 
-fn remove(svc: ops::Services<'_>, approved: Approved) -> Result<Outcome, Cause> {
+fn remove(svc: ops::Services<'_>, approved: Approved) -> Result<Gone, Cause> {
     match ops::remove(svc, approved).map_err(|e| Cause::of(&e))? {
-        Removed::Session {
-            name, background, ..
-        } => Ok(Outcome::Removed {
-            name,
+        Removed::Session { background, .. } => Ok(Gone {
             background,
             warnings: Vec::new(),
         }),
@@ -1476,42 +1482,27 @@ fn remove(svc: ops::Services<'_>, approved: Approved) -> Result<Outcome, Cause> 
             background,
             warnings,
             ..
-        } => Ok(trashed(
-            svc,
-            worktree.name().session(),
-            &[worktree],
-            background,
-            warnings,
-        )),
+        } => Ok(trashed(svc, &[worktree], background, warnings)),
         Removed::Folder {
-            folder,
             background,
             warnings,
             ..
-        } => Ok(trashed(
-            svc,
-            folder.name().session(),
-            &[],
-            background,
-            warnings,
-        )),
+        } => Ok(trashed(svc, &[], background, warnings)),
     }
 }
 
 /// Starts emptying the trash a removal filled, and says how it went.
 fn trashed(
     svc: ops::Services<'_>,
-    name: SessionName,
     removed: &[AgentWorktree],
     background: BackgroundFate,
     warnings: Vec<String>,
-) -> Outcome {
+) -> Gone {
     let mut warnings: Vec<_> = warnings.into_iter().map(Cause::message).collect();
     if let Err(e) = ops::spawn_sweep(svc, removed) {
         warnings.push(Cause::of(&e));
     }
-    Outcome::Removed {
-        name,
+    Gone {
         background,
         warnings,
     }

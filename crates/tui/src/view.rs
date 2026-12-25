@@ -2,6 +2,7 @@ use agent_core::activity::Hold;
 use agent_core::brand::{Symbol, capitalised, says, symbol};
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -9,10 +10,10 @@ use std::time::{Duration, SystemTime};
 
 use agent_core::actions::Kind;
 use agent_core::config::KeyField;
-use agent_core::contents::{Contents, Held, RepoLoss, Tally};
+use agent_core::contents::{Contents, Held, RepoLoss, RepoWork, Tally, plural};
 use agent_core::model::{Called, Entry, Head, Repo, Running};
 use agent_core::names::{Checkout, NameLimit, SessionName};
-use agent_core::ops::{BackgroundFate, Deletes, DoomedBranch, Hazard};
+use agent_core::ops::{BackgroundFate, Deletes, DoomedBranch, RemovalPlan, counted_losses};
 use agent_core::ports::{BranchPullRequest, PullRequestState, SurvivorState};
 use agent_core::several::Several;
 use agent_core::tenancy::{SCRATCH_MAY_BE_IN_USE, ScratchFate, SessionFate};
@@ -30,7 +31,7 @@ use agent_core::ops::{End, Fleet, Interrupts, Restart, Stops, WouldStop};
 use agent_term::{CommandsShown, Remainder, truncate_end};
 
 use crate::keymap::{self, Priority, Situation, Spelling};
-use crate::marks::{Broadcast, Bulk, Marks};
+use crate::marks::{Broadcast, Bulk, Marks, Skipped};
 use crate::model::{
     AgentStatus, Areas, Blocked, CommentDraft, Confirm, Derived, Drawn, Enter, Errand, Field,
     FleetAsk, Focus, FormKind, HelpState, Launchable, Load, Mention, Model, NameCheck, NameSource,
@@ -1295,6 +1296,11 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
+fn rows_taken(lines: &[Line<'_>], columns: usize) -> usize {
+    let rows = |line: &Line<'_>| wrap(&line.to_string(), columns).len().max(1);
+    lines.iter().map(rows).sum()
+}
+
 fn spinner(now: SystemTime) -> &'static str {
     let tick = now
         .duration_since(std::time::UNIX_EPOCH)
@@ -1922,7 +1928,7 @@ fn confirm_card(m: &Model, confirm: &Confirm, space: CardRoom) -> ConfirmCard {
         Confirm::Restart(ask) => restart_card(m, ask, now),
         Confirm::Restarts(ask) => restarts_card(m, ask, now, room),
         Confirm::MarkedKills(bulk) => marked_kills_card(m, bulk, room),
-        Confirm::MarkedRemovals(bulk) => marked_removals_card(m, bulk, room),
+        Confirm::MarkedRemovals(bulk) => marked_removals_card(m, bulk, space),
         Confirm::MarkedRestarts(bulk) => marked_restarts_card(m, bulk, now, room),
         Confirm::Remove(proposal) => {
             let plan = proposal.plan();
@@ -2203,9 +2209,6 @@ fn restarts_card(m: &Model, ask: &FleetAsk, now: SystemTime, room: usize) -> Car
 /// The most marked agents a bulk confirmation lists one by one.
 const MARKED_LISTED: usize = 8;
 
-/// One row or more per agent a bulk confirmation goes ahead with, up to
-/// [`MARKED_LISTED`] agents, then a row per agent it leaves alone, after
-/// `lead` so its name lines up with the others'.
 fn branch_count(branches: &Several<DoomedBranch>) -> String {
     match branches.count().get() {
         1 => "1 branch".to_string(),
@@ -2347,7 +2350,7 @@ fn name_rows(names: &Several<OsString>, columns: usize, rows: usize) -> Vec<Stri
 fn tallied(tally: Tally) -> String {
     match tally.size() {
         Some(size) => format!("{}, {size},", tally.count()),
-        None => tally.count(),
+        None => tally.count().to_string(),
     }
 }
 
@@ -2447,13 +2450,44 @@ fn repo_rows(repos: &[RepoLoss], columns: usize, rows: usize) -> Vec<String> {
             let label = truncate_start(&label, columns.saturating_sub(loses.width() + 1));
             format!("{label} {loses}")
         })
-        .chain((more > 0).then(|| match shown {
-            0 => format!("{more} repos have work only here"),
-            _ => format!("+{more} more repos have work only here"),
+        .chain((more > 0).then(|| {
+            let mut cut = repos[shown..].iter().map(RepoLoss::work);
+            let lost = match cut.find(|work| *work == RepoWork::Unknown) {
+                Some(_) => "have work only here or can't be checked",
+                None => "have work only here",
+            };
+            match shown {
+                0 => format!("{more} repos {lost}"),
+                _ => format!("+{more} more repos {lost}"),
+            }
         }))
         .collect()
 }
 
+/// Cut to `columns`, the reason to no less than a third of them.
+fn skipped_row(m: &Model, skipped: &Skipped, lead: &'static str, columns: usize) -> Line<'static> {
+    let why = format!("  skipped · {}", skipped.why.first_line(m));
+    let beside = lead.width() + why.width().min(columns / 3);
+    let agent = marked_agent(m, &skipped.name, columns, beside);
+    let agent = fit(agent, columns.saturating_sub(beside));
+    let row = [vec![Span::raw(lead)], agent, vec![Span::raw(why)]].concat();
+    Line::from(fit(row, columns)).style(dim())
+}
+
+/// In at most a third of the box, then how many more there are.
+fn skipped_rows(m: &Model, skipped: &[Skipped], room: CardRoom) -> Vec<Line<'static>> {
+    let most = (room.rows / 3).max(1);
+    let shown = if skipped.len() > most { most - 1 } else { most };
+    let more = skipped.len().saturating_sub(shown);
+    let shown = skipped.iter().take(shown);
+    let rows = shown.map(|skipped| skipped_row(m, skipped, "", room.columns));
+    rows.chain((more > 0).then(|| Line::styled(format!("+{more} more skipped"), dim())))
+        .collect()
+}
+
+/// One row or more per agent a bulk confirmation goes ahead with, up to
+/// [`MARKED_LISTED`] agents, then a row per agent it leaves alone, after
+/// `lead` so its name lines up with the others'.
 fn marked_rows<T>(
     m: &Model,
     bulk: &Bulk<T>,
@@ -2466,11 +2500,8 @@ fn marked_rows<T>(
     if more > 0 {
         lines.push(Line::styled(format!("+{more} more"), dim()));
     }
-    lines.extend(bulk.skipped.iter().map(|skipped| {
-        let why = format!("  skipped · {}", skipped.why.first_line(m));
-        let agent = marked_agent(m, &skipped.name, room, lead.width() + why.width());
-        Line::from([vec![Span::raw(lead)], agent, vec![Span::raw(why)]].concat()).style(dim())
-    }));
+    let skipped = bulk.skipped.iter();
+    lines.extend(skipped.map(|skipped| skipped_row(m, skipped, lead, room)));
     lines
 }
 
@@ -2497,7 +2528,15 @@ fn marked_kills_card(m: &Model, bulk: &Bulk<Running>, room: usize) -> Card {
     )
 }
 
-fn marked_removals_summary(bulk: &Bulk<Proposal>) -> &'static str {
+/// Whether a removal of several agents names every branch it deletes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    Every,
+    Some,
+}
+
+/// With `unlisted` of the agents only counted.
+fn marked_removals_summary(bulk: &Bulk<Proposal>, unlisted: usize, naming: Naming) -> String {
     let worktrees: Vec<&SessionFate> = bulk
         .go
         .iter()
@@ -2518,30 +2557,103 @@ fn marked_removals_summary(bulk: &Bulk<Proposal>) -> &'static str {
             }
         )
     });
-    if worktrees.is_empty() && scratch_goes {
-        "Deletes the sessions and the scratch directories listed. No branches are touched."
-    } else if worktrees.is_empty() {
-        "Deletes the sessions. No files or branches are touched."
-    } else if staying == 0 {
-        "Deletes each session, worktree and the branches listed."
-    } else if staying == bulk.go.count().get() {
-        "Deletes each worktree and the branches listed. The sessions stay."
-    } else {
-        "Deletes each worktree, the branches listed and the sessions that don't stay."
+    let branches = match naming {
+        Naming::Every => "the branches listed",
+        Naming::Some => "their branches",
+    };
+    let scratch = match unlisted {
+        0 => "the scratch directories listed",
+        _ => "their scratch directories",
+    };
+    if worktrees.is_empty() {
+        return if scratch_goes {
+            format!("Deletes the sessions and {scratch}. No branches are touched.")
+        } else {
+            "Deletes the sessions. No files or branches are touched.".to_string()
+        };
+    }
+    let any = |is: fn(&Deletes<'_>) -> bool| bulk.go.iter().any(|p| is(&p.plan().deletes()));
+    let all_stay = staying == bulk.go.count().get();
+    let parts = [
+        (staying == 0, "session"),
+        (any(|d| matches!(d, Deletes::Agent { .. })), "worktree"),
+        (any(|d| matches!(d, Deletes::Folder { .. })), "folder"),
+        (any(|d| d.branches().is_some()), branches),
+        (scratch_goes, scratch),
+        (staying > 0 && !all_stay, "the sessions that don't stay"),
+    ];
+    let parts = parts
+        .iter()
+        .filter_map(|(goes, what)| goes.then_some(*what));
+    let parts: Vec<&str> = parts.collect();
+    let each = match parts.as_slice() {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => parts.concat(),
+    };
+    let stay = if all_stay { " The sessions stay." } else { "" };
+    format!("Deletes each {each}.{stay}")
+}
+
+/// The rows after the agents a removal lists: how many it leaves out, with
+/// what removing all of them loses and stops, then `skipped` and the summary.
+fn removal_rows_after(
+    bulk: &Bulk<Proposal>,
+    unlisted: usize,
+    naming: Naming,
+    skipped: &[Line<'static>],
+    columns: usize,
+) -> Vec<Line<'static>> {
+    let mut rows = Vec::new();
+    if unlisted > 0 {
+        let plans = || bulk.go.iter().map(Proposal::plan);
+        let stops = |plan: &&RemovalPlan| matches!(plan.background(), BackgroundFate::Stops(_));
+        let stopped = NonZeroUsize::new(plans().filter(stops).count());
+        let stopped = stopped.map(|n| plural(n, "background session", "background sessions"));
+        let stopped = stopped.map(|sessions| format!("stops {sessions}"));
+        let all: Vec<String> = counted_losses(plans()).into_iter().chain(stopped).collect();
+        rows.push(Line::styled(format!("+{unlisted} more"), dim()));
+        if !all.is_empty() {
+            let total = format!("All {}: {}", bulk.go.count(), all.join(" · "));
+            let danger = error().add_modifier(Modifier::BOLD);
+            let total = wrap(&total, columns).into_iter();
+            rows.extend(total.map(|row| Line::styled(row, danger)));
+        }
+    }
+    rows.extend_from_slice(skipped);
+    let summary = marked_removals_summary(bulk, unlisted, naming);
+    rows.push(Line::styled(summary, dim()));
+    rows
+}
+
+fn background_beside(m: &Model, background: &BackgroundFate) -> String {
+    match background {
+        BackgroundFate::Stops(SurvivorState::Busy) => {
+            " · stops its working background session".to_string()
+        }
+        BackgroundFate::Stops(SurvivorState::Idle) => " · stops its background session".to_string(),
+        BackgroundFate::Stays(other) => {
+            format!(" · any background session stays for {}", m.called(other))
+        }
+        BackgroundFate::Unknown => {
+            " · any background session stays, since its conversation isn't known".to_string()
+        }
+        BackgroundFate::NoneFound => String::new(),
     }
 }
 
-fn marked_removals_card(m: &Model, bulk: &Bulk<Proposal>, room: usize) -> Card {
-    let n = bulk.go.count();
-    let danger = error().add_modifier(Modifier::BOLD);
-    let losing = |hazards: Vec<Hazard>| {
-        hazards
-            .into_iter()
-            .map(|hazard| Line::styled(format!("  {hazard}"), danger))
-    };
-    let mut body = marked_rows(m, bulk, "", room, |proposal| {
-        let plan = proposal.plan();
-        let (deletes, branches) = match plan.deletes() {
+/// The rows of one agent a removal of several lists.
+struct RemovalRows {
+    /// With each of its branches.
+    every: Vec<Line<'static>>,
+    /// With only counts of what is lost.
+    counted: Vec<Line<'static>>,
+}
+
+impl RemovalRows {
+    fn of(m: &Model, plan: &RemovalPlan, columns: usize) -> Self {
+        let danger = error().add_modifier(Modifier::BOLD);
+        let losing = |loss: String| Line::styled(format!("  {loss}"), danger);
+        let (deletes, named) = match plan.deletes() {
             Deletes::Agent {
                 worktree: _,
                 session,
@@ -2561,10 +2673,20 @@ fn marked_removals_card(m: &Model, bulk: &Bulk<Proposal>, room: usize) -> Card {
                     }
                     SessionFate::Stays(_) => format!("{worktree} · session stays"),
                 };
-                let rows = branches.map(|branches| branch_rows(branches, danger));
-                (deletes, rows.unwrap_or_default())
+                let named = branches.map(|branches| branch_rows(branches, danger));
+                let own = plan.worktree_hazards().into_iter();
+                let own = own.map(|hazard| losing(hazard.to_string())).collect();
+                (deletes, Some([named.unwrap_or_default(), own].concat()))
             }
-            Deletes::Folder { .. } => ("folder".to_string(), losing(plan.hazards()).collect()),
+            Deletes::Folder { session, .. } => {
+                let stays = match session {
+                    SessionFate::Stays(_) => " · session stays",
+                    SessionFate::Goes | SessionFate::GoesButScratch | SessionFate::GoesAlone(_) => {
+                        ""
+                    }
+                };
+                (format!("folder{stays}"), None)
+            }
             Deletes::Session { scratch } => {
                 let deletes = match scratch {
                     ScratchFate::Missing => "session only",
@@ -2573,33 +2695,60 @@ fn marked_removals_card(m: &Model, bulk: &Bulk<Proposal>, room: usize) -> Card {
                         "session only · scratch directory stays"
                     }
                 };
-                (deletes.to_string(), Vec::new())
+                (deletes.to_string(), None)
             }
         };
-        let background = match plan.background() {
-            BackgroundFate::Stops(SurvivorState::Busy) => {
-                " · stops its working background session".to_string()
-            }
-            BackgroundFate::Stops(SurvivorState::Idle) => {
-                " · stops its background session".to_string()
-            }
-            BackgroundFate::Stays(other) => {
-                format!(" · any background session stays for {}", m.called(other))
-            }
-            BackgroundFate::Unknown => {
-                " · any background session stays, since its conversation isn't known".to_string()
-            }
-            BackgroundFate::NoneFound => String::new(),
+        let what = format!("  {deletes}{}", background_beside(m, plan.background()));
+        let mut agent = marked_agent(m, &plan.name(), columns, what.width());
+        agent.push(Span::styled(what, dim()));
+        let agent = vec![Line::from(agent)];
+        let counted = counted_losses([plan]).map(losing);
+        let counted = [agent.clone(), counted.into_iter().collect()].concat();
+        let every = match named {
+            Some(named) => [agent, named].concat(),
+            None => counted.clone(),
         };
-        let what = format!("  {deletes}{background}");
-        let mut row = marked_agent(m, &plan.name(), room, what.width());
-        row.push(Span::styled(what, dim()));
-        let mut rows = vec![Line::from(row)];
-        rows.extend(branches);
-        rows.extend(losing(plan.worktree_hazards()));
-        rows
-    });
-    body.push(Line::styled(marked_removals_summary(bulk), dim()));
+        Self { every, counted }
+    }
+
+    fn within(&self, most: usize) -> &[Line<'static>] {
+        if self.every.len() > most {
+            &self.counted
+        } else {
+            &self.every
+        }
+    }
+}
+
+/// Lists as many agents as fit. The longest lists of branches are counted
+/// before an agent is left out, and one agent is always listed.
+fn marked_removals_card(m: &Model, bulk: &Bulk<Proposal>, room: CardRoom) -> Card {
+    let n = bulk.go.count();
+    let listed = bulk.go.iter().take(room.rows.max(1));
+    let agents: Vec<_> = listed
+        .map(|proposal| RemovalRows::of(m, proposal.plan(), room.columns))
+        .collect();
+    let skipped = skipped_rows(m, &bulk.skipped, room);
+    let listing = |shown: usize, most: usize| {
+        let unlisted = n.get() - shown;
+        let listed = || agents.iter().take(shown);
+        let naming = if unlisted > 0 || listed().any(|agent| agent.every.len() > most) {
+            Naming::Some
+        } else {
+            Naming::Every
+        };
+        let rows = listed().flat_map(|agent| agent.within(most)).cloned();
+        let after = removal_rows_after(bulk, unlisted, naming, &skipped, room.columns);
+        rows.chain(after).collect::<Vec<_>>()
+    };
+    let lengths = agents.iter().map(|agent| agent.every.len());
+    let lengths: BTreeSet<usize> = lengths.chain([0]).collect();
+    let body = (1..=agents.len())
+        .rev()
+        .flat_map(|shown| lengths.iter().rev().map(move |most| (shown, *most)))
+        .map(|(shown, most)| listing(shown, most))
+        .find(|body| rows_taken(body, room.columns) <= room.rows)
+        .unwrap_or_else(|| listing(1, 0));
     let (key, label, border) = if bulk.loses_work() {
         ("Y", format!("discard and remove {n}"), error())
     } else {
@@ -2688,10 +2837,7 @@ fn draw_confirm(frame: &mut Frame<'_>, m: &Model, confirm: &Confirm) {
         u16::MAX,
     );
     let inner_width = usize::from(area.width).saturating_sub(CONFIRM_INSET).max(1);
-    let wrapped: usize = body
-        .iter()
-        .map(|l| l.width().div_ceil(inner_width).max(1))
-        .sum();
+    let wrapped = rows_taken(&body, inner_width);
     let height = u16::try_from(wrapped + CONFIRM_ROWS).unwrap_or(u16::MAX);
     let area = overlay_area(frame, area.width, height);
     clear_around(frame, area);
@@ -3611,7 +3757,7 @@ mod tests {
         let marked = card(&marked);
         assert_eq!(
             texts(&marked.body)[..2],
-            ["stats  folder", "  part of its folder couldn't be read"]
+            ["stats  folder", "  some can't be checked"]
         );
         assert_eq!(marked.border.fg, error().fg);
     }

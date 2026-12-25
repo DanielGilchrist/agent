@@ -492,9 +492,224 @@ fn capital_d_with_marks_confirms_once_and_removes_every_planned_one() {
         })
         .collect();
     assert_eq!(removed, ["auth-refresh-2", "payroll-fix-3"]);
+    for agent in &removed {
+        let gone = crate::worker::Gone {
+            background: agent_core::ops::BackgroundFate::NoneFound,
+            warnings: Vec::new(),
+        };
+        let result = Ok(gone);
+        let name = name(agent);
+        update(&mut m, Msg::Removed { name, result });
+    }
+    assert_eq!(
+        said(&m).as_deref(),
+        Some("removed auth-refresh-2, payroll-fix-3")
+    );
     assert_eq!(
         marked(&m),
         ["obs-layout-4"],
         "the one that failed stays marked"
+    );
+}
+
+/// Marks `agents`, asks to remove them and answers with their plans in
+/// `world`, which opens the confirmation.
+fn confirm_removals(m: &mut Model, world: &World, agents: &[&str]) {
+    mark(m, agents);
+    for effect in update(m, key(KeyCode::Char('D'))) {
+        let Effect::Job(Job::PlanRemoval { target, ticket }) = effect else {
+            panic!("only plans");
+        };
+        let agent = match &target {
+            agent_core::model::Removable::Worktree(worktree) => worktree.name(),
+            agent_core::model::Removable::Folder(folder) => folder.name(),
+            agent_core::model::Removable::Session(session) => panic!("{}", session.name),
+        };
+        let result = Ok(planned_removal(world, agent.as_str()));
+        update(m, Msg::RemovalPlanned { ticket, result });
+    }
+}
+
+/// Presses `Y` and removes what that approves from `world`, one after the
+/// other as the worker does.
+fn discard(m: &mut Model, world: &World) {
+    for effect in update(m, key(KeyCode::Char('Y'))) {
+        let Effect::Job(Job::Remove(approved)) = effect else {
+            panic!("only removals");
+        };
+        let name = approved.name();
+        let result = agent_core::ops::remove(world.svc(), approved)
+            .map(|_| crate::worker::Gone {
+                background: agent_core::ops::BackgroundFate::NoneFound,
+                warnings: Vec::new(),
+            })
+            .map_err(|e| crate::cause::Cause::of(&e));
+        update(m, Msg::Removed { name, result });
+    }
+}
+
+#[test]
+fn capital_d_removes_marked_agents_with_and_without_a_repo_and_files_need_a_capital_y() {
+    let world = World::new();
+    let worktree = world.agent("payroll-fix-3", Doing::Idle);
+    let folder = world.own_folder("stats");
+    std::fs::write(folder.path().join("a.csv"), "x").expect("writes");
+    let mut m = crate::fixtures::fleet_beside(10, &["stats"]);
+    confirm_removals(&mut m, &world, &["payroll-fix-3", "stats"]);
+    assert!(update(&mut m, key(KeyCode::Char('y'))).is_empty());
+    discard(&mut m, &world);
+    assert!(!worktree.cwd().exists() && !folder.path().exists());
+    assert_eq!(marked(&m), Vec::<String>::new());
+}
+
+#[test]
+fn a_marked_folder_that_changed_since_it_was_shown_stays_and_is_said_after_the_rest_go() {
+    let world = World::new();
+    let agents = ["alpha", "beta", "gamma", "delta"];
+    let folders = agents.map(|agent| world.own_folder(agent));
+    for folder in &folders {
+        std::fs::write(folder.path().join("a.csv"), "x").expect("writes");
+    }
+    let mut m = crate::fixtures::fleet_beside(1, &agents);
+    confirm_removals(&mut m, &world, &agents);
+    for changed in [&folders[0], &folders[1]] {
+        std::fs::write(changed.path().join("since.csv"), "x").expect("writes");
+    }
+    discard(&mut m, &world);
+    assert_eq!(
+        folders.map(|folder| folder.path().exists()),
+        [true, true, false, false]
+    );
+    let said = said(&m).expect("says so");
+    let wanted = "2 not removed: alpha, beta · alpha changed since it was shown. Check it again · \
+                  beta changed since it was shown. Check it again · removed delta, gamma";
+    assert_eq!(said, wanted);
+    assert_eq!(marked(&m), ["alpha", "beta"]);
+}
+
+#[test]
+fn a_poll_that_fails_again_while_marked_agents_are_removed_is_said_once() {
+    let world = World::new();
+    let agents = ["alpha", "beta"];
+    for agent in agents {
+        world.own_folder(agent);
+    }
+    let mut m = crate::fixtures::fleet_beside(1, &agents);
+    confirm_removals(&mut m, &world, &agents);
+    update(&mut m, key(KeyCode::Char('y')));
+    let failing = || Err(crate::cause::Cause::message("no store".into()));
+    for _ in 0..3 {
+        update(&mut m, Msg::Done(failing()));
+        assert_eq!(said(&m).as_deref(), Some("no store"));
+    }
+    let answer = |name| Msg::Removed {
+        name,
+        result: Err(crate::cause::Cause::message("git broke".into())),
+    };
+    update(&mut m, answer(name("alpha")));
+    assert_eq!(said(&m).as_deref(), Some("no store"), "one hasn't answered");
+    update(&mut m, answer(name("beta")));
+    assert_eq!(
+        said(&m).as_deref(),
+        Some("2 not removed: alpha, beta · alpha: git broke · beta: git broke")
+    );
+    update(&mut m, Msg::Done(failing()));
+    assert_eq!(said(&m).as_deref(), Some("no store"));
+}
+
+#[test]
+fn capital_d_on_another_agent_while_marked_ones_are_removed_acts_on_it_alone() {
+    let world = World::new();
+    let agents = ["alpha", "beta"];
+    for agent in agents {
+        world.own_folder(agent);
+    }
+    let mut m = crate::fixtures::fleet_beside(1, &["alpha", "beta", "gamma"]);
+    confirm_removals(&mut m, &world, &agents);
+    assert_eq!(update(&mut m, key(KeyCode::Char('y'))).len(), 2);
+    assert_eq!(marked(&m), Vec::<String>::new());
+    on(&mut m, "gamma");
+    let effects = update(&mut m, key(KeyCode::Char('D')));
+    let planned: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Job(Job::PlanRemoval {
+                target: agent_core::model::Removable::Folder(folder),
+                ..
+            }) => Some(folder.name().as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(planned, ["gamma"]);
+    let failed = |agent: &str| Msg::Removed {
+        name: name(agent),
+        result: Err(crate::cause::Cause::message("git broke".into())),
+    };
+    update(&mut m, failed("alpha"));
+    assert_eq!(marked(&m), ["alpha"]);
+}
+
+#[test]
+fn an_agent_that_wasnt_marked_or_is_no_longer_listed_isnt_marked_when_its_removal_fails() {
+    let world = World::new();
+    world.own_folder("alpha");
+    let failed = || Msg::Removed {
+        name: name("alpha"),
+        result: Err(crate::cause::Cause::message("git broke".into())),
+    };
+
+    let mut m = crate::fixtures::fleet_beside(1, &["alpha"]);
+    let plan = planned_removal(&world, "alpha");
+    m.overlay = Overlay::Confirm(Confirm::Remove(plan.into()));
+    assert_eq!(update(&mut m, key(KeyCode::Char('y'))).len(), 1);
+    update(&mut m, failed());
+    assert_eq!(marked(&m), Vec::<String>::new());
+
+    let mut m = crate::fixtures::fleet_beside(1, &["alpha"]);
+    confirm_removals(&mut m, &world, &["alpha"]);
+    assert_eq!(update(&mut m, key(KeyCode::Char('y'))).len(), 1);
+    let without = crate::fixtures::fleet(1)
+        .snapshot()
+        .expect("loaded")
+        .clone();
+    update(&mut m, Msg::Snapshot(Ok((without, Vec::new()))));
+    update(&mut m, failed());
+    assert_eq!(m.mark(&name("alpha")), Mark::Unmarked);
+}
+
+#[test]
+fn what_a_removal_leaves_says_which_agent_it_is_about_when_several_were_removed() {
+    use agent_core::ops::BackgroundFate;
+    let said_after = |agents: &[&str]| {
+        let mut m = crate::fixtures::fleet_beside(1, agents);
+        let mut removals = crate::marks::Removals::default();
+        for agent in agents {
+            removals.add(name(agent), m.called(&name(agent)), Mark::Marked);
+        }
+        m.removals = Some(removals);
+        for agent in agents {
+            let why = crate::cause::Cause::message("pruning worktrees: git broke".into());
+            let (background, warnings) = match *agent {
+                "alpha" => (BackgroundFate::NoneFound, Vec::new()),
+                _ => (BackgroundFate::Unknown, vec![why]),
+            };
+            let result = Ok(crate::worker::Gone {
+                background,
+                warnings,
+            });
+            let name = name(agent);
+            update(&mut m, Msg::Removed { name, result });
+        }
+        said(&m).expect("says so")
+    };
+    assert_eq!(
+        said_after(&["beta"]),
+        "removed beta · any background session stays, since its conversation isn't known, but \
+         pruning worktrees: git broke"
+    );
+    assert_eq!(
+        said_after(&["alpha", "beta"]),
+        "removed alpha, beta · beta: any background session stays, since its conversation isn't \
+         known, but beta: pruning worktrees: git broke"
     );
 }

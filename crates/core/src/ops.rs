@@ -1543,7 +1543,7 @@ use recorded::Recorded;
 mod removal;
 pub use removal::{
     Approved, BranchLoss, Consent, Deletes, Doom, DoomedBranch, Hazard, Hazardous, OwnRemoval,
-    RemovalPlan, Removed, merged, plan_removal, removable, remove,
+    RemovalPlan, Removed, counted_losses, merged, plan_removal, removable, remove,
 };
 
 mod restart;

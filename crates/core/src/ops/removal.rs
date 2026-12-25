@@ -2,18 +2,19 @@ use crate::brand::says;
 use std::fmt;
 use std::io;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 
 use super::background::{BackgroundFate, Halted, Kill, Shown, beside, halt};
 use super::{
     Error, Home, Own, Patience, Planned, Result, Services, find_home, find_session, io_error,
 };
-use crate::contents::{Contents, Gap, Held, Place, RepoLoss, Tally, plural};
+use crate::contents::{Contents, FileCount, Gap, Held, Place, RepoLoss, RepoWork, Tally, plural};
 use crate::model::{Checkout, ListedSession, Removable, Running, ToStop};
 use crate::names::{AgentName, BranchName, SessionName};
 use crate::paths::{AgentWorktree, OwnFolder, RepoRoot, TrashSlot};
 use crate::ports::{BranchAge, BranchState};
 use crate::several::Several;
-use crate::tenancy::{Holder, Picked, Relook, ScratchFate, SessionFate, ShownHolder};
+use crate::tenancy::{Holder, Keeper, Picked, Relook, ScratchFate, SessionFate, ShownHolder};
 
 /// Something a removal would destroy that exists nowhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +92,47 @@ impl fmt::Display for Hazard {
         }
     }
 }
+
+/// What removing all of `plans` loses, each kind counted over all of them.
+/// `None` when nothing would be. Branches are counted and not their commits,
+/// since one made on another has the other's commits too.
+pub fn counted_losses<'a>(plans: impl IntoIterator<Item = &'a RemovalPlan>) -> Option<String> {
+    let (mut files, mut repos, mut branches) = (Vec::new(), 0, 0);
+    let (mut commits, mut unchecked) = (0, None);
+    for hazard in plans.into_iter().flat_map(RemovalPlan::hazards) {
+        match hazard {
+            Hazard::Files { tally, .. } => files.push(tally.count()),
+            Hazard::Uncommitted { files: n } => files.push(FileCount::Exact(n)),
+            Hazard::Detached { commits: n } => commits += n.get(),
+            Hazard::Unmerged { .. } | Hazard::UpstreamGone { .. } => branches += 1,
+            Hazard::Nested(repo) => match repo.work() {
+                RepoWork::Unsaved(_) => repos += 1,
+                RepoWork::Unknown => unchecked = Some(UNCHECKED),
+            },
+            Hazard::Unverifiable { .. } | Hazard::Unseen(_) => unchecked = Some(UNCHECKED),
+        }
+    }
+    let counted = |n, one, many| Some(plural(NonZeroUsize::new(n)?, one, many));
+    let files = files.into_iter().reduce(FileCount::and);
+    let all = [
+        files.map(|files| files.to_string()),
+        counted(
+            repos,
+            "repo with work only here",
+            "repos with work only here",
+        ),
+        counted(
+            branches,
+            "branch with unmerged commits",
+            "branches with unmerged commits",
+        ),
+        counted(commits, "commit on no branch", "commits on no branch"),
+        unchecked.map(str::to_string),
+    ];
+    Several::of(all.into_iter().flatten()).map(|all| all.into_vec().join(" · "))
+}
+
+const UNCHECKED: &str = "some can't be checked";
 
 pub(super) fn describe_hazards(hazards: &[Hazard]) -> String {
     hazards
@@ -377,6 +419,10 @@ impl Estate {
         agreed: Agreed,
         _: &Halted,
     ) -> Result<()> {
+        self.compare(svc, fate, agreed)
+    }
+
+    fn compare(&self, svc: Services<'_>, fate: &SessionFate, agreed: Agreed) -> Result<()> {
         let changed = || Err(Error::Changed(self.home().name().session()));
         match self {
             Self::Worktree {
@@ -441,6 +487,43 @@ impl OwnRemoval {
     pub fn deletes(&self) -> Deletes<'_> {
         self.0.deletes()
     }
+
+    pub fn background(&self) -> &BackgroundFate {
+        self.0.background()
+    }
+
+    /// Refused when removing it now would lose or stop more than this says,
+    /// with `gone` as for [`Approved::once_gone`]. The caller still runs, so
+    /// it can write more after this.
+    pub fn look_again(&self, svc: Services<'_>, gone: &[PathBuf]) -> Result<()> {
+        let shown = self.0.clone().approve().unwrap_or_else(Hazardous::force);
+        let Approved { plan, agreed } = shown.once_gone(svc, gone)?;
+        let changed = || Err(Error::Changed(plan.name()));
+        match &plan.target {
+            Target::Session { picked, scratch } => {
+                match picked.look_again(svc.host, svc.own)? {
+                    Relook::Same(_) | Relook::Caller => {}
+                    Relook::Changed => return changed(),
+                }
+                let agent = Some(picked.conversant());
+                let found = beside(svc, picked.name(), agent, picked.presence())?;
+                if picked.scratch(svc)? != *scratch || found.stops() > plan.background.stops() {
+                    return changed();
+                }
+                Ok(())
+            }
+            Target::Agent { estate, shown } => {
+                let home = estate.home();
+                let holder = holder_as_shown(svc, &home, shown)?;
+                let agent = holder.conversant(&home);
+                let found = beside(svc, &plan.name(), agent, holder.presence())?;
+                if found.stops() > plan.background.stops() {
+                    return changed();
+                }
+                estate.compare(svc, &shown.fate, agreed)
+            }
+        }
+    }
 }
 
 /// A plan that would lose something. Only this can be forced.
@@ -482,6 +565,15 @@ pub enum Deletes<'a> {
     },
 }
 
+impl<'a> Deletes<'a> {
+    pub fn branches(self) -> Option<&'a Several<DoomedBranch>> {
+        match self {
+            Self::Agent { branches, .. } => branches,
+            Self::Session { .. } | Self::Folder { .. } => None,
+        }
+    }
+}
+
 /// What the user agreed to lose, which the last look goes by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Agreed {
@@ -518,6 +610,22 @@ impl Approved {
 
     pub fn name(&self) -> SessionName {
         self.plan().name()
+    }
+
+    /// The same removal after those of the worktrees and folders `gone`,
+    /// which the user was shown with it. When one of them was why all that is
+    /// kept under the name would stay, that is looked at again.
+    pub fn once_gone(mut self, svc: Services<'_>, gone: &[PathBuf]) -> Result<Self> {
+        if let Target::Agent { estate, shown } = &mut self.plan.target
+            && let SessionFate::GoesAlone(Keeper::Namesake(other)) = &shown.fate
+            && gone.contains(other)
+        {
+            match Holder::look(svc, &estate.home())?.shown().fate {
+                SessionFate::Stays(_) => {}
+                fate => shown.fate = fate,
+            }
+        }
+        Ok(self)
     }
 }
 

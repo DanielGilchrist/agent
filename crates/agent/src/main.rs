@@ -14,8 +14,8 @@ use agent_core::editor::{Editor, EditorError, Target};
 use agent_core::model::{Entry, ListedSession, Presence, Removable, RepoKey};
 use agent_core::names::{AgentName, BranchName, Checkout, InvalidPrompt, Prompt, SessionName};
 use agent_core::ops::{
-    self, Backend, BackgroundFate, Consent, Deletes, Delivery, DoomedBranch, Hazard, Launch,
-    Planned, Reached, Removed, Services,
+    self, Approved, Backend, BackgroundFate, Consent, Deletes, Delivery, DoomedBranch, Hazard,
+    Hazardous, Launch, Own, OwnRemoval, Planned, Reached, RemovalPlan, Removed, Services,
 };
 use agent_core::paths::{self, Layout, RepoRoot, WorktreeState};
 use agent_core::ports::{
@@ -159,7 +159,7 @@ enum Cmd {
         /// Discard uncommitted files, unmerged commits and the files of an agent with no repo
         #[arg(short, long)]
         force: bool,
-        /// Every agent worktree (asks first)
+        /// Every agent worktree, and the folder of every agent with no repo (asks first)
         #[arg(short, long, conflicts_with = "name")]
         all: bool,
         #[command(flatten)]
@@ -868,46 +868,70 @@ fn scratch_too(scratch: &ScratchFate) -> String {
 }
 
 fn planned_branches(deletes: Deletes<'_>) -> String {
-    match deletes {
-        Deletes::Agent { branches, .. } => and_branches(
-            branches
-                .into_iter()
-                .flat_map(Several::iter)
-                .map(DoomedBranch::name),
-        ),
-        Deletes::Session { .. } | Deletes::Folder { .. } => String::new(),
-    }
+    let branches = deletes.branches().into_iter().flat_map(Several::iter);
+    and_branches(branches.map(DoomedBranch::name))
+}
+
+fn all_of(hazards: &[Hazard]) -> String {
+    let all: Vec<String> = hazards.iter().map(ToString::to_string).collect();
+    all.join(", ")
 }
 
 fn refusal(name: &SessionName, hazards: &[Hazard], deletes: Deletes<'_>) -> anyhow::Error {
-    let why: Vec<String> = hazards.iter().map(ToString::to_string).collect();
     anyhow!(
         "refusing to remove {name}{}: {} (re-run with --force to discard)",
         planned_branches(deletes),
-        why.join(", ")
+        all_of(hazards)
     )
 }
 
-fn remove(svc: Services<'_>, target: &Removable, consent: Consent) -> Result<String> {
-    let plan = match ops::plan_removal(svc, target.clone())? {
+/// A removal that may go ahead.
+enum Agreed {
+    Elsewhere(Approved),
+    Own {
+        own: Own<OwnRemoval>,
+        consent: Consent,
+    },
+}
+
+type PlannedRemoval = Planned<RemovalPlan, OwnRemoval>;
+
+/// Refused when `consent` doesn't cover what is lost. `discard` approves a
+/// plan whose losses it does.
+fn agree(
+    planned: PlannedRemoval,
+    consent: Consent,
+    discard: impl Fn(RemovalPlan) -> Approved,
+) -> Result<Agreed> {
+    Ok(match planned {
         Planned::Own(own) => {
             let hazards = own.plan().hazards();
-            let needed = match consent {
+            let consent = match consent {
                 _ if hazards.is_empty() => Consent::Clean,
                 Consent::Clean => return Err(refusal(&own.name(), &hazards, own.plan().deletes())),
                 Consent::Discard => Consent::Discard,
             };
-            return remove_own(&own.name(), target, needed);
+            Agreed::Own { own, consent }
         }
-        Planned::Elsewhere(plan) => plan,
-    };
-    let approved = match consent {
-        Consent::Discard => plan.discard(),
-        Consent::Clean => plan.approve().map_err(|hazardous| {
-            let plan = hazardous.plan();
-            refusal(&plan.name(), &plan.hazards(), plan.deletes())
-        })?,
-    };
+        Planned::Elsewhere(plan) => Agreed::Elsewhere(match consent {
+            Consent::Discard => discard(plan),
+            Consent::Clean => plan.approve().map_err(|hazardous| {
+                let plan = hazardous.plan();
+                refusal(&plan.name(), &plan.hazards(), plan.deletes())
+            })?,
+        }),
+    })
+}
+
+fn remove(svc: Services<'_>, target: &Removable, consent: Consent) -> Result<String> {
+    let planned = ops::plan_removal(svc, target.clone())?;
+    match agree(planned, consent, RemovalPlan::discard)? {
+        Agreed::Elsewhere(approved) => carry_out(svc, approved),
+        Agreed::Own { own, consent } => remove_own(&own.name(), target, consent),
+    }
+}
+
+fn carry_out(svc: Services<'_>, approved: Approved) -> Result<String> {
     Ok(match ops::remove(svc, approved)? {
         Removed::Session {
             name,
@@ -1113,33 +1137,127 @@ fn rm_one(
     Ok(())
 }
 
-fn rm_all(svc: Services<'_>, consent: Consent) -> Result<()> {
-    let worktrees = svc.layout.scan().context("scanning worktrees")?;
-    if worktrees.is_empty() {
-        println!("{me} rm: nothing to remove", me = command::name());
-        return Ok(());
+/// What a removal deletes, loses and stops, to list under its path.
+fn planned_losses(planned: &PlannedRemoval, consent: Consent) -> Vec<String> {
+    let (hazards, deletes, background) = match planned {
+        Planned::Own(own) => {
+            let own = own.plan();
+            (own.hazards(), own.deletes(), own.background())
+        }
+        Planned::Elsewhere(plan) => (plan.hazards(), plan.deletes(), plan.background()),
+    };
+    let branches = planned_branches(deletes);
+    let branches = Some(branches.trim_start().to_string()).filter(|said| !said.is_empty());
+    let stops = matches!(background, BackgroundFate::Stops(_));
+    let loses = (!hazards.is_empty()).then(|| match consent {
+        Consent::Clean => format!("refused without --force: {}", all_of(&hazards)),
+        Consent::Discard => format!("loses: {}", all_of(&hazards)),
+    });
+    let stops = stops.then(|| "and stops its background session".to_string());
+    branches.into_iter().chain(stops).chain(loses).collect()
+}
+
+/// An agent `rm --all` listed, and its removal or why it can't go ahead.
+struct Listed {
+    path: PathBuf,
+    name: AgentName,
+    target: Removable,
+    agreed: Result<Agreed>,
+}
+
+/// Plans the removal of `target` and prints what it comes to.
+fn list_removal(
+    svc: Services<'_>,
+    target: Removable,
+    at: (&Path, &AgentName),
+    consent: Consent,
+) -> Listed {
+    let (path, name) = at;
+    println!("  {}", path.display());
+    let agreed = match ops::plan_removal(svc, target.clone()) {
+        Ok(planned) => {
+            for line in planned_losses(&planned, consent) {
+                println!("    {line}");
+            }
+            agree(planned, consent, |plan| {
+                plan.approve().unwrap_or_else(Hazardous::force)
+            })
+        }
+        Err(e) => {
+            println!("    can't be removed: {e}");
+            Err(e.into())
+        }
+    };
+    Listed {
+        path: path.to_path_buf(),
+        name: name.clone(),
+        target,
+        agreed,
     }
-    println!("{me} rm --all will remove:", me = command::name());
-    for wt in &worktrees {
-        println!("  {}", wt.path().display());
-    }
-    if ask_line("type 'yes' to proceed: ")? != "yes" {
-        bail!("aborted");
-    }
+}
+
+/// Removes the agents `listed`, the one this runs in last, since that ends
+/// this process. Says how each went and returns how many weren't removed.
+fn remove_listed(svc: Services<'_>, listed: Vec<Listed>) -> usize {
+    let (own, others): (Vec<_>, Vec<_>) = listed
+        .into_iter()
+        .partition(|listed| matches!(listed.agreed, Ok(Agreed::Own { .. })));
+    let mut gone = Vec::new();
     let mut failed = 0;
-    for wt in &worktrees {
-        match remove(svc, &Removable::Worktree(wt.clone()), consent) {
-            Ok(message) => println!("{me} rm: {message}", me = command::name()),
+    for listed in others.into_iter().chain(own) {
+        let removed = listed.agreed.and_then(|agreed| match agreed {
+            Agreed::Elsewhere(approved) => carry_out(svc, approved.once_gone(svc, &gone)?),
+            Agreed::Own { own, consent } => {
+                own.plan().look_again(svc, &gone)?;
+                remove_own(&own.name(), &listed.target, consent)
+            }
+        });
+        match removed {
+            Ok(message) => {
+                gone.push(listed.path);
+                println!("{me} rm: {message}", me = command::name());
+            }
             Err(e) => {
                 failed += 1;
-                eprintln!("{me} rm: {}: {e:#}", wt.name(), me = command::name());
+                eprintln!("{me} rm: {}: {e:#}", listed.name, me = command::name());
             }
         }
     }
+    failed
+}
+
+fn rm_all(svc: Services<'_>, consent: Consent) -> Result<()> {
+    let worktrees = svc.layout.scan().context("scanning worktrees")?;
+    let folders = svc.layout.own_folders();
+    let folders = folders.with_context(|| says("reading the folders of agents with no repo"));
+    if worktrees.is_empty() && folders.as_ref().is_ok_and(Vec::is_empty) {
+        println!("{me} rm: nothing to remove", me = command::name());
+        return Ok(());
+    }
+    if worktrees.is_empty() && folders.is_err() {
+        return folders.map(drop);
+    }
+    if let Err(e) = &folders {
+        eprintln!("{me} rm: {e:#}", me = command::name());
+    }
+    println!("{me} rm --all will remove:", me = command::name());
+    let worktrees = worktrees.iter().map(|worktree| {
+        let target = Removable::Worktree(worktree.clone());
+        list_removal(svc, target, (worktree.path(), worktree.name()), consent)
+    });
+    let own_folders = folders.iter().flatten().map(|folder| {
+        let target = Removable::Folder(folder.clone());
+        list_removal(svc, target, (folder.path(), folder.name()), consent)
+    });
+    let listed = worktrees.chain(own_folders).collect();
+    if ask_line("type 'yes' to proceed: ")? != "yes" {
+        bail!("aborted");
+    }
+    let failed = remove_listed(svc, listed);
     if failed > 0 {
         bail!("{failed} {}", says("agent(s) not removed"));
     }
-    Ok(())
+    folders.map(drop)
 }
 
 fn ls(svc: Services<'_>) -> Result<()> {

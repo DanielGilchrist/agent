@@ -224,7 +224,7 @@ fn only_files_make_it_lose_work_and_the_box_is_told_what_is_there() {
     let Held::Files { tally, top } = contents.folder() else {
         panic!("{contents:?}");
     };
-    assert_eq!(tally.count(), "2 files");
+    assert_eq!(tally.count().to_string(), "2 files");
     assert_eq!(tally.size().as_deref(), Some("8 bytes"));
     assert_eq!(top.iter().collect::<Vec<_>>(), ["a", "b", "empty"]);
     assert_eq!(stats.said(), ["2 files (8 bytes) in its folder"]);

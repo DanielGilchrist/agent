@@ -24,7 +24,7 @@ pub enum BackgroundFate {
 }
 
 impl BackgroundFate {
-    fn stops(&self) -> Option<SurvivorState> {
+    pub(super) fn stops(&self) -> Option<SurvivorState> {
         match self {
             Self::Stops(state) => Some(*state),
             Self::NoneFound | Self::Unknown | Self::Stays(_) => None,

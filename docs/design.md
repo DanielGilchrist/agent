@@ -106,7 +106,7 @@ A session has one size, so one window owns it at a time. While another window ha
 | Something that can't be undone | `y` |
 | Work: uncommitted files, unmerged commits, or the files of an agent with no repo | `Y`, with a red border |
 
-`Esc` and `n` always cancel. The box lists what will be lost, branch by branch. For an agent with no repo it counts the files, less what git keeps in a `.git`, and names what is at the top of its folder, and only those names, then the repos past the first few, are cut on a small screen. An action never does more than its box said: if that changes before it runs, it is refused. Restarting asks only when it would stop something or disconnect a window.
+`Esc` and `n` always cancel. The box lists what will be lost, branch by branch. For an agent with no repo it counts the files, less what git keeps in a `.git`, and names what is at the top of its folder, and only those names, then the repos past the first few, are cut on a small screen. A box about several agents only counts what one with no repo loses, or one whose branches don't fit. When some of the agents don't fit, it says how many, and counts what all of them lose and stop. It always says when something couldn't be checked. An action never does more than its box said: if that changes before it runs, it is refused. Restarting asks only when it would stop something or disconnect a window.
 
 ## Choosing keys
 

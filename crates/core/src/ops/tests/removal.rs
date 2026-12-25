@@ -1037,6 +1037,46 @@ fn an_agent_removing_itself_from_its_own_background_session_is_handed_over() {
 }
 
 #[test]
+fn removing_the_callers_own_session_is_refused_when_what_was_shown_changed() {
+    type Change = fn(&World);
+    let changes: [(&str, Change, bool); 4] = [
+        ("nothing", |_| (), false),
+        ("another start", |w| started_as(w, "another"), true),
+        (
+            "no scratch directory",
+            |w| w.store.scratches.lock().expect("lock").clear(),
+            true,
+        ),
+        (
+            "a background session",
+            |w| {
+                let at = Launched::Main.cwd(w).expect("known");
+                w.harnesses.0.lurk(&at, IDLE);
+            },
+            true,
+        ),
+    ];
+    for (what, change, refused) in changes {
+        let mut w = World::new();
+        lone(&w, |cwd| SessionStatus::Live { cwd });
+        w.own = Some(session("bug"));
+        let listed = ListedSession::from(&sessions(&w)[0]);
+        let planned = plan_removal(w.svc(), Removable::Session(listed));
+        let Ok(Planned::Own(own)) = planned else {
+            panic!("{planned:?}");
+        };
+        change(&w);
+        let looked = own.plan().look_again(w.svc(), &[]);
+        assert_eq!(
+            matches!(looked, Err(Error::Changed(_))),
+            refused,
+            "{what}: {looked:?}"
+        );
+        assert_eq!(looked.is_ok(), !refused, "{what}: {looked:?}");
+    }
+}
+
+#[test]
 fn killing_only_the_session_of_a_removal_stops_no_more_than_the_removal_said() {
     for (shown, by_then, refused) in [
         (None, Some(IDLE), true),

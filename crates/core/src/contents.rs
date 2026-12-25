@@ -20,7 +20,7 @@ use crate::tenancy::SessionFate;
 /// Once this many files were found no other folder is read.
 const COUNTED: usize = 50_000;
 
-pub(crate) fn plural(n: NonZeroUsize, one: &str, many: &str) -> String {
+pub fn plural(n: NonZeroUsize, one: &str, many: &str) -> String {
     format!("{n} {}", if n.get() == 1 { one } else { many })
 }
 
@@ -70,12 +70,10 @@ pub enum Tally {
 }
 
 impl Tally {
-    /// `412 files`, with no size.
-    pub fn count(self) -> String {
+    pub fn count(self) -> FileCount {
         match self {
-            Self::Exact { files, .. } if files == NonZeroUsize::MIN => "1 file".to_string(),
-            Self::Exact { files, .. } => format!("{} files", grouped(files.get())),
-            Self::Over => format!("more than {} files", grouped(COUNTED)),
+            Self::Exact { files, .. } => FileCount::Exact(files),
+            Self::Over => FileCount::Over,
         }
     }
 
@@ -84,6 +82,36 @@ impl Tally {
         match self {
             Self::Exact { bytes, .. } => Some(sized(bytes)),
             Self::Over => None,
+        }
+    }
+}
+
+/// A [`Tally`] with no size, or several together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCount {
+    Exact(NonZeroUsize),
+    /// More than are counted of one directory.
+    Over,
+}
+
+impl FileCount {
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Exact(files), Self::Exact(more)) => {
+                Self::Exact(files.saturating_add(more.get()))
+            }
+            (Self::Over, _) | (_, Self::Over) => Self::Over,
+        }
+    }
+}
+
+impl fmt::Display for FileCount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exact(NonZeroUsize::MIN) => f.write_str("1 file"),
+            Self::Exact(files) => write!(f, "{} files", grouped(files.get())),
+            Self::Over => write!(f, "more than {} files", grouped(COUNTED)),
         }
     }
 }
@@ -169,7 +197,7 @@ impl fmt::Display for Unsaved {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RepoWork {
+pub enum RepoWork {
     Unsaved(Unsaved),
     /// Git couldn't say.
     Unknown,
@@ -196,6 +224,10 @@ impl RepoLoss {
                 .display()
                 .to_string(),
         }
+    }
+
+    pub fn work(&self) -> RepoWork {
+        self.work
     }
 
     /// What is lost, to follow its label.
@@ -694,7 +726,7 @@ mod tests {
         for (count, said) in [(1, "1"), (999, "999"), (1_000, "1,000"), (50_000, "50,000")] {
             assert_eq!(grouped(count), said);
         }
-        assert_eq!(Tally::Over.count(), "more than 50,000 files");
+        assert_eq!(Tally::Over.count().to_string(), "more than 50,000 files");
         for (uncommitted_files, unpushed_commits, stashes, said) in [
             (1, 0, 0, "1 uncommitted file"),
             (0, 2, 1, "2 unpushed commits and 1 stash"),
@@ -711,6 +743,20 @@ mod tests {
                 stashes,
             });
             assert_eq!(unsaved.expect("some").to_string(), said);
+        }
+    }
+
+    #[test]
+    fn files_of_several_directories_add_up_and_a_count_past_the_limit_wins_on_either_side() {
+        let exact = |n| FileCount::Exact(NonZeroUsize::new(n).expect("some"));
+        let over = FileCount::Over;
+        for (one, other, both) in [
+            (exact(1), exact(2), exact(3)),
+            (over, exact(2), over),
+            (exact(1), over, over),
+            (over, over, over),
+        ] {
+            assert_eq!(one.and(other), both, "{one:?} and {other:?}");
         }
     }
 

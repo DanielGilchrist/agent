@@ -37,6 +37,10 @@ impl Sentence {
         Self::naming(before, name, "")
     }
 
+    pub fn agent(&self) -> Option<&SessionName> {
+        self.agent.as_ref().map(|agent| &agent.name)
+    }
+
     #[must_use]
     pub fn then(mut self, more: &str) -> Self {
         match &mut self.agent {

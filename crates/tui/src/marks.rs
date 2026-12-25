@@ -6,10 +6,10 @@ use agent_core::ops::{RemovalPlan, RestartApproval};
 pub use agent_core::several::Several;
 
 use crate::cause::Cause;
-use crate::model::{Model, Proposal, StatusKind, Ticket};
+use crate::model::{Mention, Model, Proposal, StatusKind, Ticket};
 use crate::typed::Message;
 use crate::update::Untypeable;
-use crate::worker::SendError;
+use crate::worker::{Gone, SendError};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mark {
@@ -121,6 +121,100 @@ impl Sending {
             (false, _) => StatusKind::Error,
             (true, false) => StatusKind::Warning,
             (true, true) => StatusKind::Info,
+        };
+        (parts.join(" · "), kind)
+    }
+}
+
+/// The removals the action worker was given, until the last one answers. What
+/// each agent is called is kept, since one that went is no longer listed.
+#[derive(Default)]
+pub struct Removals {
+    waiting: Vec<(SessionName, Mention, Mark)>,
+    removed: Vec<(SessionName, Mention, Gone)>,
+    failed: Vec<(SessionName, Mention, Cause)>,
+}
+
+impl Removals {
+    /// `had` is the mark it gets back if it isn't removed.
+    pub fn add(&mut self, name: SessionName, called: Mention, had: Mark) {
+        self.waiting.push((name, called, had));
+    }
+
+    /// Records how `name` went, and returns the mark to give back. An answer
+    /// nothing waits on is ignored.
+    pub fn answer(&mut self, name: &SessionName, result: Result<Gone, Cause>) -> Mark {
+        let Some(at) = self.waiting.iter().position(|(n, ..)| n == name) else {
+            return Mark::Unmarked;
+        };
+        let (name, called, had) = self.waiting.remove(at);
+        match result {
+            Ok(gone) => {
+                self.removed.push((name, called, gone));
+                Mark::Unmarked
+            }
+            Err(why) => {
+                self.failed.push((name, called, why));
+                had
+            }
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    /// `2 not removed: a, b · a changed · b changed · removed c`, an error
+    /// when any failed or left something behind.
+    pub fn summary(&self, m: &Model) -> (String, StatusKind) {
+        if let ([], [(_, _, why)]) = (self.removed.as_slice(), self.failed.as_slice()) {
+            return (why.says(m), StatusKind::Error);
+        }
+        let listed = |names: Vec<String>| names.join(", ");
+        let mut parts = Vec::new();
+        if !self.failed.is_empty() {
+            let names = self.failed.iter().map(|(_, called, _)| called.to_string());
+            let names = listed(names.collect());
+            parts.push(format!("{} not removed: {names}", self.failed.len()));
+        }
+        parts.extend(
+            self.failed
+                .iter()
+                .map(|(name, called, why)| why.of_agent(m, name, called)),
+        );
+        let warnings = || {
+            let each = self.removed.iter();
+            each.flat_map(|(name, called, gone)| {
+                gone.warnings.iter().map(move |w| (name, called, w))
+            })
+        };
+        if !self.removed.is_empty() {
+            let names = self.removed.iter().map(|(_, called, _)| called.to_string());
+            let staying = self.removed.iter().filter_map(|(_, called, gone)| {
+                let stays = m.sentence(&gone.background.staying()?);
+                Some(match self.removed.len() {
+                    1 => format!(" · any {stays}"),
+                    _ => format!(" · {called}: any {stays}"),
+                })
+            });
+            let staying: String = staying.collect();
+            let said = warnings().map(|(name, called, why)| match self.removed.len() {
+                1 => why.says(m),
+                _ => why.of_agent(m, name, called),
+            });
+            let but = listed(said.collect());
+            let but = if but.is_empty() {
+                but
+            } else {
+                format!(", but {but}")
+            };
+            let names = listed(names.collect());
+            parts.push(format!("removed {names}{staying}{but}"));
+        }
+        let kind = if self.failed.is_empty() && warnings().next().is_none() {
+            StatusKind::Info
+        } else {
+            StatusKind::Error
         };
         (parts.join(" · "), kind)
     }

@@ -1,7 +1,7 @@
 //! `agent rm` against a real repo and worktree, in a scratch home, state,
 //! worktrees root and runtime directory.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -59,6 +59,49 @@ impl Scratch {
             .env_remove("AGENT_SESSION")
             .current_dir(self.dir.path());
         command
+    }
+
+    /// `rm --all` with `flags`, answering `yes`.
+    fn rm_all(&self, flags: &[&str]) -> Output {
+        self.rm_all_after(flags, || ())
+    }
+
+    /// [`Self::rm_all`], doing `meanwhile` between its question and the answer.
+    fn rm_all_after(&self, flags: &[&str], meanwhile: impl FnOnce()) -> Output {
+        let mut rm = self
+            .command(&["rm", "--all"])
+            .args(flags)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("runs");
+        let mut out = rm.stdout.take().expect("piped");
+        let mut said = Vec::new();
+        while !said.ends_with(b"to proceed: ") {
+            let mut byte = [0];
+            out.read_exact(&mut byte).expect("asks");
+            said.extend(byte);
+        }
+        meanwhile();
+        let mut stdin = rm.stdin.take().expect("piped");
+        stdin.write_all(b"yes\n").expect("answers");
+        drop(stdin);
+        out.read_to_end(&mut said).expect("reads");
+        Output {
+            stdout: said,
+            ..rm.wait_with_output().expect("ends")
+        }
+    }
+
+    /// The folder of an agent with no repo called `name`, with `files` in it.
+    fn folder(&self, name: &str, files: &[&str]) -> PathBuf {
+        let folder = self.path("wt/.no-repo").join(name);
+        std::fs::create_dir_all(&folder).expect("creates");
+        for file in files {
+            std::fs::write(folder.join(file), "four").expect("writes");
+        }
+        folder
     }
 
     /// Starts a session called `name` in `cwd`, running `script`.
@@ -299,16 +342,7 @@ fn rm_all_removes_the_worktrees_it_listed_when_two_share_a_name() {
     let second = zoo_agent(&scratch, "fix");
     let tmp = scratch.path("state/agent/scratch/fix");
     std::fs::create_dir_all(&tmp).expect("creates");
-    let mut rm = scratch
-        .command(&["rm", "--all", "--force"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("runs");
-    let mut stdin = rm.stdin.take().expect("piped");
-    stdin.write_all(b"yes\n").expect("answers");
-    let done = rm.wait_with_output().expect("ends");
+    let done = scratch.rm_all(&["--force"]);
     assert!(done.status.success(), "{}", text(&done.stderr));
     let said = text(&done.stdout);
     let first_said = format!(
@@ -454,4 +488,128 @@ fn an_agent_with_no_repo_that_removes_itself_is_removed_by_a_process_that_outliv
     let said = std::fs::read_to_string(&said).unwrap_or_default();
     assert!(gone, "{said}");
     assert!(said.contains("removing stats in the background"), "{said}");
+}
+
+#[test]
+fn rm_all_lists_agents_with_no_repo_and_keeps_those_with_files_unless_forced() {
+    let scratch = Scratch::new();
+    let (_, worktree) = scratch.agent_with_branches();
+    let empty = scratch.folder("empty", &[]);
+    let stats = scratch.folder("stats", &["a.csv"]);
+    let listed = |loses: &str| {
+        format!(
+            "agent rm --all will remove:\n  {}\n    and its branches first-try, fix\n    \
+             {loses} first-try has 1 unmerged commit, fix has 1 unmerged commit\n  {}\n  {}\n    \
+             {loses} 1 file (4 bytes) in its folder\ntype 'yes' to proceed: ",
+            worktree.display(),
+            empty.display(),
+            stats.display()
+        )
+    };
+
+    let refused = scratch.rm_all(&[]);
+    assert!(!refused.status.success());
+    let said = text(&refused.stdout);
+    let list = listed("refused without --force:");
+    assert!(said.starts_with(&list), "{said}\n{list}");
+    let why = text(&refused.stderr);
+    let lost = "refusing to remove stats: 1 file (4 bytes) in its folder";
+    assert!(why.contains(lost), "{why}");
+    assert!(why.ends_with("2 agent(s) not removed"), "{why}");
+    assert!(!empty.exists());
+    assert!(stats.join("a.csv").exists() && worktree.exists());
+
+    let forced = scratch.rm_all(&["--force"]);
+    assert!(forced.status.success(), "{}", text(&forced.stderr));
+    assert!(text(&forced.stdout).contains("    loses: 1 file (4 bytes) in its folder\n"));
+    assert!(!stats.exists() && !worktree.exists());
+}
+
+#[test]
+fn rm_all_refuses_an_agent_that_changed_while_it_asked_even_when_forced() {
+    let scratch = Scratch::new();
+    let grew = scratch.folder("grew", &["a.csv"]);
+    let swapped = scratch.folder("swapped", &["a.csv"]);
+    let calm = scratch.folder("calm", &["a.csv"]);
+    let done = scratch.rm_all_after(&["--force"], || {
+        std::fs::write(grew.join("since.csv"), "four").expect("writes");
+        std::fs::rename(&swapped, scratch.path("aside")).expect("moves");
+        scratch.folder("swapped", &["a.csv"]);
+    });
+    let why = text(&done.stderr);
+    for name in ["grew", "swapped"] {
+        let changed = format!("agent rm: {name}: {name} changed since it was shown");
+        assert!(why.contains(&changed), "{why}");
+    }
+    assert!(why.ends_with("2 agent(s) not removed"), "{why}");
+    assert!(grew.join("since.csv").exists() && swapped.join("a.csv").exists());
+    assert!(!calm.exists());
+}
+
+#[test]
+fn rm_all_from_inside_an_agent_removes_that_agent_after_the_others() {
+    let scratch = Scratch::new();
+    let own = scratch.folder("alpha", &[]);
+    let kept = scratch.folder("beta", &["a.csv"]);
+    let other = scratch.folder("gamma", &[]);
+    let said = scratch.path("said");
+    let script = format!(
+        "echo yes | '{AGENT}' rm --all > '{}' 2>&1; read x",
+        said.display()
+    );
+    scratch.host("alpha", &own, &script);
+    let gone = eventually(WAIT, || !own.exists());
+    let said = std::fs::read_to_string(&said).unwrap_or_default();
+    assert!(gone, "{said}");
+    let at = |what: &str| said.find(what).unwrap_or_else(|| panic!("{what}: {said}"));
+    let own_goes = at("agent rm: removing alpha in the background");
+    assert!(at("agent rm: beta: refusing to remove beta") < own_goes);
+    assert!(at("agent rm: removed gamma") < own_goes);
+    assert!(kept.exists() && !other.exists());
+}
+
+#[test]
+fn rm_all_from_inside_an_agent_refuses_that_agent_too_when_it_changed_while_it_asked() {
+    let scratch = Scratch::new();
+    let own = scratch.folder("alpha", &["a.csv"]);
+    let (said, answer) = (scratch.path("said"), scratch.path("answer"));
+    let made = Command::new("mkfifo").arg(&answer).status();
+    assert!(made.expect("runs").success());
+    let script = format!(
+        "'{AGENT}' rm --all --force < '{}' > '{}' 2>&1; read x",
+        answer.display(),
+        said.display()
+    );
+    scratch.host("alpha", &own, &script);
+    let mut answer = std::fs::File::create(&answer).expect("opens");
+    let has_said = |what: &str| {
+        let said = || std::fs::read_to_string(&said).unwrap_or_default();
+        assert!(eventually(WAIT, || said().contains(what)), "{}", said());
+    };
+    has_said("to proceed: ");
+    std::fs::write(own.join("since.csv"), "four").expect("writes");
+    answer.write_all(b"yes\n").expect("answers");
+    has_said("agent rm: alpha: alpha changed since it was shown");
+    has_said("1 agent(s) not removed");
+    assert!(own.join("since.csv").exists());
+}
+
+#[test]
+fn rm_all_removes_the_worktrees_and_fails_when_the_folders_cant_be_read() {
+    let scratch = Scratch::new();
+    let (_, worktree) = scratch.agent_with_branches();
+    let elsewhere = scratch.path("elsewhere");
+    let kept = elsewhere.join("stats/a.csv");
+    std::fs::create_dir_all(kept.parent().expect("a parent")).expect("creates");
+    std::fs::write(&kept, "x").expect("writes");
+    std::os::unix::fs::symlink(&elsewhere, scratch.path("wt/.no-repo")).expect("links");
+    let done = scratch.rm_all(&["--force"]);
+    let why = text(&done.stderr);
+    assert!(!done.status.success());
+    assert!(
+        why.contains("reading the folders of agents with no repo"),
+        "{why}"
+    );
+    assert!(!worktree.exists(), "{why}");
+    assert!(kept.exists());
 }

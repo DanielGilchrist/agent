@@ -13,7 +13,7 @@ use crate::model::{
     Unreachable, Unrestartable,
 };
 use crate::worker::SendError;
-use agent_core::model::{Removable, Unremovable, Unstartable};
+use agent_core::model::{Unremovable, Unstartable};
 
 /// `V` in [1]: marks the agent under the cursor, or unmarks it.
 pub(super) fn toggle(m: &mut Model) {
@@ -265,10 +265,6 @@ fn request_removals(m: &mut Model, marks: &Marks) -> Vec<Effect> {
             Reach::Other {
                 remove: Ok(target), ..
             } => {
-                if let Removable::Folder(_) = *target {
-                    left.push(skipped(name, "remove it on its own"));
-                    continue;
-                }
                 let ticket = m.ticket();
                 asked.push((ticket, name.clone()));
                 effects.push(Effect::Job(Job::PlanRemoval {
@@ -439,15 +435,9 @@ pub(super) fn on_confirm_key(m: &mut Model, confirm: Confirm, code: KeyCode) -> 
                 .collect()
         }
         (Confirm::MarkedRemovals(bulk), KeyCode::Char(key)) if key == bulk.go_key() => {
-            let approved: Vec<_> = bulk.go.into_vec().into_iter().map(Proposal::go).collect();
-            let names: Vec<SessionName> = approved
-                .iter()
-                .map(agent_core::ops::Approved::name)
-                .collect();
-            m.unmark(&names);
-            approved
-                .into_iter()
-                .flat_map(|approved| super::remove(m, approved))
+            let proposals = bulk.go.into_vec().into_iter();
+            proposals
+                .flat_map(|proposal| super::remove(m, proposal.go()))
                 .collect()
         }
         (Confirm::MarkedRestarts(bulk), KeyCode::Char('y') | KeyCode::Enter) => {

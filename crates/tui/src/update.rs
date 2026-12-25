@@ -45,8 +45,8 @@ use crate::track::{Compose, Found, ImagePaste, Probed, Seen, Starting};
 use crate::tree::ChangesView;
 use crate::typed::{Columns, Message};
 use crate::worker::{
-    Arrived, ImageError, Job, Making, Msg, Outcome, OutputRead, OutputRequest, ScrollbackRead,
-    SendError, Sightings,
+    Arrived, Gone, ImageError, Job, Making, Msg, Outcome, OutputRead, OutputRequest,
+    ScrollbackRead, SendError, Sightings,
 };
 
 mod marks;
@@ -281,6 +281,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         Msg::Made { ticket, result } => no_repo::on_made(m, ticket, result),
         Msg::Started { name, ticket, how } => on_started(m, &name, ticket, how),
         Msg::Observed { ticket, result } => on_observed(m, ticket, result),
+        Msg::Removed { name, result } => on_removed(m, &name, result),
         Msg::Done(Ok(outcome)) => {
             report(m, outcome);
             Vec::new()
@@ -315,10 +316,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::Elsewhere { ticket, found } => on_elsewhere(m, ticket, found),
-        Msg::Focus(focus) => {
-            m.terminal = focus;
-            Vec::new()
-        }
+        Msg::Focus(focus) => on_focus(m, focus),
         Msg::Inspected { name, read } => on_inspected(m, &name, read),
         Msg::Document { key, result } => {
             m.docs.loaded(&key, result, m.clock.mono());
@@ -351,6 +349,11 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
     }
+}
+
+fn on_focus(m: &mut Model, focus: TerminalFocus) -> Vec<Effect> {
+    m.terminal = focus;
+    Vec::new()
 }
 
 /// Git facts about an agent's checkout were read, unless it is no longer
@@ -1442,6 +1445,26 @@ fn and_staying(m: &Model, background: &BackgroundFate) -> String {
         .unwrap_or_default()
 }
 
+/// One that wasn't removed gets its mark back if it is still listed. Once
+/// every removal has answered, one status says how they went.
+fn on_removed(m: &mut Model, name: &SessionName, result: Result<Gone, Cause>) -> Vec<Effect> {
+    if let Some(batch) = &mut m.removals
+        && batch.answer(name, result) == crate::marks::Mark::Marked
+        && m.snapshot().is_some_and(|s| s.entry(name).is_some())
+    {
+        m.track(name).mark = crate::marks::Mark::Marked;
+    }
+    if let Some(done) = m.removals.take_if(|batch| batch.is_done()) {
+        let (text, kind) = done.summary(m);
+        m.status = Some(crate::model::Status {
+            text,
+            kind,
+            at: m.clock.mono(),
+        });
+    }
+    Vec::new()
+}
+
 /// Says how a finished job went.
 fn report(m: &mut Model, outcome: Outcome) {
     match outcome {
@@ -1450,33 +1473,6 @@ fn report(m: &mut Model, outcome: Outcome) {
             m.called(&name),
             and_staying(m, &background)
         )),
-        Outcome::Removed {
-            name,
-            background,
-            warnings,
-        } if warnings.is_empty() => {
-            m.info(format!(
-                "removed {}{}",
-                m.called(&name),
-                and_staying(m, &background)
-            ));
-        }
-        Outcome::Removed {
-            name,
-            background,
-            warnings,
-        } => {
-            let staying = and_staying(m, &background);
-            m.error(format!(
-                "removed {}{staying}, but {}",
-                m.called(&name),
-                warnings
-                    .iter()
-                    .map(|why| why.says(m))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
         Outcome::Pinned(name) => m.info(format!("pinned {}", m.called(&name))),
         Outcome::Listed(listed) => {
             let name = listed.repo.name().into_owned();
@@ -4356,6 +4352,12 @@ fn remove(m: &mut Model, approved: Approved) -> Vec<Effect> {
             ..
         } => {}
     }
+    let name = approved.name();
+    let called = m.called(&name);
+    let had = m.mark(&name);
+    m.unmark([&name]);
+    let batch = m.removals.get_or_insert_with(Default::default);
+    batch.add(name, called, had);
     vec![Effect::Job(Job::Remove(approved))]
 }
 
@@ -4593,19 +4595,6 @@ mod tests {
             "asks for a plan"
         );
         assert!(matches!(m.overlay, Overlay::Planning { .. }));
-    }
-
-    #[test]
-    fn marking_an_agent_with_no_repo_leaves_it_out_of_a_removal() {
-        let mut m = crate::fixtures::fleet_beside(1, &["stats"]);
-        m.track(&name("stats")).mark = crate::marks::Mark::Marked;
-        assert!(update(&mut m, key(KeyCode::Char('D'))).is_empty());
-        let status = m.status.expect("says why");
-        assert!(
-            status.text.contains("remove it on its own"),
-            "{}",
-            status.text
-        );
     }
 
     #[test]

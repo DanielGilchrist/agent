@@ -33,7 +33,7 @@ use crate::cause::Cause;
 use crate::document::{BranchKey, CommitKey, DiffKey, Documents, FolderKey, Hover, Key};
 use crate::keyspec::Sendable;
 use crate::log::Nav;
-use crate::marks::{Broadcast, Bulk, Gathering, Mark, Marks};
+use crate::marks::{Broadcast, Bulk, Gathering, Mark, Marks, Removals};
 use crate::output::OutputWatch;
 use crate::palette::Palette;
 use crate::touched::{self, Roots, TouchedFile};
@@ -2338,6 +2338,7 @@ pub struct Model {
     pub launching: Vec<(Ticket, SessionName)>,
     /// The restarts in flight, if any.
     pub restarts: Option<Batch>,
+    pub removals: Option<Removals>,
     /// What was selected before a tab that doesn't list it was cycled
     /// to, restored by the next tab that does unless you moved meanwhile.
     displaced: Option<Cursor>,
@@ -2436,6 +2437,7 @@ impl Model {
             errand: Errand::default(),
             launching: Vec::new(),
             restarts: None,
+            removals: None,
             displaced: None,
             next_ticket: 0,
             latest_look: None,
