@@ -1150,7 +1150,7 @@ pub const BINDINGS: &[Binding] = &[
         PANELS,
         at(4),
         Say("new"),
-        "New agent: a prompt, a name and a repo. In an idle worktree it starts an agent there.",
+        "New agent: a prompt, a name and a repo, which is searched for by name or given as a path. Tab completes either. In an idle worktree it starts an agent there.",
     ),
     Binding::new(
         &["c"],
@@ -1197,7 +1197,7 @@ pub const BINDINGS: &[Binding] = &[
         PANELS,
         RankBy(|s| s.moves().then_some(1)),
         By(|s| s.moves().then_some("move")),
-        "Turn the folder of an agent with no repo into a new repo at the path or name you type, after showing what is committed, left out and stopped. Or pick a repo you have: another agent starts there, told what this one was asked and where what it left is. This one stays as it is.",
+        "Turn the folder of an agent with no repo into a new repo at the path or name you type, where Tab completes folders, after showing what is committed, left out and stopped. Or pick a repo you have, where Tab writes its path: another agent starts there, told what this one was asked and where what it left is. This one stays as it is.",
     ),
     Binding::new(
         &["r"],

@@ -30,6 +30,7 @@ use agent_core::activity::{BackgroundCommands, Busy, counted_commands};
 use agent_core::ops::{End, Fleet, Interrupts, Restart, Stops, WouldStop};
 use agent_term::{CommandsShown, Remainder, truncate_end};
 
+use crate::folders::Folders;
 use crate::keymap::{self, Priority, Situation, Spelling};
 use crate::marks::{Broadcast, Bulk, Marks, Skipped};
 use crate::model::{
@@ -46,6 +47,7 @@ use crate::track::Compose;
 use crate::typed::{Columns, Message, Room, Wrapped, scrolled};
 use crate::update::{Pick, Picks, Untypeable, Unusable, picker_matches, untypeable};
 
+mod folders;
 mod log;
 mod moving;
 mod page;
@@ -1386,6 +1388,17 @@ fn draw_new(frame: &mut Frame<'_>, m: &Model, form: &NewAgent) {
     lines.push(Line::raw(""));
 
     lines.push(repo_line(m, form, &derived, &fields, inner));
+    let folders = folders::under(
+        &form.folders,
+        &form.repo.text,
+        m.clock.wall(),
+        inner.saturating_sub(8),
+        usize::from(frame.area().height.saturating_sub(4)).saturating_sub(lines.len()),
+    );
+    lines.extend(folders.into_iter().map(|mut line| {
+        line.spans.insert(0, form_indent());
+        line
+    }));
     finish_form(frame, m, form, &derived, lines, width);
 }
 
@@ -1609,7 +1622,7 @@ fn finish_form(
     width: u16,
 ) {
     let room = usize::from(width).saturating_sub(4);
-    let keys = form_keys(form, derived, m.clock.wall(), room);
+    let keys = form_keys(m, form, derived, room);
     let height = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
         .saturating_add(2);
@@ -1777,19 +1790,25 @@ fn repo_line(
             let count = repo_matches(m.snapshot(), &m.catalogue, &form.repo.text).len();
             if form.focus == Field::Repo && count > 1 {
                 right.push(Span::styled(
-                    format!("⌃N ⌃P {} of {count}", form.repo.index(count) + 1),
+                    format!("↑↓ {} of {count}", form.repo.index(count) + 1),
                     dim(),
                 ));
             }
         }
-        RepoInput::Checking(_) | RepoInput::Path(_) => {
-            repo.push(Span::raw(form.repo.text.clone()));
+        path @ (RepoInput::Checking(_) | RepoInput::Path(_) | RepoInput::Missing(_)) => {
+            let missing = matches!(
+                (path, &form.folders),
+                (RepoInput::Missing(_), Folders::Unasked)
+            );
+            let why = if missing { "  no such directory" } else { "" };
+            let room = inner.saturating_sub(9 + why.width());
+            repo.push(Span::raw(if fields.focus == Some(Field::Repo) {
+                truncate_start(&form.repo.text, room)
+            } else {
+                form.repo.text.clone()
+            }));
             repo.push(fields.cursor(Field::Repo));
-        }
-        RepoInput::Missing(_) => {
-            repo.push(Span::raw(form.repo.text.clone()));
-            repo.push(fields.cursor(Field::Repo));
-            repo.push(Span::styled("  no such directory", red));
+            repo.push(Span::styled(why, red));
         }
         RepoInput::Unsupported => {
             repo.push(Span::raw(form.repo.text.clone()));
@@ -1802,18 +1821,13 @@ fn repo_line(
 
 /// The form's bottom-border hints, dropped least important first to fit
 /// `room` columns.
-fn form_keys<'a>(
-    form: &'a NewAgent,
-    derived: &Derived,
-    now: SystemTime,
-    room: usize,
-) -> Vec<Span<'a>> {
+fn form_keys<'a>(m: &Model, form: &'a NewAgent, derived: &Derived, room: usize) -> Vec<Span<'a>> {
     if let Phase::Submitting { launch, .. } = &form.phase {
         return vec![
             Span::styled(
                 format!(
                     "{} {} {}",
-                    spinner(now),
+                    spinner(m.clock.wall()),
                     launch.progress(),
                     launch.session()
                 ),
@@ -1824,22 +1838,23 @@ fn form_keys<'a>(
             Span::styled(" background", dim()),
         ];
     }
+    if let Some(open) = form.folders.open() {
+        return self::hints(&folders::keys(open, &form.repo.text));
+    }
     let enter = match &derived.submission {
         Submission::Ready(launch) => Some(launch.verb()),
         Submission::Blocked(_) => None,
     };
     let mut hints: Vec<Hint<'_>> = Vec::new();
     hints.extend(enter.map(|enter| ranked("⏎", enter, 9)));
-    hints.push(
-        match derived
-            .completion
-            .as_ref()
-            .filter(|_| form.focus == Field::Repo)
-        {
-            Some(_) => ranked("Tab", "complete", 8),
-            None => ranked("Tab", "next", 4),
-        },
-    );
+    let path = form.focus == Field::Repo && form.completable(m).is_some();
+    let completes = path || form.focus == Field::Repo && derived.completion.is_some();
+    hints.push(if completes {
+        ranked("Tab", "complete", 8)
+    } else {
+        ranked("Tab", "next", 4)
+    });
+    hints.extend(path.then(|| ranked("⇧Tab", "back", 7)));
     if form.kind.first_field() == FirstField::Prompt {
         if form.focus == Field::Task {
             hints.push(ranked("⌃J", "newline", 5));

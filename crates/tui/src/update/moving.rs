@@ -5,6 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 
 use super::{Effect, Job, and_staying, edit, let_go_of, start_reached};
 use crate::cause::Cause;
+use crate::folders::{Folders, Pressed, choosing};
 use crate::model::{Follow, Model, NewAgent, Overlay, Reach, Ticket};
 use crate::moving::{MoveBox, Moving, Stage, To};
 use crate::track::Starting;
@@ -36,6 +37,22 @@ pub(super) fn open(m: &mut Model) {
 }
 
 pub(super) fn on_key(m: &mut Model, mut open: Box<MoveBox>, key: &KeyEvent) -> Vec<Effect> {
+    if let Stage::Typing { .. } = open.stage {
+        let next = open.completable(m);
+        let effects = match open.folders.press(key, open.text.as_str(), next) {
+            Pressed::Passed => None,
+            Pressed::Taken => Some(Vec::new()),
+            Pressed::Wrote(text) => {
+                open.replace(&text);
+                Some(Vec::new())
+            }
+            Pressed::Asks(read) => Some(vec![Effect::ReadFolders(read)]),
+        };
+        if let Some(effects) = effects {
+            m.overlay = Overlay::Move(open);
+            return effects;
+        }
+    }
     let mut effects = Vec::new();
     match std::mem::replace(&mut open.stage, Stage::Typing { refused: None }) {
         Stage::Typing { refused } => {
@@ -53,6 +70,7 @@ pub(super) fn on_key(m: &mut Model, mut open: Box<MoveBox>, key: &KeyEvent) -> V
                                 to: to.clone(),
                                 ticket,
                             }));
+                            open.folders = Folders::default();
                             open.stage = Stage::Checking { to, ticket };
                         }
                         Some(To::Repo(repo)) => {
@@ -64,9 +82,17 @@ pub(super) fn on_key(m: &mut Model, mut open: Box<MoveBox>, key: &KeyEvent) -> V
                         Some(To::NewRepo(_)) | None => {}
                     }
                 }
-                KeyCode::Down => open.step(m, 1),
-                KeyCode::Up => open.step(m, -1),
-                _ => open.write(|text| edit(text, key, None)),
+                KeyCode::Tab => {
+                    let rows = open.rows(m);
+                    let row = rows.get(open.index(&rows));
+                    if let Some(path) = row.and_then(|row| row.completion(m)) {
+                        open.replace(&path);
+                    }
+                }
+                _ => match choosing(key) {
+                    Some(by) => open.step(m, by),
+                    None => open.write(|text| edit(text, key, None)),
+                },
             }
         }
         Stage::Checking { to, ticket } => {

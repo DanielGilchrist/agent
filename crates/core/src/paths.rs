@@ -56,6 +56,14 @@ pub fn typed_path(text: &str, base: &Path, home: Option<&Path>) -> Option<Typed>
     None
 }
 
+/// [`typed_path`], with any other text that has a `/` as a path from `base`.
+pub fn typed_path_from(text: &str, base: &Path, home: Option<&Path>) -> Option<Typed> {
+    typed_path(text, base, home).or_else(|| {
+        let text = text.trim();
+        text.contains('/').then(|| Typed::Path(base.join(text)))
+    })
+}
+
 /// `path` with `.` dropped and `..` folded into the component before it,
 /// without touching the filesystem, so a path that no longer exists still
 /// compares equal to how it was stored.

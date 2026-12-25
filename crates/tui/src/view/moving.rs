@@ -8,20 +8,20 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
+use super::folders::MOST_ROWS;
 use super::{
-    CardRoom, ConfirmCard, Heading, TALK_WIDTH, accent, background_line, bold, box_width,
-    capitalised, centred, clear_around, cut_to_fit, dim, disconnects, draw_card, error,
-    heading_room, hints, input_row, overlay_block, shown_path, spinner, truncate_end,
-    truncate_start, warning, windowed, wrapped,
+    CardRoom, ConfirmCard, Heading, TALK_WIDTH, accent, background_line, box_width, capitalised,
+    centred, clear_around, cut_to_fit, dim, disconnects, draw_card, error, folders, heading_room,
+    hints, input_row, overlay_block, shown_path, spinner, truncate_end, truncate_start, warning,
+    windowed, wrapped,
 };
-use crate::model::Model;
+use crate::folders::{Folders, NoFolders};
+use crate::model::{Model, repo_matches};
 use crate::moving::{MoveBox, Stage, To};
 
 const PROMPT: &str = " to › ";
 /// The most of what is left out that is listed.
 const LEFT_OUT_ROWS: usize = 10;
-/// The most rows to choose from that are shown.
-const CHOICES: usize = 8;
 
 pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, open: &MoveBox) {
     let inner = usize::from(box_width(frame.area().width, TALK_WIDTH).saturating_sub(2));
@@ -32,7 +32,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, open: &MoveBox) {
             return draw_card(frame, card);
         }
         Stage::Typing { .. } => typing(m, open, room),
-        Stage::Checking { to, .. } => checking(m, to, room),
+        Stage::Checking { to, .. } => checking(m, open, to, room),
     };
     draw_field(frame, m, open, room, field);
 }
@@ -51,79 +51,107 @@ enum Text {
 }
 
 fn typing(m: &Model, open: &MoveBox, room: usize) -> Field {
+    let text = open.text.as_str();
+    let mut under = folders::under(&open.folders, text, m.clock.wall(), room, MOST_ROWS);
+    if let Some(open) = open.folders.open() {
+        return Field {
+            under,
+            keys: folders::keys(open, text),
+            text: Text::Editable,
+        };
+    }
     let rows = open.rows(m);
     let at = open.index(&rows);
+    let row = rows.get(at);
     let choose = (rows.len() > 1).then_some(("↑↓", "choose"));
-    let enter = rows.get(at).and_then(|row| match row {
+    let tab = open.completable(m).is_some() || row.is_some_and(|row| row.completion(m).is_some());
+    let enter = row.and_then(|row| match row {
         To::NewRepo(_) => open.never_new(m).is_none().then_some(("⏎", "check")),
         To::Repo(_) => Some(("⏎", "continue")),
     });
-    let mut under = match (open.refusal(m, rows.get(at)), open.destination(m)) {
+    under.extend(match (open.refusal(m, row), open.destination(m)) {
         (Some(why), _) => wrapped(&why.says(m), error(), room),
-        (None, Err(DestinationError::Empty)) => empty_hint(m, open, room),
+        (None, Err(DestinationError::Empty)) => Vec::new(),
         (None, Err(why)) if rows.is_empty() => wrapped(&why.to_string(), error(), room),
+        (None, Ok(_)) if rows.is_empty() => match (open.never_new(m), &open.folders) {
+            (Some(why), _) => wrapped(&why.says(m), error(), room),
+            (
+                None,
+                Folders::Without {
+                    why: NoFolders::Unreadable(_),
+                    ..
+                },
+            ) => Vec::new(),
+            (None, Folders::Unasked | Folders::Open(_) | Folders::Without { .. }) => {
+                vec![Line::styled("type a name for the new repo", dim())]
+            }
+        },
         (None, Ok(_) | Err(_)) => Vec::new(),
-    };
-    under.extend(choices(m, &rows, at, room));
+    });
+    under.extend(folders::choices(
+        &rows,
+        at,
+        room,
+        MOST_ROWS,
+        |row| match row {
+            To::NewRepo(path) => ("new repo".to_string(), unsaid(m, open, path)),
+            To::Repo(repo) => {
+                let path = unsaid(m, open, repo.path());
+                let path = path.unwrap_or_else(|| "a repo you have".to_string());
+                (repo.name().into_owned(), Some(path))
+            }
+        },
+    ));
     Field {
         under,
         keys: enter
             .into_iter()
             .chain(choose)
+            .chain(tab.then_some(("Tab", "complete")))
             .chain([("Esc", "close")])
             .collect(),
         text: Text::Editable,
     }
 }
 
-fn empty_hint(m: &Model, open: &MoveBox, room: usize) -> Vec<Line<'static>> {
-    let place = match &open.usual {
-        Some(usual) => {
-            let lead = "a name goes in ";
-            let usual = shown_path(usual, m.home.as_deref());
-            let usual = truncate_start(&usual, room.saturating_sub(lead.width()));
-            format!("{lead}{usual}")
-        }
-        None => "type a path".to_string(),
-    };
-    [place, "or type the name of a repo you have".to_string()]
-        .map(|hint| Line::styled(truncate_end(&hint, room), dim()))
-        .into()
+/// `path` to show under the field, unless it is typed there in full.
+fn unsaid(m: &Model, open: &MoveBox, path: &Path) -> Option<String> {
+    let typed = open.text.as_str().trim();
+    let typed = typed.strip_suffix('/').unwrap_or(typed);
+    let home = m.home.as_deref();
+    let said = [home, None].map(|home| shown_path(path, home));
+    (!said.iter().any(|path| path == typed)).then(|| shown_path(path, home))
 }
 
-/// [`CHOICES`] of `rows` at most, with the one at `at` among them, then how
-/// many there are.
-fn choices(m: &Model, rows: &[To], at: usize, room: usize) -> Vec<Line<'static>> {
-    let skipped = (at + 1).saturating_sub(CHOICES);
-    let shown = rows.iter().enumerate().skip(skipped).take(CHOICES);
-    let row = |(i, row): (usize, &To)| {
-        let (gutter, style) = if i == at {
-            (Span::styled("▌", accent()), bold())
-        } else {
-            (Span::raw(" "), Style::new())
-        };
-        let (name, path) = match row {
-            To::NewRepo(path) => ("new repo".to_string(), path.as_path()),
-            To::Repo(repo) => (repo.name().into_owned(), repo.path()),
-        };
-        let name = truncate_end(&name, room / 2);
-        let left = room.saturating_sub(name.width() + 3);
-        let path = truncate_start(&shown_path(path, m.home.as_deref()), left);
-        Line::from(vec![
-            gutter,
-            Span::styled(name, style),
-            Span::styled(format!("  {path}"), dim()),
-        ])
+/// What can go in the empty field. Only the usual directory is cut to fit.
+fn placeholder(m: &Model, open: &MoveBox, room: usize) -> String {
+    const NAME: &str = "a name in ";
+    let new = open.never_new(m).is_none();
+    let path = new.then_some("a path");
+    let repo =
+        (!repo_matches(m.snapshot(), &m.catalogue, "").is_empty()).then_some("a repo you have");
+    let others = match (path, repo) {
+        (Some(path), Some(repo)) => format!("{path}, or {repo}"),
+        (one, other) => one.or(other).unwrap_or_default().to_string(),
     };
-    let count = (rows.len() > CHOICES)
-        .then(|| Line::styled(format!(" {} of {}", at + 1, rows.len()), dim()));
-    shown.map(row).chain(count).collect()
+    let Some(usual) = open.usual.as_ref().filter(|_| new) else {
+        return truncate_end(&others, room);
+    };
+    let after = match repo {
+        Some(_) => format!(", {others}"),
+        None => format!(", or {others}"),
+    };
+    let left = room.saturating_sub(NAME.width() + after.width());
+    let usual = truncate_start(&shown_path(usual, m.home.as_deref()), left);
+    truncate_end(&format!("{NAME}{usual}{after}"), room)
 }
 
-fn checking(m: &Model, to: &Path, room: usize) -> Field {
-    let lead = format!("{} checking ", spinner(m.clock.wall()));
-    let to = shown_path(to, m.home.as_deref());
-    let to = truncate_start(&to, room.saturating_sub(lead.width() + 1));
+fn checking(m: &Model, open: &MoveBox, to: &Path, room: usize) -> Field {
+    let lead = format!("{} checking", spinner(m.clock.wall()));
+    let to = unsaid(m, open, to).map_or_else(String::new, |to| {
+        let to = truncate_start(&to, room.saturating_sub(lead.width() + 2));
+        format!(" {to}")
+    });
     Field {
         under: vec![Line::styled(format!("{lead}{to}…"), dim())],
         keys: vec![("Esc", "cancel")],
@@ -138,7 +166,14 @@ fn draw_field(frame: &mut Frame<'_>, m: &Model, open: &MoveBox, room: usize, fie
         Text::Editable => (Some(caret), false),
         Text::Held => (None, true),
     };
-    let mut lines = vec![input_row(prompt, &row, caret, held)];
+    let mut input = input_row(prompt, &row, caret, held);
+    if row.is_empty() {
+        input.push_span(Span::styled(
+            placeholder(m, open, room.saturating_sub(1)),
+            dim(),
+        ));
+    }
+    let mut lines = vec![input];
     lines.extend(field.under.into_iter().map(|mut line| {
         line.spans.insert(0, Span::raw(" ".repeat(PROMPT.width())));
         line

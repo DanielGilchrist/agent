@@ -22,6 +22,7 @@ use ratatui::layout::Position;
 
 use crate::cause::Cause;
 use crate::document::{Documents, Key};
+use crate::folders::{FolderRead, Folders, NoFolders, Pressed, choosing};
 use crate::keymap::Situation;
 use crate::keyspec::Sendable;
 use crate::log::{EntryKey, Nav};
@@ -202,6 +203,7 @@ pub enum Effect {
     },
     /// Ask for the pull requests of the agents' branches in a repo.
     ListPullRequests(PullAsk),
+    ReadFolders(FolderRead),
     /// Ask GitHub which branch the form's or the switcher's linked pull
     /// request is from.
     LookUpBranch {
@@ -318,6 +320,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         }
         Msg::ClosedElsewhere { name, closed } => on_closed_elsewhere(m, &name, closed),
         Msg::DirChecked { path, found } => on_dir_checked(m, path, found),
+        Msg::FoldersRead { text, found } => on_folders_read(m, text, found),
         Msg::NameSuggested { edit, name } => in_form(m, |form| form.model_named(edit, name)),
         Msg::PullRequestBranch { ticket, result } => on_pull_request_branch(m, ticket, result),
         Msg::PullRequests { repo, result } => {
@@ -1478,6 +1481,23 @@ fn on_dir_checked(m: &mut Model, path: PathBuf, found: crate::model::Found) -> V
         && form.dir.awaits(&path)
     {
         form.dir = DirCheck::Answered { path, found };
+    }
+    Vec::new()
+}
+
+fn on_folders_read(
+    m: &mut Model,
+    asked: String,
+    found: Result<Vec<String>, NoFolders>,
+) -> Vec<Effect> {
+    if let Overlay::Move(open) = &mut m.overlay {
+        if let Some(text) = open.folders.read(asked, found) {
+            open.replace(&text);
+        }
+    } else if let Overlay::New(form) = &mut m.overlay
+        && let Some(text) = form.folders.read(asked, found)
+    {
+        edit_form(m, |form| form.repo.set_text(text));
     }
     Vec::new()
 }
@@ -4333,7 +4353,7 @@ fn delete_word(text: &mut String) {
 }
 
 /// Applies `edit` to the open form (unless it's creating), then refreshes
-/// its checks.
+/// its checks. Leaving the repo field puts its folders away.
 fn edit_form(m: &mut Model, edit: impl FnOnce(&mut NewAgent)) {
     let now = m.clock.mono();
     let limit = m.name_limit;
@@ -4346,6 +4366,10 @@ fn edit_form(m: &mut Model, edit: impl FnOnce(&mut NewAgent)) {
         form.error = None;
         if form.task != before {
             form.prompt_changed(now, limit);
+        }
+        match form.focus {
+            Field::Repo => form.folders.follow(&form.repo.text),
+            Field::Task | Field::Name => form.folders = Folders::Unasked,
         }
     }
 }
@@ -4368,6 +4392,23 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
         }
         return Vec::new();
     }
+    let next = form.completable(m);
+    if let Overlay::New(form) = &mut m.overlay
+        && form.focus == Field::Repo
+    {
+        match form.folders.press(key, &form.repo.text, next) {
+            Pressed::Passed => {}
+            Pressed::Taken => return Vec::new(),
+            Pressed::Wrote(text) => {
+                edit_form(m, |form| form.repo.set_text(text));
+                return Vec::new();
+            }
+            Pressed::Asks(read) => return vec![Effect::ReadFolders(read)],
+        }
+    }
+    let Overlay::New(form) = &m.overlay else {
+        return Vec::new();
+    };
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let accept = m
         .derive(form)
@@ -4377,16 +4418,18 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
         edit_form(m, |f| rest.chars().for_each(|c| f.repo.push(c)));
         return Vec::new();
     }
-    let repos = repo_matches(m.snapshot(), &m.catalogue, &form.repo.text).len();
+    if let Some(by) = choosing(key).filter(|_| form.focus == Field::Repo) {
+        let repos = repo_matches(m.snapshot(), &m.catalogue, &form.repo.text).len();
+        edit_form(m, |form| form.repo.step(by, repos));
+        return Vec::new();
+    }
     match key.code {
         KeyCode::Esc => m.overlay = Overlay::None,
         KeyCode::Enter if !alt => return submit(m),
         _ if ctrl(key, 'e') && form.kind.first_field() == FirstField::Prompt => {
-            let Overlay::New(form) = &mut m.overlay else {
-                return Vec::new();
-            };
-            form.focus = Field::Task;
-            return vec![Effect::EditTask(form.task.clone())];
+            let task = form.task.clone();
+            edit_form(m, |form| form.focus = Field::Task);
+            return vec![Effect::EditTask(task)];
         }
         _ => edit_form(m, |form| match key.code {
             KeyCode::Enter
@@ -4415,8 +4458,6 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
                     form.repo.set_text(text);
                 }
             },
-            _ if form.focus == Field::Repo && ctrl(key, 'n') => form.repo.step(1, repos),
-            _ if form.focus == Field::Repo && ctrl(key, 'p') => form.repo.step(-1, repos),
             KeyCode::Tab => form.focus = form.focus.next(),
             KeyCode::BackTab => form.focus = form.focus.previous(),
             KeyCode::Backspace => match form.focus {
@@ -11514,6 +11555,7 @@ mod tests {
     mod elsewhere;
     mod entering;
     mod focus_chords;
+    mod folders;
     mod marks;
     mod moving;
     mod nav_key;

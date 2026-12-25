@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use agent_core::model::Snapshot;
 use agent_core::names::SessionName;
 use agent_core::ops::{DestinationError, Error, MovePlan, typed_destination};
-use agent_core::paths::RepoRoot;
+use agent_core::paths::{RepoRoot, typed_path_from};
 use agent_core::predecessor::Predecessor;
 
 use crate::cause::Cause;
+use crate::folders::{Completable, Folders, completable};
 use crate::model::{Mention, Model, Ticket, repo_matches};
 use crate::typed::Message;
 
@@ -17,6 +18,7 @@ pub struct MoveBox {
     pub text: Message,
     /// The row last moved to since the text changed.
     chosen: Option<To>,
+    pub folders: Folders,
     /// Where a name alone goes, as of when it opened.
     pub usual: Option<PathBuf>,
     pub stage: Stage,
@@ -28,6 +30,17 @@ pub enum To {
     NewRepo(PathBuf),
     /// A repo the user has, where another agent goes on from this one.
     Repo(RepoRoot),
+}
+
+impl To {
+    /// What Tab makes of a text that isn't [`MoveBox::completable`] while this
+    /// is chosen: the path of the repo, which means that one wherever it is.
+    pub fn completion(&self, m: &Model) -> Option<String> {
+        match self {
+            Self::Repo(repo) => Some(crate::view::shown_path(repo.path(), m.home.as_deref())),
+            Self::NewRepo(_) => None,
+        }
+    }
 }
 
 pub enum Stage {
@@ -49,6 +62,7 @@ impl MoveBox {
             from,
             text: Message::default(),
             chosen: None,
+            folders: Folders::default(),
             usual: m
                 .snapshot()
                 .and_then(Snapshot::usual_parent)
@@ -67,7 +81,8 @@ impl MoveBox {
     }
 
     /// What the text can mean, the new repo first. There is none where the user
-    /// has a repo already.
+    /// has a repo already, or while the text ends in a `/`, which still needs
+    /// a name.
     pub fn rows(&self, m: &Model) -> Vec<To> {
         let typed = self.text.as_str().trim();
         if typed.is_empty() {
@@ -76,7 +91,8 @@ impl MoveBox {
         let repos = |query| repo_matches(m.snapshot(), &m.catalogue, query).into_iter();
         let to = self.destination(m).ok();
         let there = repos("").find(|repo| Some(repo.path()) == to.as_deref());
-        let first = there.clone().map(To::Repo).or(to.map(To::NewRepo));
+        let new = to.filter(|_| !typed.ends_with('/')).map(To::NewRepo);
+        let first = there.clone().map(To::Repo).or(new);
         let others = repos(typed).filter(|repo| Some(repo) != there.as_ref());
         first.into_iter().chain(others.map(To::Repo)).collect()
     }
@@ -112,6 +128,16 @@ impl MoveBox {
         self.chosen = (!rows.is_empty()).then(|| rows.swap_remove(to));
     }
 
+    pub fn completable(&self, m: &Model) -> Option<Completable> {
+        completable(self.text.as_str(), |text| {
+            typed_path_from(text, &m.start_dir, m.home.as_deref())
+        })
+    }
+
+    pub fn replace(&mut self, text: &str) {
+        self.write(|old| *old = text.into());
+    }
+
     /// Does nothing while the text is being checked or is planned. A change
     /// drops the refusal of what it was, and the row chosen.
     pub fn write(&mut self, change: impl FnOnce(&mut Message)) {
@@ -121,6 +147,7 @@ impl MoveBox {
         if self.text.changed_by(change) {
             *refused = None;
             self.chosen = None;
+            self.folders.follow(self.text.as_str());
         }
     }
 

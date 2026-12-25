@@ -19,7 +19,7 @@ use crate::contents::first_commit::{self, Committed};
 use crate::conversation::OwnConversation;
 use crate::model::{HostedRepo, Hosting, Presence, RepoKey, Startable, ToStop};
 use crate::names::SessionName;
-use crate::paths::{OwnFolder, RepoRoot, Typed, normalise, typed_path};
+use crate::paths::{OwnFolder, RepoRoot, Typed, normalise, typed_path_from};
 use crate::ports::{AgentRecord, HostError, Moving, Replaced, StoreError};
 use crate::sentence::Sentence;
 use crate::tenancy::{Holder, Leaving, SessionFate, ShownHolder};
@@ -119,9 +119,8 @@ pub enum DestinationError {
     NoUsualDirectory(String),
 }
 
-/// Where `typed` says to move to. Text with a `/`, or one that
-/// [`typed_path`] reads, is a path from `base`. A name alone goes in the
-/// `usual` directory.
+/// Where `typed` says to move to. A name alone, which [`typed_path_from`]
+/// doesn't read, goes in the `usual` directory.
 pub fn typed_destination(
     typed: &str,
     base: &Path,
@@ -132,11 +131,10 @@ pub fn typed_destination(
     if typed.is_empty() {
         return Err(DestinationError::Empty);
     }
-    let path = match typed_path(typed, base, home) {
+    let path = match typed_path_from(typed, base, home) {
         Some(Typed::Path(path)) => path,
         Some(Typed::Unsupported) => return Err(DestinationError::OtherUser(typed.to_owned())),
         Some(Typed::NoHome) => return Err(DestinationError::NoHome(typed.to_owned())),
-        None if typed.contains('/') => base.join(typed),
         None => usual
             .ok_or_else(|| DestinationError::NoUsualDirectory(typed.to_owned()))?
             .join(typed),

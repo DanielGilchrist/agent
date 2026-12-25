@@ -32,6 +32,7 @@ use ratatui::layout::Rect;
 
 use crate::cause::Cause;
 use crate::document::{BranchKey, CommitKey, DiffKey, Documents, FolderKey, Hover, Key};
+use crate::folders::{Completable, Folders, completable};
 use crate::keyspec::Sendable;
 use crate::log::Nav;
 use crate::marks::{Broadcast, Bulk, Gathering, Mark, Marks, Removals};
@@ -5688,6 +5689,7 @@ pub struct NewAgent {
     pub naming: Naming,
     pub head: HeadLookup,
     pub dir: DirCheck,
+    pub folders: Folders,
     pub phase: Phase,
 }
 
@@ -5753,8 +5755,15 @@ impl NewAgent {
             naming: Naming::default(),
             head: HeadLookup::default(),
             dir: DirCheck::default(),
+            folders: Folders::default(),
             phase: Phase::Editing,
         }
+    }
+
+    pub fn completable(&self, m: &Model) -> Option<Completable> {
+        completable(&self.repo.text, |text| {
+            typed_path(text, &m.start_dir, m.home.as_deref())
+        })
     }
 
     /// The form for continuing `from` in `repo`.
@@ -5988,20 +5997,26 @@ impl NewAgent {
     }
 }
 
-/// What's left of `name` after `typed`, compared a character at a time
-/// ignoring case, if `typed` is a proper prefix of it.
+/// What's left of `name` after `typed`, if `typed` is a proper prefix of it,
+/// ignoring case.
 pub fn completes(name: &str, typed: &str) -> Option<String> {
-    let mut chars = name.char_indices();
-    let mut end = 0;
-    for typed in typed.chars() {
-        let (i, c) = chars.next()?;
-        if !c.to_lowercase().eq(typed.to_lowercase()) {
-            return None;
-        }
-        end = i + c.len_utf8();
-    }
-    let rest = &name[end..];
-    (!rest.is_empty()).then(|| rest.to_string())
+    starting(name, typed)
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_string)
+}
+
+/// What's left of `name` after `typed`, compared a character at a time
+/// ignoring case, if it starts with that.
+pub fn starting<'a>(name: &'a str, typed: &str) -> Option<&'a str> {
+    let mut rest = name.chars();
+    typed
+        .chars()
+        .all(|typed| rest.next().is_some_and(|c| same_letter(c, typed)))
+        .then_some(rest.as_str())
+}
+
+pub fn same_letter(a: char, b: char) -> bool {
+    a.to_lowercase().eq(b.to_lowercase())
 }
 
 /// `base`, or `base-2`, `base-3`… (trimmed to fit) if `base` is taken.

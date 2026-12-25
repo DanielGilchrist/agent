@@ -4326,7 +4326,7 @@ mod tests {
         let palette = SENTINEL;
         let ours = [1, 2, 3, 4, 5].map(|n| Some(Color::Rgb(n, n, n)));
         for size in SIZES {
-            let cases: [Surface; 18] = [
+            let cases: [Surface; 19] = [
                 (Focused::Agents, |_| Overlay::None),
                 (Focused::Agents, |_| {
                     removal_box(&stats_world(&["a", "site/b"], &[("site", work(1, 1))]))
@@ -4352,6 +4352,7 @@ mod tests {
                 (Focused::Agents, |_| Overlay::Talk(Recipient::NoRepo)),
                 (Focused::Agents, move_that_cannot_be),
                 (Focused::Agents, move_with_repos_to_choose_from),
+                (Focused::Agents, move_with_folders_to_choose_from),
                 (Focused::Agents, continuing_form),
                 (Focused::Agents, move_being_checked),
                 (Focused::Agents, move_that_leaves_something_out),
@@ -5311,6 +5312,12 @@ mod tests {
         Overlay::New(Box::new(form))
     }
 
+    fn move_with_folders_to_choose_from(m: &Model) -> Overlay {
+        let field = move_field(m, "docs-sweep-6", "/a/r");
+        let found = ["reports", "repos"].map(String::from).to_vec();
+        with_folders(m, field, "/a/r", Some(Ok(found)))
+    }
+
     fn move_being_checked(m: &Model) -> Overlay {
         let (to, ticket) = ("/src/ideas".into(), fleet(1).ticket());
         move_box(m, "docs-sweep-6", "ideas", Stage::Checking { to, ticket })
@@ -5340,9 +5347,14 @@ mod tests {
         for size in SIZES {
             let context = format!("{size:?}");
             for (typed, says) in [
-                ("", ["a name goes in /src", "Esc close"]),
-                ("ideas", ["/src/ideas", "⏎ check"]),
+                (
+                    "",
+                    ["a name in /src, a path, or a repo you have", "Esc close"],
+                ),
+                ("ideas", ["▌new repo  /src/ideas", "⏎ check"]),
+                ("../x", ["▌new repo  /x", "⏎ check"]),
                 (long.as_str(), ["deep/end", "⏎ check"]),
+                ("/a/", ["type a name for the new repo", "Tab complete"]),
                 ("~bob/x", ["only your own ~ is understood", "Esc close"]),
             ] {
                 let shown = move_screen("pull stats", size, |m| move_field(m, "stats", typed));
@@ -5359,16 +5371,17 @@ mod tests {
                 let (to, ticket) = (long.clone().into(), m.ticket());
                 move_box(m, "stats", &long, Stage::Checking { to, ticket })
             });
-            assert_says(
-                &shown,
-                &[" checking …", "deep/end…", "Esc cancel"],
-                &context,
-            );
+            assert_says(&shown, &[" checking…", "deep/end", "Esc cancel"], &context);
+            let shown = move_screen("pull stats", size, |m| {
+                let (to, ticket) = ("/src/ideas".into(), m.ticket());
+                move_box(m, "stats", "ideas", Stage::Checking { to, ticket })
+            });
+            assert_says(&shown, &[" checking /src/ideas…"], &context);
         }
         let mut m = crate::fixtures::fleet_doing(0, &[("stats", Some("pull stats"))]);
         m.overlay = move_field(&m, "stats", "");
         let shown = screen(&render(&mut m, (80, 24))).join("\n");
-        assert_says(&shown, &["type a path"], "no repos");
+        assert_says(&shown, &["to ›  a path  "], "no repos");
     }
 
     #[test]
@@ -5400,8 +5413,196 @@ mod tests {
             let shown = screen_with("ideas", 0, 0);
             assert_says(&shown, &["▌new repo  /src/ideas"], &context);
             assert!(!shown.contains("choose"), "{shown}");
-            let shown = screen_with("", 0, 0);
-            assert_says(&shown, &["type the name of a repo you have"], &context);
+        }
+    }
+
+    #[test]
+    fn a_path_typed_in_full_is_not_repeated_under_the_field() {
+        for size in SIZES {
+            let context = format!("{size:?}");
+            let shown = |typed: &str, stage| {
+                move_screen("pull stats", size, |m| {
+                    m.home = Some("/home/d".into());
+                    let known = agent_core::paths::RepoRoot::new("/home/d/known".into());
+                    m.catalogue = vec![known.expect("absolute")];
+                    move_box(m, "stats", typed, stage)
+                })
+            };
+            let typing = || Stage::Typing { refused: None };
+            for typed in ["~/rep", "/home/d/rep", "/srv/rep"] {
+                let shown = shown(typed, typing());
+                assert_says(&shown, &["▌new repo  ", "⏎ check"], &context);
+                assert_eq!(shown.matches("/rep").count(), 1, "{shown}");
+            }
+            for typed in ["~/known", "~/known/"] {
+                let shown = shown(typed, typing());
+                assert_says(&shown, &["▌known  a repo you have", "⏎ continue"], &context);
+                assert_eq!(shown.matches("~/known").count(), 1, "{shown}");
+            }
+            let named = shown("known", typing());
+            assert_says(&named, &["known  ~/known"], &context);
+        }
+    }
+
+    #[test]
+    fn the_empty_field_keeps_what_can_go_in_it_beside_a_long_usual_directory() {
+        for size in SIZES {
+            let shown = move_screen("pull stats", size, |m| {
+                let Overlay::Move(mut open) = move_field(m, "stats", "") else {
+                    panic!("the box");
+                };
+                open.usual = Some(format!("/{}end", "deep/".repeat(20)).into());
+                Overlay::Move(open)
+            });
+            let says = ["a name in …", "deep/end, a path, or a repo you have"];
+            assert_says(&shown, &says, &format!("{size:?}"));
+        }
+    }
+
+    /// `overlay` with `path` in its field and Tab pressed on it.
+    fn with_folders(
+        m: &Model,
+        mut overlay: Overlay,
+        path: &str,
+        found: Option<Result<Vec<String>, crate::folders::NoFolders>>,
+    ) -> Overlay {
+        let (folders, next) = match &mut overlay {
+            Overlay::Move(open) => {
+                open.replace(path);
+                let next = open.completable(m);
+                (&mut open.folders, next)
+            }
+            Overlay::New(form) => {
+                form.focus = crate::model::Field::Repo;
+                form.repo.set_text(path.into());
+                let next = form.completable(m);
+                (&mut form.folders, next)
+            }
+            _ => panic!("no field takes a path"),
+        };
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        folders.press(&tab, path, next);
+        if let Some(found) = found {
+            folders.read(path.into(), found);
+        }
+        overlay
+    }
+
+    #[test]
+    fn the_chosen_folder_shows_however_little_room_a_long_prompt_leaves() {
+        let names = (10..40).map(|n| format!("rep{n}")).collect::<Vec<_>>();
+        for size in [(80, 24), (80, 20), (80, 16), (14, 24)] {
+            let shown = move_screen("pull stats", size, |m| {
+                let Overlay::New(mut form) = continuing_form(m) else {
+                    panic!("the form");
+                };
+                form.task = ["line"; 12].join("\n");
+                let found = Some(Ok(names.clone()));
+                let mut overlay = with_folders(m, Overlay::New(form), "/a/re", found);
+                let Overlay::New(form) = &mut overlay else {
+                    panic!("the form");
+                };
+                let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+                for _ in 0..9 {
+                    form.folders.press(&down, "/a/re", None);
+                }
+                overlay
+            });
+            if size.0 == 80 {
+                assert_says(&shown, &["▌rep19/", " 10 of 30"], &format!("{size:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_folders_of_a_typed_path_are_the_only_rows_while_they_are_listed() {
+        use crate::folders::NoFolders;
+        let named = |n: usize| (10..10 + n).map(|n| format!("rep{n}")).collect::<Vec<_>>();
+        let gone = NoFolders::Unreadable(std::io::ErrorKind::NotFound);
+        let denied = NoFolders::Unreadable(std::io::ErrorKind::PermissionDenied);
+        let long = format!("/{}re", "deep/".repeat(40));
+        for size in SIZES {
+            let context = format!("{size:?}");
+            for form in [false, true] {
+                let shown = |typed: &str, found| {
+                    move_screen("pull stats", size, |m| {
+                        let overlay = if form {
+                            continuing_form(m)
+                        } else {
+                            move_field(m, "stats", typed)
+                        };
+                        with_folders(m, overlay, typed, found)
+                    })
+                };
+                let two = shown("/a/re", Some(Ok(named(2))));
+                let keys = [
+                    "▌rep10/",
+                    " rep11/",
+                    "⏎/Tab complete",
+                    "↑↓ choose",
+                    "Esc back",
+                ];
+                assert_says(&two, &keys, &context);
+                for not in ["new repo", "check", "no such directory", "⏎ create"] {
+                    assert!(!two.contains(not), "{not}: {two}");
+                }
+                let many = shown("/a/re", Some(Ok(named(30))));
+                assert_says(&many, &["▌rep10/", " rep17/", " 1 of 30"], &context);
+                let reading = shown("/a/re", None);
+                assert_says(&reading, &[" reading /a/", "Esc cancel"], &context);
+                assert!(!reading.contains("⏎ check"), "{reading}");
+                for (why, says) in [
+                    (NoFolders::NoMatch, "no folder matches"),
+                    (NoFolders::TooMany, "too many folders to list"),
+                    (NoFolders::Slow, "/a/ took too long to read"),
+                    (NoFolders::StillReading, "/a/ is still being read"),
+                    (gone, "/a/ doesn't exist"),
+                    (denied, "can't read /a/: permission denied"),
+                ] {
+                    let shown = shown("/a/re", Some(Err(why)));
+                    assert_says(&shown, &[says, "Tab complete", "Esc c"], &context);
+                    assert_eq!(shown.contains("⇧Tab back"), form, "{shown}");
+                }
+                let empty = shown("/a/", Some(Ok(Vec::new())));
+                assert_says(&empty, &["no folders in /a/"], &context);
+                assert_eq!(empty.contains("type a name"), !form, "{empty}");
+                let gone = shown("/a/", Some(Err(gone)));
+                assert_says(&gone, &["/a/ doesn't exist"], &context);
+                assert!(!gone.contains("type a name"), "{gone}");
+                let long = shown(&long, Some(Err(denied)));
+                assert_says(&long, &["deep/: permission denied"], &context);
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_in_the_form_shows_its_end_and_the_cursor_and_one_reason_it_cannot_be_used() {
+        use crate::folders::NoFolders;
+        use crate::model::{DirCheck, Found};
+        let long = format!("/{}end", "deep/".repeat(40));
+        let gone = NoFolders::Unreadable(std::io::ErrorKind::NotFound);
+        for size in SIZES {
+            for (asked, says) in [
+                (None, "deep/end█  no such directory"),
+                (Some(gone), "deep/end█ "),
+            ] {
+                let shown = move_screen("pull stats", size, |m| {
+                    let form = continuing_form(m);
+                    let mut overlay = with_folders(m, form, &long, asked.map(Err));
+                    if let Overlay::New(form) = &mut overlay {
+                        form.dir = DirCheck::Answered {
+                            path: long.clone().into(),
+                            found: Found::Nothing,
+                        };
+                        if asked.is_none() {
+                            form.folders = crate::folders::Folders::Unasked;
+                        }
+                    }
+                    overlay
+                });
+                assert_says(&shown, &["repo    …", says], &format!("{size:?}"));
+                assert_eq!(shown.contains("no such directory"), asked.is_none());
+            }
         }
     }
 
@@ -5547,8 +5748,8 @@ mod tests {
             };
             let context = format!("{size:?}");
             let empty = shown("");
-            let says = ["or type the name of a repo you have", "Esc close"];
-            assert_says(&empty, &says, &context);
+            assert_says(&empty, &["to ›  a repo you have  ", "Esc close"], &context);
+            assert_says(&shown("/a/"), &[refused], &context);
             let new = shown("ideas");
             assert_says(&new, &[refused, "new repo", "Esc close"], &context);
             let repo = shown(&listed);

@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use agent_core::actions::CommandLine;
 
 use agent_core::activity::{Activity, AgentId, Hold, Standing, TaskId, TranscriptRef};
+use agent_core::complete::{SOURCE_BUDGET, bounded};
 use agent_core::config::Sources;
 use agent_core::discover;
 use agent_core::model::{Checkout, Group, Removable, Snapshot, Startable};
@@ -28,9 +29,10 @@ use crossterm::event::{KeyEvent, MouseEvent};
 
 use crate::cause::Cause;
 use crate::document::{Doc, Key, assemble};
+use crate::folders::{self, FolderRead, NoFolders};
 use crate::model::{
     CheckoutNaming, Company, Finish, Found, Inspected, Launchable, Look, Need, PromptEdit,
-    RepoChoice, Ticket,
+    RepoChoice, Ticket, starting,
 };
 use crate::switcher::{PullAsk, Unavailable};
 
@@ -169,6 +171,10 @@ pub enum Msg {
     DirChecked {
         path: PathBuf,
         found: Found,
+    },
+    FoldersRead {
+        text: String,
+        found: Result<Vec<String>, NoFolders>,
     },
     /// The terminal gained or lost focus.
     Focus(crate::model::TerminalFocus),
@@ -482,6 +488,7 @@ pub struct Workers {
     documents: Arc<DocumentReader>,
     namer: Arc<Namer>,
     heads: Arc<HeadLookups>,
+    folders: Arc<FolderReader>,
     pulls: Arc<PullLists>,
     lookouts: Lookouts,
     pub refresh: Sender<()>,
@@ -562,6 +569,11 @@ impl Workers {
     /// lookup is answered.
     pub fn look_up_branch(&self, pr: PullRequest, ticket: Ticket) {
         self.heads.request((), (pr, ticket));
+    }
+
+    /// Only the latest waiting ask is answered.
+    pub fn read_folders(&self, read: FolderRead) {
+        self.folders.request((), read);
     }
 
     /// Asks the forge for the pull requests of the agents' branches in a
@@ -930,6 +942,55 @@ fn spawn_head_lookups(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<HeadLoo
     )
 }
 
+/// Reads the folders of typed paths on one thread, one at a time.
+type FolderReader = Queue<(), FolderRead>;
+
+/// The directories being read. One that hangs stays, so it has one thread.
+type BeingRead = Arc<Mutex<HashSet<PathBuf>>>;
+
+fn read_folders(being_read: &BeingRead, FolderRead { text, dir }: FolderRead) -> Msg {
+    let mut held = being_read.lock().unwrap_or_else(PoisonError::into_inner);
+    let found = if held.insert(dir.clone()) {
+        drop(held);
+        let (being_read, text) = (Arc::clone(being_read), text.clone());
+        let read = bounded("reading the folders", SOURCE_BUDGET, move || {
+            let found = folders_in(&dir, folders::split(&text).1);
+            let mut held = being_read.lock().unwrap_or_else(PoisonError::into_inner);
+            held.remove(&dir);
+            found
+        });
+        read.unwrap_or(Err(NoFolders::Slow))
+    } else {
+        Err(NoFolders::StillReading)
+    };
+    Msg::FoldersRead { text, found }
+}
+
+/// The folders in `dir` whose name starts with `start`, ignoring case. Hidden
+/// ones only when that starts with a dot, and none that can't be typed.
+fn folders_in(dir: &Path, start: &str) -> Result<Vec<String>, NoFolders> {
+    let unreadable = |e: std::io::Error| NoFolders::Unreadable(e.kind());
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let wanted = starting(&name, start).is_some()
+            && (start.starts_with('.') || !name.starts_with('.'))
+            && !name.contains(char::is_control);
+        if !wanted || !entry.path().is_dir() {
+            continue;
+        }
+        if found.len() == folders::MOST {
+            return Err(NoFolders::TooMany);
+        }
+        found.push(name);
+    }
+    found.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    Ok(found)
+}
+
 /// Asks for the pull requests of repos' agent branches, one thread per slow
 /// repo at most.
 type PullLists = Queue<RepoRoot, BTreeSet<BranchName>>;
@@ -1090,6 +1151,8 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
         )
     };
     let heads = spawn_head_lookups(&backend, &msgs);
+    let being_read = BeingRead::default();
+    let folders = spawn_one_at_a_time(move |read| read_folders(&being_read, read), &msgs);
     let pulls = spawn_pull_listers(&backend, &msgs);
     let (restarts, restarts_rx) = mpsc::channel::<Restart>();
     let stopping = Arc::new(AtomicBool::new(false));
@@ -1121,6 +1184,7 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
         documents,
         namer,
         heads,
+        folders,
         pulls,
         lookouts,
         refresh,
@@ -2111,6 +2175,53 @@ mod tests {
         workers.makings.send(making(&backend)).expect("sent");
         drop(workers);
         assert!(replies.try_iter().any(made), "before quitting returns");
+    }
+
+    #[test]
+    fn folders_are_read_as_the_disk_has_them_and_what_is_no_folder_is_left_out() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let at = dir.path();
+        for name in ["Repos", "reports", ".rc", "other", "re\nd"] {
+            std::fs::create_dir(at.join(name)).expect("creates");
+        }
+        std::fs::write(at.join("readme"), "").expect("writes");
+        std::os::unix::fs::symlink(at.join("other"), at.join("relink")).expect("links");
+        std::os::unix::fs::symlink(at.join("none"), at.join("rebroken")).expect("links");
+        let being_read = BeingRead::default();
+        let read = |dir: &Path, start: &str| {
+            let text = format!("~/{start}");
+            let dir = dir.to_path_buf();
+            let (asked, Msg::FoldersRead { text, found }) = (
+                text.clone(),
+                read_folders(&being_read, FolderRead { text, dir }),
+            ) else {
+                panic!("an answer about the folders");
+            };
+            assert_eq!(text, asked);
+            found
+        };
+        let names = |names: &[&str]| Ok(names.iter().map(ToString::to_string).collect());
+        assert_eq!(read(at, "re"), names(&["relink", "reports", "Repos"]));
+        assert_eq!(read(at, "RE"), names(&["relink", "reports", "Repos"]));
+        assert_eq!(
+            read(at, ""),
+            names(&["other", "relink", "reports", "Repos"])
+        );
+        assert_eq!(read(at, "."), names(&[".rc"]));
+        assert_eq!(read(at, "x"), names(&[]));
+        let unreadable = |kind| Err(NoFolders::Unreadable(kind));
+        let missing = read(&at.join("none"), "");
+        assert_eq!(missing, unreadable(std::io::ErrorKind::NotFound));
+        let file = read(&at.join("readme"), "");
+        assert_eq!(file, unreadable(std::io::ErrorKind::NotADirectory));
+        for n in 0..=folders::MOST {
+            std::fs::create_dir(at.join(format!("many{n}"))).expect("creates");
+        }
+        assert_eq!(read(at, "many"), Err(NoFolders::TooMany));
+        assert_eq!(read(at, "many1000"), names(&["many1000"]));
+        assert!(being_read.lock().expect("a lock").insert(at.into()));
+        assert_eq!(read(at, "re"), Err(NoFolders::StillReading));
+        assert_eq!(read(&at.join("other"), ""), names(&[]), "only that one");
     }
 
     #[test]

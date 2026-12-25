@@ -1,5 +1,6 @@
 mod cause;
 mod document;
+mod folders;
 mod hint;
 mod keymap;
 mod keyspec;
@@ -567,6 +568,7 @@ impl Runtime {
                     harness,
                     edit,
                 } => self.workers.suggest_name(prompt, harness, edit),
+                Effect::ReadFolders(read) => self.workers.read_folders(read),
                 Effect::LookUpBranch { pr, ticket } => self.workers.look_up_branch(pr, ticket),
                 Effect::ListPullRequests(ask) => self.workers.list_pull_requests(ask),
                 Effect::Attach { name, ticket } => {
