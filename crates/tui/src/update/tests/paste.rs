@@ -231,7 +231,7 @@ fn a_nav_paste_goes_to_the_agent_the_peek_shows_not_the_selected_one() {
 
 #[test]
 fn a_nav_paste_with_another_overlay_open_is_dropped_with_a_reason_and_opens_no_box() {
-    for (label, opener) in [("help", '?'), ("picker", 'p'), ("confirm", 'D')] {
+    for (label, opener) in [("help", '?'), ("confirm", 'D')] {
         let mut m = crate::fixtures::fleet(10);
         set_state(&mut m, WHO, done(), 1);
         m.set_cursor(Cursor::Entry(name(WHO)));

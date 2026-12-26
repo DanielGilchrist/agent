@@ -22,8 +22,8 @@ use crate::names::{
 };
 use crate::paths::{AgentWorktree, Layout, OwnFolder, PathError, RepoRoot, WorktreeState};
 use crate::ports::{
-    ActivityDetail, AgentRecord, Attachment, BranchPullRequest, CommandOutput, Fetch, Forge,
-    Harness, HarnessError, HarnessId, Harnesses, HostError, LaunchCtx, Launches, ListError,
+    ActivityDetail, AgentRecord, Attachment, BranchPullRequest, CommandOutput, ConfigFile, Fetch,
+    Forge, Harness, HarnessError, HarnessId, Harnesses, HostError, LaunchCtx, Launches, ListError,
     Listing, Log, Probe, ReadTo, SessionHost, SessionInfo, SessionStatus, Store, StoreError,
     TitleRead, TranscriptStamp, Unlisting, Vcs, WhenDown, Word, WorktreeStart,
 };
@@ -200,6 +200,7 @@ pub struct Backend {
     pub host: Box<dyn SessionHost>,
     pub store: Box<dyn Store>,
     pub harnesses: Box<dyn Harnesses>,
+    pub config: Box<dyn ConfigFile>,
     pub layout: Layout,
     pub exe: PathBuf,
     /// The session this process runs in, read once at startup.

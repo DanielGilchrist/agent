@@ -25,7 +25,7 @@ fn selected() -> Model {
 }
 
 fn repos(m: &Model) -> Vec<RepoRoot> {
-    crate::model::repo_matches(m.snapshot(), &m.catalogue, "")
+    crate::model::repo_matches(m.snapshot(), m.catalogue(), "")
 }
 
 fn refused(enter: Enter) -> Option<Cause> {
@@ -127,7 +127,9 @@ fn the_row_chosen_stays_chosen_when_the_repos_change() {
     press(&mut m, KeyCode::Down);
     let (found, at) = shown(&m);
     let chosen = found[at.expect("chosen")].clone();
-    m.catalogue.push(root(&format!("/other/{part}")));
+    m.catalogued
+        .get_or_insert_default()
+        .push(root(&format!("/other/{part}")));
     let (found, at) = shown(&m);
     assert_eq!(
         (&found[at.expect("chosen")], at),

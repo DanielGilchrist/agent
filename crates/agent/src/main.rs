@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use agent_core::brand::{self, says};
 use agent_core::command;
-use agent_core::config::Config;
+use agent_core::config::{self, Config};
 use agent_core::editor::{Editor, EditorError, Target};
 use agent_core::model::{Entry, ListedSession, Presence, Removable};
 use agent_core::names::{AgentName, BranchName, Checkout, InvalidPrompt, Prompt, SessionName};
@@ -29,7 +29,7 @@ use agent_git::{Git, GitHub};
 use agent_harness::Registry;
 use agent_native::Native;
 use agent_session::RuntimeDir;
-use agent_store::FsStore;
+use agent_store::{FsConfigFile, FsStore};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use update::Updated;
@@ -507,6 +507,7 @@ fn backend(attachment: Attachment) -> Result<Backend> {
         host: Box::new(host),
         harnesses: Box::new(Registry::new(&paths::home()?, config.harnesses)?),
         store: Box::new(store),
+        config: Box::new(FsConfigFile::new(config_path()?)),
         layout,
         exe,
         own,
@@ -528,16 +529,9 @@ fn config_path() -> Result<PathBuf> {
     Ok(dir.join(command::installed()).join("config.toml"))
 }
 
-/// The config file's contents, or the defaults if there's no file.
 fn config() -> Result<Config> {
-    let path = config_path()?;
-    match std::fs::read_to_string(&path) {
-        Ok(text) => text
-            .parse()
-            .with_context(|| format!("in {}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-    }
+    let file = FsConfigFile::new(config_path()?);
+    Ok(config::read(&file, paths::home().ok().as_deref())?)
 }
 
 fn cwd() -> Result<PathBuf> {

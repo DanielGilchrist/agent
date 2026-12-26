@@ -20,7 +20,7 @@ use agent_core::ops::{
     Approved, End, Fleet, Hazardous, Kill, RemovalPlan, Restart, RestartApproval, RestartPlan,
     Stops,
 };
-use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path};
+use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path_from};
 use agent_core::ports::{
     ActivityDetail, CallKind, Change, ClientId, FileState, HarnessId, Observation, Place, Progress,
     Readiness, Uncommitted, WorktreeFacts,
@@ -32,13 +32,14 @@ use ratatui::layout::Rect;
 
 use crate::cause::Cause;
 use crate::document::{BranchKey, CommitKey, DiffKey, Documents, FolderKey, Hover, Key};
-use crate::folders::{Completable, Folders, completable};
+use crate::folders::PathField;
 use crate::keyspec::Sendable;
 use crate::log::Nav;
 use crate::marks::{Broadcast, Bulk, Gathering, Mark, Marks, Removals};
 use crate::moving::{MoveBox, Moves};
 use crate::output::OutputWatch;
 use crate::palette::Palette;
+use crate::picker::RepoPicker;
 use crate::touched::{self, Roots, TouchedFile};
 use crate::track::{CachedTree, Compose, FactsEpoch, FactsRead, Starting};
 pub use crate::track::{Inspected, Tracked, Watched};
@@ -1923,7 +1924,7 @@ pub enum Overlay {
     None,
     New(Box<NewAgent>),
     Switcher(crate::switcher::Switcher),
-    Picker(Query),
+    Picker(RepoPicker),
     Confirm(Confirm),
     Move(Box<MoveBox>),
     Help(HelpState),
@@ -2400,9 +2401,10 @@ pub struct Model {
     pub name_limit: NameLimit,
     /// `$HOME`, read once at startup to abbreviate paths.
     pub home: Option<PathBuf>,
+    pub config_path: PathBuf,
     /// Repos found under `[repos] dirs`, by name, for the pickers to offer
-    /// beyond the snapshot.
-    pub catalogue: Vec<RepoRoot>,
+    /// beyond the snapshot, once those were read.
+    pub catalogued: Option<Vec<RepoRoot>>,
     /// What couldn't be read under `[repos] dirs`, as last reported.
     pub catalogue_warnings: Vec<String>,
     /// How many snapshots have loaded, to give a follow a deadline.
@@ -2496,7 +2498,8 @@ impl Model {
             actions: Actions::default(),
             keys: Sendable::default(),
             palette: Palette::DEFAULT,
-            catalogue: Vec::new(),
+            config_path: PathBuf::new(),
+            catalogued: None,
             catalogue_warnings: Vec::new(),
             snapshots: 0,
             activities: None,
@@ -2642,6 +2645,18 @@ impl Model {
     pub fn touch_mru(&mut self, name: &SessionName) {
         self.mru.retain(|n| n != name);
         self.mru.insert(0, name.clone());
+    }
+
+    pub fn catalogue(&self) -> &[RepoRoot] {
+        self.catalogued.as_deref().unwrap_or_default()
+    }
+
+    /// Neither the snapshot nor the catalogue has a repo. Never so before the
+    /// first of each.
+    pub fn no_repo_known(&self) -> bool {
+        self.snapshot().is_some()
+            && self.catalogued.is_some()
+            && repo_matches(self.snapshot(), self.catalogue(), "").is_empty()
     }
 
     pub fn selected(&self) -> Option<(&Repo, Option<&Entry>)> {
@@ -4733,7 +4748,7 @@ impl Model {
     pub fn derive(&self, form: &NewAgent) -> Derived {
         form.derive(
             self.snapshot(),
-            &self.catalogue,
+            self.catalogue(),
             self.own_session.as_ref(),
             &self.start_dir,
             self.home.as_deref(),
@@ -5104,8 +5119,7 @@ pub enum RepoChoice {
 pub enum RepoInput {
     /// Nothing typed: the repo selected when the form opened.
     Default(Option<RepoRoot>),
-    /// A typed path (`/`, `~/`, `./`, `../`) whose directory the worker
-    /// hasn't been heard on yet.
+    /// A typed path whose directory the worker hasn't been heard on yet.
     Checking(PathBuf),
     /// A typed path to a directory, absolute.
     Path(PathBuf),
@@ -5370,7 +5384,7 @@ impl Blocked {
             Self::Name | Self::OnAnotherBranch(_) | Self::InAnotherRepo(_) | Self::NotNew => None,
             Self::Prompt(why) => Some(format!("prompt: {why}")),
             Self::Target(why) => Some(why.clone()),
-            Self::NoRepo => Some("pick a repo: type its name, or a path".into()),
+            Self::NoRepo => Some("pick a repo".into()),
             Self::Checking => Some("still looking for that directory".into()),
             Self::ExitedWithPrompt => Some(
                 "it exited, so the prompt can't be typed in. Clear it to resurrect, then send it"
@@ -5682,14 +5696,13 @@ pub struct NewAgent {
     pub kind: FormKind,
     pub task: String,
     pub name: String,
-    pub repo: Query,
+    pub repo: PathField,
     pub default_repo: Option<RepoRoot>,
     pub focus: Field,
     pub error: Option<Cause>,
     pub naming: Naming,
     pub head: HeadLookup,
     pub dir: DirCheck,
-    pub folders: Folders,
     pub phase: Phase,
 }
 
@@ -5748,22 +5761,15 @@ impl NewAgent {
             kind,
             task: String::new(),
             name: String::new(),
-            repo: Query::default(),
+            repo: PathField::default(),
             default_repo,
             focus: Field::Task,
             error: None,
             naming: Naming::default(),
             head: HeadLookup::default(),
             dir: DirCheck::default(),
-            folders: Folders::default(),
             phase: Phase::Editing,
         }
-    }
-
-    pub fn completable(&self, m: &Model) -> Option<Completable> {
-        completable(&self.repo.text, |text| {
-            typed_path(text, &m.start_dir, m.home.as_deref())
-        })
     }
 
     /// The form for continuing `from` in `repo`.
@@ -5894,7 +5900,7 @@ impl NewAgent {
             repo_input = RepoInput::Default(Some(root));
         }
         let completion = match &repo_input {
-            RepoInput::Search(Some(root)) => completes(&root.name(), self.repo.text.trim()),
+            RepoInput::Search(Some(root)) => completes(&root.name(), self.repo.text().trim()),
             _ => None,
         };
         let submission = match &self.kind {
@@ -5982,16 +5988,16 @@ impl NewAgent {
         start_dir: &Path,
         home: Option<&Path>,
     ) -> RepoInput {
-        let text = self.repo.text.trim();
+        let text = self.repo.text().trim();
         if text.is_empty() {
             return RepoInput::Default(self.default_repo.clone());
         }
-        match typed_path(text, start_dir, home) {
+        match typed_path_from(text, start_dir, home) {
             Some(Typed::Path(path)) => RepoInput::typed(path, &self.dir),
             Some(Typed::Unsupported | Typed::NoHome) => RepoInput::Unsupported,
             None => {
                 let matches = repo_matches(snapshot, catalogue, text);
-                RepoInput::Search(self.repo.pick(&matches).cloned())
+                RepoInput::Search(self.repo.query().pick(&matches).cloned())
             }
         }
     }

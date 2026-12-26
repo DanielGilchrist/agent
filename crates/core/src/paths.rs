@@ -305,7 +305,7 @@ pub enum WorktreeState {
 
 /// Whether an entry of the worktrees root is one of `agent`'s own rather than
 /// a repo's.
-fn is_hidden(name: &OsStr) -> bool {
+pub(crate) fn is_hidden(name: &OsStr) -> bool {
     name.to_string_lossy().starts_with('.')
 }
 

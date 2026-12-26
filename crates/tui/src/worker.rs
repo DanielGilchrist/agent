@@ -3,15 +3,16 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use agent_core::actions::CommandLine;
 
 use agent_core::activity::{Activity, AgentId, Hold, Standing, TaskId, TranscriptRef};
 use agent_core::complete::{SOURCE_BUDGET, bounded};
-use agent_core::config::Sources;
-use agent_core::discover;
+use agent_core::config::{SavedEntry, Sources, add_source};
+use agent_core::discover::{self, Catalogue, RepoFolder, SourceKind};
 use agent_core::model::{Checkout, Group, Removable, Snapshot, Startable};
 use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
 use agent_core::ops::{
@@ -56,7 +57,7 @@ const TITLE_READERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 const DOCUMENT_READERS: usize = 2;
 
 /// How often the refresh thread checks what agents reported through hooks.
-const ACTIVITY_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+const ACTIVITY_POLL: Duration = Duration::from_millis(500);
 
 pub enum Msg {
     Key(KeyEvent),
@@ -176,12 +177,18 @@ pub enum Msg {
         text: String,
         found: Result<Vec<String>, NoFolders>,
     },
+    /// What is at a path typed in the repo picker.
+    LookedAt {
+        path: PathBuf,
+        kind: Result<SourceKind, Cause>,
+    },
+    SourceAdded(SourceAdded),
     /// The terminal gained or lost focus.
     Focus(crate::model::TerminalFocus),
     /// What every agent's harness last reported, when it changed.
     Activities(HashMap<SessionName, Activity>),
     /// The repos under `[repos] dirs` and what couldn't be read there, when
-    /// either changed.
+    /// either changed or the dirs did.
     Catalogue {
         repos: Vec<RepoRoot>,
         warnings: Vec<String>,
@@ -242,6 +249,18 @@ pub struct OutputRead {
     pub id: TaskId,
     pub ticket: Ticket,
     pub result: Result<CommandOutput, Cause>,
+}
+
+pub struct NewSource {
+    pub folder: Arc<RepoFolder>,
+    pub ticket: Ticket,
+}
+
+/// What came of the [`NewSource`] asked for under `ticket`.
+pub struct SourceAdded {
+    pub folder: Arc<RepoFolder>,
+    pub ticket: Ticket,
+    pub result: Result<SavedEntry, Cause>,
 }
 
 pub enum Outcome {
@@ -489,6 +508,10 @@ pub struct Workers {
     namer: Arc<Namer>,
     heads: Arc<HeadLookups>,
     folders: Arc<FolderReader>,
+    looker: Arc<Looker>,
+    /// The only one, so the thread ends once it is dropped.
+    catalogues: Arc<Sender<Ask>>,
+    cataloguer: Option<JoinHandle<()>>,
     pulls: Arc<PullLists>,
     lookouts: Lookouts,
     pub refresh: Sender<()>,
@@ -576,6 +599,16 @@ impl Workers {
         self.folders.request((), read);
     }
 
+    /// Asks what is at a typed path. Only the latest waiting ask is answered.
+    pub fn look_at(&self, path: PathBuf) {
+        self.looker.request((), path);
+    }
+
+    /// Saves a folder of repos in the config and has it searched from now on.
+    pub fn add_source(&self, new: NewSource) {
+        let _ = self.catalogues.send(Ask::Add(new));
+    }
+
     /// Asks the forge for the pull requests of the agents' branches in a
     /// repo.
     pub fn list_pull_requests(&self, ask: PullAsk) {
@@ -587,6 +620,7 @@ impl Drop for Workers {
     /// Stops taking jobs and waits for the one in flight, however the TUI
     /// exits, so quitting can't interrupt a removal, a making or a move halfway.
     /// Restarts still waiting are dropped, and the one in flight finishes.
+    /// Folders still waiting to be saved in the config are saved.
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
         let (closed, _) = mpsc::channel();
@@ -597,11 +631,14 @@ impl Drop for Workers {
         drop(std::mem::replace(&mut self.makings, closed));
         let (closed, _) = mpsc::channel();
         drop(std::mem::replace(&mut self.moves, closed));
+        let (closed, _) = mpsc::channel();
+        drop(std::mem::replace(&mut self.catalogues, Arc::new(closed)));
         for thread in [
             &mut self.worker,
             &mut self.restarter,
             &mut self.maker,
             &mut self.mover,
+            &mut self.cataloguer,
         ] {
             if let Some(thread) = thread.take() {
                 let _ = thread.join();
@@ -943,18 +980,40 @@ fn spawn_head_lookups(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<HeadLoo
 /// Reads the folders of typed paths on one thread, one at a time.
 type FolderReader = Queue<(), FolderRead>;
 
-/// The directories being read. One that hangs stays, so it has one thread.
-type BeingRead = Arc<Mutex<HashSet<PathBuf>>>;
+/// The paths being read. One that hangs stays, so it has one thread.
+#[derive(Clone, Default)]
+struct BeingRead(Arc<Mutex<HashSet<PathBuf>>>);
+
+/// Held while its path is read.
+struct Claim {
+    path: PathBuf,
+    of: BeingRead,
+}
+
+impl BeingRead {
+    /// `None` while another has it.
+    fn claim(&self, path: &Path) -> Option<Claim> {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.insert(path.to_path_buf()).then(|| Claim {
+            path: path.to_path_buf(),
+            of: self.clone(),
+        })
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut held = self.of.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.remove(&self.path);
+    }
+}
 
 fn read_folders(being_read: &BeingRead, FolderRead { text, dir }: FolderRead) -> Msg {
-    let mut held = being_read.lock().unwrap_or_else(PoisonError::into_inner);
-    let found = if held.insert(dir.clone()) {
-        drop(held);
-        let (being_read, text) = (Arc::clone(being_read), text.clone());
+    let found = if let Some(claim) = being_read.claim(&dir) {
+        let text = text.clone();
         let read = bounded("reading the folders", SOURCE_BUDGET, move || {
             let found = folders_in(&dir, folders::split(&text).1);
-            let mut held = being_read.lock().unwrap_or_else(PoisonError::into_inner);
-            held.remove(&dir);
+            drop(claim);
             found
         });
         read.unwrap_or(Err(NoFolders::Slow))
@@ -962,6 +1021,55 @@ fn read_folders(being_read: &BeingRead, FolderRead { text, dir }: FolderRead) ->
         Err(NoFolders::StillReading)
     };
     Msg::FoldersRead { text, found }
+}
+
+type Looker = Queue<(), PathBuf>;
+
+/// How long the next look waits for one still going on. That one is left to
+/// answer when it can, so a folder that hangs holds up no other.
+const LOOK_HEAD: Duration = Duration::from_millis(250);
+
+fn spawn_looker(
+    look: impl Fn(&Path) -> Result<SourceKind, Cause> + Send + Sync + 'static,
+    msgs: &Sender<Msg>,
+) -> Arc<Looker> {
+    let looker = Arc::new(Looker::new());
+    let queue = Arc::clone(&looker);
+    let look = Arc::new(look);
+    let msgs = msgs.clone();
+    let being_read = BeingRead::default();
+    thread::spawn(move || {
+        loop {
+            let ((), path) = queue.next();
+            if let Some(claim) = being_read.claim(&path) {
+                let (look, msgs) = (Arc::clone(&look), msgs.clone());
+                let _ = bounded("looking at a path", LOOK_HEAD, move || {
+                    let kind = look(&path);
+                    // Before the answer goes, so an ask that finds the path
+                    // held is always answered by it.
+                    drop(claim);
+                    let _ = msgs.send(Msg::LookedAt { path, kind });
+                });
+            }
+            queue.done(&());
+        }
+    });
+    looker
+}
+
+/// A path inside a repo stands for that repo. A folder of repos doesn't when
+/// that one is the home directory or above it, which would hide every folder
+/// of a user who keeps their home directory in git.
+fn look_at(backend: &Backend, home: Option<&Path>, path: &Path) -> Result<SourceKind, Cause> {
+    let kind = SourceKind::of(path, home, &backend.layout);
+    if matches!(kind, SourceKind::Repo(_)) {
+        return Ok(kind);
+    }
+    let around = ops::repo_for(backend.services(), path).map_err(|e| Cause::of(&e))?;
+    let around = around.filter(|root| {
+        !matches!(kind, SourceKind::Folder(_)) || !discover::too_wide(root.path(), home)
+    });
+    Ok(around.map_or(kind, SourceKind::Repo))
 }
 
 /// The folders in `dir` whose name starts with `start`, ignoring case. Hidden
@@ -1113,14 +1221,27 @@ fn spawn_lookout(scan: &Scan, msgs: &Sender<Msg>) -> Arc<Lookout> {
     lookout
 }
 
-/// Two threads: one refreshes the snapshot, coalescing requests. The other
-/// runs user actions in order. A slow refresh never delays an action.
-pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Workers {
+pub fn spawn(
+    backend: Arc<Backend>,
+    sources: Sources,
+    home: Option<PathBuf>,
+    msgs: Sender<Msg>,
+) -> Workers {
     let snapshots = Arc::new(Snapshots::new(Arc::clone(&backend), msgs.clone()));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let layout = backend.layout.clone();
+    let cataloguer = spawn_cataloguer(
+        move |dir| discover::catalogue(&[dir.to_path_buf()], &layout),
+        Arc::clone(&backend),
+        sources,
+        home.clone(),
+        Arc::clone(&stopping),
+        msgs.clone(),
+    );
     let refresh = spawn_refresher(
         Arc::clone(&backend),
         Arc::clone(&snapshots),
-        sources,
+        &cataloguer,
         msgs.clone(),
     );
     let inspector = spawn_inspectors(&backend, &msgs);
@@ -1151,9 +1272,12 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
     let heads = spawn_head_lookups(&backend, &msgs);
     let being_read = BeingRead::default();
     let folders = spawn_one_at_a_time(move |read| read_folders(&being_read, read), &msgs);
+    let looker = {
+        let backend = Arc::clone(&backend);
+        spawn_looker(move |path| look_at(&backend, home.as_deref(), path), &msgs)
+    };
     let pulls = spawn_pull_listers(&backend, &msgs);
     let (restarts, restarts_rx) = mpsc::channel::<Restart>();
-    let stopping = Arc::new(AtomicBool::new(false));
     let restarter = spawn_restarter(
         Arc::clone(&backend),
         Arc::clone(&snapshots),
@@ -1183,6 +1307,9 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
         namer,
         heads,
         folders,
+        looker,
+        catalogues: cataloguer.asks,
+        cataloguer: Some(cataloguer.thread),
         pulls,
         lookouts,
         refresh,
@@ -1191,35 +1318,31 @@ pub fn spawn(backend: Arc<Backend>, sources: Sources, msgs: Sender<Msg>) -> Work
 }
 
 /// Refreshes the snapshot when asked, coalescing requests, and passes on what
-/// the harnesses reported in between.
+/// the harnesses reported in between. A refresh has the catalogue read again,
+/// and goes by the last one read.
 fn spawn_refresher(
     backend: Arc<Backend>,
     snapshots: Arc<Snapshots>,
-    sources: Sources,
+    cataloguer: &Cataloguer,
     msgs: Sender<Msg>,
 ) -> Sender<()> {
+    let (asks, latest) = (
+        Arc::downgrade(&cataloguer.asks),
+        Arc::clone(&cataloguer.latest),
+    );
     let (refresh, refresh_rx) = mpsc::channel::<()>();
     thread::spawn(move || {
         let mut heard = HashMap::new();
-        let mut offered = (Vec::new(), Vec::new());
         loop {
             let msg = match refresh_rx.recv_timeout(ACTIVITY_POLL) {
                 Ok(()) => {
                     refresh_rx.try_iter().for_each(drop);
-                    let catalogue = discover::catalogue(sources.dirs());
-                    let warnings: Vec<String> =
-                        catalogue.warnings.iter().map(ToString::to_string).collect();
-                    if (&catalogue.repos, &warnings) != (&offered.0, &offered.1) {
-                        offered = (catalogue.repos.clone(), warnings.clone());
-                        let msg = Msg::Catalogue {
-                            repos: catalogue.repos.clone(),
-                            warnings,
-                        };
-                        if msgs.send(msg).is_err() {
-                            return;
-                        }
+                    if let Some(asks) = Weak::upgrade(&asks) {
+                        let _ = asks.send(Ask::Reread);
                     }
-                    if snapshots.refresh(&catalogue).is_err() {
+                    let latest = latest.lock();
+                    let latest = latest.unwrap_or_else(PoisonError::into_inner).clone();
+                    if snapshots.refresh(latest.as_deref()).is_err() {
                         return;
                     }
                     continue;
@@ -1240,6 +1363,139 @@ fn spawn_refresher(
         }
     });
     refresh
+}
+
+enum Ask {
+    Reread,
+    Add(NewSource),
+}
+
+struct Cataloguer {
+    asks: Arc<Sender<Ask>>,
+    /// The last catalogue read.
+    latest: Arc<Mutex<Option<Arc<Catalogue>>>>,
+    thread: JoinHandle<()>,
+}
+
+/// Searches one source after the other, each on a thread of its own for up to
+/// [`SOURCE_BUDGET`].
+struct Searches<F> {
+    search: Arc<F>,
+    being_read: BeingRead,
+    /// The repos each source last gave, also one that took too long.
+    found: Arc<Mutex<HashMap<PathBuf, Vec<RepoRoot>>>>,
+}
+
+impl<F: Fn(&Path) -> Catalogue + Send + Sync + 'static> Searches<F> {
+    /// `None` once `stopping`.
+    fn read(&self, sources: &Sources, stopping: &AtomicBool) -> Option<Catalogue> {
+        let mut all = Catalogue::default();
+        for dir in sources.dirs() {
+            if stopping.load(Ordering::SeqCst) {
+                return None;
+            }
+            let read = self.source(dir);
+            all.repos.extend(read.repos);
+            all.warnings.extend(read.warnings);
+        }
+        all.repos = discover::by_name(all.repos);
+        Some(all)
+    }
+
+    fn keep<'a>(&self, dir: &Path, repos: impl Iterator<Item = &'a RepoRoot>) {
+        let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        found.insert(dir.to_path_buf(), repos.cloned().collect());
+    }
+
+    fn source(&self, dir: &Path) -> Catalogue {
+        let read = self.being_read.claim(dir).and_then(|claim| {
+            let (search, found) = (Arc::clone(&self.search), Arc::clone(&self.found));
+            let dir = dir.to_path_buf();
+            let read = bounded("searching a source", SOURCE_BUDGET, move || {
+                let read = search(&dir);
+                let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
+                found.insert(dir, read.repos.clone());
+                drop(claim);
+                read
+            });
+            read.ok()
+        });
+        read.unwrap_or_else(|| {
+            let found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+            Catalogue {
+                repos: found.get(dir).cloned().unwrap_or_default(),
+                warnings: vec![discover::Warning::Slow { dir: dir.into() }],
+            }
+        })
+    }
+}
+
+fn offer((repos, warnings): (Vec<RepoRoot>, Vec<String>)) -> Msg {
+    Msg::Catalogue { repos, warnings }
+}
+
+/// Reads the catalogue when asked, coalescing requests, and adds folders to
+/// the sources it is read from, on a thread of its own since a source can be
+/// slow. Adds are carried out in order, also those still waiting when `asks`
+/// drops, whether or not anyone hears the answer.
+fn spawn_cataloguer(
+    search: impl Fn(&Path) -> Catalogue + Send + Sync + 'static,
+    backend: Arc<Backend>,
+    mut sources: Sources,
+    home: Option<PathBuf>,
+    stopping: Arc<AtomicBool>,
+    msgs: Sender<Msg>,
+) -> Cataloguer {
+    let (asks, asked) = mpsc::channel();
+    let latest = Arc::new(Mutex::new(None));
+    let kept = Arc::clone(&latest);
+    let searches = Searches {
+        search: Arc::new(search),
+        being_read: BeingRead::default(),
+        found: Arc::default(),
+    };
+    let thread = thread::spawn(move || {
+        let mut offered: Option<(Vec<RepoRoot>, Vec<String>)> = None;
+        while let Ok(first) = asked.recv() {
+            for ask in std::iter::once(first).chain(asked.try_iter()) {
+                let Ask::Add(NewSource { folder, ticket }) = ask else {
+                    continue;
+                };
+                let file = backend.config.as_ref();
+                let saved = add_source(file, home.as_deref(), &backend.layout, &folder);
+                let result = saved.map_err(|e| Cause::of(&e)).map(|saved| {
+                    sources = saved.sources;
+                    searches.keep(folder.path(), folder.repos());
+                    let (mut repos, warnings) = offered.take().unwrap_or_default();
+                    repos.extend(folder.repos().cloned());
+                    let new = (discover::by_name(repos), warnings);
+                    let _ = msgs.send(offer(new.clone()));
+                    offered = Some(new);
+                    saved.entry
+                });
+                let _ = msgs.send(Msg::SourceAdded(SourceAdded {
+                    folder,
+                    ticket,
+                    result,
+                }));
+            }
+            let Some(catalogue) = searches.read(&sources, &stopping) else {
+                continue;
+            };
+            let warnings = catalogue.warnings.iter().map(ToString::to_string);
+            let found = (catalogue.repos.clone(), warnings.collect());
+            *kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(catalogue));
+            if offered.as_ref() != Some(&found) {
+                let _ = msgs.send(offer(found.clone()));
+                offered = Some(found);
+            }
+        }
+    });
+    Cataloguer {
+        asks: Arc::new(asks),
+        latest,
+        thread,
+    }
 }
 
 /// The one queue every [`Job`] goes through: they run one at a time in the
@@ -1444,7 +1700,12 @@ impl Snapshots {
         }
     }
 
-    fn refresh(&self, catalogue: &discover::Catalogue) -> Result<(), mpsc::SendError<()>> {
+    /// Without a `catalogue` nothing says whether a pin still stands for a
+    /// repo in it, so all are kept.
+    fn refresh(&self, catalogue: Option<&Catalogue>) -> Result<(), mpsc::SendError<()>> {
+        let Some(catalogue) = catalogue else {
+            return self.take();
+        };
         self.send(|svc| {
             let refreshed = ops::refresh(svc, catalogue)?;
             ops::unpin_vanished(svc, &refreshed.vanished);
@@ -1493,14 +1754,7 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
     let svc = backend.services();
     let err = |e: ops::Error| Cause::of(&e);
     Some(match job {
-        Job::CheckDir(path) => {
-            let found = if path.is_dir() {
-                Found::Dir
-            } else {
-                Found::Nothing
-            };
-            Msg::DirChecked { path, found }
-        }
+        Job::CheckDir(path) => check_dir(path),
         Job::Run { label, launch } => {
             let msgs = msgs.clone();
             thread::spawn(move || {
@@ -1590,6 +1844,15 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
             Msg::Done(ops::list_repo(svc, &dir).map(Outcome::Listed).map_err(err))
         }
     })
+}
+
+fn check_dir(path: PathBuf) -> Msg {
+    let found = if path.is_dir() {
+        Found::Dir
+    } else {
+        Found::Nothing
+    };
+    Msg::DirChecked { path, found }
 }
 
 fn plan_move(svc: Services<'_>, name: &SessionName, to: &Path, ticket: Ticket) -> Msg {
@@ -1936,6 +2199,7 @@ mod tests {
             host: Box::new(host),
             store: Box::new(MemStore::default()),
             harnesses: Box::new(FakeHarnesses(FakeHarness::default())),
+            config: Box::new(agent_core::testing::MemConfigFile::default()),
             layout: agent_core::paths::Layout::new(dir.join("w")).expect("absolute"),
             exe: "/bin/agent".into(),
             own: None,
@@ -2160,7 +2424,7 @@ mod tests {
         let (backend, _) = backend_in(dir.path(), SharedHost(Arc::clone(&host)));
         let (msgs, replies) = mpsc::channel();
         let sources = Sources::default();
-        let workers = spawn(Arc::clone(&backend), sources, msgs);
+        let workers = spawn(Arc::clone(&backend), sources, None, msgs);
         let busy = host.written.lock().expect("lock");
         let to = "fix".parse().expect("parses");
         workers.jobs.send(Job::PasteImage { to }).expect("sent");
@@ -2217,9 +2481,214 @@ mod tests {
         }
         assert_eq!(read(at, "many"), Err(NoFolders::TooMany));
         assert_eq!(read(at, "many1000"), names(&["many1000"]));
-        assert!(being_read.lock().expect("a lock").insert(at.into()));
+        let claim = being_read.claim(at);
+        assert!(claim.is_some());
         assert_eq!(read(at, "re"), Err(NoFolders::StillReading));
         assert_eq!(read(&at.join("other"), ""), names(&[]), "only that one");
+        drop(claim);
+        assert!(read(at, "x").is_ok());
+    }
+
+    #[test]
+    fn a_path_that_hangs_holds_up_no_other_and_is_answered_when_it_can_be() {
+        let (msgs, replies) = mpsc::channel();
+        let (free, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let (begins, begun) = mpsc::channel();
+        let look = move |path: &Path| {
+            if path.ends_with("hung") {
+                begins.send(()).expect("sent");
+                let _ = held.lock().expect("a lock").recv();
+            }
+            Ok(SourceKind::Neither)
+        };
+        let looker = spawn_looker(look, &msgs);
+        let answered = || match replies.recv_timeout(PATIENCE) {
+            Ok(Msg::LookedAt { path, .. }) => path,
+            _ => panic!("an answer about a path"),
+        };
+        looker.request((), "/hung".into());
+        begun.recv_timeout(PATIENCE).expect("begins");
+        looker.request((), "/fine".into());
+        assert_eq!(answered(), Path::new("/fine"));
+        free.send(()).expect("sent");
+        assert_eq!(answered(), Path::new("/hung"));
+    }
+
+    #[test]
+    fn a_path_inside_a_repo_is_that_repo_also_when_it_holds_others() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let host = agent_core::testing::FakeHost::default();
+        let (backend, repo) = backend_in(dir.path(), host);
+        let inside = repo.path().join("src");
+        let vendor = repo.path().join("vendor");
+        std::fs::create_dir_all(&inside).expect("creates");
+        std::fs::create_dir_all(vendor.join("lib/.git")).expect("creates");
+        for path in [&inside, &vendor] {
+            let kind = look_at(&backend, None, path).expect("looks");
+            assert!(matches!(kind, SourceKind::Repo(root) if root == repo));
+        }
+        let home = Some(repo.path());
+        let kind = look_at(&backend, home, &vendor).expect("looks");
+        assert!(matches!(kind, SourceKind::Folder(_)), "a home in git");
+    }
+
+    #[test]
+    fn a_pin_goes_only_once_a_catalogue_was_read_that_no_source_is_missing_from() {
+        for (source, kept) in [("/hung", 1), ("/fine", 0)] {
+            let world = agent_core::testing::World::new();
+            world.agent("fix", agent_core::testing::Doing::Idle);
+            let (backend, _dir) = world.into_backend();
+            let backend = Arc::new(backend);
+            let gone = "gone".parse().expect("a name");
+            backend.store.pin(&gone).expect("pins");
+            let (search, _free) = held_search();
+            let (cataloguer, replies, msgs) = catalogue_of(&backend, search, &[source]);
+            let snapshots = Arc::new(Snapshots::new(Arc::clone(&backend), msgs.clone()));
+            let refresh = spawn_refresher(Arc::clone(&backend), snapshots, &cataloguer, msgs);
+            let next = || {
+                let mut answers = std::iter::from_fn(|| replies.recv_timeout(PATIENCE).ok());
+                let answer = answers.find(|msg| !matches!(msg, Msg::Activities(_)));
+                answer.expect("an answer")
+            };
+            let pins = || backend.store.pinned().expect("reads").len();
+            refresh.send(()).expect("sent");
+            let first = [next(), next()];
+            assert!(first.iter().any(|msg| matches!(msg, Msg::Catalogue { .. })));
+            assert_eq!(pins(), 1, "before one was read");
+            refresh.send(()).expect("sent");
+            assert!(matches!(next(), Msg::Snapshot(Ok(_))));
+            assert_eq!(pins(), kept, "{source}");
+        }
+    }
+
+    /// A search of sources that hangs in `/hung` until the sender drops, and
+    /// finds a repo in each.
+    fn held_search() -> (
+        impl Fn(&Path) -> Catalogue + Send + Sync + 'static,
+        Sender<()>,
+    ) {
+        let (free, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let search = move |dir: &Path| {
+            if dir == Path::new("/hung") {
+                let _ = held.lock().expect("a lock").recv();
+            }
+            Catalogue {
+                repos: vec![RepoRoot::new(dir.join("repo")).expect("absolute")],
+                warnings: Vec::new(),
+            }
+        };
+        (search, free)
+    }
+
+    fn catalogue_of(
+        backend: &Arc<Backend>,
+        search: impl Fn(&Path) -> Catalogue + Send + Sync + 'static,
+        sources: &[&str],
+    ) -> (Cataloguer, mpsc::Receiver<Msg>, Sender<Msg>) {
+        let (msgs, replies) = mpsc::channel();
+        let sources = Sources::new(sources.iter().map(PathBuf::from).collect());
+        let backend = Arc::clone(backend);
+        let stopping = Arc::default();
+        let cataloguer = spawn_cataloguer(search, backend, sources, None, stopping, msgs.clone());
+        (cataloguer, replies, msgs)
+    }
+
+    fn offered(replies: &mpsc::Receiver<Msg>) -> (Vec<PathBuf>, usize) {
+        let Ok(Msg::Catalogue { repos, warnings }) = replies.recv_timeout(PATIENCE) else {
+            panic!("a catalogue");
+        };
+        let repos = repos.into_iter().map(PathBuf::from).collect();
+        (repos, warnings.len())
+    }
+
+    /// `repos` in `dir`, with a repo in it, to add.
+    fn new_source(dir: &Path) -> NewSource {
+        let at = dir.canonicalize().expect("exists").join("repos");
+        let SourceKind::Folder(folder) = crate::fixtures::source_at(&at, &["api"]) else {
+            panic!("holds a repo");
+        };
+        NewSource {
+            folder: Arc::new(folder),
+            ticket: crate::fixtures::fleet(0).ticket(),
+        }
+    }
+
+    #[test]
+    fn a_source_that_hangs_keeps_its_repos_and_holds_up_no_other_and_no_add() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (backend, _) = backend_in(dir.path(), agent_core::testing::FakeHost::default());
+        let (search, free) = held_search();
+        let (cataloguer, replies, _msgs) = catalogue_of(&backend, search, &["/hung", "/fine"]);
+        let ask = |ask| cataloguer.asks.send(ask).expect("sent");
+        let (fine, hung) = (PathBuf::from("/fine/repo"), PathBuf::from("/hung/repo"));
+        free.send(()).expect("sent");
+        ask(Ask::Reread);
+        let both = vec![fine, hung];
+        assert_eq!(offered(&replies), (both.clone(), 0));
+        ask(Ask::Reread);
+        assert_eq!(offered(&replies), (both.clone(), 1), "it hangs now");
+
+        ask(Ask::Add(new_source(dir.path())));
+        let (added, warnings) = offered(&replies);
+        assert_eq!((added.len(), warnings), (3, 1));
+        let added = replies.recv_timeout(PATIENCE);
+        assert!(matches!(
+            added,
+            Ok(Msg::SourceAdded(SourceAdded { result: Ok(_), .. }))
+        ));
+    }
+
+    #[test]
+    fn a_folders_repos_are_offered_before_it_is_said_to_be_added_then_read_again() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (backend, _) = backend_in(dir.path(), agent_core::testing::FakeHost::default());
+        let (search, _free) = held_search();
+        let (cataloguer, replies, _msgs) = catalogue_of(&backend, search, &["/old"]);
+        let new = new_source(dir.path());
+        let at = new.folder.path().to_path_buf();
+        cataloguer.asks.send(Ask::Reread).expect("sent");
+        assert_eq!(offered(&replies), (vec!["/old/repo".into()], 0));
+        cataloguer.asks.send(Ask::Add(new)).expect("sent");
+        let (repos, _) = offered(&replies);
+        assert_eq!(repos, [at.join("api"), "/old/repo".into()]);
+        let Ok(Msg::SourceAdded(SourceAdded { result, .. })) = replies.recv_timeout(PATIENCE)
+        else {
+            panic!("an answer about the folder");
+        };
+        assert_eq!(result, Ok(SavedEntry::Added));
+        assert_eq!(offered(&replies), (vec![at.join("repo")], 0), "the config");
+    }
+
+    #[test]
+    fn a_catalogue_is_sent_again_only_when_it_changed() {
+        let world = agent_core::testing::World::new();
+        let (backend, _dir) = world.into_backend();
+        let (search, _free) = held_search();
+        let (cataloguer, replies, msgs) = catalogue_of(&Arc::new(backend), search, &["/old"]);
+        drop(msgs);
+        cataloguer.asks.send(Ask::Reread).expect("sent");
+        offered(&replies);
+        cataloguer.asks.send(Ask::Reread).expect("sent");
+        drop(cataloguer);
+        assert_eq!(std::iter::from_fn(|| replies.recv().ok()).count(), 0);
+    }
+
+    #[test]
+    fn quitting_right_after_a_folder_was_asked_for_still_saves_it() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (backend, _) = backend_in(dir.path(), agent_core::testing::FakeHost::default());
+        let home = dir.path().canonicalize().expect("exists");
+        let (msgs, replies) = mpsc::channel();
+        let sources = Sources::default();
+        let workers = spawn(Arc::clone(&backend), sources, Some(home), msgs);
+        workers.refresh.send(()).expect("sent");
+        workers.add_source(new_source(dir.path()));
+        drop(replies);
+        drop(workers);
+        let text = backend.config.text().expect("reads").expect("a file");
+        assert_eq!(text, "[repos]\ndirs = [\"~/repos\"]\n");
     }
 
     #[test]
@@ -2229,7 +2698,7 @@ mod tests {
         let (backend, _dir) = world.into_backend();
         let backend = Arc::new(backend);
         let (msgs, _replies) = mpsc::channel();
-        let workers = spawn(Arc::clone(&backend), Sources::default(), msgs);
+        let workers = spawn(Arc::clone(&backend), Sources::default(), None, msgs);
         let close = Job::CloseGroup(Group::OneOffs);
         workers.jobs.send(close).expect("sent");
         drop(workers);
@@ -2307,7 +2776,7 @@ mod tests {
         let (backend, moving, _dir) = moving();
         let to = moving.plan.destination().path().to_path_buf();
         let (msgs, replies) = mpsc::channel();
-        let workers = spawn(backend, Sources::default(), msgs);
+        let workers = spawn(backend, Sources::default(), None, msgs);
         workers.moves.send(moving).expect("sent");
         drop(workers);
         let moved = |msg: Msg| matches!(msg, Msg::Moved { result: Ok(_), .. });

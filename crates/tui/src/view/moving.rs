@@ -73,7 +73,7 @@ fn typing(m: &Model, open: &MoveBox, room: usize, inner: usize, height: u16) -> 
     let row = at.and_then(|at| rows.get(at));
     let choose = (rows.len() > usize::from(at.is_some())).then_some(("↑↓", "choose"));
     let tab = open.completable(m).is_some() || row.is_some_and(|row| row.completion(m).is_some());
-    let every: Vec<RepoRoot> = repo_matches(m.snapshot(), &m.catalogue, "");
+    let every: Vec<RepoRoot> = repo_matches(m.snapshot(), m.catalogue(), "");
     let columns = inner.saturating_sub(2);
     let says = |enter: &Enter| outcome(m, open, enter, &every, columns);
     let enter = open.enter(m);
@@ -145,9 +145,9 @@ fn outcome(
         Enter::Continue(repo) => {
             let repo = told_apart(m, every, repo).map_or_else(
                 || repo.name().into_owned(),
-                |path| truncate_start(&path, columns.saturating_sub(1)),
+                |path| truncate_start(&path, columns),
             );
-            let text = format!("Starts a second agent in {repo}. This one stays.");
+            let text = format!("Starts a second agent in {repo}");
             says(&text, Style::new())
         }
         Enter::Nothing => match (open.destination(m), open.never_new(m), &open.folders) {
@@ -182,7 +182,7 @@ fn unsaid(m: &Model, open: &MoveBox, path: &Path) -> Option<String> {
 /// there is a usual directory for it.
 fn placeholder(m: &Model, open: &MoveBox) -> &'static str {
     let new = open.never_new(m).is_none();
-    let have = !repo_matches(m.snapshot(), &m.catalogue, "").is_empty();
+    let have = !m.no_repo_known();
     match (new, open.usual.is_some(), have) {
         (true, true, true) => "new repo name, or one you have",
         (true, true, false) => "new repo name",

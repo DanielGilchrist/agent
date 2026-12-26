@@ -3,17 +3,19 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::actions::{Action, CommandLine, Context, EventName, Invocation};
 use agent_core::activity::{
     Activity, AgentId, Hold, InConversation, Standing, State, TranscriptRef,
 };
-use agent_core::config::KeyField;
+use agent_core::config::{KeyField, SavedEntry};
+use agent_core::discover::{RepoFolder, SourceKind};
 use agent_core::model::{Checkout, Entry, EntryState, RepoKey, Snapshot, Startable, Unremovable};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
 use agent_core::ops::{Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed};
-use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path};
+use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
     ActivityDetail, ClientId, Listing, Log, Observation, Probe, ReadTo, TitleRead, TranscriptStamp,
     Unlisted,
@@ -25,7 +27,7 @@ use ratatui::layout::Position;
 
 use crate::cause::Cause;
 use crate::document::{Documents, Key};
-use crate::folders::{FolderRead, Folders, NoFolders, Pressed, choosing};
+use crate::folders::{FieldPress, FolderRead, NoFolders, PathField, choosing};
 use crate::keymap::Situation;
 use crate::keyspec::Sendable;
 use crate::log::{EntryKey, Nav};
@@ -41,6 +43,7 @@ use crate::model::{
 };
 pub(crate) use marks::{Untypeable, untypeable};
 
+use crate::picker::{Adding, At, Is, RepoPicker, count_of};
 use crate::switcher::{
     self, PULLS_REFRESH, PULLS_STALE_ON_OPEN, PullAsk, SwitchRow, Switcher, Unavailable,
 };
@@ -48,9 +51,10 @@ use crate::touched::Baseline;
 use crate::track::{Compose, Found, ImagePaste, Probed, Seen, Starting, TitleReading, Titled};
 use crate::tree::ChangesView;
 use crate::typed::{Columns, Message};
+use crate::view::display_path;
 use crate::worker::{
-    Arrived, Gone, ImageError, Job, Making, Move, Msg, Outcome, OutputRead, OutputRequest,
-    ScrollbackRead, SendError, Sightings,
+    Arrived, Gone, ImageError, Job, Making, Move, Msg, NewSource, Outcome, OutputRead,
+    OutputRequest, ScrollbackRead, SendError, Sightings, SourceAdded,
 };
 
 mod marks;
@@ -207,6 +211,10 @@ pub enum Effect {
     /// Ask for the pull requests of the agents' branches in a repo.
     ListPullRequests(PullAsk),
     ReadFolders(FolderRead),
+    /// Say what is at a path typed in the repo picker.
+    LookAt(PathBuf),
+    /// Save a folder of repos in the config.
+    AddSource(NewSource),
     /// Ask GitHub which branch the form's or the switcher's linked pull
     /// request is from.
     LookUpBranch {
@@ -259,6 +267,9 @@ fn own_client(m: &Model) -> Option<ClientId> {
 
 pub fn update(m: &mut Model, msg: Msg) -> Vec<Effect> {
     let effects = step(m, msg);
+    if let Overlay::Picker(picker) = &mut m.overlay {
+        picker.follow(&m.start_dir, m.home.as_deref(), m.clock.mono());
+    }
     forget_unlisted(m);
     settle(m);
     effects
@@ -324,6 +335,8 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         Msg::ClosedElsewhere { name, closed } => on_closed_elsewhere(m, &name, closed),
         Msg::DirChecked { path, found } => on_dir_checked(m, path, found),
         Msg::FoldersRead { text, found } => on_folders_read(m, text, found),
+        Msg::LookedAt { path, kind } => on_looked_at(m, &path, kind),
+        Msg::SourceAdded(added) => on_source_added(m, added),
         Msg::NameSuggested { edit, name } => in_form(m, |form| form.model_named(edit, name)),
         Msg::PullRequestBranch { ticket, result } => on_pull_request_branch(m, ticket, result),
         Msg::PullRequests { repo, result } => {
@@ -607,8 +620,8 @@ fn on_paste(m: &mut Model, text: &str) -> Vec<Effect> {
             }
         }
         Overlay::Move(moving) => moving.paste(&pasted_text(text)),
-        Overlay::Picker(_)
-        | Overlay::Confirm(_)
+        Overlay::Picker(picker) => picker.field.paste(&pasted_text(text)),
+        Overlay::Confirm(_)
         | Overlay::Help(_)
         | Overlay::Actions(_)
         | Overlay::Planning { .. }
@@ -764,11 +777,58 @@ fn on_snapshot(m: &mut Model, snapshot: Snapshot, warnings: Vec<String>) {
 }
 
 fn on_catalogue(m: &mut Model, repos: Vec<RepoRoot>, warnings: Vec<String>) {
-    m.catalogue = repos;
+    m.catalogued = Some(repos);
     if !warnings.is_empty() && warnings != m.catalogue_warnings {
         m.error(first_warning(&warnings, ""));
     }
     m.catalogue_warnings = warnings;
+}
+
+fn on_looked_at(m: &mut Model, path: &Path, kind: Result<SourceKind, Cause>) -> Vec<Effect> {
+    if let Overlay::Picker(picker) = &mut m.overlay {
+        picker.seen(path, kind);
+    }
+    Vec::new()
+}
+
+/// Said in the box that waits for it, if it is still open.
+fn on_source_added(m: &mut Model, added: SourceAdded) -> Vec<Effect> {
+    let SourceAdded {
+        folder,
+        ticket,
+        result,
+    } = added;
+    let adding = match &mut m.overlay {
+        Overlay::Picker(picker) => picker.adding(),
+        _ => None,
+    };
+    let awaited = adding.filter(|adding| matches!(adding, Adding::Asked(at) if *at == ticket));
+    let entry = match (result, awaited) {
+        (Ok(entry), awaited) => {
+            if awaited.is_some() {
+                m.overlay = Overlay::None;
+            }
+            entry
+        }
+        (Err(why), Some(adding)) => {
+            *adding = Adding::Failed(why);
+            return Vec::new();
+        }
+        (Err(why), None) => {
+            m.failed(&why);
+            return Vec::new();
+        }
+    };
+    let shown = |path: &Path| display_path(path, m.home.as_deref());
+    let path = shown(folder.path());
+    m.info(match entry {
+        SavedEntry::Added => format!("added {path}, {}", count_of(&folder)),
+        SavedEntry::Covered(entry) if entry == folder.path() => {
+            format!("{path} is already listed")
+        }
+        SavedEntry::Covered(entry) => format!("{} already includes {path}", shown(&entry)),
+    });
+    Vec::new()
 }
 
 /// What closing the other windows came to. A close that worked leaves the
@@ -918,8 +978,9 @@ pub fn drawn(m: &mut Model, drawn: Drawn) {
         clamp_panel(m);
     }
     match (&mut m.overlay, overlay_offset) {
-        (Overlay::Switcher(Switcher { query, .. }) | Overlay::Picker(query), Some(offset)) => {
-            query.offset = offset;
+        (Overlay::Switcher(switcher), Some(offset)) => switcher.query.offset = offset,
+        (Overlay::Picker(picker), Some(offset)) => {
+            picker.field.edit(|query| query.offset = offset);
         }
         (Overlay::Help(help), Some(offset)) => help.offset = offset,
         _ => {}
@@ -994,6 +1055,9 @@ fn tick_effects(m: &mut Model) -> Vec<Effect> {
     effects.extend(read_titles(m));
     effects.extend(read_document(m));
     effects.extend(check_dir(m));
+    if let Overlay::Picker(picker) = &mut m.overlay {
+        effects.extend(picker.due(m.clock.mono()).map(Effect::LookAt));
+    }
     effects
 }
 
@@ -1500,14 +1564,15 @@ fn on_folders_read(
     asked: String,
     found: Result<Vec<String>, NoFolders>,
 ) -> Vec<Effect> {
-    if let Overlay::Move(open) = &mut m.overlay {
-        if let Some(text) = open.folders.read(asked, found) {
-            open.replace(&text);
+    match &mut m.overlay {
+        Overlay::Move(open) => {
+            if let Some(text) = open.folders.read(asked, found) {
+                open.replace(&text);
+            }
         }
-    } else if let Overlay::New(form) = &mut m.overlay
-        && let Some(text) = form.folders.read(asked, found)
-    {
-        edit_form(m, |form| form.repo.set_text(text));
+        Overlay::Picker(picker) => picker.field.read(asked, found),
+        Overlay::New(form) => form.repo.read(asked, found),
+        _ => {}
     }
     Vec::new()
 }
@@ -3267,7 +3332,7 @@ fn view_key(m: &mut Model, key: &KeyEvent) -> Option<Vec<Effect>> {
 /// Keys that open an overlay or a form.
 fn overlay_key(m: &mut Model, key: &KeyEvent, selected: Option<&Entry>) -> Option<Vec<Effect>> {
     match key.code {
-        KeyCode::Char('p') => m.overlay = Overlay::Picker(Query::default()),
+        KeyCode::Char('p') => m.overlay = Overlay::Picker(RepoPicker::default()),
         KeyCode::Char(' ' | '/') => return Some(open_switcher(m)),
         KeyCode::Char('?') => m.overlay = Overlay::Help(HelpState::default()),
         KeyCode::Char('n') => open_form(m, FormKind::New),
@@ -3812,15 +3877,14 @@ fn edit_query(query: &mut Query, key: &KeyEvent, len: usize, keys: &Sendable) {
 }
 
 /// A row of the repo picker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Pick {
     /// A repo the sidebar shows: ⏎ focuses it.
     Listed(RepoRoot),
     /// A catalogue repo the sidebar doesn't show: ⏎ lists it.
     Found(RepoRoot),
-    /// A typed path: ⏎ lists the repo holding it. Whether it is one is
-    /// checked off the UI thread, so a slow mount can't stall typing.
-    Path(PathBuf),
+    /// A folder of repos at the typed path: ⏎ saves it in the config.
+    Folder(Arc<RepoFolder>),
 }
 
 impl Pick {
@@ -3828,49 +3892,41 @@ impl Pick {
     pub fn verb(&self) -> &'static str {
         match self {
             Self::Listed(_) => "focus",
-            Self::Found(_) | Self::Path(_) => "add",
+            Self::Found(_) | Self::Folder(_) => "add",
         }
     }
 }
 
-/// The picker's rows for `query`, or why there are none.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Picks {
-    Rows(Vec<Pick>),
-    /// Nothing matches the name.
-    NoMatch,
-    /// A path that can't be used.
-    Unusable(Unusable),
-}
-
-/// Why a typed path can't be a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unusable {
-    /// `~user/...`.
-    UserHome,
-    /// `~` with no home directory set.
-    NoHome,
-}
-
-impl Picks {
-    pub fn rows(&self) -> &[Pick] {
-        match self {
-            Self::Rows(rows) => rows,
-            Self::NoMatch | Self::Unusable(_) => &[],
+/// The rows `⏎` in the picker acts on. What a typed path leads to is the one
+/// row. Otherwise the listed repos matching the text, then the catalogue's,
+/// each group with exact matches first, then prefixes.
+pub fn picks(m: &Model, picker: &RepoPicker) -> Vec<Pick> {
+    if picker.field.folders().open().is_some() {
+        return Vec::new();
+    }
+    match picker.at() {
+        At::Name => picks_named(m, picker.field.text()),
+        At::Path {
+            is: Is::Repo(root), ..
+        } => {
+            let key = RepoKey::Root(root.clone());
+            let listed = m.snapshot().is_some_and(|s| s.repo(&key).is_some());
+            let pick = if listed { Pick::Listed } else { Pick::Found };
+            vec![pick(root.clone())]
         }
+        At::Path {
+            is:
+                Is::Folder {
+                    folder,
+                    adding: Adding::Unasked | Adding::Failed(_),
+                },
+            ..
+        } => vec![Pick::Folder(Arc::clone(folder))],
+        At::Unusable(_) | At::Path { .. } => Vec::new(),
     }
 }
 
-/// A typed path is the one row. Otherwise the listed repos matching
-/// `query`, then the catalogue's, each group with exact matches first,
-/// then prefixes.
-pub fn picker_matches(m: &Model, query: &str) -> Picks {
-    match typed_path(query, &m.start_dir, m.home.as_deref()) {
-        Some(Typed::Path(path)) => return Picks::Rows(vec![Pick::Path(path)]),
-        Some(Typed::Unsupported) => return Picks::Unusable(Unusable::UserHome),
-        Some(Typed::NoHome) => return Picks::Unusable(Unusable::NoHome),
-        None => {}
-    }
+fn picks_named(m: &Model, query: &str) -> Vec<Pick> {
     let query_lower = query.to_lowercase();
     let mut listed: Vec<(u8, Pick)> = m
         .snapshot()
@@ -3889,7 +3945,7 @@ pub fn picker_matches(m: &Model, query: &str) -> Picks {
         })
         .unwrap_or_default();
     listed.sort_by_key(|(rank, _)| *rank);
-    let mut found: Vec<(u8, Pick)> = unlisted(m.snapshot(), &m.catalogue)
+    let mut found: Vec<(u8, Pick)> = unlisted(m.snapshot(), m.catalogue())
         .filter(|root| fuzzy_match(query, &root.name()).is_some())
         .map(|root| {
             (
@@ -3899,16 +3955,8 @@ pub fn picker_matches(m: &Model, query: &str) -> Picks {
         })
         .collect();
     found.sort_by_key(|(rank, _)| *rank);
-    let rows: Vec<Pick> = listed
-        .into_iter()
-        .chain(found)
-        .map(|(_, pick)| pick)
-        .collect();
-    if rows.is_empty() {
-        Picks::NoMatch
-    } else {
-        Picks::Rows(rows)
-    }
+    let rows = listed.into_iter().chain(found);
+    rows.map(|(_, pick)| pick).collect()
 }
 
 /// Whether the list stays open.
@@ -3980,7 +4028,7 @@ fn on_overlay_key(m: &mut Model, key: KeyEvent) -> Vec<Effect> {
         }
         Overlay::Comment(draft) => on_comment_key(m, draft, &key),
         Overlay::Switcher(switcher) => on_switcher_key(m, switcher, &key),
-        Overlay::Picker(query) => on_picker_key(m, query, &key),
+        Overlay::Picker(picker) => on_picker_key(m, picker, &key),
         Overlay::Confirm(confirm) => on_confirm_key(m, confirm, &key),
         Overlay::Move(open) => moving::on_key(m, open, &key),
         Overlay::Planning { ticket, planning } => {
@@ -4302,26 +4350,42 @@ fn look_up_linked_branch(m: &mut Model) -> Option<Effect> {
     Some(Effect::LookUpBranch { pr, ticket })
 }
 
-fn on_picker_key(m: &mut Model, mut query: Query, key: &KeyEvent) -> Vec<Effect> {
-    let matches = picker_matches(m, &query.text);
-    let rows = matches.rows();
-    match key.code {
-        KeyCode::Esc | KeyCode::Tab => return Vec::new(),
-        KeyCode::Enter => match query.pick(rows).cloned() {
-            Some(Pick::Listed(root)) => {
-                m.select_repo(&RepoKey::Root(root));
-                return Vec::new();
+fn on_picker_key(m: &mut Model, mut picker: RepoPicker, key: &KeyEvent) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    match picker.field.press(key, &m.start_dir, m.home.as_deref()) {
+        FieldPress::Passed => {
+            let rows = picks(m, &picker);
+            match key.code {
+                KeyCode::Esc => return effects,
+                KeyCode::Enter => match picker.field.query().pick(&rows).cloned() {
+                    Some(Pick::Listed(root)) => {
+                        m.select_repo(&RepoKey::Root(root));
+                        return effects;
+                    }
+                    Some(Pick::Found(root)) => {
+                        return vec![Effect::Job(Job::ListRepo(root.path().to_path_buf()))];
+                    }
+                    Some(Pick::Folder(_)) => {
+                        let ticket = m.ticket();
+                        let folder = picker.ask(ticket);
+                        let new = folder.map(|folder| NewSource { folder, ticket });
+                        effects.extend(new.map(Effect::AddSource));
+                    }
+                    None => {}
+                },
+                _ => {
+                    let len = rows.len();
+                    picker
+                        .field
+                        .edit(|query| edit_query(query, key, len, &m.keys));
+                }
             }
-            Some(Pick::Found(root)) => {
-                return vec![Effect::Job(Job::ListRepo(root.path().to_path_buf()))];
-            }
-            Some(Pick::Path(path)) => return vec![Effect::Job(Job::ListRepo(path))],
-            None => {}
-        },
-        _ => edit_query(&mut query, key, rows.len(), &m.keys),
+        }
+        FieldPress::Taken => {}
+        FieldPress::Asks(read) => effects.push(Effect::ReadFolders(read)),
     }
-    m.overlay = Overlay::Picker(query);
-    Vec::new()
+    m.overlay = Overlay::Picker(picker);
+    effects
 }
 
 fn on_actions_key(m: &mut Model, target: SessionName, key: &KeyEvent) -> Vec<Effect> {
@@ -4348,7 +4412,7 @@ fn type_into(form: &mut NewAgent, c: char) {
         Field::Task if !c.is_control() || c == '\n' || c == '\t' => form.task.push(c),
         Field::Name if c.is_whitespace() => form.name.push('-'),
         Field::Name if !c.is_control() => form.name.push(c),
-        Field::Repo if !c.is_control() => form.repo.push(c),
+        Field::Repo if !c.is_control() => form.repo.edit(|query| query.push(c)),
         Field::Task | Field::Name | Field::Repo => {}
     }
 }
@@ -4377,9 +4441,8 @@ fn edit_form(m: &mut Model, edit: impl FnOnce(&mut NewAgent)) {
         if form.task != before {
             form.prompt_changed(now, limit);
         }
-        match form.focus {
-            Field::Repo => form.folders.follow(&form.repo.text),
-            Field::Task | Field::Name => form.folders = Folders::Unasked,
+        if form.focus != Field::Repo {
+            form.repo.put_away();
         }
     }
 }
@@ -4402,18 +4465,14 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
         }
         return Vec::new();
     }
-    let next = form.completable(m);
     if let Overlay::New(form) = &mut m.overlay
         && form.focus == Field::Repo
     {
-        match form.folders.press(key, &form.repo.text, next) {
-            Pressed::Passed => {}
-            Pressed::Taken => return Vec::new(),
-            Pressed::Wrote(text) => {
-                edit_form(m, |form| form.repo.set_text(text));
-                return Vec::new();
-            }
-            Pressed::Asks(read) => return vec![Effect::ReadFolders(read)],
+        form.error = None;
+        match form.repo.press(key, &m.start_dir, m.home.as_deref()) {
+            FieldPress::Passed => {}
+            FieldPress::Taken => return Vec::new(),
+            FieldPress::Asks(read) => return vec![Effect::ReadFolders(read)],
         }
     }
     let Overlay::New(form) = &m.overlay else {
@@ -4425,12 +4484,15 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
         .completion
         .filter(|_| form.focus == Field::Repo && matches!(key.code, KeyCode::Tab | KeyCode::Right));
     if let Some(rest) = accept {
-        edit_form(m, |f| rest.chars().for_each(|c| f.repo.push(c)));
+        edit_form(m, |form| {
+            form.repo
+                .edit(|query| rest.chars().for_each(|c| query.push(c)));
+        });
         return Vec::new();
     }
     if let Some(by) = choosing(key).filter(|_| form.focus == Field::Repo) {
-        let repos = repo_matches(m.snapshot(), &m.catalogue, &form.repo.text).len();
-        edit_form(m, |form| form.repo.step(by, repos));
+        let repos = repo_matches(m.snapshot(), m.catalogue(), form.repo.text()).len();
+        edit_form(m, |form| form.repo.edit(|query| query.step(by, repos)));
         return Vec::new();
     }
     match key.code {
@@ -4457,16 +4519,16 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
             _ if ctrl(key, 'u') => match form.focus {
                 Field::Task => form.task.clear(),
                 Field::Name => form.name.clear(),
-                Field::Repo => form.repo = Query::default(),
+                Field::Repo => form.repo = PathField::default(),
             },
             _ if ctrl(key, 'w') => match form.focus {
                 Field::Task => delete_word(&mut form.task),
                 Field::Name => delete_word(&mut form.name),
-                Field::Repo => {
-                    let mut text = form.repo.text.clone();
+                Field::Repo => form.repo.edit(|query| {
+                    let mut text = query.text.clone();
                     delete_word(&mut text);
-                    form.repo.set_text(text);
-                }
+                    query.set_text(text);
+                }),
             },
             KeyCode::Tab => form.focus = form.focus.next(),
             KeyCode::BackTab => form.focus = form.focus.previous(),
@@ -4477,7 +4539,7 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
                 Field::Name => {
                     form.name.pop();
                 }
-                Field::Repo => form.repo.pop(),
+                Field::Repo => form.repo.edit(Query::pop),
             },
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 type_into(form, c);
@@ -4999,13 +5061,25 @@ mod tests {
         );
     }
 
+    fn picks_for(m: &Model, text: &str) -> String {
+        let mut picker = RepoPicker::default();
+        picker.field.paste(text);
+        let home = m.home.as_deref();
+        picker.follow(&m.start_dir, home, m.clock.mono());
+        format!("{:?}", picks(m, &picker))
+    }
+
+    fn rows(rows: &[Pick]) -> String {
+        format!("{rows:?}")
+    }
+
     #[test]
     fn the_picker_offers_catalogue_repos_the_sidebar_lacks_after_the_listed_ones() {
         let mut m = model(&[]);
-        m.catalogue = vec![root("/srv/code/tools"), root("/src/api")];
+        m.catalogued = Some(vec![root("/srv/code/tools"), root("/src/api")]);
         assert_eq!(
-            picker_matches(&m, ""),
-            Picks::Rows(vec![
+            picks_for(&m, ""),
+            rows(&[
                 Pick::Listed(root("/src/api")),
                 Pick::Listed(root("/src/web")),
                 Pick::Found(root("/srv/code/tools")),
@@ -5013,23 +5087,20 @@ mod tests {
             "api isn't offered twice"
         );
         assert_eq!(
-            picker_matches(&m, "to"),
-            Picks::Rows(vec![Pick::Found(root("/srv/code/tools"))])
+            picks_for(&m, "to"),
+            rows(&[Pick::Found(root("/srv/code/tools"))])
         );
-        assert_eq!(picker_matches(&m, "zzz"), Picks::NoMatch);
-        assert_eq!(
-            picker_matches(&m, "~bob/x"),
-            Picks::Unusable(Unusable::UserHome)
-        );
+        assert_eq!(picks_for(&m, "zzz"), "[]");
+        assert_eq!(picks_for(&m, "~bob/x"), "[]");
     }
 
     #[test]
     fn the_picker_puts_an_exact_name_before_a_longer_one_within_its_group() {
         let mut m = model(&[]);
-        m.catalogue = vec![root("/srv/apis"), root("/srv/api")];
+        m.catalogued = Some(vec![root("/srv/apis"), root("/srv/api")]);
         assert_eq!(
-            picker_matches(&m, "api"),
-            Picks::Rows(vec![
+            picks_for(&m, "api"),
+            rows(&[
                 Pick::Listed(root("/src/api")),
                 Pick::Found(root("/srv/api")),
                 Pick::Found(root("/srv/apis")),
@@ -5040,7 +5111,7 @@ mod tests {
     #[test]
     fn picking_a_catalogue_repo_lists_it_then_focuses_it_once_it_shows() {
         let mut m = model(&[]);
-        m.catalogue = vec![root("/srv/code/tools")];
+        m.catalogued = Some(vec![root("/srv/code/tools")]);
         update(&mut m, key(KeyCode::Char('p')));
         type_text(&mut m, "tools");
         let effects = update(&mut m, key(KeyCode::Enter));
@@ -5075,27 +5146,12 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_path_is_the_only_row_and_adds_the_repo_holding_it() {
+    fn a_name_nothing_has_keeps_the_picker_open() {
         let mut m = model(&[]);
-        update(&mut m, key(KeyCode::Char('p')));
-        type_text(&mut m, "../other");
-        assert_eq!(
-            picker_matches(&m, "../other"),
-            Picks::Rows(vec![Pick::Path("/w/api/fix/src/../other".into())])
-        );
-        let effects = update(&mut m, key(KeyCode::Enter));
-        assert!(
-            matches!(effects.as_slice(), [Effect::Job(Job::ListRepo(dir))] if dir == std::path::Path::new("/w/api/fix/src/../other"))
-        );
-        assert!(matches!(m.overlay, Overlay::None));
-
         update(&mut m, key(KeyCode::Char('p')));
         type_text(&mut m, "zzz");
         assert!(update(&mut m, key(KeyCode::Enter)).is_empty());
-        assert!(
-            matches!(m.overlay, Overlay::Picker(_)),
-            "⏎ with no row keeps the picker open"
-        );
+        assert!(matches!(m.overlay, Overlay::Picker(_)));
     }
 
     #[test]
@@ -7324,7 +7380,7 @@ mod tests {
         type_text(&mut m, "we");
         assert_eq!(derived(&m).completion.as_deref(), Some("b"));
         update(&mut m, key(KeyCode::Tab));
-        assert_eq!(form(&m).repo.text, "web");
+        assert_eq!(form(&m).repo.text(), "web");
         assert_eq!(
             form(&m).focus,
             Field::Repo,
@@ -11565,6 +11621,7 @@ mod tests {
     mod nav_toggle;
     mod no_repo;
     mod paste;
+    mod picker;
     mod preview_scroll;
     mod pull_requests;
     mod restart;

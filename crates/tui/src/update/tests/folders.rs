@@ -1,4 +1,5 @@
-//! Tab in a typed path, in the box `M` opens and the form `n` opens.
+//! Tab in a typed path, in the box `M` opens, the form `n` opens and the repo
+//! picker.
 
 use super::*;
 use crate::fixtures::fleet_doing;
@@ -9,6 +10,7 @@ use crate::moving::To;
 enum In {
     Move,
     Form,
+    Picker,
 }
 
 fn typed(at: In, text: &str) -> Model {
@@ -22,6 +24,7 @@ fn typed(at: In, text: &str) -> Model {
             type_text(&mut m, "go");
             press(&mut m, KeyCode::BackTab)
         }
+        In::Picker => press(&mut m, KeyCode::Char('p')),
     };
     type_text(&mut m, text);
     m
@@ -34,7 +37,8 @@ fn press(m: &mut Model, code: KeyCode) -> Vec<Effect> {
 fn text(m: &Model) -> &str {
     match &m.overlay {
         Overlay::Move(open) => open.text.as_str(),
-        Overlay::New(form) => &form.repo.text,
+        Overlay::New(form) => form.repo.text(),
+        Overlay::Picker(picker) => picker.field.text(),
         _ => panic!("a field is open"),
     }
 }
@@ -42,7 +46,8 @@ fn text(m: &Model) -> &str {
 fn folders(m: &Model) -> &Folders {
     match &m.overlay {
         Overlay::Move(open) => &open.folders,
-        Overlay::New(form) => &form.folders,
+        Overlay::New(form) => form.repo.folders(),
+        Overlay::Picker(picker) => picker.field.folders(),
         _ => panic!("a field is open"),
     }
 }
@@ -87,11 +92,11 @@ fn tab(m: &mut Model, found: &[&str]) {
     answer(m, &read.text, Ok(found));
 }
 
-const BOTH: [In; 2] = [In::Move, In::Form];
+const EVERY: [In; 3] = [In::Move, In::Form, In::Picker];
 
 #[test]
 fn tab_goes_as_far_as_the_folders_agree_then_lists_them_and_typing_narrows() {
-    for at in BOTH {
+    for at in EVERY {
         let mut m = typed(at, "~/r");
         let read = asks(&mut m);
         assert_eq!((read.dir, read.text.as_str()), ("/home/d/".into(), "~/r"));
@@ -118,7 +123,7 @@ fn tab_goes_as_far_as_the_folders_agree_then_lists_them_and_typing_narrows() {
 
 #[test]
 fn a_folder_that_is_alone_is_completed_as_the_disk_has_it() {
-    for at in BOTH {
+    for at in EVERY {
         for (start, read_in, found, to) in [
             ("~/doc", "/home/d/", "Documents", "~/Documents/"),
             ("/s", "/", "srv", "/srv/"),
@@ -141,7 +146,7 @@ fn a_folder_that_is_alone_is_completed_as_the_disk_has_it() {
 
 #[test]
 fn enter_starts_nothing_while_folders_are_read_or_listed() {
-    for at in BOTH {
+    for at in EVERY {
         let mut m = typed(at, "~/rep");
         asks(&mut m);
         assert!(press(&mut m, KeyCode::Enter).is_empty(), "{at:?}: reading");
@@ -162,7 +167,7 @@ fn enter_starts_nothing_while_folders_are_read_or_listed() {
 
 #[test]
 fn escape_puts_the_folders_away_and_the_path_can_be_used_as_it_is() {
-    for at in BOTH {
+    for at in EVERY {
         for found in [None, Some(["reports", "repos"].as_slice())] {
             let mut m = typed(at, "~/rep");
             asks(&mut m);
@@ -202,7 +207,7 @@ fn a_check_says_the_only_reason_a_path_cannot_be_used() {
 
 #[test]
 fn an_answer_about_another_text_changes_nothing() {
-    for at in BOTH {
+    for at in EVERY {
         let mut m = typed(at, "~/r");
         asks(&mut m);
         type_text(&mut m, "x");
@@ -220,7 +225,7 @@ fn an_answer_about_another_text_changes_nothing() {
 
 #[test]
 fn folders_read_for_a_longer_start_or_another_directory_are_not_listed() {
-    for at in BOTH {
+    for at in EVERY {
         let mut m = typed(at, "~/re");
         tab(&mut m, &["red", "repos"]);
         press(&mut m, KeyCode::Backspace);
@@ -236,7 +241,7 @@ fn folders_read_for_a_longer_start_or_another_directory_are_not_listed() {
 
 #[test]
 fn completing_a_folder_ends_the_list_it_was_chosen_from() {
-    for at in BOTH {
+    for at in EVERY {
         for complete in [KeyCode::Tab, KeyCode::Enter] {
             let mut m = typed(at, "~/r");
             tab(&mut m, &["reports", "repos"]);
@@ -251,7 +256,7 @@ fn completing_a_folder_ends_the_list_it_was_chosen_from() {
 
 #[test]
 fn tab_takes_the_chosen_folder_without_moving_to_it_first() {
-    for at in BOTH {
+    for at in EVERY {
         let mut m = typed(at, "~/r");
         tab(&mut m, &["reports", "repos"]);
         assert!(press(&mut m, KeyCode::Tab).is_empty(), "reads nothing");
@@ -269,7 +274,7 @@ fn arrows_and_control_n_and_p_choose_in_every_list() {
             KeyModifiers::CONTROL,
         ),
     ];
-    for at in BOTH {
+    for at in EVERY {
         for (down, up, held) in pairs {
             let mut m = typed(at, "~/r");
             tab(&mut m, &["reports", "repos"]);
@@ -280,10 +285,11 @@ fn arrows_and_control_n_and_p_choose_in_every_list() {
 
             let mut m = typed(at, "zo");
             let repo = |path: &str| RepoRoot::new(path.into()).expect("absolute");
-            m.catalogue = vec![repo("/far/zoo"), repo("/near/zoo")];
+            m.catalogued = Some(vec![repo("/far/zoo"), repo("/near/zoo")]);
             let chosen = |m: &Model| match &m.overlay {
                 Overlay::Move(open) => open.index(&open.rows(m)).expect("highlighted"),
-                Overlay::New(form) => form.repo.index(2),
+                Overlay::New(form) => form.repo.query().index(2),
+                Overlay::Picker(picker) => picker.field.query().index(2),
                 _ => panic!("a field is open"),
             };
             for (code, to) in [(down, 1), (up, 0)] {
@@ -296,11 +302,9 @@ fn arrows_and_control_n_and_p_choose_in_every_list() {
 
 #[test]
 fn a_path_with_no_dot_or_tilde_is_completed_where_enter_takes_it_for_one() {
-    let mut m = typed(In::Move, "docs/n");
-    assert_eq!(asks(&mut m).dir, m.start_dir.join("docs"));
-    let mut m = typed(In::Form, "docs/n");
-    assert!(press(&mut m, KeyCode::Tab).is_empty(), "a search");
-    for at in BOTH {
+    for at in EVERY {
+        let mut m = typed(at, "docs/n");
+        assert_eq!(asks(&mut m).dir, m.start_dir.join("docs"), "{at:?}");
         let mut m = typed(at, "~bob/x");
         assert!(press(&mut m, KeyCode::Tab).is_empty(), "{at:?}");
         assert_eq!(*folders(&m), Folders::Unasked);
@@ -322,7 +326,7 @@ fn an_answer_that_changes_nothing_leaves_the_caret() {
 fn tab_on_a_name_writes_the_path_of_the_repo_that_is_chosen_and_nothing_for_a_new_one() {
     let mut m = typed(In::Move, "zo");
     let far = RepoRoot::new("/home/d/far/zoo".into()).expect("absolute");
-    m.catalogue = vec![far.clone()];
+    m.catalogued = Some(vec![far.clone()]);
     assert!(press(&mut m, KeyCode::Tab).is_empty());
     assert_eq!(text(&m), "zo", "a new repo is chosen");
     press(&mut m, KeyCode::Down);
@@ -357,15 +361,49 @@ fn leaving_the_forms_repo_field_drops_its_folders_and_what_was_asked() {
 }
 
 #[test]
-fn an_answer_drops_the_error_of_the_text_it_changes() {
+fn tab_drops_the_error_of_the_text_it_completes() {
     let mut m = typed(In::Form, "~/r");
-    asks(&mut m);
     if let Overlay::New(form) = &mut m.overlay {
         form.error = Some(Cause::message("nothing there".into()));
     }
-    answer(&mut m, "~/r", Ok(&["repos"]));
+    asks(&mut m);
     let Overlay::New(form) = &m.overlay else {
         panic!("the form is open");
     };
     assert!(form.error.is_none());
+}
+
+#[test]
+fn tab_leaves_the_picker_open_when_there_is_no_path_to_complete() {
+    let mut m = typed(In::Picker, "zo");
+    assert!(press(&mut m, KeyCode::Tab).is_empty());
+    assert_eq!((text(&m), folders(&m)), ("zo", &Folders::Unasked));
+}
+
+#[test]
+fn a_relative_path_is_what_enter_uses_in_the_form() {
+    let m = typed(In::Form, "code/shop");
+    let shop = m.start_dir.join("code/shop");
+    let Overlay::New(form) = &m.overlay else {
+        panic!("the form is open");
+    };
+    assert_eq!(m.derive(form).repo_input, RepoInput::Checking(shop));
+}
+
+#[test]
+fn a_path_pasted_into_the_picker_is_typed_on_one_line_and_ends_its_folders() {
+    let mut m = typed(In::Picker, "");
+    update(&mut m, Msg::Paste("~/code/\tshop\n".into()));
+    assert_eq!(text(&m), "~/code/shop");
+
+    for found in [None, Some(["reports", "repos"].as_slice())] {
+        let mut m = typed(In::Picker, "~/rep");
+        asks(&mut m);
+        if let Some(found) = found {
+            answer(&mut m, "~/rep", Ok(found));
+        }
+        let pasted = format!("{}s", text(&m));
+        update(&mut m, Msg::Paste("s".into()));
+        assert_eq!((text(&m), folders(&m)), (&*pasted, &Folders::Unasked));
+    }
 }

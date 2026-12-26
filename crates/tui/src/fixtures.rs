@@ -688,6 +688,8 @@ pub fn fleet_with(
     let mut m = model("/elsewhere");
     m.view = crate::model::View::Focus;
     update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+    m.catalogued = Some(Vec::new());
+    m.config_path = "/config/config.toml".into();
     m.activities = Some(activities);
     for (name, facts) in facts_of {
         m.set_facts(&name, facts.map(crate::model::Inspected::of));
@@ -729,6 +731,15 @@ pub fn exited_one_off(agent: &str, about: OneOff) -> Model {
     update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
     m.set_cursor(crate::model::Cursor::Entry(name(agent)));
     m
+}
+
+/// What is found at `at`, once there are repos at `repos` in it.
+pub fn source_at(at: &std::path::Path, repos: &[&str]) -> agent_core::discover::SourceKind {
+    for repo in repos {
+        std::fs::create_dir_all(at.join(repo).join(".git")).expect("creates");
+    }
+    let layout = Layout::new("/w".into()).expect("absolute");
+    agent_core::discover::SourceKind::of(at, None, &layout)
 }
 
 /// A session launched `ago` ago, with nothing reported since.

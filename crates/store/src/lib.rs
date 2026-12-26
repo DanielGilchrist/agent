@@ -15,6 +15,10 @@ use agent_core::ports::{AgentRecord, Hint, Listing, Replaced, Store, StoreError,
 use agent_core::tenancy::{Deletable, OwnName};
 use nix::fcntl::{Flock, FlockArg};
 
+mod config;
+
+pub use config::FsConfigFile;
+
 /// Pins and agent records under `$XDG_STATE_HOME/<name>`, by the
 /// name the program is installed under. Read-modify-write
 /// cycles hold one advisory lock for the whole store, so the CLI and a

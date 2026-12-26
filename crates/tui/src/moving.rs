@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use agent_core::model::Snapshot;
 use agent_core::names::SessionName;
 use agent_core::ops::{DestinationError, Error, MovePlan, typed_destination};
-use agent_core::paths::{RepoRoot, typed_path_from};
+use agent_core::paths::RepoRoot;
 use agent_core::predecessor::Predecessor;
 
 use crate::cause::Cause;
@@ -99,7 +99,7 @@ impl MoveBox {
     /// or while the text ends in a `/`, which still needs a name.
     pub fn rows(&self, m: &Model) -> Vec<To> {
         let typed = self.text.as_str().trim();
-        let repos = |query| repo_matches(m.snapshot(), &m.catalogue, query).into_iter();
+        let repos = |query| repo_matches(m.snapshot(), m.catalogue(), query).into_iter();
         let to = self.destination(m).ok();
         let there = repos("").find(|repo| Some(repo.path()) == to.as_deref());
         let new = to.filter(|_| !typed.ends_with('/')).map(To::NewRepo);
@@ -159,9 +159,7 @@ impl MoveBox {
     }
 
     pub fn completable(&self, m: &Model) -> Option<Completable> {
-        completable(self.text.as_str(), |text| {
-            typed_path_from(text, &m.start_dir, m.home.as_deref())
-        })
+        completable(self.text.as_str(), &m.start_dir, m.home.as_deref())
     }
 
     pub fn replace(&mut self, text: &str) {

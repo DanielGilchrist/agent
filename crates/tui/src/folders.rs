@@ -1,12 +1,12 @@
 //! Completing the folders of a typed path with Tab.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use agent_core::paths::Typed;
+use agent_core::paths::{Typed, typed_path_from};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::model::{same_letter, starting};
+use crate::model::{Model, Query, same_letter, starting};
 
 pub const MOST: usize = 1000;
 
@@ -82,11 +82,10 @@ pub fn split(text: &str) -> (&str, &str) {
     text.split_at(text.rfind('/').map_or(0, |at| at + 1))
 }
 
-/// `read` is how the field reads a path.
-pub fn completable(text: &str, read: impl Fn(&str) -> Option<Typed>) -> Option<Completable> {
+pub fn completable(text: &str, base: &Path, home: Option<&Path>) -> Option<Completable> {
     let (dir, start) = split(text);
     let whole = dir.is_empty() || start == "..";
-    match read(if whole { text } else { dir })? {
+    match typed_path_from(if whole { text } else { dir }, base, home)? {
         Typed::Path(_) if whole => Some(Completable::Slash),
         Typed::Path(dir) => Some(Completable::NameIn(dir)),
         Typed::Unsupported | Typed::NoHome => None,
@@ -226,6 +225,73 @@ impl Folders {
         };
         *self = Self::Without { asked, why };
         None
+    }
+}
+
+/// A field that takes a repo's name or a path.
+#[derive(Debug, Default, Clone)]
+pub struct PathField {
+    query: Query,
+    folders: Folders,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FieldPress {
+    /// Nothing, so it is for whoever has the field.
+    Passed,
+    Taken,
+    Asks(FolderRead),
+}
+
+impl PathField {
+    pub fn text(&self) -> &str {
+        &self.query.text
+    }
+
+    pub fn query(&self) -> &Query {
+        &self.query
+    }
+
+    pub fn folders(&self) -> &Folders {
+        &self.folders
+    }
+
+    pub fn completable(&self, m: &Model) -> Option<Completable> {
+        completable(self.text(), &m.start_dir, m.home.as_deref())
+    }
+
+    pub fn edit(&mut self, change: impl FnOnce(&mut Query)) {
+        change(&mut self.query);
+        self.folders.follow(&self.query.text);
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        self.put_away();
+        let typed = text.chars().filter(|c| !c.is_control());
+        self.edit(|query| typed.for_each(|c| query.push(c)));
+    }
+
+    pub fn put_away(&mut self) {
+        self.folders = Folders::Unasked;
+    }
+
+    pub fn press(&mut self, key: &KeyEvent, base: &Path, home: Option<&Path>) -> FieldPress {
+        let next = completable(self.text(), base, home);
+        match self.folders.press(key, &self.query.text, next) {
+            Pressed::Passed => FieldPress::Passed,
+            Pressed::Taken => FieldPress::Taken,
+            Pressed::Wrote(text) => {
+                self.edit(|query| query.set_text(text));
+                FieldPress::Taken
+            }
+            Pressed::Asks(read) => FieldPress::Asks(read),
+        }
+    }
+
+    pub fn read(&mut self, asked: String, found: Result<Vec<String>, NoFolders>) {
+        if let Some(text) = self.folders.read(asked, found) {
+            self.edit(|query| query.set_text(text));
+        }
     }
 }
 

@@ -258,8 +258,9 @@ fn repos_within(svc: Services<'_>, sources: &Sources, budget: Duration) -> Compl
     let mut done = Completion::default();
     let listed = done.settle(svc.store.repos());
     let dirs = sources.dirs().to_vec();
+    let layout = svc.layout.clone();
     let found = bounded("reading the repo directories", budget, move || {
-        discover::catalogue(&dirs)
+        discover::catalogue(&dirs, &layout)
     });
     let found = done.settle(found.map(Some)).unwrap_or_default();
     let offered = listed

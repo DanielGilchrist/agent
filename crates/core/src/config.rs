@@ -39,6 +39,10 @@ use crate::paths::{self, Typed};
 use crate::ports::HarnessId;
 use crate::theme::{RawTheme, Theme, ThemeError};
 
+mod file;
+
+pub use file::{AddError, ReadError, Saved, SavedEntry, add_source, read};
+
 /// A key of the `[keys]` table. A new field is added to `ALL`, to
 /// `Keys::binding`, `Keys::with`, `Display` and the parse in `RawKeys`, and
 /// each match fails to compile until it is.
@@ -174,8 +178,8 @@ impl Keys {
     }
 }
 
-/// Where the pickers look for repos: each directory is a repo itself or
-/// holds repos, as `[repos] dirs` lists them, absolute.
+/// Where the pickers look for repos: each directory is a repo itself or is
+/// searched for them, as `[repos] dirs` lists them, absolute.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sources(Vec<PathBuf>);
 
@@ -400,17 +404,16 @@ struct RawRepos {
 
 impl RawRepos {
     /// Each dir absolute, with a leading `~` as the home directory.
-    fn parse(self) -> Result<Sources, ConfigError> {
+    fn parse(self, home: Option<&Path>) -> Result<Sources, ConfigError> {
         let invalid = |path: &str, reason: SourceError| ConfigError::Source {
             path: path.to_string(),
             reason,
         };
-        let home = paths::home().ok();
         let mut dirs = Vec::new();
         for raw in &self.dirs {
             let typed = raw
                 .starts_with('~')
-                .then(|| paths::typed_path(raw, Path::new("/"), home.as_deref()))
+                .then(|| paths::typed_path(raw, Path::new("/"), home))
                 .flatten();
             match typed {
                 Some(Typed::Path(path)) => dirs.push(path),
@@ -511,7 +514,13 @@ impl std::str::FromStr for Config {
     type Err = ConfigError;
 
     fn from_str(s: &str) -> Result<Self, ConfigError> {
-        let raw: RawConfig = toml::from_str(s)?;
+        Self::parse(s, paths::home().ok().as_deref())
+    }
+}
+
+impl Config {
+    fn parse(text: &str, home: Option<&Path>) -> Result<Self, ConfigError> {
+        let raw: RawConfig = toml::from_str(text)?;
         let keys_table = if raw.keys.is_some() {
             KeysTable::Present
         } else {
@@ -526,7 +535,7 @@ impl std::str::FromStr for Config {
             detach,
             keys: raw.keys.unwrap_or_default().parse()?,
             keys_table,
-            sources: raw.repos.parse()?,
+            sources: raw.repos.parse(home)?,
             theme: raw.theme.parse()?,
             brand: raw.brand.parse()?,
             harnesses: raw.harness,

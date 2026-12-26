@@ -53,14 +53,14 @@ Repos, worktrees and sessions are discovered into a `Snapshot`. Each agent's `Ac
 
 | Crate | What it holds |
 |---|---|
-| `core` | The domain, with no I/O beyond `process` helpers and the checks its use cases need. `ports` has the traits adapters implement, `ops` the use cases over them, `activity` an agent's state machine, `conversation` which conversation is its own, `names` and `paths` the parsed inputs, `testing` the in-memory ports |
+| `core` | The domain, with no I/O beyond `process` helpers and the checks its use cases need. `ports` has the traits adapters implement, `ops` the use cases over them, `activity` an agent's state machine, `conversation` which conversation is its own, `names` and `paths` the parsed inputs, `config` what the user's config says and the edit that adds a folder to it, `testing` the in-memory ports |
 | `harness` | `Claude`, the one `Harness`. Everything specific to Claude Code is here: its launch command, hooks, transcripts and background sessions |
 | `git` | `Git` (`Vcs`) and `GitHub` (`Forge`, through `gh`) |
 | `host` | The session host's wire protocol, with no sockets or processes |
 | `session` | The session host process and its raw client |
 | `native` | `Native`, the `SessionHost` and `ClientControl` over `session` |
 | `places` | The process table: which application a client runs in, and finding and stopping what still runs under a program |
-| `store` | `FsStore`, the `Store` over the state directory |
+| `store` | `FsStore`, the `Store` over the state directory, and `FsConfigFile`, the `ConfigFile` that reads and replaces the user's config |
 | `term` | The pty and terminal emulator, key encoding, handing the terminal to another program, wording what is stopped, and cleaning text before it is shown |
 | `tui` | The TUI. Depends on `core` and `term` only |
 | `agent` | The binary: the CLI, and the only place that builds a `Backend` from concrete adapters. Reads the environment once at startup |
@@ -336,7 +336,7 @@ Msg::RemovalPlanned { ticket, result } => {
 }
 ```
 
-`Model::ticket` issues tickets. `Pane::awaiting(ticket)` gates connections, `Model::start_look` makes only the newest look for other windows count, `DirCheck::awaits(path)` gates the repo field, and `Folders::read` takes only an answer about the text the field still has. An overlay carries the agent it acts on (`Overlay::Talk(Talk { to, .. })`, `CommentDraft.to`), never read from the selection at submit time.
+`Model::ticket` issues tickets. `Pane::awaiting(ticket)` gates connections, `Model::start_look` makes only the newest look for other windows count, `DirCheck::awaits(path)` gates the repo field, and `Folders::read` and `RepoPicker::seen` take only an answer about the text the field still has. An overlay carries the agent it acts on (`Overlay::Talk(Talk { to, .. })`, `CommentDraft.to`), never read from the selection at submit time.
 
 ### Exhaustive dispatch, projecting fallbacks
 
@@ -423,6 +423,7 @@ Clippy pedantic passes with no `#[allow]` and no `#[expect]`, ever, reason or no
 - The UI thread runs `event_loop`: paint, tick, update, apply. It never runs git, a session host, a harness or the store. It does spawn a connection's pty and hands the terminal to `$EDITOR` or an interactive action through `agent_term::hand_over`, pausing the input thread first (`InputCtl::Pause`). When the terminal's foreground is ours, the program gets a process group of its own, so its Ctrl-Z stops only it and it is resumed at once.
 - The input thread forwards terminal events as `Msg`. It stops reading the tty while paused, so an editor gets every keystroke.
 - The refresh thread builds a `Snapshot` on request, coalescing requests, and polls `Store::activities` every `ACTIVITY_POLL`.
+- The catalogue is read on a thread of its own, since a source can be slow. Each refresh asks for it again and goes by the last one read, and no pin is dropped before the first. A source is searched for up to `SOURCE_BUDGET`. One that takes longer keeps the repos it last gave, with a warning that keeps every pin. The thread owns the `Sources` and the catalogue, and sends one only when it changed. It also adds a folder to the config, so an add never waits on a removal: the folder's repos go out as a catalogue, then `Msg::SourceAdded`, then the sources are read again. `Workers` joins it on drop, once every folder it was handed is saved.
 - The action worker runs `Job`s in order. A mutating job triggers a refresh. `Workers` joins it on drop, so quitting can't interrupt a removal halfway.
 - Restarts run on one thread of their own, from a FIFO that is not a `Queue`, so none is replaced. Stopping a harness can take seconds, and a batch of them would hold up the action worker. A kill or a removal that stops a background session does hold it up, since what the user does next to the agent has to come after. `Workers` drops the restarts still waiting on drop and joins the one in flight. `Model.restarts` is the batch handed to it, and a card reads `restarting` from that batch alone.
 - Agents with no repo are made on a thread of their own, so a removal in progress doesn't hold one up. It answers with a snapshot that lists the agent, so it is called by its title, then `Msg::Made`, and `update` starts the agent with the `Job` that `⏎` on its row sends. `Workers` joins it on drop, so quitting can't leave one half made.
@@ -431,6 +432,7 @@ Clippy pedantic passes with no `#[allow]` and no `#[expect]`, ever, reason or no
 - `Model.removals` is the batch of removals the action worker was handed. It settles into one status once the last answers. An agent loses its mark when it is handed over, and gets it back if it wasn't removed and is still listed.
 - A launch is answered as soon as its session exists, so it is shown while it starts. A thread of its own then calls `Launch::wait` and sends `Msg::Started`, which counts only while `Tracked.starting` holds its ticket. Stopping, removing or restarting the agent clears that.
 - Reads that can be slow run on pools behind `Queue<K, V>`: git facts, documents, subagent logs, activities, transcript probes, transcript titles, name suggestions, the folders of a typed path, pull request branches, each repo's agent branches' pull requests (keyed by repo). A key is served by one thread at a time, and a waiting request for the same key is replaced by the newer one, so the answer reflects the latest ask. Looks for other windows run on two `Lookouts`, so a decision is never queued behind a refresh.
+- What is at a path typed in the repo picker is looked at off a `Queue` too, once typing rests, so a folder on the way to it isn't searched. The home directory and those above it never are, typed or behind a link in a folder they hold. A look that takes longer than `LOOK_HEAD` goes on by itself and answers when it can, so a hung folder holds up no other. `RepoPicker` takes only an answer about the path it still has, and `⏎` adds a folder only from the `RepoFolder` in one.
 - A slow repo holds up only its own agents. Never add a pool that serialises unrelated keys.
 - Every worker answer is a `Msg` carrying its correlation key. Workers never touch the `Model`.
 - A session host has a pty reader, a waiter for the program, a writer for the program's input, an accept thread that also re-creates its socket if the inode goes, a reader and a writer for each client, a sweeper that reads the process table and stops what a killed program left, and the core. The sweeper is started before the program, so a kill never needs a new thread. Everything reaches the core as a `Message` on one bounded channel, and the core owns the screen, the seating and every client's queue. A replay is built and the client registered in one step of the core, so the live output after it continues where the replay ends. The core never waits on a client: a queue is bounded and a full one closes that client. The host reads the clock once per message it handles, and once more to size the wait for the next, which decides nothing.

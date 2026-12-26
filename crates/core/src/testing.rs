@@ -24,14 +24,14 @@ use crate::ops::{Backend, Services};
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Searchable};
 use crate::ports::{
     AgentRecord, Attachment, Began, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches,
-    CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared, DiffBase,
-    Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError, HarnessId, Harnesses, Hint,
-    HostError, Identity, LaunchCtx, LaunchId, Launching, ListError, Listing, Liveness, LocalBranch,
-    Lookup, Maker, Observation, PaneCommand, PendingPrompt, Probe, PullRequestHead, ReadTo,
-    RemoteBranch, RemoteRef, Rendering, Replaced, RepoWorktrees, Reserved, Seen, SessionHost,
-    SessionInfo, SessionStatus, StartedRepo, Stop, Store, StoreError, Survivor, SurvivorState,
-    TitleRead, TranscriptStamp, Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts,
-    WorktreeStart,
+    CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared, ConfigFile,
+    DiffBase, Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError, HarnessId,
+    Harnesses, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching, ListError, Listing,
+    Liveness, LocalBranch, Lookup, Maker, Observation, PaneCommand, PendingPrompt, Probe,
+    PullRequestHead, ReadTo, RemoteBranch, RemoteRef, Rendering, ReplaceError, Replaced,
+    RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo, SessionStatus, StartedRepo, Stop,
+    Store, StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp, Unlisted, Unlisting,
+    Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
@@ -1103,6 +1103,30 @@ pub fn another_start_is_left_alone(host: &dyn SessionHost, name: &SessionName) {
 }
 
 #[derive(Default)]
+pub struct MemConfigFile {
+    pub text: Mutex<Option<String>>,
+}
+
+impl ConfigFile for MemConfigFile {
+    fn path(&self) -> &Path {
+        Path::new("/config/config.toml")
+    }
+
+    fn text(&self) -> std::io::Result<Option<String>> {
+        Ok(self.text.lock().expect("lock").clone())
+    }
+
+    fn replace(&self, seen: Option<&str>, text: &str) -> Result<(), ReplaceError> {
+        let mut held = self.text.lock().expect("lock");
+        if held.as_deref() != seen {
+            return Err(ReplaceError::Changed(self.path().to_path_buf()));
+        }
+        *held = Some(text.to_string());
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 pub struct MemStore {
     pub pins: Mutex<Vec<SessionName>>,
     pub records: Records,
@@ -1802,6 +1826,7 @@ impl World {
             host: Box::new(self.host),
             store: Box::new(self.store),
             harnesses: Box::new(self.harnesses),
+            config: Box::new(MemConfigFile::default()),
             layout: self.layout,
             exe: self.exe,
             own: self.own,

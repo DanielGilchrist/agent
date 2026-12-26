@@ -1,8 +1,10 @@
 use std::collections::hash_map::{self, HashMap};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
+use std::fs::DirEntry;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use crate::conversation;
@@ -12,7 +14,10 @@ use crate::model::{
 };
 use crate::names::{GivenTitle, NameError, NameLimit, SessionName, Title};
 use crate::ops::Services;
-use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Unlink, WorktreeState};
+use crate::paths::{
+    AgentWorktree, Layout, OwnFolder, RepoRoot, Unlink, WorktreeState, is_hidden, normalise,
+    resolved,
+};
 use crate::ports::{AgentRecord, HostError, RepoWorktrees, SessionHost, SessionInfo, Store, Vcs};
 use crate::process::{CommandError, parallel_map};
 use crate::tenancy::{Named, Occupant, SessionListing, Site, Stray, Tenancy};
@@ -49,10 +54,19 @@ pub enum Warning {
     Orphaned {
         path: PathBuf,
     },
-    /// A `[repos] dirs` entry that couldn't be read.
+    /// A `[repos] dirs` entry, or a folder in one, that couldn't be read.
     Catalogue {
         dir: PathBuf,
         error: io::Error,
+    },
+    /// A `[repos] dirs` entry with more folders than are read.
+    SearchCut {
+        dir: PathBuf,
+        read: usize,
+    },
+    /// A `[repos] dirs` entry that hasn't been searched in time.
+    Slow {
+        dir: PathBuf,
     },
 }
 
@@ -70,11 +84,15 @@ impl Warning {
             Self::Unnamed { .. }
             | Self::NameClash { .. }
             | Self::Orphaned { .. }
-            | Self::Catalogue { .. } => false,
+            | Self::Catalogue { .. }
+            | Self::SearchCut { .. }
+            | Self::Slow { .. } => false,
         }
     }
 
-    /// Whether the warning means entries may be missing from the snapshot.
+    /// Whether the warning means entries may be missing from the snapshot, or
+    /// a repo a pin names from the catalogue. One in a folder that wasn't
+    /// searched is as unknown as one in a source that couldn't be read.
     fn hides_agents(&self) -> bool {
         match self {
             Self::Scan { .. }
@@ -82,7 +100,9 @@ impl Warning {
             | Self::Unnamed { .. }
             | Self::NameClash { .. }
             | Self::NotARepo { .. }
-            | Self::Orphaned { .. } => true,
+            | Self::Orphaned { .. }
+            | Self::SearchCut { .. }
+            | Self::Slow { .. } => true,
             Self::Catalogue { error, .. } => error.kind() != io::ErrorKind::NotFound,
         }
     }
@@ -121,6 +141,16 @@ impl fmt::Display for Warning {
             }
             Self::Catalogue { dir, error } => {
                 write!(f, "repos.dirs {}: {error}", dir.display())
+            }
+            Self::SearchCut { dir, read } => {
+                write!(
+                    f,
+                    "repos.dirs {}: only {read} folders were searched",
+                    dir.display()
+                )
+            }
+            Self::Slow { dir } => {
+                write!(f, "repos.dirs {}: still being searched", dir.display())
             }
         }
     }
@@ -363,60 +393,254 @@ pub(crate) fn roots(
     (roots.into_iter().collect(), warnings)
 }
 
+/// How far below a source its repos can be.
+const LEVELS: usize = 4;
+
+/// The most folders read for one source. The search runs on every refresh,
+/// so a source as wide as a home directory has to end somewhere.
+const MOST_READ: usize = 2_000;
+
 /// The repos the pickers offer beyond the snapshot, by name: each of
-/// `dirs` is a repo itself (it has a `.git` directory) or a directory
-/// whose children are, so `~/repos` lists every clone in it. Nothing runs
+/// `dirs` is a repo itself (it has a `.git` directory) or is searched up to
+/// [`LEVELS`] down, so `~/repos` lists every clone in it. Nothing runs
 /// git: a `.git` directory is enough to offer it, and the repo is checked
 /// when it's picked. Paths are canonical, as git reports main checkouts,
 /// so a found repo matches its listing. Linked worktrees (a `.git` file)
-/// are left out, since they'd list under another name.
+/// are left out, since they'd list under another name, and so is all a source
+/// holds of the agent worktrees root.
 #[derive(Debug, Default)]
 pub struct Catalogue {
     pub repos: Vec<RepoRoot>,
     pub warnings: Vec<Warning>,
 }
 
-pub fn catalogue(dirs: &[PathBuf]) -> Catalogue {
-    let mut found = BTreeSet::new();
+pub fn catalogue(dirs: &[PathBuf], layout: &Layout) -> Catalogue {
+    let mut found = Vec::new();
     let mut warnings = Vec::new();
-    let mut offer = |path: PathBuf, warnings: &mut Vec<Warning>| match path.canonicalize() {
-        Ok(real) => found.extend(RepoRoot::new(real).ok()),
-        Err(error) => warnings.push(Warning::Catalogue { dir: path, error }),
-    };
     for dir in dirs {
-        if has_git_dir(dir) {
-            offer(dir.clone(), &mut warnings);
-            continue;
-        }
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
+        let search = Search::of(dir, layout, MOST_READ);
+        found.extend(search.repos);
+        warnings.extend(search.warnings);
+    }
+    Catalogue {
+        repos: by_name(found),
+        warnings,
+    }
+}
+
+/// `repos` as a [`Catalogue`] has them, each once.
+pub fn by_name(mut repos: Vec<RepoRoot>) -> Vec<RepoRoot> {
+    repos.sort_by(|a, b| a.name().cmp(&b.name()).then_with(|| a.cmp(b)));
+    repos.dedup();
+    repos
+}
+
+/// What looking through one source found.
+#[derive(Default)]
+struct Search {
+    repos: BTreeSet<RepoRoot>,
+    /// The real paths of the source and the folders reached from it.
+    reached: HashSet<PathBuf>,
+    warnings: Vec<Warning>,
+}
+
+impl Search {
+    /// The nearest folders are read first, so what `most_read` leaves out is
+    /// the deepest. None is read twice.
+    fn of(dir: &Path, layout: &Layout, most_read: usize) -> Self {
+        let unreadable = |dir: &Path, error| Warning::Catalogue {
+            dir: dir.to_path_buf(),
+            error,
+        };
+        let source = match dir.canonicalize() {
+            Ok(real) => real,
             Err(error) => {
-                warnings.push(Warning::Catalogue {
-                    dir: dir.clone(),
-                    error,
+                return Self {
+                    warnings: vec![unreadable(dir, error)],
+                    ..Self::default()
+                };
+            }
+        };
+        let mut repos = BTreeSet::new();
+        let mut reached = HashSet::from([source.clone()]);
+        let mut waiting = VecDeque::from([(source.clone(), 0)]);
+        let mut read = 0;
+        let mut cut = None;
+        // One is enough to say that some of the source wasn't searched. A home
+        // directory can have dozens.
+        let mut unread = None;
+        while let Some((at, depth)) = waiting.pop_front() {
+            if layout.among_own_folders(&at) || depth > 0 && at.starts_with(layout.root()) {
+                continue;
+            }
+            let git = at.join(".git");
+            if git.is_dir() {
+                repos.extend(RepoRoot::new(at).ok());
+                continue;
+            }
+            if depth == LEVELS || depth > 0 && git.symlink_metadata().is_ok() {
+                continue;
+            }
+            if read == most_read {
+                cut = Some(Warning::SearchCut {
+                    dir: dir.to_path_buf(),
+                    read,
                 });
                 continue;
             }
-        };
-        for entry in entries {
-            match entry {
-                Ok(entry) if has_git_dir(&entry.path()) => offer(entry.path(), &mut warnings),
-                Ok(_) => {}
-                Err(error) => warnings.push(Warning::Catalogue {
-                    dir: dir.clone(),
-                    error,
-                }),
+            read += 1;
+            let mut failed = |error: io::Error| {
+                if error.kind() != io::ErrorKind::NotFound {
+                    let named = if at == source { dir } else { &at };
+                    unread.get_or_insert_with(|| unreadable(named, error));
+                }
+            };
+            let mut inside = Vec::new();
+            match std::fs::read_dir(&at) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => inside.extend(folder_to_search(&entry, &source, depth)),
+                            Err(error) => failed(error),
+                        }
+                    }
+                }
+                Err(error) => failed(error),
+            }
+            inside.sort();
+            for folder in inside {
+                if reached.insert(folder.clone()) {
+                    waiting.push_back((folder, depth + 1));
+                }
             }
         }
+        Self {
+            repos,
+            reached,
+            warnings: unread.into_iter().chain(cut).collect(),
+        }
     }
-    let mut repos: Vec<RepoRoot> = found.into_iter().collect();
-    repos.sort_by(|a, b| a.name().cmp(&b.name()).then_with(|| a.cmp(b)));
-    Catalogue { repos, warnings }
 }
 
-/// A main checkout: `.git` is a directory. A linked worktree has a file.
-fn has_git_dir(path: &Path) -> bool {
-    path.join(".git").is_dir()
+/// The real path of a folder found in one `depth` below `source`. A link
+/// counts only directly in the source and when it doesn't lead back to what
+/// holds it, as one in `/Volumes` does to `/`. A hidden folder counts only
+/// there and when it is a repo.
+fn folder_to_search(entry: &DirEntry, source: &Path, depth: usize) -> Option<PathBuf> {
+    if is_hidden(&entry.file_name()) && (depth > 0 || !entry.path().join(".git").is_dir()) {
+        return None;
+    }
+    let kind = entry.file_type().ok()?;
+    if kind.is_dir() {
+        Some(entry.path())
+    } else if kind.is_symlink() && depth == 0 {
+        let real = entry.path().canonicalize().ok()?;
+        (real.is_dir() && !source.starts_with(&real)).then_some(real)
+    } else {
+        None
+    }
+}
+
+/// What a path is as an entry of `[repos] dirs`.
+#[derive(Debug)]
+pub enum SourceKind {
+    Repo(RepoRoot),
+    Folder(RepoFolder),
+    /// No repo was found, and this kept some of it from being searched.
+    Unsearched(Warning),
+    /// The home directory or one above it, which isn't searched: on macOS that
+    /// asks the user for access to folders they didn't type.
+    TooWide,
+    /// No folder, one with no repo in it, or one where agents work.
+    Neither,
+}
+
+impl SourceKind {
+    /// Reads the disk as [`catalogue`] does, so it can be slow. `path` is
+    /// absolute, and one that isn't is `Neither`.
+    pub fn of(path: &Path, home: Option<&Path>, layout: &Layout) -> Self {
+        if !path.is_absolute() {
+            return Self::Neither;
+        }
+        let path = normalise(path);
+        let real = match path.canonicalize() {
+            Ok(real) => real,
+            Err(error) => {
+                return match error.kind() {
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Self::Neither,
+                    _ => Self::Unsearched(Warning::Catalogue { dir: path, error }),
+                };
+            }
+        };
+        if !real.is_dir() || layout.among_own_folders(&real) {
+            return Self::Neither;
+        }
+        if real.join(".git").is_dir() {
+            return RepoRoot::new(real).map_or(Self::Neither, Self::Repo);
+        }
+        if too_wide(&real, home) {
+            return Self::TooWide;
+        }
+        let Catalogue { repos, warnings } = catalogue(std::slice::from_ref(&path), layout);
+        let mut repos = repos.into_iter();
+        match repos.next() {
+            Some(first) => Self::Folder(RepoFolder {
+                path,
+                first,
+                rest: repos.collect(),
+                warnings,
+            }),
+            None => warnings
+                .into_iter()
+                .next()
+                .map_or(Self::Neither, Self::Unsearched),
+        }
+    }
+}
+
+/// Whether the real path `dir` is `home` or holds it.
+pub fn too_wide(dir: &Path, home: Option<&Path>) -> bool {
+    dir.parent().is_none() || home.is_some_and(|home| resolved(home).starts_with(dir))
+}
+
+/// A folder repos were found in, the only thing
+/// [`add_source`](crate::config::add_source) saves. Only [`SourceKind::of`]
+/// makes one.
+#[derive(Debug)]
+pub struct RepoFolder {
+    path: PathBuf,
+    first: RepoRoot,
+    rest: Vec<RepoRoot>,
+    warnings: Vec<Warning>,
+}
+
+impl RepoFolder {
+    /// As it was typed, with its links not followed.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn repos(&self) -> impl Iterator<Item = &RepoRoot> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
+
+    pub fn count(&self) -> NonZeroUsize {
+        NonZeroUsize::MIN.saturating_add(self.rest.len())
+    }
+
+    /// What kept some of it from being searched, so it may hold more repos.
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+
+    /// Whether searching the `[repos] dirs` entry `dir` reaches this folder
+    /// and finds every repo in it. An entry that finds the repos without the
+    /// folder wouldn't find the next one made there.
+    pub(crate) fn is_covered_by(&self, dir: &Path, layout: &Layout) -> bool {
+        let search = Search::of(dir, layout, MOST_READ);
+        search.reached.contains(&resolved(&self.path))
+            && self.repos().all(|repo| search.repos.contains(repo))
+    }
 }
 
 /// Joins sessions to checkouts. An entry's identity is its session name: the
@@ -511,9 +735,9 @@ impl VanishedPins {
 
 /// [`assemble`], plus the pins to drop. A pin is dropped only when no entry,
 /// no session and no repo (observed or in the catalogue) has its name, and
-/// only when discovery skipped nothing: no warning that hides agents, an
-/// unreadable catalogue dir, or no agent worktree or own folder on disk at
-/// all, which is what a different or missing worktrees root looks like.
+/// only when nothing can be missing: no warning of the discovery or the
+/// catalogue hides agents, and some agent worktree or own folder is on disk.
+/// None at all is what a different or missing worktrees root looks like.
 pub fn assemble_checked(
     obs: &Observation,
     layout: &Layout,
@@ -1104,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn the_catalogue_offers_each_dir_or_its_children_that_are_repos() {
+    fn the_catalogue_offers_each_dir_that_is_a_repo_or_the_repos_found_in_it() {
         let base = tempfile::tempdir().expect("a temp dir");
         let mk = |rel: &str| {
             let path = base.path().join(rel);
@@ -1122,7 +1346,7 @@ mod tests {
         let via_link = base.path().join("link");
         std::os::unix::fs::symlink(&single, &via_link).expect("links");
         let missing = base.path().join("nowhere");
-        let found = catalogue(&[repos.clone(), via_link, missing.clone()]);
+        let found = catalogue(&[repos.clone(), via_link, missing.clone()], &layout());
         let names: Vec<String> = found.repos.iter().map(|r| r.name().into_owned()).collect();
         assert_eq!(
             names,
@@ -1140,6 +1364,265 @@ mod tests {
             "{:?}",
             found.warnings
         );
+    }
+
+    fn made(dirs: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let base = tempfile::tempdir().expect("a temp dir");
+        let real = base.path().canonicalize().expect("exists");
+        for dir in dirs {
+            std::fs::create_dir_all(real.join(dir)).expect("creates");
+        }
+        (base, real)
+    }
+
+    /// With `worktrees` in `at` as the agent worktrees root.
+    fn layout_in(at: &Path) -> Layout {
+        Layout::new(at.join("worktrees")).expect("absolute")
+    }
+
+    fn offered(source: &Path) -> Vec<PathBuf> {
+        let found = catalogue(&[source.to_path_buf()], &layout_in(source));
+        assert!(found.warnings.is_empty(), "{:?}", found.warnings);
+        found.repos.into_iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_source_is_searched_four_levels_down_and_no_further() {
+        let (_base, at) = made(&["src/a/b/c/four/.git", "src/a/b/c/d/five/.git"]);
+        assert_eq!(offered(&at.join("src")), [at.join("src/a/b/c/four")]);
+    }
+
+    #[test]
+    fn the_search_stops_at_a_repo_and_at_a_linked_worktree() {
+        let (_base, at) = made(&["src/org/api/.git", "src/org/api/vendor/lib/.git"]);
+        std::fs::create_dir_all(at.join("src/linked/vendor/dep/.git")).expect("creates");
+        std::fs::write(at.join("src/linked/.git"), "gitdir: elsewhere").expect("writes");
+        assert_eq!(offered(&at.join("src")), [at.join("src/org/api")]);
+    }
+
+    #[test]
+    fn a_hidden_repo_is_offered_directly_in_a_source_and_no_hidden_folder_is_searched() {
+        let (_base, at) = made(&[
+            ".src/api/.git",
+            ".src/.cache/dep/.git",
+            ".src/.dots/.git",
+            ".src/org/.dots/.git",
+        ]);
+        let found = [at.join(".src/.dots"), at.join(".src/api")];
+        assert_eq!(offered(&at.join(".src")), found);
+        assert_eq!(offered(&at), [] as [PathBuf; 0]);
+    }
+
+    #[test]
+    fn a_source_that_is_a_linked_worktree_offers_the_repos_in_it() {
+        let (_base, at) = made(&["linked/dep/.git"]);
+        std::fs::write(at.join("linked/.git"), "gitdir: elsewhere").expect("writes");
+        assert_eq!(offered(&at.join("linked")), [at.join("linked/dep")]);
+    }
+
+    #[test]
+    fn a_link_is_followed_only_directly_in_a_source_and_never_loops() {
+        let (_base, at) = made(&["src/org", "far/deep/api/.git", "other/web/.git"]);
+        let link = |to: &str, from: &str| {
+            std::os::unix::fs::symlink(at.join(to), at.join(from)).expect("links");
+        };
+        link("far", "src/far");
+        link("other", "src/org/other");
+        link("src", "src/again");
+        link("src", "far/deep/back");
+        assert_eq!(offered(&at.join("src")), [at.join("far/deep/api")]);
+        let folders = ["src", "src/org", "far", "far/deep"];
+        let warnings = Search::of(&at.join("src"), &layout_in(&at), folders.len()).warnings;
+        assert!(warnings.is_empty(), "read one twice: {warnings:?}");
+    }
+
+    #[test]
+    fn a_source_with_too_many_folders_says_so_once_and_keeps_the_nearest_repos() {
+        let (_base, at) = made(&["a/deep/far/.git", "b/x", "c/x", "near/.git"]);
+        let Search {
+            repos, warnings, ..
+        } = Search::of(&at, &layout_in(&at), 2);
+        let found: Vec<PathBuf> = repos.into_iter().map(PathBuf::from).collect();
+        assert_eq!(found, [at.join("near")]);
+        assert!(
+            matches!(warnings.as_slice(), [Warning::SearchCut { dir, read: 2 }] if *dir == at),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].hides_agents());
+    }
+
+    #[test]
+    fn unreadable_folders_hide_no_other_repo_and_are_reported_once() {
+        let (_base, at) = made(&["locked", "locked too", "web/.git"]);
+        let set = |mode: u32| {
+            for dir in ["locked", "locked too"] {
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+                std::fs::set_permissions(at.join(dir), mode).expect("sets");
+            }
+        };
+        set(0o000);
+        let found = catalogue(std::slice::from_ref(&at), &layout_in(&at));
+        set(0o755);
+        assert_eq!(found.repos.len(), 1);
+        assert!(
+            matches!(
+                found.warnings.as_slice(),
+                [Warning::Catalogue { dir, .. }] if *dir == at.join("locked")
+            ),
+            "{:?}",
+            found.warnings
+        );
+        assert!(found.warnings[0].hides_agents());
+    }
+
+    #[test]
+    fn a_source_holding_the_worktrees_root_offers_nothing_agents_work_in() {
+        let (_base, at) = made(&[
+            "api/.git",
+            "worktrees/api/fix/vendor/dep/.git",
+            "worktrees/api/leftover/dep/.git",
+            "worktrees/clone/.git",
+            "worktrees/.no-repo/essay/made/.git",
+            "worktrees/.trash/old/.git",
+        ]);
+        std::fs::write(at.join("worktrees/api/fix/.git"), "gitdir: x").expect("writes");
+        assert_eq!(offered(&at), [at.join("api")]);
+    }
+
+    #[test]
+    fn a_path_is_a_repo_a_folder_of_repos_or_neither() {
+        let (_base, at) = made(&["src/org/api/.git", "src/web/.git", "empty/notes"]);
+        std::fs::write(at.join("file"), "").expect("writes");
+        let layout = layout_in(&at);
+        let kind = |dir: &str| SourceKind::of(&at.join(dir), None, &layout);
+        assert!(matches!(kind("src/web"), SourceKind::Repo(repo) if repo.name() == "web"));
+        let SourceKind::Folder(folder) = kind("empty/../src/") else {
+            panic!("holds repos");
+        };
+        assert_eq!(folder.path(), at.join("src"));
+        let names: Vec<_> = folder.repos().map(RepoRoot::name).collect();
+        assert_eq!(names, ["api", "web"]);
+        assert!(folder.warnings().is_empty());
+        for dir in ["empty", "nowhere", "file", "file/below"] {
+            assert!(matches!(kind(dir), SourceKind::Neither), "{dir}");
+        }
+        let relative = SourceKind::of(Path::new("src"), None, &layout);
+        assert!(matches!(relative, SourceKind::Neither));
+    }
+
+    #[test]
+    fn a_path_that_couldnt_be_searched_whole_says_so() {
+        let (_base, at) = made(&["some/api/.git", "some/locked", "none/locked", "locked/src"]);
+        let locked = ["some/locked", "none/locked", "locked"];
+        let set = |mode: u32| {
+            for dir in locked {
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+                std::fs::set_permissions(at.join(dir), mode).expect("sets");
+            }
+        };
+        let kind = |dir: &str| SourceKind::of(&at.join(dir), None, &layout_in(&at));
+        set(0o000);
+        let some = kind("some");
+        let unsearched = ["none", "locked", "locked/src"].map(kind);
+        set(0o755);
+        let SourceKind::Folder(folder) = some else {
+            panic!("{some:?}");
+        };
+        assert!(
+            matches!(folder.warnings(), [Warning::Catalogue { dir, .. }] if *dir == at.join("some/locked")),
+            "{:?}",
+            folder.warnings()
+        );
+        for (kind, blamed) in unsearched
+            .iter()
+            .zip(["none/locked", "locked", "locked/src"])
+        {
+            assert!(
+                matches!(kind, SourceKind::Unsearched(Warning::Catalogue { dir, .. }) if *dir == at.join(blamed)),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_whose_search_was_cut_says_so() {
+        let (_base, at) = made(&["api/.git"]);
+        for n in 0..MOST_READ {
+            std::fs::create_dir(at.join(format!("d{n}"))).expect("creates");
+        }
+        let SourceKind::Folder(folder) = SourceKind::of(&at, None, &layout_in(&at)) else {
+            panic!("holds a repo");
+        };
+        assert!(matches!(folder.warnings(), [Warning::SearchCut { .. }]));
+    }
+
+    #[test]
+    fn a_folder_where_agents_work_is_no_source() {
+        let (_base, at) = made(&[
+            "worktrees/api/leftover/dep/.git",
+            "worktrees/.no-repo/essay/made/.git",
+        ]);
+        let layout = layout_in(&at);
+        for dir in ["", "api", ".no-repo", ".no-repo/essay/made"] {
+            let kind = SourceKind::of(&layout.root().join(dir), None, &layout);
+            assert!(matches!(kind, SourceKind::Neither), "{dir}: {kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_repo_under_the_worktrees_root_is_a_source_by_its_own_path() {
+        let (_base, at) = made(&["worktrees/clone/.git", "worktrees/.no-repo/essay/.git"]);
+        let clone = at.join("worktrees/clone");
+        assert_eq!(offered(&at), [] as [PathBuf; 0]);
+        for (source, found) in [
+            (clone.clone(), vec![clone]),
+            (at.join("worktrees/.no-repo/essay"), Vec::new()),
+        ] {
+            let layout = layout_in(&at);
+            let listed = catalogue(std::slice::from_ref(&source), &layout).repos;
+            let listed: Vec<PathBuf> = listed.into_iter().map(PathBuf::from).collect();
+            assert_eq!(listed, found);
+            let kind = SourceKind::of(&source, None, &layout);
+            assert_eq!(matches!(kind, SourceKind::Repo(_)), !found.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_home_directory_and_those_above_it_are_never_searched() {
+        let (_base, at) = made(&["users/me/repos/api/.git"]);
+        let home = at.join("users/me");
+        std::os::unix::fs::symlink(&home, at.join("link")).expect("links");
+        let kind = |dir: &Path, home: &Path| SourceKind::of(dir, Some(home), &layout_in(&at));
+        for dir in [&home, &at.join("users"), &at.join("link"), Path::new("/")] {
+            let kinds = [kind(dir, &home), kind(dir, &at.join("link"))];
+            assert!(
+                matches!(kinds, [SourceKind::TooWide, SourceKind::TooWide]),
+                "{}: {kinds:?}",
+                dir.display()
+            );
+        }
+        let root = SourceKind::of(Path::new("/"), None, &layout_in(&at));
+        assert!(matches!(root, SourceKind::TooWide), "with no home");
+        assert!(matches!(
+            kind(&home.join("repos"), &home),
+            SourceKind::Folder(_)
+        ));
+        std::fs::create_dir(home.join(".git")).expect("creates");
+        assert!(matches!(kind(&home, &home), SourceKind::Repo(_)));
+    }
+
+    #[test]
+    fn a_link_back_to_what_holds_the_source_is_not_followed() {
+        let (_base, at) = made(&["users/me/repos/api/.git", "volumes/disk/web/.git"]);
+        for (to, link) in [(&at, "whole"), (&at.join("volumes"), "itself")] {
+            std::os::unix::fs::symlink(to, at.join("volumes").join(link)).expect("links");
+        }
+        let kind = SourceKind::of(&at.join("volumes"), None, &layout_in(&at));
+        let SourceKind::Folder(folder) = kind else {
+            panic!("{kind:?}");
+        };
+        let found: Vec<_> = folder.repos().map(RepoRoot::name).collect();
+        assert_eq!(found, ["web"]);
     }
 
     #[test]

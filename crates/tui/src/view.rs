@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 use agent_core::actions::Kind;
 use agent_core::config::KeyField;
 use agent_core::contents::{Contents, Held, RepoLoss, RepoWork, Tally, plural};
+use agent_core::discover::Warning;
 use agent_core::model::{Called, Entry, Head, Repo, RepoKey, Running};
 use agent_core::names::{Checkout, NameLimit, SessionName, Title};
 use agent_core::ops::{BackgroundFate, Deletes, DoomedBranch, RemovalPlan, counted_losses};
@@ -30,6 +31,7 @@ use agent_core::activity::{BackgroundCommands, Busy, counted_commands};
 use agent_core::ops::{End, Fleet, Interrupts, Restart, Stops, WouldStop};
 use agent_term::{CommandsShown, Remainder, truncate_end};
 
+use crate::cause::Cause;
 use crate::folders::Folders;
 use crate::keymap::{self, Priority, Situation, Spelling};
 use crate::marks::{Broadcast, Bulk, Marks, Skipped};
@@ -42,10 +44,11 @@ use crate::model::{
     elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars, repo_matches,
 };
 use crate::palette::Palette;
+use crate::picker::{Adding, At, Is, QUIET, RepoPicker, Unusable, count_of};
 use crate::switcher::{self, SearchField, Searchable, SwitchRow, Switcher, found_in};
 use crate::track::Compose;
 use crate::typed::{Columns, Message, Room, Wrapped, scrolled};
-use crate::update::{Pick, Picks, Untypeable, Unusable, picker_matches, untypeable};
+use crate::update::{Pick, Untypeable, picks, untypeable};
 
 mod folders;
 mod log;
@@ -300,7 +303,7 @@ pub(crate) fn shown_path(path: &Path, home: Option<&Path>) -> String {
     agent_term::printable(&display_path(path, home), agent_term::Lines::Flatten)
 }
 
-fn display_path(path: &Path, home: Option<&Path>) -> String {
+pub(crate) fn display_path(path: &Path, home: Option<&Path>) -> String {
     match home.and_then(|home| path.strip_prefix(home).ok()) {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
@@ -428,7 +431,9 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
         Overlay::None => {}
         Overlay::New(form) => draw_new(frame, m, form),
         Overlay::Switcher(switcher) => drawn.overlay_offset = draw_switcher(frame, m, switcher),
-        Overlay::Picker(query) => drawn.overlay_offset = Some(draw_picker(frame, m, query)),
+        Overlay::Picker(picker) => {
+            drawn.overlay_offset = Some(draw_picker(frame, m, picker));
+        }
         Overlay::Confirm(confirm) => draw_confirm(frame, m, confirm),
         Overlay::Move(open) => moving::draw(frame, m, open),
         Overlay::Help(help) => drawn.overlay_offset = Some(draw_help(frame, m, help)),
@@ -726,6 +731,28 @@ fn centered(frame: &mut Frame<'_>, area: Rect, lines: Vec<Line<'_>>) {
     frame.render_widget(Paragraph::new(lines).centered(), middle);
 }
 
+fn draw_no_repos(frame: &mut Frame<'_>, area: Rect) {
+    let key = |key, does| {
+        let line = Line::from(vec![
+            Span::styled(key, bold()),
+            Span::raw(format!("  {does}")),
+        ]);
+        line.left_aligned()
+    };
+    let lines = vec![
+        Line::styled("No repos yet", dim()).left_aligned(),
+        Line::default(),
+        key("p", "add a repo"),
+        key("N", "one-off"),
+    ];
+    let width = lines.iter().map(Line::width).max().unwrap_or(0);
+    let width = u16::try_from(width).unwrap_or(u16::MAX);
+    let [area] = Layout::horizontal([Constraint::Length(width)])
+        .flex(Flex::Center)
+        .areas(area);
+    centered(frame, area, lines);
+}
+
 fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
     if let Pane::Connected(c) = &m.pane {
         let show_cursor = matches!(m.focus(), Focus::Agent(_)) && c.term.modes().cursor_visible;
@@ -752,6 +779,9 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
             .windows()
             .map_or_else(|| banner(&Windows::unknown()), banner),
         (Load::Pending, ..) => Line::styled("Loading…", dim()),
+        (_, _, None) if nothing_listed(&m.view).is_none() && m.no_repo_known() => {
+            return draw_no_repos(frame, area);
+        }
         (_, _, None) => nothing_listed(&m.view).map_or_else(
             || {
                 let mut line = action("n", says("new agent").into_owned());
@@ -1093,31 +1123,48 @@ fn draw_query_list(
     title: &str,
     verb: Option<&str>,
     query: &Query,
+    around: Around,
     items: Vec<Item<'_>>,
 ) -> usize {
     let len = items.len();
-    let area = overlay_area(
-        frame,
-        60,
-        u16::try_from(len).unwrap_or(u16::MAX).saturating_add(3),
-    );
+    let mut under = u16::try_from(around.under.len()).unwrap_or(u16::MAX);
+    let mut after = u16::try_from(around.after.len()).unwrap_or(u16::MAX);
+    let height = u16::try_from(len).unwrap_or(u16::MAX);
+    let height = height.saturating_add(under).saturating_add(after);
+    let area = overlay_area(frame, 60, height.saturating_add(3));
     clear_around(frame, area);
     let keys: Vec<(&str, &str)> = verb
         .map(|verb| ("⏎", verb))
         .into_iter()
-        .chain([("Esc", "close")])
+        .chain(around.keys)
         .collect();
     let block = overlay_block(title, hints(&keys), dim());
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let [input, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
-    let list = list.inner(ratatui::layout::Margin::new(1, 0));
+    // The row `⏎` acts on comes before what is said around it.
+    let around_rows = inner.height.saturating_sub(if len > 0 { 2 } else { 1 });
+    under = under.min(around_rows);
+    after = after.min(around_rows - under);
+    let [input, beneath, list, last] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(under),
+        Constraint::Min(0),
+        Constraint::Length(after),
+    ])
+    .areas(inner);
+    let margin = ratatui::layout::Margin::new(1, 0);
+    frame.render_widget(Paragraph::new(around.after), last.inner(margin));
+    frame.render_widget(Paragraph::new(around.under), beneath.inner(margin));
+    let list = list.inner(margin);
     let room = usize::from(input.width).saturating_sub(" › ".width() + 1);
-    let prompt = Line::from(vec![
+    let mut prompt = Line::from(vec![
         Span::styled(" › ", accent()),
         Span::raw(truncate_start(&query.text, room)),
         Span::styled("█", dim()),
     ]);
+    if query.text.is_empty() {
+        prompt.push_span(Span::styled(truncate_end(around.placeholder, room), dim()));
+    }
     frame.render_widget(Paragraph::new(prompt), input);
 
     let index = query.index(len);
@@ -1178,7 +1225,13 @@ fn draw_switcher(frame: &mut Frame<'_>, m: &Model, switcher: &Switcher) -> Optio
             )),
         })
         .collect();
-    Some(draw_query_list(frame, "Switch", verb, query, items))
+    let around = Around {
+        placeholder: "",
+        under: Vec::new(),
+        after: Vec::new(),
+        keys: vec![("Esc", "close")],
+    };
+    Some(draw_query_list(frame, "Switch", verb, query, around, items))
 }
 
 fn switcher_row<'a>(
@@ -1272,66 +1325,154 @@ fn around(text: &str, query: &str, width: usize) -> String {
 /// Columns a branch or a title needs to be worth showing cut.
 const CUT_MIN: usize = 4;
 
-/// Every row says where its repo is (DIM), since a name alone can't tell
-/// two clones apart, and a listed row its live count before that. A typed
-/// path keeps its end. With no rows, the one row says why.
-fn draw_picker(frame: &mut Frame<'_>, m: &Model, query: &Query) -> usize {
-    let matches = picker_matches(m, &query.text);
-    let rows = matches.rows();
-    let verb = query.pick(rows).map(Pick::verb);
+/// What a query box has besides its query and rows.
+struct Around {
+    /// Said in the empty field.
+    placeholder: &'static str,
+    under: Vec<Line<'static>>,
+    /// Said after the rows.
+    after: Vec<Line<'static>>,
+    /// After what `⏎` does.
+    keys: Vec<(&'static str, &'static str)>,
+}
+
+fn draw_picker(frame: &mut Frame<'_>, m: &Model, picker: &RepoPicker) -> usize {
+    let field = &picker.field;
+    let text = field.text();
+    let picks = picks(m, picker);
+    let verb = field.query().pick(&picks).map(Pick::verb);
     let width = usize::from(centred(frame, 60, 5).width).saturating_sub(QUERY_ROW_INSET);
-    // A place never takes more than half the row, so the name stays legible.
-    let place = |path: &Path| {
-        truncate_start(
-            &path
-                .parent()
-                .map_or_else(String::new, |p| display_path(p, m.home.as_deref())),
-            width / 2,
-        )
+    let most_rows = usize::from(frame.area().height.saturating_sub(MARGIN_ROWS + 3));
+    let placeholder = if m.no_repo_known() {
+        "path to a repo, or a folder of them"
+    } else {
+        "a repo's name, or a path"
     };
-    let mut items: Vec<Item<'_>> = rows
-        .iter()
-        .map(|pick| match pick {
-            Pick::Listed(root) => {
-                let key = RepoKey::Root(root.clone());
-                let repo = m.snapshot().and_then(|snapshot| snapshot.repo(&key));
-                let live = repo.map_or(0, |repo| repo.counts().live);
-                let mut right = Vec::new();
-                if live > 0 {
-                    right.push(Span::raw(format!("{} {live}  ", symbol(Symbol::Idle))));
-                }
-                right.push(Span::styled(place(root.path()), dim()));
-                (highlighted(&root.name(), &query.text, Style::new()), right)
-            }
-            Pick::Found(root) => (
-                highlighted(&root.name(), &query.text, Style::new()),
-                vec![Span::styled(place(root.path()), dim())],
-            ),
-            Pick::Path(path) => {
-                let right = Span::styled("add its repo", dim());
-                let room = width.saturating_sub(right.width() + 1);
-                (
-                    vec![Span::raw(truncate_start(
-                        &display_path(path, m.home.as_deref()),
-                        room,
-                    ))],
-                    vec![right],
-                )
-            }
-        })
-        .collect();
-    match matches {
-        Picks::Rows(_) => {}
-        Picks::NoMatch => items.push((vec![Span::styled("no match", dim())], Vec::new())),
-        Picks::Unusable(why) => {
-            let text = match why {
-                Unusable::UserHome => "~user paths aren't supported",
-                Unusable::NoHome => "~ needs HOME set",
-            };
-            items.push((vec![Span::styled(text, error())], Vec::new()));
-        }
+    let keys = if let Some(open) = field.folders().open() {
+        folders::keys(open, text)
+    } else {
+        let tab = field.completable(m).map(|_| ("Tab", "complete"));
+        tab.into_iter().chain([("Esc", "close")]).collect()
+    };
+    let (items, after) = picker_says(m, picker, &picks, width);
+    let around = Around {
+        placeholder,
+        under: folders::under(field.folders(), text, m.clock.wall(), width, most_rows),
+        after,
+        keys,
+    };
+    draw_query_list(frame, "Repos", verb, field.query(), around, items)
+}
+
+/// The rows, and what is said after them.
+fn picker_says(
+    m: &Model,
+    picker: &RepoPicker,
+    picks: &[Pick],
+    width: usize,
+) -> (Vec<Item<'static>>, Vec<Line<'static>>) {
+    let text = picker.field.text();
+    let folders = picker.field.folders();
+    if folders.open().is_some() {
+        return (Vec::new(), Vec::new());
     }
-    draw_query_list(frame, "Repos", verb, query, items)
+    let only = |why, style| vec![(vec![Span::styled(why, style)], Vec::new())];
+    let rows = || picks.iter().map(|pick| picker_row(m, pick, text, width));
+    let (path, is) = match picker.at() {
+        At::Name if picks.is_empty() && !text.is_empty() => {
+            return (only("no match", dim()), Vec::new());
+        }
+        At::Name => return (rows().collect(), Vec::new()),
+        At::Unusable(Unusable::UserHome) => {
+            return (only("~user paths aren't supported", error()), Vec::new());
+        }
+        At::Unusable(Unusable::NoHome) => {
+            return (only("~ needs HOME set", error()), Vec::new());
+        }
+        At::Path { path, is } => (path, is),
+    };
+    let row = |detail: &str| vec![path_row(m, path, detail, width)];
+    // The folders under the field say why there are none.
+    let nothing = |detail| match folders {
+        Folders::Without { .. } => Vec::new(),
+        Folders::Unasked | Folders::Open(_) => row(detail),
+    };
+    let going_on = |doing| row(&format!("{} {doing}", spinner(m.clock.wall())));
+    let kept = |why: &Warning| wrapped(&unsearched(m, why), warning(), width);
+    let failed = |why: &Cause| wrapped(&why.says(m), error(), width);
+    let (items, said) = match is {
+        Is::Due(_) => (row(""), Vec::new()),
+        Is::Awaited { since } if m.clock.mono() < *since + QUIET => (row(""), Vec::new()),
+        Is::Awaited { .. } => (going_on("reading"), Vec::new()),
+        Is::Repo(_) => (rows().collect(), Vec::new()),
+        Is::Folder { folder, adding } => {
+            let config = display_path(&m.config_path, m.home.as_deref());
+            let adds = wrapped(&format!("Adds the folder to {config}"), dim(), width);
+            let partly = folder.warnings().iter().flat_map(kept);
+            match adding {
+                Adding::Unasked => (rows().collect(), partly.chain(adds).collect()),
+                Adding::Asked(_) => (going_on("adding"), partly.chain(adds).collect()),
+                Adding::Failed(why) => {
+                    let why = failed(why).into_iter();
+                    (rows().collect(), why.chain(adds).collect())
+                }
+            }
+        }
+        Is::Unsearched(why) => (nothing("no repo found"), kept(why)),
+        Is::TooWide => (nothing("type a folder in it"), Vec::new()),
+        Is::Neither => (nothing("no repo there"), Vec::new()),
+        Is::Failed(why) => (nothing(""), failed(why)),
+    };
+    let gap = (!said.is_empty()).then(Line::default);
+    (items, gap.into_iter().chain(said).collect())
+}
+
+fn unsearched(m: &Model, why: &Warning) -> String {
+    match why {
+        Warning::SearchCut { read, .. } => format!("only the first {read} folders were searched"),
+        Warning::Catalogue { dir, error } => {
+            let dir = display_path(dir, m.home.as_deref());
+            format!("can't read {dir}: {}", error.kind())
+        }
+        other => other.to_string(),
+    }
+}
+
+/// A typed path, which keeps its end, and what is said of it.
+fn path_row(m: &Model, path: &Path, detail: &str, width: usize) -> Item<'static> {
+    let room = width.saturating_sub(detail.width() + 2);
+    let path = truncate_start(&display_path(path, m.home.as_deref()), room);
+    let detail = Span::styled(format!("  {detail}"), dim());
+    (vec![Span::raw(path), detail], Vec::new())
+}
+
+/// Says where a repo is (DIM), since a name alone can't tell two clones
+/// apart, and a listed one's live count before that.
+fn picker_row(m: &Model, pick: &Pick, text: &str, width: usize) -> Item<'static> {
+    // A place never takes more than half the row, so the name stays legible.
+    let place = |repo: &Path| {
+        let parent = repo.parent();
+        let parent = parent.map_or_else(String::new, |p| display_path(p, m.home.as_deref()));
+        Span::styled(truncate_start(&parent, width / 2), dim())
+    };
+    match pick {
+        Pick::Listed(root) => {
+            let key = RepoKey::Root(root.clone());
+            let repo = m.snapshot().and_then(|snapshot| snapshot.repo(&key));
+            let live = repo.map_or(0, |repo| repo.counts().live);
+            let mut right = Vec::new();
+            if live > 0 {
+                right.push(Span::raw(format!("{} {live}  ", symbol(Symbol::Idle))));
+            }
+            right.push(place(root.path()));
+            (highlighted(&root.name(), text, Style::new()), right)
+        }
+        Pick::Found(root) => (
+            highlighted(&root.name(), text, Style::new()),
+            vec![place(root.path())],
+        ),
+        Pick::Folder(folder) => path_row(m, folder.path(), &count_of(folder), width),
+    }
 }
 
 /// `text` split into rows of at most `width` columns, breaking at spaces
@@ -1405,8 +1546,8 @@ fn draw_new(frame: &mut Frame<'_>, m: &Model, form: &NewAgent) {
 
     lines.push(repo_line(m, form, &derived, &fields, inner));
     let folders = folders::under(
-        &form.folders,
-        &form.repo.text,
+        form.repo.folders(),
+        form.repo.text(),
         m.clock.wall(),
         inner.saturating_sub(8),
         usize::from(frame.area().height.saturating_sub(4)).saturating_sub(lines.len()),
@@ -1761,13 +1902,16 @@ fn repo_line(
     let mut right = Vec::new();
     match &derived.repo_input {
         _ if attaching => {
-            repo.push(Span::styled(form.repo.text.clone(), dim()));
+            repo.push(Span::styled(form.repo.text().to_owned(), dim()));
             repo.push(Span::styled("unused: it already exists", dim()));
         }
         RepoInput::Default(root) => {
             repo.push(fields.cursor(Field::Repo));
             match root {
                 Some(root) => repo.push(Span::styled(root.name().into_owned(), dim())),
+                None if m.no_repo_known() => {
+                    repo.push(Span::styled("path to a repo, like ~/code/shop", dim()));
+                }
                 None => repo.push(Span::styled("none selected", dim())),
             }
             let linked = match &derived.target {
@@ -1781,14 +1925,14 @@ fn repo_line(
                         warning(),
                     ));
                 }
-                _ if fields.focus == Some(Field::Repo) => {
+                _ if fields.focus == Some(Field::Repo) && !m.no_repo_known() => {
                     right.push(Span::styled("type to search · ~/path", dim()));
                 }
                 _ => {}
             }
         }
         RepoInput::Search(found) => {
-            repo.push(Span::raw(form.repo.text.clone()));
+            repo.push(Span::raw(form.repo.text().to_owned()));
             match (derived.completion.clone(), found) {
                 (Some(rest), _) => {
                     repo.push(fields.cursor(Field::Repo));
@@ -1803,31 +1947,31 @@ fn repo_line(
                     repo.push(Span::styled("  no repo matches", red));
                 }
             }
-            let count = repo_matches(m.snapshot(), &m.catalogue, &form.repo.text).len();
+            let count = repo_matches(m.snapshot(), m.catalogue(), form.repo.text()).len();
             if form.focus == Field::Repo && count > 1 {
                 right.push(Span::styled(
-                    format!("↑↓ {} of {count}", form.repo.index(count) + 1),
+                    format!("↑↓ {} of {count}", form.repo.query().index(count) + 1),
                     dim(),
                 ));
             }
         }
         path @ (RepoInput::Checking(_) | RepoInput::Path(_) | RepoInput::Missing(_)) => {
             let missing = matches!(
-                (path, &form.folders),
+                (path, form.repo.folders()),
                 (RepoInput::Missing(_), Folders::Unasked)
             );
             let why = if missing { "  no such directory" } else { "" };
             let room = inner.saturating_sub(9 + why.width());
             repo.push(Span::raw(if fields.focus == Some(Field::Repo) {
-                truncate_start(&form.repo.text, room)
+                truncate_start(form.repo.text(), room)
             } else {
-                form.repo.text.clone()
+                form.repo.text().to_owned()
             }));
             repo.push(fields.cursor(Field::Repo));
             repo.push(Span::styled(why, red));
         }
         RepoInput::Unsupported => {
-            repo.push(Span::raw(form.repo.text.clone()));
+            repo.push(Span::raw(form.repo.text().to_owned()));
             repo.push(fields.cursor(Field::Repo));
             repo.push(Span::styled("  ~user paths aren't supported", red));
         }
@@ -1854,8 +1998,8 @@ fn form_keys<'a>(m: &Model, form: &'a NewAgent, derived: &Derived, room: usize) 
             Span::styled(" background", dim()),
         ];
     }
-    if let Some(open) = form.folders.open() {
-        return self::hints(&folders::keys(open, &form.repo.text));
+    if let Some(open) = form.repo.folders().open() {
+        return self::hints(&folders::keys(open, form.repo.text()));
     }
     let enter = match &derived.submission {
         Submission::Ready(launch) => Some(launch.verb()),
@@ -1863,7 +2007,7 @@ fn form_keys<'a>(m: &Model, form: &'a NewAgent, derived: &Derived, room: usize) 
     };
     let mut hints: Vec<Hint<'_>> = Vec::new();
     hints.extend(enter.map(|enter| ranked("⏎", enter, 9)));
-    let path = form.focus == Field::Repo && form.completable(m).is_some();
+    let path = form.focus == Field::Repo && form.repo.completable(m).is_some();
     let completes = path || form.focus == Field::Repo && derived.completion.is_some();
     hints.push(if completes {
         ranked("Tab", "complete", 8)

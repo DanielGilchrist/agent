@@ -2373,6 +2373,30 @@ pub enum StoreError {
     Corrupt { path: PathBuf, detail: String },
 }
 
+/// Why the config wasn't replaced. It is as it was.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplaceError {
+    #[error("{} changed while it was being saved", .0.display())]
+    Changed(PathBuf),
+    #[error("{} is read-only", .0.display())]
+    ReadOnly(PathBuf),
+    #[error("{} has other hard links, which wouldn't get the change", .0.display())]
+    HardLinked(PathBuf),
+    #[error("writing {}: {error}", .path.display())]
+    Io { path: PathBuf, error: io::Error },
+}
+
+/// The config the user writes by hand.
+pub trait ConfigFile: Send + Sync {
+    fn path(&self) -> &Path;
+
+    /// `None` when there is no file.
+    fn text(&self) -> io::Result<Option<String>>;
+
+    /// Refused when the file no longer holds `seen`.
+    fn replace(&self, seen: Option<&str>, text: &str) -> Result<(), ReplaceError>;
+}
+
 /// A one-time message to the user, shown once per state directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hint {

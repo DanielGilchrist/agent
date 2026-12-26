@@ -10,6 +10,7 @@ mod model;
 mod moving;
 mod output;
 mod palette;
+mod picker;
 pub mod probe;
 mod review;
 mod switcher;
@@ -337,12 +338,13 @@ impl Runtime {
         emulator: EmulatorFactory,
         editor: Result<Editor, EditorError>,
         sources: Sources,
+        home: Option<PathBuf>,
         keys: Keyboard,
     ) -> (Self, Receiver<Msg>) {
         let (msgs, inbox) = mpsc::channel();
         let (input, input_ctl) = mpsc::channel();
         spawn_input(msgs.clone(), input_ctl);
-        let workers = worker::spawn(Arc::clone(&backend), sources, msgs);
+        let workers = worker::spawn(Arc::clone(&backend), sources, home, msgs);
         let _ = workers.refresh.send(());
         let rt = Self {
             backend,
@@ -569,6 +571,8 @@ impl Runtime {
                     edit,
                 } => self.workers.suggest_name(prompt, harness, edit),
                 Effect::ReadFolders(read) => self.workers.read_folders(read),
+                Effect::LookAt(path) => self.workers.look_at(path),
+                Effect::AddSource(new) => self.workers.add_source(new),
                 Effect::LookUpBranch { pr, ticket } => self.workers.look_up_branch(pr, ticket),
                 Effect::ListPullRequests(ask) => self.workers.list_pull_requests(ask),
                 Effect::Attach { name, ticket } => {
@@ -599,13 +603,7 @@ impl Runtime {
                     }
                 }
                 Effect::Pty { to, bytes } => type_into(m, &to, bytes),
-                Effect::Bell => {
-                    use std::io::Write;
-                    let _ = terminal
-                        .backend_mut()
-                        .write_all(b"\x07")
-                        .and_then(|()| terminal.backend_mut().flush());
-                }
+                Effect::Bell => ring(terminal),
                 Effect::TerminalEvent { name, value } => {
                     if let Err(e) = set_user_var(terminal, name.as_str(), value.as_bytes()) {
                         m.error(format!("sending {}: {e}", name.as_str()));
@@ -750,6 +748,12 @@ impl Runtime {
     }
 }
 
+fn ring(terminal: &mut DefaultTerminal) {
+    use std::io::Write;
+    let backend = terminal.backend_mut();
+    let _ = backend.write_all(b"\x07").and_then(|()| backend.flush());
+}
+
 pub fn run(options: Options) -> Result<()> {
     clear_stale_transcripts(&std::env::temp_dir(), TRANSCRIPT_KEPT, Moment::now().wall());
     let label = options
@@ -808,6 +812,7 @@ fn event_loop(
         options.emulator,
         options.editor,
         options.config.sources.clone(),
+        options.home.clone(),
         keys,
     );
 
@@ -831,6 +836,7 @@ fn event_loop(
     load_closed(&mut m, rt.backend.store.as_ref());
     m.actions = options.config.actions;
     m.palette = palette;
+    m.config_path = rt.backend.config.path().to_path_buf();
     let mut last_refresh = m.clock.mono();
     let mut last_selection = None;
     let mut last_title = String::new();
