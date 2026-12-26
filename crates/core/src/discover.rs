@@ -1613,7 +1613,7 @@ mod tests {
 
     #[test]
     fn a_link_back_to_what_holds_the_source_is_not_followed() {
-        let (_base, at) = made(&["users/me/repos/api/.git", "volumes/disk/web/.git"]);
+        let (_base, at) = made(&["users/api/.git", "volumes/disk/web/.git"]);
         for (to, link) in [(&at, "whole"), (&at.join("volumes"), "itself")] {
             std::os::unix::fs::symlink(to, at.join("volumes").join(link)).expect("links");
         }
