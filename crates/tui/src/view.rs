@@ -1002,6 +1002,8 @@ fn overlay_area(frame: &Frame<'_>, width: u16, height: u16) -> Rect {
     centred(frame, width, height.max(5))
 }
 
+/// Rows of the screen [`centred`] leaves around a box.
+const MARGIN_ROWS: u16 = 2;
 /// The least a box is drawn at, margin or not: a border around one row.
 const MIN_BOX: (u16, u16) = (8, 3);
 const TALK_WIDTH: u16 = 72;
@@ -1023,7 +1025,7 @@ fn centred(frame: &Frame<'_>, width: u16, height: u16) -> Rect {
     let area = frame.area();
     let width = box_width(area.width, width);
     let height = height
-        .min(area.height.saturating_sub(2))
+        .min(area.height.saturating_sub(MARGIN_ROWS))
         .max(height.min(MIN_BOX.1))
         .min(area.height);
     let [area] = Layout::horizontal([Constraint::Length(width)])
@@ -1907,6 +1909,14 @@ enum After {
 }
 
 impl Heading {
+    fn of(called: Mention) -> Self {
+        Self::Agent {
+            before: String::new(),
+            called,
+            after: After::Nothing,
+        }
+    }
+
     fn about(before: &str, called: Mention) -> Self {
         Self::Agent {
             before: format!("{before} "),

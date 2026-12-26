@@ -5348,32 +5348,48 @@ mod tests {
     fn the_field_of_a_move_says_where_it_goes_or_why_it_cannot_at_every_size() {
         let refused = "/src/stats already exists. Move it aside first";
         let long = format!("/{}end", "deep/".repeat(60));
+        for size in [(60, 24), (40, 24)] {
+            let shown = move_screen("pull stats", size, |m| move_field(m, "stats", &long));
+            let says = ["Moves this agent to", "…", "deep/end", "⏎ next"];
+            assert_says(&shown, &says, &format!("{size:?}"));
+        }
         for size in SIZES {
             let context = format!("{size:?}");
-            for (typed, says) in [
+            for (typed, enter, says) in [
                 (
                     "",
-                    [
-                        "a name in /src, a path, or a repo you have",
-                        "▌agent-tui0  /src/agent-tui0",
-                    ],
+                    false,
+                    ["new repo name, or one you have", " agent-tui0 "],
                 ),
-                ("ideas", ["▌new repo  /src/ideas", "⏎ check"]),
-                ("../x", ["▌new repo  /x", "⏎ check"]),
-                (long.as_str(), ["deep/end", "⏎ check"]),
-                ("/a/", ["type a name for the new repo", "Tab complete"]),
-                ("~bob/x", ["only your own ~ is understood", "Esc close"]),
+                (
+                    "ideas",
+                    true,
+                    ["▌ideas  new repo", "Moves this agent to /src/ideas"],
+                ),
+                ("../x", true, ["▌../x  new repo", "Moves this agent to /x"]),
+                (long.as_str(), true, ["Moves this agent to", "deep/end"]),
+                (
+                    "/a/",
+                    false,
+                    ["type a name for the new repo", "Tab complete"],
+                ),
+                (
+                    "~bob/x",
+                    false,
+                    ["only your own ~ is understood", "Esc close"],
+                ),
             ] {
                 let shown = move_screen("pull stats", size, |m| move_field(m, "stats", typed));
-                assert_says(&shown, &["Move pull stats", "to › "], &context);
+                assert_says(&shown, &["╭ pull stats ", "to › "], &context);
                 assert_says(&shown, &says, &context);
-                assert_eq!(shown.contains("⏎ check"), says[1] == "⏎ check", "{shown}");
+                assert_eq!(shown.contains("⏎ next"), enter, "{typed}: {shown}");
             }
             let shown = move_screen("pull stats", size, |m| {
                 let refused = Some(Cause::message(refused.into()));
                 move_box(m, "stats", "stats", Stage::Typing { refused })
             });
-            assert_says(&shown, &[refused, "⏎ check"], &context);
+            assert_says(&shown, &[refused, "⏎ next"], &context);
+            assert!(!shown.contains("Moves this agent"), "{shown}");
             let shown = move_screen("pull stats", size, |m| {
                 let (to, ticket) = (long.clone().into(), m.ticket());
                 move_box(m, "stats", &long, Stage::Checking { to, ticket })
@@ -5388,14 +5404,14 @@ mod tests {
         let mut m = crate::fixtures::fleet_doing(0, &[("stats", Some("pull stats"))]);
         m.overlay = move_field(&m, "stats", "");
         let shown = screen(&render(&mut m, (80, 24))).join("\n");
-        assert_says(&shown, &["to ›  a path  "], "no repos");
+        assert_says(&shown, &["to ›  new repo path  "], "no repos");
     }
 
     #[test]
     fn the_field_of_a_move_lists_the_repos_that_match_and_counts_them_at_every_size() {
         for size in SIZES {
             let context = format!("{size:?}");
-            let screen_with = |typed: &str, more: usize, down: isize| {
+            let screen_with = |typed: &str, more: usize, down: Option<isize>| {
                 move_screen("pull stats", size, |m| {
                     let path = |n| format!("/found/{}zoo{n}", "deep/".repeat(20));
                     let found = (0..more).map(|n| agent_core::paths::RepoRoot::new(path(n).into()));
@@ -5403,66 +5419,160 @@ mod tests {
                     let Overlay::Move(mut open) = move_field(m, "stats", typed) else {
                         panic!("the box");
                     };
-                    open.step(m, down);
+                    if let Some(down) = down {
+                        open.step(m, down);
+                    }
                     Overlay::Move(open)
                 })
             };
-            let shown = screen_with("zoo", 2, 0);
-            let rows = ["▌new repo  /src/zoo", " zoo0  …", "deep/zoo1"];
+            let shown = screen_with("zoo", 2, Some(0));
+            let rows = ["▌zoo  new repo", " zoo0 ", " zoo1 "];
             assert_says(&shown, &rows, &context);
-            let keys = ["⏎ check", "↑↓ choose", "Esc close"];
+            assert!(!shown.contains("deep/"), "{shown}");
+            let keys = ["⏎ next", "↑↓ choose", "Esc close"];
             assert_says(&shown, &keys, &context);
             assert!(!shown.contains(" of 3"), "{shown}");
-            let shown = screen_with("zoo", 2, 2);
-            assert_says(&shown, &[" new repo", "▌zoo1", "⏎ continue"], &context);
-            let shown = screen_with("zoo", 20, 20);
-            assert_says(&shown, &["▌zoo19", "21 of 21", "⏎ continue"], &context);
-            let shown = screen_with("ideas", 0, 0);
-            assert_says(&shown, &["▌new repo  /src/ideas"], &context);
+            let shown = screen_with("zoo", 2, Some(2));
+            let says = [
+                "▌zoo1",
+                "Starts a second agent in zoo1. This one stays.",
+                "⏎ next",
+            ];
+            assert_says(&shown, &says, &context);
+            let shown = screen_with("zoo", 20, Some(20));
+            let says = ["▌zoo19", "21 of 21", "This one stays.", "⏎ next"];
+            assert_says(&shown, &says, &context);
+            let shown = screen_with("", 20, None);
+            assert_says(&shown, &[" more", "↑↓ choose"], &context);
+            for not in ["▌", "⏎", "Starts a second agent"] {
+                let field = shown.split("to › ").nth(1).expect("the field");
+                let field = field.split('╯').next().expect("its box");
+                assert!(!field.contains(not), "{not}: {shown}");
+            }
+            let shown = screen_with("ideas", 0, None);
+            assert_says(&shown, &["▌ideas  new repo"], &context);
             assert!(!shown.contains("choose"), "{shown}");
         }
     }
 
-    #[test]
-    fn a_path_typed_in_full_is_not_repeated_under_the_field() {
-        for size in SIZES {
-            let context = format!("{size:?}");
-            let shown = |typed: &str, stage| {
-                move_screen("pull stats", size, |m| {
-                    m.home = Some("/home/d".into());
-                    let known = agent_core::paths::RepoRoot::new("/home/d/known".into());
-                    m.catalogue = vec![known.expect("absolute")];
-                    move_box(m, "stats", typed, stage)
-                })
+    /// The box with `zoo` typed or nothing, over 20 repos named after it,
+    /// `down` rows from the top.
+    fn move_among_zoos(size: (u16, u16), typed: &str, down: Option<isize>) -> String {
+        move_screen("pull stats", size, |m| {
+            let paths = (0..20).map(|n| format!("/found/zoo{n}"));
+            let found = paths.map(|path| agent_core::paths::RepoRoot::new(path.into()));
+            let found = found.into_iter().collect::<Result<_, _>>();
+            m.catalogue = found.expect("absolute");
+            let Overlay::Move(mut open) = move_field(m, "stats", typed) else {
+                panic!("the box");
             };
-            let typing = || Stage::Typing { refused: None };
-            for typed in ["~/rep", "/home/d/rep", "/srv/rep"] {
-                let shown = shown(typed, typing());
-                assert_says(&shown, &["▌new repo  ", "⏎ check"], &context);
-                assert_eq!(shown.matches("/rep").count(), 1, "{shown}");
+            if let Some(down) = down {
+                open.step(m, down);
             }
-            for typed in ["~/known", "~/known/"] {
-                let shown = shown(typed, typing());
-                assert_says(&shown, &["▌known  a repo you have", "⏎ continue"], &context);
-                assert_eq!(shown.matches("~/known").count(), 1, "{shown}");
+            Overlay::Move(open)
+        })
+    }
+
+    #[test]
+    fn the_box_of_a_move_keeps_its_height_as_the_highlight_moves() {
+        for size in [(200, 50), (80, 24), (80, 16), (80, 12)] {
+            for typed in ["", "zoo"] {
+                let edges = |down| {
+                    let shown = move_among_zoos(size, typed, down);
+                    let at = |edge: &str| shown.lines().position(|line| line.contains(edge));
+                    (at("╭ pull stats "), at("Esc close"))
+                };
+                let untouched = edges(None);
+                for down in [0, 1, 5, 20] {
+                    assert_eq!(edges(Some(down)), untouched, "{typed:?} {down} at {size:?}");
+                }
             }
-            let named = shown("known", typing());
-            assert_says(&named, &["known  ~/known"], &context);
         }
     }
 
     #[test]
-    fn the_empty_field_keeps_what_can_go_in_it_beside_a_long_usual_directory() {
+    fn a_short_window_shows_the_highlight_and_all_of_what_it_leads_to() {
+        for size in [(80, 16), (80, 12)] {
+            let shown = move_among_zoos(size, "zoo", Some(5));
+            let says = ["▌zoo4", "Starts a second agent in zoo4. This one stays."];
+            assert_says(&shown, &says, &format!("{size:?}"));
+            let shown = move_among_zoos(size, "zoo", Some(0));
+            let says = ["▌zoo  new repo", "Moves this agent to /src/zoo"];
+            assert_says(&shown, &says, &format!("{size:?}"));
+        }
+    }
+
+    #[test]
+    fn a_long_new_path_keeps_its_name_on_its_row() {
+        let long = format!("/{}ideas", "deep/".repeat(60));
+        for size in SIZES {
+            let shown = move_screen("pull stats", size, |m| move_field(m, "stats", &long));
+            let says = ["▌…", "deep/ideas  new repo"];
+            assert_says(&shown, &says, &format!("{size:?}"));
+        }
+    }
+
+    #[test]
+    fn repos_that_share_a_name_are_the_only_rows_that_show_their_paths() {
         for size in SIZES {
             let shown = move_screen("pull stats", size, |m| {
-                let Overlay::Move(mut open) = move_field(m, "stats", "") else {
+                let paths = ["/far/zoo", "/near/zoo", "/near/zebra"];
+                let found = paths.map(|path| agent_core::paths::RepoRoot::new(path.into()));
+                let found = found.into_iter().collect::<Result<_, _>>();
+                m.catalogue = found.expect("absolute");
+                let Overlay::Move(mut open) = move_field(m, "stats", "z") else {
                     panic!("the box");
                 };
-                open.usual = Some(format!("/{}end", "deep/".repeat(20)).into());
+                open.step(m, 1);
                 Overlay::Move(open)
             });
-            let says = ["a name in …", "deep/end, a path, or a repo you have"];
+            let says = [
+                "▌zoo  /far/zoo",
+                " zoo  /near/zoo",
+                " zebra ",
+                "Starts a second agent in /far/zoo. This one stays.",
+            ];
             assert_says(&shown, &says, &format!("{size:?}"));
+            assert!(!shown.contains("/near/zebra"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_highlighted_folder_of_a_move_shows_in_a_short_window() {
+        let names = (10..40).map(|n| format!("rep{n}")).collect::<Vec<_>>();
+        for size in [(80, 16), (80, 12)] {
+            let shown = move_screen("pull stats", size, |m| {
+                let field = move_field(m, "stats", "/a/re");
+                let mut overlay = with_folders(m, field, "/a/re", Some(Ok(names.clone())));
+                let Overlay::Move(open) = &mut overlay else {
+                    panic!("the box");
+                };
+                let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+                for _ in 0..9 {
+                    open.folders.press(&down, "/a/re", None);
+                }
+                overlay
+            });
+            assert_says(&shown, &["▌rep19/", " 10 of 30"], &format!("{size:?}"));
+        }
+    }
+
+    #[test]
+    fn a_long_path_in_the_sentence_keeps_its_full_stop_beside_it() {
+        let far = format!("/{}zoo", "deep/".repeat(30));
+        for size in SIZES {
+            let shown = move_screen("pull stats", size, |m| {
+                let paths = [far.as_str(), "/near/zoo"];
+                let found = paths.map(|path| agent_core::paths::RepoRoot::new(path.into()));
+                let found = found.into_iter().collect::<Result<_, _>>();
+                m.catalogue = found.expect("absolute");
+                let Overlay::Move(mut open) = move_field(m, "stats", "z") else {
+                    panic!("the box");
+                };
+                open.step(m, 1);
+                Overlay::Move(open)
+            });
+            assert_says(&shown, &["▌zoo", "deep/zoo."], &format!("{size:?}"));
         }
     }
 
@@ -5550,14 +5660,20 @@ mod tests {
                     "Esc back",
                 ];
                 assert_says(&two, &keys, &context);
-                for not in ["new repo", "check", "no such directory", "⏎ create"] {
+                for not in [
+                    "new repo",
+                    "Moves this",
+                    "⏎ next",
+                    "no such directory",
+                    "⏎ create",
+                ] {
                     assert!(!two.contains(not), "{not}: {two}");
                 }
                 let many = shown("/a/re", Some(Ok(named(30))));
                 assert_says(&many, &["▌rep10/", " rep17/", " 1 of 30"], &context);
                 let reading = shown("/a/re", None);
                 assert_says(&reading, &[" reading /a/", "Esc cancel"], &context);
-                assert!(!reading.contains("⏎ check"), "{reading}");
+                assert!(!reading.contains("⏎ next"), "{reading}");
                 for (why, says) in [
                     (NoFolders::NoMatch, "no folder matches"),
                     (NoFolders::TooMany, "too many folders to list"),
@@ -5755,15 +5871,14 @@ mod tests {
             };
             let context = format!("{size:?}");
             let empty = shown("");
-            let says = ["to ›  a repo you have  ", "▌agent-tui0", "⏎ continue"];
+            let says = ["to ›  a repo you have  ", " agent-tui0 ", "↑↓ choose"];
             assert_says(&empty, &says, &context);
             assert_says(&shown("/a/"), &[refused], &context);
             let new = shown("ideas");
             assert_says(&new, &[refused, "new repo", "Esc close"], &context);
             let repo = shown(&listed);
-            assert_says(&repo, &["⏎ continue"], &context);
+            assert_says(&repo, &["⏎ next"], &context);
             assert!(!repo.contains(refused), "{repo}");
-            assert!(!repo.contains("⏎ check"), "{repo}");
             assert!(!empty.contains(refused), "{empty}");
             assert!(!new.contains("⏎"), "{new}");
         }

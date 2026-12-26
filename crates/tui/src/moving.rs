@@ -43,6 +43,20 @@ impl To {
     }
 }
 
+/// What `⏎` does in the box while it is being typed in.
+pub enum Enter {
+    /// Works out what moving to this new repo would do. `refused` is why that
+    /// was refused when last asked.
+    Plan {
+        to: PathBuf,
+        refused: Option<Cause>,
+    },
+    /// Opens the form for another agent in this repo.
+    Continue(RepoRoot),
+    Refused(Cause),
+    Nothing,
+}
+
 pub enum Stage {
     Typing {
         /// Why what is typed was refused, until it is edited.
@@ -100,28 +114,47 @@ impl MoveBox {
         (m.own_session.as_ref() == Some(&name)).then(|| Cause::of(&Error::OwnSession(name)))
     }
 
-    /// Why the chosen `row` was or would be refused. Only a new repo is.
-    pub fn refusal(&self, m: &Model, row: Option<&To>) -> Option<Cause> {
+    pub fn enter(&self, m: &Model) -> Enter {
+        let rows = self.rows(m);
+        let at = self.index(&rows);
+        self.enter_on(m, at.and_then(|at| rows.into_iter().nth(at)))
+    }
+
+    /// What [`MoveBox::enter`] is with `row` highlighted.
+    pub fn enter_on(&self, m: &Model, row: Option<To>) -> Enter {
         match row {
-            Some(To::NewRepo(_)) => self.never_new(m).or_else(|| match &self.stage {
-                Stage::Typing { refused } => refused.clone(),
-                Stage::Checking { .. } | Stage::Planned(_) => None,
-            }),
-            Some(To::Repo(_)) | None => None,
+            Some(To::NewRepo(to)) => match (self.never_new(m), &self.stage) {
+                (Some(why), _) => Enter::Refused(why),
+                (None, Stage::Typing { refused }) => Enter::Plan {
+                    to,
+                    refused: refused.clone(),
+                },
+                (None, Stage::Checking { .. } | Stage::Planned(_)) => {
+                    Enter::Plan { to, refused: None }
+                }
+            },
+            Some(To::Repo(repo)) => Enter::Continue(repo),
+            None => Enter::Nothing,
         }
     }
 
-    /// Which of `rows` `⏎` takes.
-    pub fn index(&self, rows: &[To]) -> usize {
+    /// Which of `rows` is highlighted, and so taken by `⏎`. None of them until
+    /// one is moved to or something is typed.
+    pub fn index(&self, rows: &[To]) -> Option<usize> {
         let chosen = self.chosen.as_ref();
         let at = rows.iter().position(|row| Some(row) == chosen);
-        at.unwrap_or(0)
+        let typed = !self.text.as_str().trim().is_empty();
+        at.or_else(|| (typed && !rows.is_empty()).then_some(0))
     }
 
     pub fn step(&mut self, m: &Model, by: isize) {
         let mut rows = self.rows(m);
         let last = rows.len().saturating_sub(1);
-        let to = self.index(&rows).saturating_add_signed(by).min(last);
+        let to = match self.index(&rows) {
+            Some(at) => at.saturating_add_signed(by).min(last),
+            None if by < 0 => last,
+            None => 0,
+        };
         self.chosen = (!rows.is_empty()).then(|| rows.swap_remove(to));
     }
 

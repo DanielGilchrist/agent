@@ -2,6 +2,7 @@ use std::path::Path;
 
 use agent_core::contents::first_commit::{Plan, Selection};
 use agent_core::ops::{DestinationError, Does, GoesOn, MovePlan};
+use agent_core::paths::RepoRoot;
 use ratatui::Frame;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -10,16 +11,17 @@ use unicode_width::UnicodeWidthStr;
 
 use super::folders::MOST_ROWS;
 use super::{
-    CardRoom, ConfirmCard, Heading, TALK_WIDTH, accent, background_line, box_width, capitalised,
-    centred, clear_around, cut_to_fit, dim, disconnects, draw_card, error, folders, heading_room,
-    hints, input_row, overlay_block, shown_path, spinner, truncate_end, truncate_start, warning,
-    windowed, wrapped,
+    CardRoom, ConfirmCard, Heading, MARGIN_ROWS, TALK_WIDTH, accent, background_line, box_width,
+    capitalised, centred, clear_around, cut_to_fit, dim, disconnects, draw_card, error, folders,
+    heading_room, hints, input_row, overlay_block, shown_path, spinner, truncate_end,
+    truncate_start, warning, windowed, wrapped,
 };
 use crate::folders::{Folders, NoFolders};
 use crate::model::{Model, repo_matches};
-use crate::moving::{MoveBox, Stage, To};
+use crate::moving::{Enter, MoveBox, Stage, To};
 
 const PROMPT: &str = " to › ";
+const NEW_REPO: &str = "new repo";
 /// The most of what is left out that is listed.
 const LEFT_OUT_ROWS: usize = 10;
 
@@ -31,7 +33,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, open: &MoveBox) {
             let card = plan_card(m, open, plan, CardRoom::on(frame.area()));
             return draw_card(frame, card);
         }
-        Stage::Typing { .. } => typing(m, open, room),
+        Stage::Typing { .. } => typing(m, open, room, inner, frame.area().height),
         Stage::Checking { to, .. } => checking(m, open, to, room),
     };
     draw_field(frame, m, open, room, field);
@@ -40,6 +42,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, open: &MoveBox) {
 /// What the field has under it, and what can be done with it.
 struct Field {
     under: Vec<Line<'static>>,
+    /// Said of the whole box, from its left edge.
+    foot: Vec<Line<'static>>,
     keys: Vec<(&'static str, &'static str)>,
     text: Text,
 }
@@ -50,60 +54,59 @@ enum Text {
     Held,
 }
 
-fn typing(m: &Model, open: &MoveBox, room: usize) -> Field {
+fn typing(m: &Model, open: &MoveBox, room: usize, inner: usize, height: u16) -> Field {
     let text = open.text.as_str();
-    let mut under = folders::under(&open.folders, text, m.clock.wall(), room, MOST_ROWS);
+    let border_and_input = 3;
+    let fit = usize::from(height.saturating_sub(MARGIN_ROWS)).saturating_sub(border_and_input);
+    let most = MOST_ROWS.min(fit);
+    let mut under = folders::under(&open.folders, text, m.clock.wall(), room, most);
     if let Some(open) = open.folders.open() {
         return Field {
             under,
+            foot: Vec::new(),
             keys: folders::keys(open, text),
             text: Text::Editable,
         };
     }
     let rows = open.rows(m);
     let at = open.index(&rows);
-    let row = rows.get(at);
-    let choose = (rows.len() > 1).then_some(("↑↓", "choose"));
+    let row = at.and_then(|at| rows.get(at));
+    let choose = (rows.len() > usize::from(at.is_some())).then_some(("↑↓", "choose"));
     let tab = open.completable(m).is_some() || row.is_some_and(|row| row.completion(m).is_some());
-    let enter = row.and_then(|row| match row {
-        To::NewRepo(_) => open.never_new(m).is_none().then_some(("⏎", "check")),
-        To::Repo(_) => Some(("⏎", "continue")),
-    });
-    under.extend(match (open.refusal(m, row), open.destination(m)) {
-        (Some(why), _) => wrapped(&why.says(m), error(), room),
-        (None, Err(DestinationError::Empty)) => Vec::new(),
-        (None, Err(why)) if rows.is_empty() => wrapped(&why.to_string(), error(), room),
-        (None, Ok(_)) if rows.is_empty() => match (open.never_new(m), &open.folders) {
-            (Some(why), _) => wrapped(&why.says(m), error(), room),
-            (
-                None,
-                Folders::Without {
-                    why: NoFolders::Unreadable(_),
-                    ..
-                },
-            ) => Vec::new(),
-            (None, Folders::Unasked | Folders::Open(_) | Folders::Without { .. }) => {
-                vec![Line::styled("type a name for the new repo", dim())]
-            }
-        },
-        (None, Ok(_) | Err(_)) => Vec::new(),
-    });
+    let every: Vec<RepoRoot> = repo_matches(m.snapshot(), &m.catalogue, "");
+    let columns = inner.saturating_sub(2);
+    let says = |enter: &Enter| outcome(m, open, enter, &every, columns);
+    let enter = open.enter(m);
+    let mut foot = says(&enter);
+    let tallest = rows
+        .iter()
+        .map(|row| says(&open.enter_on(m, Some(row.clone()))).len())
+        .max();
+    foot.resize(tallest.unwrap_or(foot.len()), Line::default());
+    if !foot.is_empty() {
+        foot.insert(0, Line::default());
+    }
+    let left = fit.saturating_sub(under.len() + foot.len());
     under.extend(folders::choices(
         &rows,
         at,
         room,
-        MOST_ROWS,
+        MOST_ROWS.min(left),
         |row| match row {
-            To::NewRepo(path) => ("new repo".to_string(), unsaid(m, open, path)),
-            To::Repo(repo) => {
-                let path = unsaid(m, open, repo.path());
-                let path = path.unwrap_or_else(|| "a repo you have".to_string());
-                (repo.name().into_owned(), Some(path))
+            To::NewRepo(_) => {
+                let path = truncate_start(text.trim(), room.saturating_sub(NEW_REPO.width() + 3));
+                (path, Some(NEW_REPO.to_string()))
             }
+            To::Repo(repo) => (repo.name().into_owned(), told_apart(m, &every, repo)),
         },
     ));
+    let enter = match enter {
+        Enter::Plan { .. } | Enter::Continue(_) => Some(("⏎", "next")),
+        Enter::Refused(_) | Enter::Nothing => None,
+    };
     Field {
         under,
+        foot,
         keys: enter
             .into_iter()
             .chain(choose)
@@ -111,6 +114,58 @@ fn typing(m: &Model, open: &MoveBox, room: usize) -> Field {
             .chain([("Esc", "close")])
             .collect(),
         text: Text::Editable,
+    }
+}
+
+/// `repo`'s path, where its name is also that of another the user has.
+fn told_apart(m: &Model, every: &[RepoRoot], repo: &RepoRoot) -> Option<String> {
+    let name = repo.name();
+    let shared = every.iter().filter(|other| other.name() == name);
+    (shared.count() > 1).then(|| shown_path(repo.path(), m.home.as_deref()))
+}
+
+/// What choosing the highlighted row leads to, or why nothing can be done.
+fn outcome(
+    m: &Model,
+    open: &MoveBox,
+    enter: &Enter,
+    every: &[RepoRoot],
+    columns: usize,
+) -> Vec<Line<'static>> {
+    let says = |text: &str, style| wrapped(text, style, columns);
+    match enter {
+        Enter::Refused(why)
+        | Enter::Plan {
+            refused: Some(why), ..
+        } => says(&why.says(m), error()),
+        Enter::Plan { to: path, .. } => {
+            let path = truncate_start(&shown_path(path, m.home.as_deref()), columns);
+            says(&format!("Moves this agent to {path}"), Style::new())
+        }
+        Enter::Continue(repo) => {
+            let repo = told_apart(m, every, repo).map_or_else(
+                || repo.name().into_owned(),
+                |path| truncate_start(&path, columns.saturating_sub(1)),
+            );
+            let text = format!("Starts a second agent in {repo}. This one stays.");
+            says(&text, Style::new())
+        }
+        Enter::Nothing => match (open.destination(m), open.never_new(m), &open.folders) {
+            (Err(DestinationError::Empty), _, _)
+            | (
+                Ok(_),
+                None,
+                Folders::Without {
+                    why: NoFolders::Unreadable(_),
+                    ..
+                },
+            ) => Vec::new(),
+            (Err(why), _, _) => says(&why.to_string(), error()),
+            (Ok(_), Some(why), _) => says(&why.says(m), error()),
+            (Ok(_), None, Folders::Unasked | Folders::Open(_) | Folders::Without { .. }) => {
+                says("type a name for the new repo", dim())
+            }
+        },
     }
 }
 
@@ -123,27 +178,19 @@ fn unsaid(m: &Model, open: &MoveBox, path: &Path) -> Option<String> {
     (!said.iter().any(|path| path == typed)).then(|| shown_path(path, home))
 }
 
-/// What can go in the empty field. Only the usual directory is cut to fit.
-fn placeholder(m: &Model, open: &MoveBox, room: usize) -> String {
-    const NAME: &str = "a name in ";
+/// What can go in the empty field. A name alone is a new repo only where
+/// there is a usual directory for it.
+fn placeholder(m: &Model, open: &MoveBox) -> &'static str {
     let new = open.never_new(m).is_none();
-    let path = new.then_some("a path");
-    let repo =
-        (!repo_matches(m.snapshot(), &m.catalogue, "").is_empty()).then_some("a repo you have");
-    let others = match (path, repo) {
-        (Some(path), Some(repo)) => format!("{path}, or {repo}"),
-        (one, other) => one.or(other).unwrap_or_default().to_string(),
-    };
-    let Some(usual) = open.usual.as_ref().filter(|_| new) else {
-        return truncate_end(&others, room);
-    };
-    let after = match repo {
-        Some(_) => format!(", {others}"),
-        None => format!(", or {others}"),
-    };
-    let left = room.saturating_sub(NAME.width() + after.width());
-    let usual = truncate_start(&shown_path(usual, m.home.as_deref()), left);
-    truncate_end(&format!("{NAME}{usual}{after}"), room)
+    let have = !repo_matches(m.snapshot(), &m.catalogue, "").is_empty();
+    match (new, open.usual.is_some(), have) {
+        (true, true, true) => "new repo name, or one you have",
+        (true, true, false) => "new repo name",
+        (true, false, true) => "new repo path, or one you have",
+        (true, false, false) => "new repo path",
+        (false, _, true) => "a repo you have",
+        (false, _, false) => "",
+    }
 }
 
 fn checking(m: &Model, open: &MoveBox, to: &Path, room: usize) -> Field {
@@ -154,6 +201,7 @@ fn checking(m: &Model, open: &MoveBox, to: &Path, room: usize) -> Field {
     });
     Field {
         under: vec![Line::styled(format!("{lead}{to}…"), dim())],
+        foot: Vec::new(),
         keys: vec![("Esc", "cancel")],
         text: Text::Held,
     }
@@ -169,7 +217,7 @@ fn draw_field(frame: &mut Frame<'_>, m: &Model, open: &MoveBox, room: usize, fie
     let mut input = input_row(prompt, &row, caret, held);
     if row.is_empty() {
         input.push_span(Span::styled(
-            placeholder(m, open, room.saturating_sub(1)),
+            truncate_end(placeholder(m, open), room.saturating_sub(1)),
             dim(),
         ));
     }
@@ -178,10 +226,14 @@ fn draw_field(frame: &mut Frame<'_>, m: &Model, open: &MoveBox, room: usize, fie
         line.spans.insert(0, Span::raw(" ".repeat(PROMPT.width())));
         line
     }));
+    lines.extend(field.foot.into_iter().map(|mut line| {
+        line.spans.insert(0, Span::raw(" "));
+        line
+    }));
     let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
     let area = centred(frame, TALK_WIDTH, height);
     clear_around(frame, area);
-    let title = heading(m, open).within(heading_room(area));
+    let title = Heading::of(m.called(&open.from.name())).within(heading_room(area));
     let block = overlay_block(&title, hints(&field.keys), dim());
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }

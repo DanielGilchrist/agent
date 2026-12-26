@@ -282,7 +282,7 @@ fn arrows_and_control_n_and_p_choose_in_every_list() {
             let repo = |path: &str| RepoRoot::new(path.into()).expect("absolute");
             m.catalogue = vec![repo("/far/zoo"), repo("/near/zoo")];
             let chosen = |m: &Model| match &m.overlay {
-                Overlay::Move(open) => open.index(&open.rows(m)),
+                Overlay::Move(open) => open.index(&open.rows(m)).expect("highlighted"),
                 Overlay::New(form) => form.repo.index(2),
                 _ => panic!("a field is open"),
             };

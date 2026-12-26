@@ -7,7 +7,7 @@ use super::{Effect, Job, and_staying, edit, let_go_of, start_reached};
 use crate::cause::Cause;
 use crate::folders::{Folders, Pressed, choosing};
 use crate::model::{Follow, Model, NewAgent, Overlay, Reach, Ticket};
-use crate::moving::{MoveBox, Moving, Stage, To};
+use crate::moving::{Enter, MoveBox, Moving, Stage};
 use crate::track::Starting;
 use crate::worker::{Move, Moved};
 
@@ -59,32 +59,28 @@ pub(super) fn on_key(m: &mut Model, mut open: Box<MoveBox>, key: &KeyEvent) -> V
             open.stage = Stage::Typing { refused };
             match key.code {
                 KeyCode::Esc => return effects,
-                KeyCode::Enter => {
-                    let rows = open.rows(m);
-                    let at = open.index(&rows);
-                    match rows.into_iter().nth(at) {
-                        Some(To::NewRepo(to)) if open.never_new(m).is_none() => {
-                            let ticket = m.ticket();
-                            effects.push(Effect::Job(Job::PlanMove {
-                                name: open.from.name(),
-                                to: to.clone(),
-                                ticket,
-                            }));
-                            open.folders = Folders::default();
-                            open.stage = Stage::Checking { to, ticket };
-                        }
-                        Some(To::Repo(repo)) => {
-                            let now = m.clock.mono();
-                            let form = NewAgent::continuing(open.from, repo, now, m.name_limit);
-                            m.overlay = Overlay::New(Box::new(form));
-                            return effects;
-                        }
-                        Some(To::NewRepo(_)) | None => {}
+                KeyCode::Enter => match open.enter(m) {
+                    Enter::Plan { to, .. } => {
+                        let ticket = m.ticket();
+                        effects.push(Effect::Job(Job::PlanMove {
+                            name: open.from.name(),
+                            to: to.clone(),
+                            ticket,
+                        }));
+                        open.folders = Folders::default();
+                        open.stage = Stage::Checking { to, ticket };
                     }
-                }
+                    Enter::Continue(repo) => {
+                        let now = m.clock.mono();
+                        let form = NewAgent::continuing(open.from, repo, now, m.name_limit);
+                        m.overlay = Overlay::New(Box::new(form));
+                        return effects;
+                    }
+                    Enter::Refused(_) | Enter::Nothing => {}
+                },
                 KeyCode::Tab => {
                     let rows = open.rows(m);
-                    let row = rows.get(open.index(&rows));
+                    let row = open.index(&rows).and_then(|at| rows.get(at));
                     if let Some(path) = row.and_then(|row| row.completion(m)) {
                         open.replace(&path);
                     }

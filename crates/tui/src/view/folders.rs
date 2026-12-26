@@ -37,7 +37,7 @@ pub(super) fn under(
         }
         Folders::Open(Open::Listed(listed)) => {
             let (names, at) = listed.rows(text);
-            return choices(&names, at, room, most_rows, |name| {
+            return choices(&names, Some(at), room, most_rows, |name| {
                 (format!("{}/", printable(name, Lines::Flatten)), None)
             });
         }
@@ -67,29 +67,29 @@ pub(super) fn keys(open: &Open, text: &str) -> Vec<(&'static str, &'static str)>
 }
 
 /// Up to [`CHOICES`] of `rows`, with the one at `at` among them, then how many
-/// there are, in `most_rows` lines but for one that always shows. `says` gives a row's name and what is said of it.
+/// there are, or how many more when no row is highlighted, in `most_rows`
+/// lines but for one that always shows. `says` gives a row's name and what is
+/// said of it.
 pub(super) fn choices<T>(
     rows: &[T],
-    at: usize,
+    at: Option<usize>,
     room: usize,
     most_rows: usize,
     says: impl Fn(&T) -> (String, Option<String>),
 ) -> Vec<Line<'static>> {
     let fit = CHOICES.min(most_rows.saturating_sub(1)).max(1);
-    let skipped = (at + 1).saturating_sub(fit);
+    let skipped = at.map_or(0, |at| (at + 1).saturating_sub(fit));
     let shown = rows.iter().enumerate().skip(skipped).take(fit);
     let row = |(i, row): (usize, &T)| {
-        let (gutter, style) = if i == at {
+        let (gutter, style) = if Some(i) == at {
             (Span::styled("▌", accent()), bold())
         } else {
             (Span::raw(" "), Style::new())
         };
         let (name, detail) = says(row);
-        let most = if detail.is_some() {
-            room / 2
-        } else {
-            room.saturating_sub(1)
-        };
+        let most = detail.as_ref().map_or(room.saturating_sub(1), |detail| {
+            (room / 2).max(room.saturating_sub(detail.width() + 3))
+        });
         let name = truncate_end(&name, most);
         let left = room.saturating_sub(name.width() + 3);
         let detail = detail.map(|detail| {
@@ -99,7 +99,12 @@ pub(super) fn choices<T>(
         let spans = [gutter, Span::styled(name, style)].into_iter();
         Line::from(spans.chain(detail).collect::<Vec<_>>())
     };
-    let count =
-        (rows.len() > fit).then(|| Line::styled(format!(" {} of {}", at + 1, rows.len()), dim()));
+    let count = (rows.len() > fit).then(|| {
+        let count = at.map_or_else(
+            || format!(" +{} more", rows.len() - fit),
+            |at| format!(" {} of {}", at + 1, rows.len()),
+        );
+        Line::styled(count, dim())
+    });
     shown.map(row).chain(count).collect()
 }

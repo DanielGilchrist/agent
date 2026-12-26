@@ -3,7 +3,7 @@
 use super::*;
 use crate::fixtures::{fleet_doing, wt};
 use crate::model::{Blocked, FormKind, RepoChoice};
-use crate::moving::To;
+use crate::moving::{Enter, To};
 use agent_core::ops::Error;
 use agent_core::predecessor::Predecessor;
 
@@ -28,15 +28,23 @@ fn repos(m: &Model) -> Vec<RepoRoot> {
     crate::model::repo_matches(m.snapshot(), &m.catalogue, "")
 }
 
+fn refused(enter: Enter) -> Option<Cause> {
+    match enter {
+        Enter::Refused(why) => Some(why),
+        Enter::Plan { refused, .. } => refused,
+        Enter::Continue(_) | Enter::Nothing => None,
+    }
+}
+
 /// The rows with `typed` in the box, and which is chosen.
-fn rows(m: &mut Model, typed: &str) -> (Vec<To>, usize) {
+fn rows(m: &mut Model, typed: &str) -> (Vec<To>, Option<usize>) {
     m.overlay = Overlay::None;
     press(m, KeyCode::Char('M'));
     type_text(m, typed);
     shown(m)
 }
 
-fn shown(m: &Model) -> (Vec<To>, usize) {
+fn shown(m: &Model) -> (Vec<To>, Option<usize>) {
     let Overlay::Move(open) = &m.overlay else {
         panic!("the box is open");
     };
@@ -75,7 +83,7 @@ fn repos_that_match_are_listed_after_the_new_one_which_is_chosen_first() {
     let part = &repo.name()[..2].to_string();
     let (found, at) = rows(&mut m, part);
     assert_eq!(found[0], To::NewRepo(format!("/src/{part}").into()));
-    assert!(found.contains(&To::Repo(repo.clone())) && at == 0);
+    assert!(found.contains(&To::Repo(repo.clone())) && at == Some(0));
     for (code, at) in [
         (KeyCode::Up, 0),
         (KeyCode::Down, 1),
@@ -83,11 +91,11 @@ fn repos_that_match_are_listed_after_the_new_one_which_is_chosen_first() {
         (KeyCode::Up, 2.min(found.len() - 1) - 1),
     ] {
         assert!(press(&mut m, code).is_empty());
-        assert_eq!(shown(&m).1, at, "{code:?}");
+        assert_eq!(shown(&m).1, Some(at), "{code:?}");
     }
     press(&mut m, KeyCode::Down);
     type_text(&mut m, "x");
-    assert_eq!(shown(&m).1, 0, "another text starts over");
+    assert_eq!(shown(&m).1, Some(0), "another text starts over");
 }
 
 #[test]
@@ -97,7 +105,7 @@ fn the_first_match_is_chosen_when_no_new_repo_can_be_made() {
     let exact = To::Repo(repo.clone());
     for typed in [repo.name().to_string(), repo.path().display().to_string()] {
         let (found, at) = rows(&mut m, &typed);
-        assert_eq!((&found[at], at), (&exact, 0), "{typed}");
+        assert_eq!((&found[0], at), (&exact, Some(0)), "{typed}");
         assert!(!found.iter().any(|row| matches!(row, To::NewRepo(_))));
         assert_eq!(found.iter().filter(|row| **row == exact).count(), 1);
     }
@@ -105,7 +113,10 @@ fn the_first_match_is_chosen_when_no_new_repo_can_be_made() {
     let nowhere = nowhere.with_usual_parent(None);
     update(&mut m, Msg::Snapshot(Ok((nowhere, Vec::new()))));
     let (found, at) = rows(&mut m, &repo.name()[..2]);
-    assert!(matches!(found[at], To::Repo(_)), "{found:?}");
+    assert!(
+        at == Some(0) && matches!(found[0], To::Repo(_)),
+        "{found:?}"
+    );
 }
 
 #[test]
@@ -115,10 +126,14 @@ fn the_row_chosen_stays_chosen_when_the_repos_change() {
     rows(&mut m, &part);
     press(&mut m, KeyCode::Down);
     let (found, at) = shown(&m);
-    let chosen = found[at].clone();
+    let chosen = found[at.expect("chosen")].clone();
     m.catalogue.push(root(&format!("/other/{part}")));
     let (found, at) = shown(&m);
-    assert_eq!((&found[at], at), (&chosen, 2), "{found:?}");
+    assert_eq!(
+        (&found[at.expect("chosen")], at),
+        (&chosen, Some(2)),
+        "{found:?}"
+    );
 }
 
 #[test]
@@ -322,10 +337,9 @@ fn the_agent_this_runs_in_can_be_continued_and_only_its_new_repo_is_refused() {
         let Overlay::Move(open) = &m.overlay else {
             panic!("the box is open");
         };
-        let (rows, at) = shown(m);
-        open.refusal(m, rows.get(at)).map(|why| why.says(m))
+        refused(open.enter(m)).map(|why| why.says(m))
     };
-    assert!(matches!(found[at], To::NewRepo(_)));
+    assert!(at == Some(0) && matches!(found[0], To::NewRepo(_)));
     assert_eq!(refusal(&m).as_deref(), Some(why));
     assert!(press(&mut m, KeyCode::Enter).is_empty());
     press(&mut m, KeyCode::Down);
@@ -346,18 +360,17 @@ fn a_refused_check_is_said_only_while_the_new_repo_is_chosen() {
     let result = Err(Cause::message("it exists".into()));
     let ticket = *ticket;
     update(&mut m, Msg::MovePlanned { ticket, result });
-    let refused = |m: &Model| {
+    let is_refused = |m: &Model| {
         let Overlay::Move(open) = &m.overlay else {
             panic!("the box is open");
         };
-        let (rows, at) = shown(m);
-        open.refusal(m, rows.get(at)).is_some()
+        refused(open.enter(m)).is_some()
     };
-    assert!(refused(&m));
+    assert!(is_refused(&m));
     press(&mut m, KeyCode::Down);
-    assert!(!refused(&m));
+    assert!(!is_refused(&m));
     press(&mut m, KeyCode::Up);
-    assert!(refused(&m));
+    assert!(is_refused(&m));
 }
 
 #[test]
@@ -375,19 +388,28 @@ fn escape_closes_the_form_and_n_opens_one_with_nothing_of_it() {
 }
 
 #[test]
-fn an_empty_field_lists_every_repo_and_goes_on_in_the_highlighted_one() {
+fn nothing_is_highlighted_in_the_untouched_box_until_a_row_is_chosen() {
     let mut m = selected();
     let every = repos(&m);
     assert!(every.len() > 1);
     let listed: Vec<_> = every.iter().cloned().map(To::Repo).collect();
-    assert_eq!(rows(&mut m, ""), (listed.clone(), 0));
-    press(&mut m, KeyCode::Down);
-    assert_eq!(shown(&m), (listed, 1));
+    for typed in ["", "  "] {
+        assert_eq!(rows(&mut m, typed), (listed.clone(), None), "{typed:?}");
+        for code in [KeyCode::Enter, KeyCode::Tab] {
+            assert!(press(&mut m, code).is_empty(), "{code:?}");
+            assert_eq!(shown(&m).1, None, "{code:?}");
+        }
+    }
+    for (code, at) in [(KeyCode::Down, 0), (KeyCode::Up, every.len() - 1)] {
+        rows(&mut m, "");
+        press(&mut m, code);
+        assert_eq!(shown(&m), (listed.clone(), Some(at)), "{code:?}");
+    }
     assert!(
         press(&mut m, KeyCode::Enter).is_empty(),
         "only a form opens"
     );
     assert!(matches!(form(&m).kind, FormKind::Continue { .. }));
     let chosen = m.derive(form(&m)).repo_input.choice();
-    assert_eq!(chosen, Some(RepoChoice::Known(every[1].clone())));
+    assert_eq!(chosen, every.last().cloned().map(RepoChoice::Known));
 }
