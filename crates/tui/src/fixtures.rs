@@ -7,7 +7,7 @@ use agent_core::activity::{
     About, Activity, AgentId, Common, Current, InConversation, InterruptSignal, Join, Launch,
     ListedCommand, Reported, Session, State, Subagent, Talk, Tool, ToolId, TranscriptRef,
 };
-use agent_core::discover::{Observation, SeenFolder, assemble};
+use agent_core::discover::{Observation, Searched, SearchedFolder, SeenFolder, assemble};
 use agent_core::model::{Head, OneOff, Worktree};
 use agent_core::names::{SessionName, Title};
 use agent_core::paths::{Layout, RepoRoot};
@@ -731,6 +731,14 @@ pub fn exited_one_off(agent: &str, about: OneOff) -> Model {
     update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
     m.set_cursor(crate::model::Cursor::Entry(name(agent)));
     m
+}
+
+pub fn catalogued(m: &mut Model, repos: impl IntoIterator<Item = RepoRoot>) {
+    m.catalogued = Some(vec![searched("/found", repos)]);
+}
+
+pub fn searched(dir: &str, repos: impl IntoIterator<Item = RepoRoot>) -> Searched {
+    Searched::Folder(SearchedFolder::new(dir.into(), dir.into(), repos))
 }
 
 /// What is found at `at`, once there are repos at `repos` in it.

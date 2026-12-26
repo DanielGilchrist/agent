@@ -9,6 +9,7 @@ use agent_core::activity::{
     Activity, AgentId, BackgroundCommands, CommandLine, Hold, Origin as Asker,
     Running as RunningCommand, State, Subagent, TaskId, ToolId,
 };
+use agent_core::discover::{Searched, by_name};
 use agent_core::model::{
     Called, Entry, EntryKind, EntryState, Group, Removable, Repo, RepoKey, Revival, Running,
     Snapshot, Startable, Unremovable, Unstartable,
@@ -32,7 +33,7 @@ use ratatui::layout::Rect;
 
 use crate::cause::Cause;
 use crate::document::{BranchKey, CommitKey, DiffKey, Documents, FolderKey, Hover, Key};
-use crate::folders::PathField;
+use crate::folders::{PathField, place_of};
 use crate::keyspec::Sendable;
 use crate::log::Nav;
 use crate::marks::{Broadcast, Bulk, Gathering, Mark, Marks, Removals};
@@ -1558,11 +1559,6 @@ impl Query {
         self.text.pop();
         self.index = 0;
     }
-
-    pub fn set_text(&mut self, text: String) {
-        self.text = text;
-        self.index = 0;
-    }
 }
 
 /// What lives only in this TUI: drafted review comments and messages
@@ -2402,9 +2398,9 @@ pub struct Model {
     /// `$HOME`, read once at startup to abbreviate paths.
     pub home: Option<PathBuf>,
     pub config_path: PathBuf,
-    /// Repos found under `[repos] dirs`, by name, for the pickers to offer
+    /// The repos of each entry of `[repos] dirs`, for the pickers to offer
     /// beyond the snapshot, once those were read.
-    pub catalogued: Option<Vec<RepoRoot>>,
+    pub catalogued: Option<Vec<Searched>>,
     /// What couldn't be read under `[repos] dirs`, as last reported.
     pub catalogue_warnings: Vec<String>,
     /// How many snapshots have loaded, to give a follow a deadline.
@@ -2647,16 +2643,19 @@ impl Model {
         self.mru.insert(0, name.clone());
     }
 
-    pub fn catalogue(&self) -> &[RepoRoot] {
+    pub fn catalogue(&self) -> &[Searched] {
         self.catalogued.as_deref().unwrap_or_default()
+    }
+
+    /// Every repo an agent can be started in without typing a path.
+    pub fn known_repos(&self) -> Vec<RepoRoot> {
+        repo_matches(self.snapshot(), self.catalogue(), "")
     }
 
     /// Neither the snapshot nor the catalogue has a repo. Never so before the
     /// first of each.
     pub fn no_repo_known(&self) -> bool {
-        self.snapshot().is_some()
-            && self.catalogued.is_some()
-            && repo_matches(self.snapshot(), self.catalogue(), "").is_empty()
+        self.snapshot().is_some() && self.catalogued.is_some() && self.known_repos().is_empty()
     }
 
     pub fn selected(&self) -> Option<(&Repo, Option<&Entry>)> {
@@ -5117,7 +5116,7 @@ pub enum RepoChoice {
 /// What the repo field currently resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoInput {
-    /// Nothing typed: the repo selected when the form opened.
+    /// Nothing typed or chosen: the repo selected when the form opened.
     Default(Option<RepoRoot>),
     /// A typed path whose directory the worker hasn't been heard on yet.
     Checking(PathBuf),
@@ -5125,7 +5124,7 @@ pub enum RepoInput {
     Path(PathBuf),
     /// A typed path to nothing.
     Missing(PathBuf),
-    /// A search. The chosen match, if any.
+    /// The repo chosen for what is typed, or None while nothing matches.
     Search(Option<RepoRoot>),
     /// `~user/...`, which isn't supported.
     Unsupported,
@@ -5360,6 +5359,10 @@ impl Launchable {
 pub enum Blocked {
     /// The name check says why.
     Name,
+    /// No name is typed, and what the form names an agent after gives none.
+    NoName,
+    /// Nothing is typed in the first field to go by.
+    Empty(FirstField),
     Prompt(String),
     /// Not a branch name or a pull request link.
     Target(String),
@@ -5378,13 +5381,19 @@ pub enum Blocked {
 }
 
 impl Blocked {
-    /// Why ⏎ did nothing, unless the form already shows it.
+    /// Why ⏎ didn't submit, unless the form already shows it.
     pub fn reason(&self) -> Option<String> {
         match self {
-            Self::Name | Self::OnAnotherBranch(_) | Self::InAnotherRepo(_) | Self::NotNew => None,
+            Self::Name
+            | Self::Empty(FirstField::Prompt)
+            | Self::OnAnotherBranch(_)
+            | Self::InAnotherRepo(_)
+            | Self::NoRepo
+            | Self::NotNew => None,
+            Self::Empty(FirstField::Target) => Some("type a branch, or a GitHub PR link".into()),
+            Self::NoName => Some("type a name".into()),
             Self::Prompt(why) => Some(format!("prompt: {why}")),
             Self::Target(why) => Some(why.clone()),
-            Self::NoRepo => Some("pick a repo".into()),
             Self::Checking => Some("still looking for that directory".into()),
             Self::ExitedWithPrompt => Some(
                 "it exited, so the prompt can't be typed in. Clear it to resurrect, then send it"
@@ -5395,6 +5404,16 @@ impl Blocked {
 }
 
 impl Submission {
+    /// Whether what the form names is there already, so the repo isn't used.
+    pub fn goes_to_existing(&self) -> bool {
+        matches!(
+            self,
+            Self::Ready(
+                Launchable::Attach { .. } | Launchable::Resurrect(_) | Launchable::Start { .. }
+            ) | Self::Blocked(Blocked::ExitedWithPrompt)
+        )
+    }
+
     /// A checkout needs a target and a repo. A name that already exists
     /// is still a checkout when its agent is on the branch (the worker
     /// attaches), and refused here when the snapshot shows it isn't. For a
@@ -5407,9 +5426,7 @@ impl Submission {
         snapshot: Option<&Snapshot>,
     ) -> Self {
         let target = match target.trim() {
-            "" => {
-                return Self::Blocked(Blocked::Target("type a branch, or a GitHub PR link".into()));
-            }
+            "" => return Self::missing(repo, Blocked::Empty(FirstField::Target)),
             text => match text.parse::<Checkout>() {
                 Ok(target) => target,
                 Err(why) => return Self::Blocked(Blocked::Target(why.to_string())),
@@ -5438,8 +5455,8 @@ impl Submission {
                 }
                 name
             }
-            NameCheck::Empty
-            | NameCheck::TooLong { .. }
+            NameCheck::Empty => return Self::missing(repo, Blocked::NoName),
+            NameCheck::TooLong { .. }
             | NameCheck::Invalid(_)
             | NameCheck::Own
             | NameCheck::MainCheckout(_)
@@ -5454,6 +5471,11 @@ impl Submission {
             }),
             None => Self::Blocked(repo.blocked()),
         }
+    }
+
+    /// Blocked by the repo, and by `what` once there is one.
+    fn missing(repo: &RepoInput, what: Blocked) -> Self {
+        Self::Blocked(repo.choice().map_or_else(|| repo.blocked(), |_| what))
     }
 
     fn typed_prompt(task: &str) -> Result<Option<Prompt>, String> {
@@ -5482,8 +5504,8 @@ impl Submission {
             NameCheck::Live { .. } | NameCheck::Exited { .. } | NameCheck::Idle { .. } => {
                 Self::Blocked(Blocked::NotNew)
             }
-            NameCheck::Empty
-            | NameCheck::TooLong { .. }
+            NameCheck::Empty => Self::missing(repo, Blocked::NoName),
+            NameCheck::TooLong { .. }
             | NameCheck::Invalid(_)
             | NameCheck::Own
             | NameCheck::MainCheckout(_)
@@ -5514,9 +5536,10 @@ impl Submission {
                 at: at.clone(),
                 task,
             }),
+            (NameCheck::Empty, Ok(None)) => Self::missing(repo, Blocked::Empty(FirstField::Prompt)),
+            (NameCheck::Empty, Ok(Some(_))) => Self::missing(repo, Blocked::NoName),
             (
-                NameCheck::Empty
-                | NameCheck::TooLong { .. }
+                NameCheck::TooLong { .. }
                 | NameCheck::Invalid(_)
                 | NameCheck::Own
                 | NameCheck::MainCheckout(_)
@@ -5749,10 +5772,27 @@ pub struct Derived {
     /// The first field mentions a GitHub link, which is live feedback
     /// worth giving even mid-word.
     pub link_pasted: bool,
-    /// The rest of the matched repo's name, when the typed text is a proper
-    /// prefix of it, ignoring case.
-    pub completion: Option<String>,
     pub submission: Submission,
+    pub repos: RepoRows,
+}
+
+/// The repos to choose from under the repo field, and which is chosen. None
+/// where `↑↓` don't choose one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoRows {
+    pub rows: Vec<RepoRoot>,
+    pub at: Option<usize>,
+}
+
+impl RepoRows {
+    fn of(matches: impl FnOnce() -> Vec<RepoRoot>, input: &RepoInput) -> Self {
+        let (RepoInput::Default(chosen) | RepoInput::Search(chosen)) = input else {
+            return Self::default();
+        };
+        let mut rows = matches();
+        let at = chosen.as_ref().map(|chosen| place_of(&mut rows, chosen));
+        Self { rows, at }
+    }
 }
 
 impl NewAgent {
@@ -5777,6 +5817,12 @@ impl NewAgent {
         let mut form = Self::new(FormKind::Continue { from, made: None }, Some(repo));
         form.name_from_text(now, limit);
         form
+    }
+
+    /// Whether `⏎` takes the repo and goes on to the first field, which is
+    /// still empty.
+    pub fn enter_goes_on(&self, submission: &Submission) -> bool {
+        self.focus == Field::Repo && matches!(submission, Submission::Blocked(Blocked::Empty(_)))
     }
 
     /// The text the agent is named after, and where a name from its words is
@@ -5852,7 +5898,7 @@ impl NewAgent {
     pub fn derive(
         &self,
         snapshot: Option<&Snapshot>,
-        catalogue: &[RepoRoot],
+        catalogue: &[Searched],
         own: Option<&SessionName>,
         start_dir: &Path,
         home: Option<&Path>,
@@ -5890,7 +5936,7 @@ impl NewAgent {
             (typed, _) => typed.to_string(),
         };
         let check = NameCheck::of(&name, limit, snapshot, own);
-        let mut repo_input = self.parse_repo(snapshot, catalogue, start_dir, home);
+        let mut repo_input = self.parse_repo(start_dir, home);
         // A pull request link names its repo, which wins over the selected
         // one while nothing is typed and exactly one repo has that name.
         if let (FormKind::Checkout, RepoInput::Default(_)) = (&self.kind, &repo_input)
@@ -5899,10 +5945,6 @@ impl NewAgent {
         {
             repo_input = RepoInput::Default(Some(root));
         }
-        let completion = match &repo_input {
-            RepoInput::Search(Some(root)) => completes(&root.name(), self.repo.text().trim()),
-            _ => None,
-        };
         let submission = match &self.kind {
             FormKind::New => Submission::of(&check, &self.task, &repo_input),
             // The agent this form made is started as any other that exists.
@@ -5928,6 +5970,15 @@ impl NewAgent {
                 Submission::checkout(&check, naming, &self.task, &repo_input, snapshot)
             }
         };
+        let choosing = self.focus == Field::Repo
+            && matches!(self.phase, Phase::Editing)
+            && !submission.goes_to_existing();
+        let repos = if choosing {
+            let matches = || repo_matches(snapshot, catalogue, self.repo.text().trim());
+            RepoRows::of(matches, &repo_input)
+        } else {
+            RepoRows::default()
+        };
         Derived {
             suggestion,
             name,
@@ -5935,8 +5986,8 @@ impl NewAgent {
             repo_input,
             target,
             link_pasted: self.task.contains("github.com"),
-            completion,
             submission,
+            repos,
         }
     }
 
@@ -5981,13 +6032,10 @@ impl NewAgent {
         })
     }
 
-    fn parse_repo(
-        &self,
-        snapshot: Option<&Snapshot>,
-        catalogue: &[RepoRoot],
-        start_dir: &Path,
-        home: Option<&Path>,
-    ) -> RepoInput {
+    fn parse_repo(&self, start_dir: &Path, home: Option<&Path>) -> RepoInput {
+        if let Some(chosen) = self.repo.chosen() {
+            return RepoInput::Search(Some(chosen.clone()));
+        }
         let text = self.repo.text().trim();
         if text.is_empty() {
             return RepoInput::Default(self.default_repo.clone());
@@ -5995,20 +6043,9 @@ impl NewAgent {
         match typed_path_from(text, start_dir, home) {
             Some(Typed::Path(path)) => RepoInput::typed(path, &self.dir),
             Some(Typed::Unsupported | Typed::NoHome) => RepoInput::Unsupported,
-            None => {
-                let matches = repo_matches(snapshot, catalogue, text);
-                RepoInput::Search(self.repo.query().pick(&matches).cloned())
-            }
+            None => RepoInput::Search(None),
         }
     }
-}
-
-/// What's left of `name` after `typed`, if `typed` is a proper prefix of it,
-/// ignoring case.
-pub fn completes(name: &str, typed: &str) -> Option<String> {
-    starting(name, typed)
-        .filter(|rest| !rest.is_empty())
-        .map(str::to_string)
 }
 
 /// What's left of `name` after `typed`, compared a character at a time
@@ -6061,7 +6098,7 @@ fn is_listed(snapshot: Option<&Snapshot>, made: &AgentWorktree) -> bool {
 }
 
 /// The one repo, listed or in the catalogue, called exactly `name`.
-fn named_repo(snapshot: Option<&Snapshot>, catalogue: &[RepoRoot], name: &str) -> Option<RepoRoot> {
+fn named_repo(snapshot: Option<&Snapshot>, catalogue: &[Searched], name: &str) -> Option<RepoRoot> {
     let listed = snapshot
         .into_iter()
         .flat_map(|s| s.repos().iter().filter_map(|r| r.key().root()));
@@ -6078,7 +6115,7 @@ fn named_repo(snapshot: Option<&Snapshot>, catalogue: &[RepoRoot], name: &str) -
 /// that aren't in it, prefix matches first.
 pub fn repo_matches(
     snapshot: Option<&Snapshot>,
-    catalogue: &[RepoRoot],
+    catalogue: &[Searched],
     query: &str,
 ) -> Vec<RepoRoot> {
     let query_lower = query.to_lowercase();
@@ -6117,9 +6154,9 @@ pub fn match_rank(name: &str, query_lower: &str) -> u8 {
 /// The catalogue's repos the snapshot doesn't have.
 pub fn unlisted<'a>(
     snapshot: Option<&'a Snapshot>,
-    catalogue: &'a [RepoRoot],
+    catalogue: &'a [Searched],
 ) -> impl Iterator<Item = &'a RepoRoot> + 'a {
-    catalogue.iter().filter(move |root| {
+    by_name(catalogue).into_iter().filter(move |root| {
         snapshot.is_none_or(|s| s.repo(&RepoKey::Root((*root).clone())).is_none())
     })
 }

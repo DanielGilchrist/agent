@@ -662,7 +662,7 @@ fn one_cut_short_before_the_rename_ends_the_same_and_isnt_listed_as_a_repo() {
     let git_dir = git_dir.keep();
     assert_eq!(made.beside(), [git_dir]);
     let listed = discover::catalogue(&[made.base.join("repos")], &made.layout);
-    assert_eq!(listed.repos, []);
+    assert_eq!(listed.repos(), [] as [&RepoRoot; 0]);
 
     made.assert_commits(&[".gitignore", "a"]);
     assert_eq!(made.read(".gitignore"), "/.env\n");

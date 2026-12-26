@@ -48,9 +48,7 @@ fn shown(m: &Model) -> (Vec<To>, Option<usize>) {
     let Overlay::Move(open) = &m.overlay else {
         panic!("the box is open");
     };
-    let rows = open.rows(m);
-    let at = open.index(&rows);
-    (rows, at)
+    open.rows(m)
 }
 
 fn form(m: &Model) -> &NewAgent {
@@ -127,15 +125,75 @@ fn the_row_chosen_stays_chosen_when_the_repos_change() {
     press(&mut m, KeyCode::Down);
     let (found, at) = shown(&m);
     let chosen = found[at.expect("chosen")].clone();
-    m.catalogued
-        .get_or_insert_default()
-        .push(root(&format!("/other/{part}")));
+    crate::fixtures::catalogued(&mut m, [root(&format!("/other/{part}"))]);
     let (found, at) = shown(&m);
     assert_eq!(
         (&found[at.expect("chosen")], at),
         (&chosen, Some(2)),
         "{found:?}"
     );
+}
+
+#[test]
+fn enter_takes_the_row_that_was_highlighted_whatever_is_found_since() {
+    let mut m = selected();
+    let nowhere = m.snapshot().expect("loaded").clone();
+    let nowhere = nowhere.with_usual_parent(None);
+    update(&mut m, Msg::Snapshot(Ok((nowhere, Vec::new()))));
+    let found = |m: &mut Model, paths: &[&str]| {
+        let searched = vec![crate::fixtures::searched(
+            "/srv",
+            paths.iter().map(|p| root(p)),
+        )];
+        let warnings = Vec::new();
+        update(m, Msg::Catalogue { searched, warnings });
+    };
+    let highlighted = |m: &Model| {
+        let (rows, at) = shown(m);
+        at.map(|at| rows[at].clone())
+    };
+    assert_eq!(rows(&mut m, "zoo"), (Vec::new(), None));
+    let zoology = To::Repo(root("/srv/zoology"));
+    found(&mut m, &["/srv/zoology"]);
+    assert_eq!(highlighted(&m), Some(zoology.clone()), "once it is known");
+    for since in [&["/srv/zoo", "/srv/zoology"][..], &["/srv/zoo"]] {
+        found(&mut m, since);
+        assert_eq!(highlighted(&m), Some(zoology.clone()), "{since:?}");
+    }
+    press(&mut m, KeyCode::Enter);
+    let chosen = m.derive(form(&m)).repo_input.choice();
+    assert_eq!(chosen, Some(RepoChoice::Known(root("/srv/zoology"))));
+
+    let new = To::NewRepo("/srv/new".into());
+    rows(&mut m, "/srv/new");
+    assert_eq!(highlighted(&m), Some(new.clone()));
+    found(&mut m, &["/srv/new"]);
+    assert_eq!(highlighted(&m), Some(new));
+    let effects = press(&mut m, KeyCode::Enter);
+    let [Effect::Job(Job::PlanMove { to, .. })] = effects.as_slice() else {
+        panic!("checks");
+    };
+    assert_eq!(to, std::path::Path::new("/srv/new"));
+}
+
+#[test]
+fn a_task_that_gives_no_name_asks_for_one_once_the_repo_is_right() {
+    let mut m = fleet_doing(16, &[(OLD, Some("???"))]);
+    m.set_cursor(Cursor::Entry(name(OLD)));
+    go_on(&mut m);
+    let no_name = Submission::Blocked(Blocked::NoName);
+    assert_eq!(m.derive(form(&m)).submission, no_name);
+    press(&mut m, KeyCode::BackTab);
+    type_text(&mut m, "~bob/x");
+    assert_eq!(
+        m.derive(form(&m)).submission,
+        Submission::Blocked(Blocked::NoRepo)
+    );
+    update(&mut m, key_with(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert!(press(&mut m, KeyCode::Enter).is_empty());
+    assert_eq!(form(&m).focus, Field::Name);
+    let why = form(&m).error.as_ref().map(|why| why.says(&m));
+    assert_eq!(why.as_deref(), Some("type a name"));
 }
 
 #[test]

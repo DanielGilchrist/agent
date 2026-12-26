@@ -11,7 +11,7 @@ use agent_core::activity::{
     Activity, AgentId, Hold, InConversation, Standing, State, TranscriptRef,
 };
 use agent_core::config::{KeyField, SavedEntry};
-use agent_core::discover::{RepoFolder, SourceKind};
+use agent_core::discover::{RepoFolder, Searched, SourceKind};
 use agent_core::model::{Checkout, Entry, EntryState, RepoKey, Snapshot, Startable, Unremovable};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
 use agent_core::ops::{Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed};
@@ -20,6 +20,7 @@ use agent_core::ports::{
     ActivityDetail, ClientId, Listing, Log, Observation, Probe, ReadTo, TitleRead, TranscriptStamp,
     Unlisted,
 };
+use agent_core::several::Several;
 use agent_core::tenancy::SessionFate;
 use agent_term::{CellPos, encode_key, encode_mouse};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
@@ -27,19 +28,19 @@ use ratatui::layout::Position;
 
 use crate::cause::Cause;
 use crate::document::{Documents, Key};
-use crate::folders::{FieldPress, FolderRead, NoFolders, PathField, choosing};
+use crate::folders::{FieldPress, FolderRead, NoFolders, PathField, choosing, stepped};
 use crate::keymap::Situation;
 use crate::keyspec::Sendable;
 use crate::log::{EntryKey, Nav};
 use crate::model::{
-    ActivityRow, Answer, Areas, Arrival, ChangesList, CheckHealth, Checked, CommentDraft, Company,
-    Confirm, Cursor, DirCheck, Direction, Drawn, Edge, Enter, Entering, Errand, Field, FirstField,
-    FirstLine, Focus, Fold, Follow, FormKind, HeadLookup, HelpState, INFO_TTL, Inspected,
-    Inspection, Landing, Launchable, Listed, LogKey, Look, Mention, Missing, Mode, Model, Moment,
-    NamingState, Need, NewAgent, Overlay, Pane, Panel, Peek, Phase, Planning, PromptEdit, Query,
-    Reach, Recipient, Reply, ReplyTo, RepoInput, Screen, StatusKind, Submission, TerminalFocus,
-    Ticket, Underway, Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom, Written,
-    elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
+    ActivityRow, Answer, Areas, Arrival, Blocked, ChangesList, CheckHealth, Checked, CommentDraft,
+    Company, Confirm, Cursor, DirCheck, Direction, Drawn, Edge, Enter, Entering, Errand, Field,
+    FirstField, FirstLine, Focus, Fold, Follow, FormKind, HeadLookup, HelpState, INFO_TTL,
+    Inspected, Inspection, Landing, Launchable, Listed, LogKey, Look, Mention, Missing, Mode,
+    Model, Moment, NamingState, Need, NewAgent, Overlay, Pane, Panel, Peek, Phase, Planning,
+    PromptEdit, Query, Reach, Recipient, Reply, ReplyTo, RepoInput, RepoRows, Screen, StatusKind,
+    Submission, TerminalFocus, Ticket, Underway, Unreachable, View, WARNING_TTL, Watch, WatchView,
+    WorkRoom, Written, elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
 };
 pub(crate) use marks::{Untypeable, untypeable};
 
@@ -270,9 +271,40 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Effect> {
     if let Overlay::Picker(picker) = &mut m.overlay {
         picker.follow(&m.start_dir, m.home.as_deref(), m.clock.mono());
     }
+    choose_first_match(m);
     forget_unlisted(m);
     settle(m);
     effects
+}
+
+/// Chooses for a field that takes a repo and has nothing chosen. What it has stays when a
+/// better match is found later, so `⏎` takes what the user saw.
+fn choose_first_match(m: &mut Model) {
+    m.overlay = match std::mem::replace(&mut m.overlay, Overlay::None) {
+        Overlay::Move(mut open) => {
+            open.choose_first(m);
+            Overlay::Move(open)
+        }
+        other => other,
+    };
+    let first = match &m.overlay {
+        Overlay::Picker(picker) if picker.field.chosen().is_none() => {
+            picks(m, picker).iter().find_map(Pick::repo).cloned()
+        }
+        Overlay::New(form) if m.derive(form).repo_input == RepoInput::Search(None) => {
+            let matches = repo_matches(m.snapshot(), m.catalogue(), form.repo.text().trim());
+            matches.into_iter().next()
+        }
+        _ => None,
+    };
+    let field = match &mut m.overlay {
+        Overlay::Picker(picker) => &mut picker.field,
+        Overlay::New(form) => &mut form.repo,
+        _ => return,
+    };
+    if let Some(repo) = first {
+        field.choose(repo);
+    }
 }
 
 fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
@@ -328,8 +360,8 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::Activities(activities) => on_activities(m, activities),
-        Msg::Catalogue { repos, warnings } => {
-            on_catalogue(m, repos, warnings);
+        Msg::Catalogue { searched, warnings } => {
+            on_catalogue(m, searched, warnings);
             Vec::new()
         }
         Msg::ClosedElsewhere { name, closed } => on_closed_elsewhere(m, &name, closed),
@@ -776,8 +808,8 @@ fn on_snapshot(m: &mut Model, snapshot: Snapshot, warnings: Vec<String>) {
     m.last_warnings = warnings;
 }
 
-fn on_catalogue(m: &mut Model, repos: Vec<RepoRoot>, warnings: Vec<String>) {
-    m.catalogued = Some(repos);
+fn on_catalogue(m: &mut Model, searched: Vec<Searched>, warnings: Vec<String>) {
+    m.catalogued = Some(searched);
     if !warnings.is_empty() && warnings != m.catalogue_warnings {
         m.error(first_warning(&warnings, ""));
     }
@@ -806,7 +838,11 @@ fn on_source_added(m: &mut Model, added: SourceAdded) -> Vec<Effect> {
     let entry = match (result, awaited) {
         (Ok(entry), awaited) => {
             if awaited.is_some() {
-                m.overlay = Overlay::None;
+                let mut picker = RepoPicker::default();
+                if let Some(first) = folder.repos().next() {
+                    picker.field.choose(first.clone());
+                }
+                m.overlay = Overlay::Picker(picker);
             }
             entry
         }
@@ -979,9 +1015,7 @@ pub fn drawn(m: &mut Model, drawn: Drawn) {
     }
     match (&mut m.overlay, overlay_offset) {
         (Overlay::Switcher(switcher), Some(offset)) => switcher.query.offset = offset,
-        (Overlay::Picker(picker), Some(offset)) => {
-            picker.field.edit(|query| query.offset = offset);
-        }
+        (Overlay::Picker(picker), Some(offset)) => picker.offset = offset,
         (Overlay::Help(help), Some(offset)) => help.offset = offset,
         _ => {}
     }
@@ -3863,7 +3897,7 @@ fn on_sent(m: &mut Model, to: &SessionName, ticket: Ticket, result: Result<(), S
     }
 }
 
-/// Shared query editing for the switcher and picker. Other keys are ignored.
+/// Query editing for the switcher. Other keys are ignored.
 fn edit_query(query: &mut Query, key: &KeyEvent, len: usize, keys: &Sendable) {
     match key.code {
         KeyCode::Down => query.step(1, len),
@@ -3882,7 +3916,9 @@ pub enum Pick {
     /// A repo the sidebar shows: ⏎ focuses it.
     Listed(RepoRoot),
     /// A catalogue repo the sidebar doesn't show: ⏎ lists it.
-    Found(RepoRoot),
+    Known(RepoRoot),
+    /// A repo at the typed path that is in neither: ⏎ lists it.
+    New(RepoRoot),
     /// A folder of repos at the typed path: ⏎ saves it in the config.
     Folder(Arc<RepoFolder>),
 }
@@ -3891,29 +3927,84 @@ impl Pick {
     /// What ⏎ does with it, for the hint.
     pub fn verb(&self) -> &'static str {
         match self {
-            Self::Listed(_) => "focus",
-            Self::Found(_) | Self::Folder(_) => "add",
+            Self::Listed(_) | Self::Known(_) => "focus",
+            Self::New(_) | Self::Folder(_) => "add",
         }
+    }
+
+    pub fn repo(&self) -> Option<&RepoRoot> {
+        match self {
+            Self::Listed(root) | Self::Known(root) | Self::New(root) => Some(root),
+            Self::Folder(_) => None,
+        }
+    }
+
+    fn of(m: &Model, root: &RepoRoot) -> Self {
+        let key = RepoKey::Root(root.clone());
+        let listed = m.snapshot().is_some_and(|s| s.repo(&key).is_some());
+        let known = || m.catalogue().iter().any(|from| from.repos().contains(root));
+        let pick = match listed {
+            true => Self::Listed,
+            false if known() => Self::Known,
+            false => Self::New,
+        };
+        pick(root.clone())
     }
 }
 
-/// The rows `⏎` in the picker acts on. What a typed path leads to is the one
-/// row. Otherwise the listed repos matching the text, then the catalogue's,
-/// each group with exact matches first, then prefixes.
+/// Rows of the repo picker, and where they come from when that is said.
+#[derive(Debug)]
+pub struct PickGroup {
+    pub from: Option<PickedFrom>,
+    pub picks: Several<Pick>,
+}
+
+#[derive(Debug)]
+pub enum PickedFrom {
+    /// This folder of the config.
+    Folder {
+        /// As the config has it.
+        dir: PathBuf,
+        /// `dir` with its links followed.
+        real: PathBuf,
+    },
+    Elsewhere,
+}
+
+/// The rows `⏎` in the picker acts on.
 pub fn picks(m: &Model, picker: &RepoPicker) -> Vec<Pick> {
+    let groups = pick_groups(m, picker).into_iter();
+    groups.flat_map(|group| group.picks.into_vec()).collect()
+}
+
+/// The one of `picks` `⏎` acts on, and its place. What a typed path leads to is
+/// the only one there is.
+pub fn picked<'a>(
+    picker: &RepoPicker,
+    picks: impl IntoIterator<Item = &'a Pick>,
+) -> Option<(usize, &'a Pick)> {
+    let mut picks = picks.into_iter().enumerate();
+    picks.find(|(_, pick)| match pick {
+        Pick::Listed(repo) | Pick::Known(repo) | Pick::New(repo) => {
+            picker.field.chosen() == Some(repo)
+        }
+        Pick::Folder(_) => true,
+    })
+}
+
+/// With nothing typed, every repo under where it comes from. What a typed path
+/// leads to is the one row. Otherwise the listed repos matching the text, then
+/// the catalogue's, each with exact matches first, then prefixes.
+pub fn pick_groups(m: &Model, picker: &RepoPicker) -> Vec<PickGroup> {
     if picker.field.folders().open().is_some() {
         return Vec::new();
     }
-    match picker.at() {
+    let picks = match picker.at() {
+        At::Name if picker.field.text().is_empty() => return picks_by_folder(m),
         At::Name => picks_named(m, picker.field.text()),
         At::Path {
             is: Is::Repo(root), ..
-        } => {
-            let key = RepoKey::Root(root.clone());
-            let listed = m.snapshot().is_some_and(|s| s.repo(&key).is_some());
-            let pick = if listed { Pick::Listed } else { Pick::Found };
-            vec![pick(root.clone())]
-        }
+        } => vec![Pick::of(m, root)],
         At::Path {
             is:
                 Is::Folder {
@@ -3923,7 +4014,34 @@ pub fn picks(m: &Model, picker: &RepoPicker) -> Vec<Pick> {
             ..
         } => vec![Pick::Folder(Arc::clone(folder))],
         At::Unusable(_) | At::Path { .. } => Vec::new(),
-    }
+    };
+    let picks = Several::of(picks);
+    let group = picks.map(|picks| PickGroup { from: None, picks });
+    group.into_iter().collect()
+}
+
+/// A repo that several folders hold is under the first.
+fn picks_by_folder(m: &Model) -> Vec<PickGroup> {
+    let mut seen = HashSet::new();
+    let mut group = |from, repos: &[RepoRoot]| {
+        let new = repos.iter().filter(|repo| seen.insert((*repo).clone()));
+        let picks = Several::of(new.map(|repo| Pick::of(m, repo)))?;
+        Some(PickGroup { from, picks })
+    };
+    let folders = m.catalogue().iter().filter_map(|searched| match searched {
+        Searched::Folder(folder) => {
+            let from = PickedFrom::Folder {
+                dir: folder.dir().into(),
+                real: folder.real().into(),
+            };
+            group(Some(from), folder.repos())
+        }
+        Searched::Repo(_) => None,
+    });
+    let mut groups: Vec<_> = folders.collect();
+    let rest = (!groups.is_empty()).then_some(PickedFrom::Elsewhere);
+    groups.extend(group(rest, &m.known_repos()));
+    groups
 }
 
 fn picks_named(m: &Model, query: &str) -> Vec<Pick> {
@@ -3950,7 +4068,7 @@ fn picks_named(m: &Model, query: &str) -> Vec<Pick> {
         .map(|root| {
             (
                 match_rank(&root.name(), &query_lower),
-                Pick::Found(root.clone()),
+                Pick::Known(root.clone()),
             )
         })
         .collect();
@@ -4357,12 +4475,12 @@ fn on_picker_key(m: &mut Model, mut picker: RepoPicker, key: &KeyEvent) -> Vec<E
             let rows = picks(m, &picker);
             match key.code {
                 KeyCode::Esc => return effects,
-                KeyCode::Enter => match picker.field.query().pick(&rows).cloned() {
+                KeyCode::Enter => match picked(&picker, &rows).map(|(_, pick)| pick) {
                     Some(Pick::Listed(root)) => {
-                        m.select_repo(&RepoKey::Root(root));
+                        m.select_repo(&RepoKey::Root(root.clone()));
                         return effects;
                     }
-                    Some(Pick::Found(root)) => {
+                    Some(Pick::Known(root) | Pick::New(root)) => {
                         return vec![Effect::Job(Job::ListRepo(root.path().to_path_buf()))];
                     }
                     Some(Pick::Folder(_)) => {
@@ -4373,11 +4491,25 @@ fn on_picker_key(m: &mut Model, mut picker: RepoPicker, key: &KeyEvent) -> Vec<E
                     }
                     None => {}
                 },
-                _ => {
-                    let len = rows.len();
-                    picker
-                        .field
-                        .edit(|query| edit_query(query, key, len, &m.keys));
+                code => {
+                    let nav = m.keys.pressed(KeyField::Nav, key).then_some(1);
+                    if let Some(by) = choosing(key).or(nav) {
+                        let at = picked(&picker, &rows).map(|(at, _)| at);
+                        let to = stepped(at, by, rows.len());
+                        if let Some(repo) = to.and_then(|to| rows[to].repo()) {
+                            picker.field.choose(repo.clone());
+                        }
+                    } else {
+                        picker.field.edit(|text| match code {
+                            KeyCode::Backspace => {
+                                text.pop();
+                            }
+                            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                text.push(c);
+                            }
+                            _ => {}
+                        });
+                    }
                 }
             }
         }
@@ -4412,7 +4544,7 @@ fn type_into(form: &mut NewAgent, c: char) {
         Field::Task if !c.is_control() || c == '\n' || c == '\t' => form.task.push(c),
         Field::Name if c.is_whitespace() => form.name.push('-'),
         Field::Name if !c.is_control() => form.name.push(c),
-        Field::Repo if !c.is_control() => form.repo.edit(|query| query.push(c)),
+        Field::Repo if !c.is_control() => form.repo.edit(|text| text.push(c)),
         Field::Task | Field::Name | Field::Repo => {}
     }
 }
@@ -4479,20 +4611,11 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
         return Vec::new();
     };
     let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let accept = m
-        .derive(form)
-        .completion
-        .filter(|_| form.focus == Field::Repo && matches!(key.code, KeyCode::Tab | KeyCode::Right));
-    if let Some(rest) = accept {
-        edit_form(m, |form| {
-            form.repo
-                .edit(|query| rest.chars().for_each(|c| query.push(c)));
-        });
-        return Vec::new();
-    }
     if let Some(by) = choosing(key).filter(|_| form.focus == Field::Repo) {
-        let repos = repo_matches(m.snapshot(), m.catalogue(), form.repo.text()).len();
-        edit_form(m, |form| form.repo.edit(|query| query.step(by, repos)));
+        let RepoRows { mut rows, at } = m.derive(form).repos;
+        if let Some(to) = stepped(at, by, rows.len()) {
+            edit_form(m, |form| form.repo.choose(rows.swap_remove(to)));
+        }
         return Vec::new();
     }
     match key.code {
@@ -4524,11 +4647,7 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
             _ if ctrl(key, 'w') => match form.focus {
                 Field::Task => delete_word(&mut form.task),
                 Field::Name => delete_word(&mut form.name),
-                Field::Repo => form.repo.edit(|query| {
-                    let mut text = query.text.clone();
-                    delete_word(&mut text);
-                    query.set_text(text);
-                }),
+                Field::Repo => form.repo.edit(delete_word),
             },
             KeyCode::Tab => form.focus = form.focus.next(),
             KeyCode::BackTab => form.focus = form.focus.previous(),
@@ -4539,7 +4658,9 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
                 Field::Name => {
                     form.name.pop();
                 }
-                Field::Repo => form.repo.edit(Query::pop),
+                Field::Repo => form.repo.edit(|text| {
+                    text.pop();
+                }),
             },
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 type_into(form, c);
@@ -4558,17 +4679,34 @@ fn submit(m: &mut Model) -> Vec<Effect> {
     let Overlay::New(form) = &m.overlay else {
         return Vec::new();
     };
-    let submission = m.derive(form).submission;
+    let derived = m.derive(form);
+    if form.enter_goes_on(&derived.submission) {
+        edit_form(m, |form| form.focus = form.focus.next());
+        return Vec::new();
+    }
     let Overlay::New(form) = &mut m.overlay else {
         return Vec::new();
     };
     if let Phase::Submitting { .. } = form.phase {
         return Vec::new();
     }
-    let launch = match submission {
+    let launch = match derived.submission {
         Submission::Ready(launch) => launch,
         Submission::Blocked(blocked) => {
             form.error = blocked.reason().map(Cause::message);
+            match blocked {
+                Blocked::NoRepo => form.focus = Field::Repo,
+                Blocked::NoName => form.focus = Field::Name,
+                Blocked::Name
+                | Blocked::Empty(_)
+                | Blocked::Prompt(_)
+                | Blocked::Target(_)
+                | Blocked::OnAnotherBranch(_)
+                | Blocked::InAnotherRepo(_)
+                | Blocked::Checking
+                | Blocked::ExitedWithPrompt
+                | Blocked::NotNew => {}
+            }
             return Vec::new();
         }
     };
@@ -4826,7 +4964,7 @@ mod tests {
 
     fn switcher_names(m: &Model, query: &str) -> Vec<SessionName> {
         let mut switcher = Switcher::default();
-        switcher.query.set_text(query.into());
+        switcher.query.text = query.into();
         switcher::rows(m, &switcher)
             .into_iter()
             .filter_map(|row| match row {
@@ -5074,21 +5212,21 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_offers_catalogue_repos_the_sidebar_lacks_after_the_listed_ones() {
+    fn the_picker_offers_the_repos_of_the_config_then_the_others_each_once() {
         let mut m = model(&[]);
-        m.catalogued = Some(vec![root("/srv/code/tools"), root("/src/api")]);
+        crate::fixtures::catalogued(&mut m, vec![root("/srv/code/tools"), root("/src/api")]);
         assert_eq!(
             picks_for(&m, ""),
             rows(&[
                 Pick::Listed(root("/src/api")),
+                Pick::Known(root("/srv/code/tools")),
                 Pick::Listed(root("/src/web")),
-                Pick::Found(root("/srv/code/tools")),
             ]),
             "api isn't offered twice"
         );
         assert_eq!(
             picks_for(&m, "to"),
-            rows(&[Pick::Found(root("/srv/code/tools"))])
+            rows(&[Pick::Known(root("/srv/code/tools"))])
         );
         assert_eq!(picks_for(&m, "zzz"), "[]");
         assert_eq!(picks_for(&m, "~bob/x"), "[]");
@@ -5097,13 +5235,13 @@ mod tests {
     #[test]
     fn the_picker_puts_an_exact_name_before_a_longer_one_within_its_group() {
         let mut m = model(&[]);
-        m.catalogued = Some(vec![root("/srv/apis"), root("/srv/api")]);
+        crate::fixtures::catalogued(&mut m, vec![root("/srv/apis"), root("/srv/api")]);
         assert_eq!(
             picks_for(&m, "api"),
             rows(&[
                 Pick::Listed(root("/src/api")),
-                Pick::Found(root("/srv/api")),
-                Pick::Found(root("/srv/apis")),
+                Pick::Known(root("/srv/api")),
+                Pick::Known(root("/srv/apis")),
             ])
         );
     }
@@ -5111,7 +5249,7 @@ mod tests {
     #[test]
     fn picking_a_catalogue_repo_lists_it_then_focuses_it_once_it_shows() {
         let mut m = model(&[]);
-        m.catalogued = Some(vec![root("/srv/code/tools")]);
+        crate::fixtures::catalogued(&mut m, vec![root("/srv/code/tools")]);
         update(&mut m, key(KeyCode::Char('p')));
         type_text(&mut m, "tools");
         let effects = update(&mut m, key(KeyCode::Enter));
@@ -6304,7 +6442,7 @@ mod tests {
         assert_eq!(derived(&m).suggestion, None);
         assert!(matches!(
             derived(&m).submission,
-            Submission::Blocked(Blocked::Target(_))
+            Submission::Blocked(Blocked::Empty(FirstField::Target))
         ));
 
         type_text(&mut m, "axel/chargebee-webhook-handler-classes");
@@ -7373,19 +7511,180 @@ mod tests {
     }
 
     #[test]
-    fn tab_completes_the_repo() {
+    fn a_prompt_that_gives_no_name_sends_enter_to_the_name_and_says_one_is_needed() {
+        let mut m = model(&[]);
+        open_form(&mut m);
+        let nothing = Submission::Blocked(Blocked::Empty(FirstField::Prompt));
+        let on_repo = |m: &mut Model| {
+            edit_form(m, |form| {
+                form.repo.choose(root("/src/api"));
+                form.focus = Field::Repo;
+            });
+        };
+        on_repo(&mut m);
+        assert_eq!(derived(&m).submission, nothing);
+        assert!(update(&mut m, key(KeyCode::Enter)).is_empty());
+        assert_eq!((form(&m).focus, &form(&m).error), (Field::Task, &None));
+        type_text(&mut m, "???");
+        on_repo(&mut m);
+        assert!(update(&mut m, key(KeyCode::Enter)).is_empty());
+        assert_eq!(form(&m).focus, Field::Name);
+        let why = form(&m).error.as_ref().map(|why| why.says(&m));
+        assert_eq!(why.as_deref(), Some("type a name"));
+        type_text(&mut m, "x");
+        assert_eq!(form(&m).error, None);
+        assert_eq!(update(&mut m, key(KeyCode::Enter)).len(), 1);
+    }
+
+    /// The rows under the form's repo field, and the one highlighted.
+    fn repo_rows(m: &Model) -> (Vec<String>, Option<usize>) {
+        let RepoRows { rows, at } = derived(m).repos;
+        let path = |repo: &RepoRoot| repo.path().display().to_string();
+        (rows.iter().map(path).collect(), at)
+    }
+
+    fn launched_in(effects: &[Effect]) -> RepoRoot {
+        let [
+            Effect::Job(Job::Launch {
+                launch:
+                    Launchable::Create {
+                        repo: crate::model::RepoChoice::Known(repo),
+                        ..
+                    },
+                ..
+            }),
+        ] = effects
+        else {
+            panic!("an agent is created");
+        };
+        repo.clone()
+    }
+
+    #[test]
+    fn the_repo_field_lists_every_repo_with_the_default_chosen_and_enter_takes_the_one_moved_to() {
+        let mut m = model(&[]);
+        crate::fixtures::catalogued(&mut m, vec![root("/srv/tools")]);
+        open_form(&mut m);
+        type_text(&mut m, "add dark mode");
+        update(&mut m, key(KeyCode::BackTab));
+        let every = ["/src/api", "/src/web", "/srv/tools"].map(String::from);
+        assert_eq!(repo_rows(&m), (every.to_vec(), Some(0)));
+        update(&mut m, key(KeyCode::Down));
+        update(&mut m, key(KeyCode::Down));
+        assert_eq!(repo_rows(&m), (every.to_vec(), Some(2)));
+        let effects = update(&mut m, key(KeyCode::Enter));
+        assert_eq!(launched_in(&effects), root("/srv/tools"));
+    }
+
+    #[test]
+    fn with_no_default_no_repo_is_chosen_until_one_is_moved_to_and_enter_shows_them() {
+        let mut m = crate::fixtures::fleet(0);
+        crate::fixtures::catalogued(&mut m, vec![root("/srv/api"), root("/srv/web")]);
+        open_form(&mut m);
+        type_text(&mut m, "add dark mode");
+        assert!(update(&mut m, key(KeyCode::Enter)).is_empty());
+        assert_eq!(form(&m).focus, Field::Repo);
+        assert_eq!(repo_rows(&m).1, None);
+        assert!(update(&mut m, key(KeyCode::Enter)).is_empty());
+        update(&mut m, key(KeyCode::Down));
+        let effects = update(&mut m, key(KeyCode::Enter));
+        assert_eq!(launched_in(&effects), root("/srv/api"));
+    }
+
+    #[test]
+    fn enter_on_a_repo_goes_to_the_prompt_while_there_is_nothing_to_name_the_agent_after() {
         let mut m = model(&[]);
         open_form(&mut m);
         update(&mut m, key(KeyCode::BackTab));
-        type_text(&mut m, "we");
-        assert_eq!(derived(&m).completion.as_deref(), Some("b"));
+        update(&mut m, key(KeyCode::Down));
+        assert!(update(&mut m, key(KeyCode::Enter)).is_empty());
+        assert_eq!(form(&m).focus, Field::Task);
+        type_text(&mut m, "add dark mode");
+        let effects = update(&mut m, key(KeyCode::Enter));
+        assert_eq!(launched_in(&effects), root("/src/web"));
+    }
+
+    #[test]
+    fn a_better_match_found_after_leaving_the_repo_field_does_not_take_its_place() {
+        let mut m = model(&[]);
+        crate::fixtures::catalogued(&mut m, vec![root("/srv/tools")]);
+        open_form(&mut m);
+        type_text(&mut m, "add dark mode");
+        update(&mut m, key(KeyCode::BackTab));
+        type_text(&mut m, "to");
         update(&mut m, key(KeyCode::Tab));
-        assert_eq!(form(&m).repo.text(), "web");
-        assert_eq!(
-            form(&m).focus,
-            Field::Repo,
-            "completing doesn't leave the field"
-        );
+        assert_eq!(form(&m).focus, Field::Task);
+        crate::fixtures::catalogued(&mut m, vec![root("/srv/to"), root("/srv/tools")]);
+        let effects = update(&mut m, key(KeyCode::Enter));
+        assert_eq!(launched_in(&effects), root("/srv/tools"));
+    }
+
+    #[test]
+    fn a_repo_found_later_is_chosen_only_while_none_is() {
+        let mut m = crate::fixtures::fleet(0);
+        open_form(&mut m);
+        type_text(&mut m, "add dark mode");
+        update(&mut m, key(KeyCode::BackTab));
+        type_text(&mut m, "to");
+        assert_eq!(repo_rows(&m).1, None);
+        for found in [&["/srv/tools"][..], &["/srv/to", "/srv/tools"]] {
+            let found = found.iter().map(|path| root(path));
+            let searched = vec![crate::fixtures::searched("/srv", found)];
+            let warnings = Vec::new();
+            update(&mut m, Msg::Catalogue { searched, warnings });
+        }
+        let effects = update(&mut m, key(KeyCode::Enter));
+        assert_eq!(launched_in(&effects), root("/srv/tools"));
+    }
+
+    #[test]
+    fn moving_among_repos_does_nothing_while_the_name_is_an_agents() {
+        let mut m = model(&["fix"]);
+        open_form(&mut m);
+        update(&mut m, key(KeyCode::BackTab));
+        let before = derived(&m).repo_input;
+        update(&mut m, key(KeyCode::BackTab));
+        type_text(&mut m, "fix");
+        update(&mut m, key(KeyCode::Tab));
+        assert!(derived(&m).submission.goes_to_existing());
+        update(&mut m, key(KeyCode::Down));
+        assert_eq!(derived(&m).repo_input, before);
+        assert_eq!(derived(&m).repos, RepoRows::default());
+    }
+
+    #[test]
+    fn enter_on_a_repo_goes_to_the_branch_while_that_is_empty() {
+        for name in ["", "mine"] {
+            let mut m = model(&[]);
+            super::open_form(&mut m, FormKind::Checkout);
+            update(&mut m, key(KeyCode::Tab));
+            type_text(&mut m, name);
+            update(&mut m, key(KeyCode::Tab));
+            update(&mut m, key(KeyCode::Down));
+            assert!(update(&mut m, key(KeyCode::Enter)).is_empty());
+            assert_eq!(form(&m).focus, Field::Task);
+            assert!(form(&m).error.is_none());
+            assert_eq!(
+                derived(&m).repo_input,
+                RepoInput::Search(Some(root("/src/web")))
+            );
+        }
+    }
+
+    #[test]
+    fn typing_or_clearing_the_repo_field_drops_the_repo_that_was_chosen() {
+        let mut m = model(&[]);
+        open_form(&mut m);
+        update(&mut m, key(KeyCode::BackTab));
+        update(&mut m, key(KeyCode::Down));
+        assert_eq!(repo_rows(&m).1, Some(1));
+        type_text(&mut m, "a");
+        assert_eq!(repo_rows(&m), (vec!["/src/api".into()], Some(0)));
+        update(&mut m, key(KeyCode::Backspace));
+        assert_eq!(repo_rows(&m).1, Some(0), "not the one from before");
+        update(&mut m, key(KeyCode::Down));
+        update(&mut m, key_with(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(repo_rows(&m).1, Some(0), "the default");
     }
 
     #[test]
@@ -7426,12 +7725,11 @@ mod tests {
     }
 
     #[test]
-    fn completion_survives_case_folding_that_changes_byte_lengths() {
-        use crate::model::completes;
-        assert_eq!(completes("kelvin", "\u{212A}E").as_deref(), Some("lvin"));
-        assert_eq!(completes("api", "AP").as_deref(), Some("i"));
-        assert_eq!(completes("api", "api"), None);
-        assert_eq!(completes("api", "x"), None);
+    fn a_start_is_found_when_case_folding_changes_byte_lengths() {
+        use crate::model::starting;
+        assert_eq!(starting("kelvin", "\u{212A}E"), Some("lvin"));
+        assert_eq!(starting("api", "AP"), Some("i"));
+        assert_eq!(starting("api", "x"), None);
     }
 
     fn with_actions(m: &mut Model) {

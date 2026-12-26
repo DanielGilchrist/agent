@@ -1158,7 +1158,7 @@ pub const BINDINGS: &[Binding] = &[
         PANELS,
         at(4),
         Say("new"),
-        "New agent: a prompt, a name and a repo, which is searched for by name or given as a path. Tab completes either. In an idle worktree it starts an agent there.",
+        "New agent: a prompt, a name and a repo, which is searched for by name or given as a path. Tab completes the folders of a path. In an idle worktree it starts an agent there.",
     ),
     Binding::new(
         &["c"],
@@ -1205,7 +1205,7 @@ pub const BINDINGS: &[Binding] = &[
         PANELS,
         RankBy(|s| s.moves().then_some(s.row_rank())),
         By(|s| s.moves().then_some("move")),
-        "Turn the folder of an agent with no repo into a new repo at the path or name you type, where Tab completes folders, after showing what is committed, left out and stopped. Or pick a repo you have, where Tab writes its path: another agent starts there, told what this one was asked and where what it left is.",
+        "Turn the folder of an agent with no repo into a new repo at the path or name you type, where Tab completes folders, after showing what is committed, left out and stopped. Or choose a repo you have, where Tab writes its path: another agent starts there, told what this one was asked and where what it left is.",
     ),
     Binding::new(
         &["r"],
@@ -1252,8 +1252,8 @@ pub const BINDINGS: &[Binding] = &[
         &["p"],
         PANELS,
         SPARE,
-        Say("repo picker"),
-        "Focus a listed repo, or add one from the catalogue or by path, where Tab completes folders. The path of a folder of repos is added to the config.",
+        Say("add repos"),
+        "Add a repo, or a folder of them, by its path, where Tab completes folders. A folder is saved in the config. Or focus a repo you have.",
     ),
     Binding::new(
         &["N"],

@@ -4134,7 +4134,7 @@ mod tests {
         let mut m = crate::fixtures::on_branches();
         find_pulls(&mut m, found);
         let mut switcher = crate::switcher::Switcher::default();
-        switcher.query.set_text(query.into());
+        switcher.query.text = query.into();
         m.overlay = Overlay::Switcher(switcher);
         m
     }
@@ -4337,7 +4337,7 @@ mod tests {
                 }),
                 (Focused::Agents, |_| {
                     let mut switcher = crate::switcher::Switcher::default();
-                    switcher.query.set_text("a".into());
+                    switcher.query.text = "a".into();
                     Overlay::Switcher(switcher)
                 }),
                 (Focused::activity(), |_| Overlay::None),
@@ -4445,7 +4445,7 @@ mod tests {
         size: (u16, u16),
     ) -> (String, Vec<String>) {
         let mut switcher = crate::switcher::Switcher::default();
-        switcher.query.set_text(query.into());
+        switcher.query.text = query.into();
         m.overlay = Overlay::Switcher(switcher);
         let terminal = render(m, size);
         let row = screen(&terminal)
@@ -5292,6 +5292,7 @@ mod tests {
         let mut open = crate::moving::MoveBox::new(m, crate::fixtures::before(agent));
         open.text = typed.into();
         open.stage = stage;
+        open.choose_first(m);
         Overlay::Move(Box::new(open))
     }
 
@@ -5415,7 +5416,7 @@ mod tests {
                 move_screen("pull stats", size, |m| {
                     let path = |n| format!("/found/{}zoo{n}", "deep/".repeat(20));
                     let found = (0..more).map(|n| agent_core::paths::RepoRoot::new(path(n).into()));
-                    m.catalogued = Some(found.collect::<Result<_, _>>().expect("absolute"));
+                    crate::fixtures::catalogued(m, found.map(|repo| repo.expect("absolute")));
                     let Overlay::Move(mut open) = move_field(m, "stats", typed) else {
                         panic!("the box");
                     };
@@ -5436,7 +5437,7 @@ mod tests {
             let says = ["▌zoo1", "Starts a second agent in zoo1 ", "⏎ next"];
             assert_says(&shown, &says, &context);
             let shown = screen_with("zoo", 20, Some(20));
-            let says = ["▌zoo19", "21 of 21", "a second agent in zoo19 ", "⏎ next"];
+            let says = ["▌zoo9", "21 of 21", "a second agent in zoo9 ", "⏎ next"];
             assert_says(&shown, &says, &context);
             let shown = screen_with("", 20, None);
             assert_says(&shown, &[" more", "↑↓ choose"], &context);
@@ -5455,10 +5456,7 @@ mod tests {
     /// `down` rows from the top.
     fn move_among_zoos(size: (u16, u16), typed: &str, down: Option<isize>) -> String {
         move_screen("pull stats", size, |m| {
-            let paths = (0..20).map(|n| format!("/found/zoo{n}"));
-            let found = paths.map(|path| agent_core::paths::RepoRoot::new(path.into()));
-            let found = found.into_iter().collect::<Result<_, _>>();
-            m.catalogued = Some(found.expect("absolute"));
+            crate::fixtures::catalogued(m, repos(20));
             let Overlay::Move(mut open) = move_field(m, "stats", typed) else {
                 panic!("the box");
             };
@@ -5490,7 +5488,7 @@ mod tests {
     fn a_short_window_shows_the_highlight_and_all_of_what_it_leads_to() {
         for size in [(80, 16), (80, 12)] {
             let shown = move_among_zoos(size, "zoo", Some(5));
-            let says = ["▌zoo4", "Starts a second agent in zoo4 "];
+            let says = ["▌zoo12", "Starts a second agent in zoo12 "];
             assert_says(&shown, &says, &format!("{size:?}"));
             let shown = move_among_zoos(size, "zoo", Some(0));
             let says = ["▌zoo  new repo", "Moves this agent to /src/zoo"];
@@ -5514,12 +5512,11 @@ mod tests {
             let shown = move_screen("pull stats", size, |m| {
                 let paths = ["/far/zoo", "/near/zoo", "/near/zebra"];
                 let found = paths.map(|path| agent_core::paths::RepoRoot::new(path.into()));
-                let found = found.into_iter().collect::<Result<_, _>>();
-                m.catalogued = Some(found.expect("absolute"));
+                crate::fixtures::catalogued(m, found.map(|repo| repo.expect("absolute")));
                 let Overlay::Move(mut open) = move_field(m, "stats", "z") else {
                     panic!("the box");
                 };
-                open.step(m, 1);
+                open.step(m, 2);
                 Overlay::Move(open)
             });
             let says = [
@@ -5560,8 +5557,7 @@ mod tests {
             let shown = move_screen("pull stats", size, |m| {
                 let paths = [far.as_str(), "/near/zoo"];
                 let found = paths.map(|path| agent_core::paths::RepoRoot::new(path.into()));
-                let found = found.into_iter().collect::<Result<_, _>>();
-                m.catalogued = Some(found.expect("absolute"));
+                crate::fixtures::catalogued(m, found.map(|repo| repo.expect("absolute")));
                 let Overlay::Move(mut open) = move_field(m, "stats", "z") else {
                     panic!("the box");
                 };
@@ -5591,7 +5587,7 @@ mod tests {
             }
             Overlay::New(form) => {
                 form.focus = crate::model::Field::Repo;
-                form.repo.edit(|query| query.set_text(path.into()));
+                form.repo.edit(|text| *text = path.into());
                 form.repo.press(&tab, &m.start_dir, m.home.as_deref());
                 if let Some(found) = found {
                     form.repo.read(path.into(), found);
@@ -5754,7 +5750,7 @@ mod tests {
                 }
                 overlay
             });
-            assert_says(&shown, &["already an agent: pick another name"], &context);
+            assert_says(&shown, &["already an agent: choose another name"], &context);
             assert!(!shown.contains("⏎ create"), "{shown}");
         }
     }
@@ -7211,11 +7207,11 @@ mod tests {
             m.set_cursor(Cursor::Entry(name("obs-layout-4")));
             m.panel = panel;
             let every = hint_words(&footer_of(&mut m, (400, 30)));
-            assert!(every.iter().any(|h| h == "p repo picker"), "{every:?}");
+            assert!(every.iter().any(|h| h == "p add repos"), "{every:?}");
             let mut dropped = 0;
             for width in 80..400 {
                 let shown = hint_words(&footer_of(&mut m, (width, 30)));
-                if shown.iter().any(|h| h == "p repo picker") {
+                if shown.iter().any(|h| h == "p add repos") {
                     assert_eq!(shown, every, "{width}");
                 } else {
                     dropped += 1;
@@ -7357,13 +7353,22 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_list_offers_an_agent_with_no_repo() {
+    fn with_no_agents_the_screen_says_how_many_repos_there_are_and_what_can_be_done() {
         for size in SIZES {
             let mut m = fleet(0);
-            m.catalogued = Some(vec![zoo()]);
-            let shown = screen(&render(&mut m, size)).join("\n");
-            assert!(shown.contains("n new agent   N one-off"), "{shown}");
+            crate::fixtures::catalogued(&mut m, repos(4));
+            let rows = screen(&render(&mut m, size));
+            let said = ["4 repos", "n  new agent", "N  one-off", "p  add repos"];
+            let at = said.map(|said| rows.iter().position(|row| row.contains(said)));
+            let first = at[0].unwrap_or_else(|| panic!("{size:?}: {rows:#?}"));
+            let below = [0, 2, 3, 4].map(|rows| Some(first + rows));
+            assert_eq!(at, below, "{size:?}: {rows:#?}");
         }
+    }
+
+    fn repos(n: usize) -> impl Iterator<Item = agent_core::paths::RepoRoot> {
+        let path = |n| format!("/found/zoo{n}").into();
+        (0..n).map(move |n| agent_core::paths::RepoRoot::new(path(n)).expect("absolute"))
     }
 
     fn zoo() -> agent_core::paths::RepoRoot {
@@ -7396,7 +7401,7 @@ mod tests {
         assert!(!shown.contains("No repos yet"), "{shown}");
         press(&mut m, crossterm::event::KeyCode::Char('p'));
         let shown = screen(&render(&mut m, (80, 24))).join("\n");
-        assert!(shown.contains("a repo's name, or a path"), "{shown}");
+        assert!(shown.contains("add a path, or search"), "{shown}");
         assert!(!shown.contains("no match"), "{shown}");
     }
 
@@ -7405,10 +7410,10 @@ mod tests {
         for size in SIZES {
             for (catalogue, says) in [
                 (vec![], "path to a repo, or a folder of them"),
-                (vec![zoo()], "a repo's name, or a path"),
+                (vec![zoo()], "add a path, or search"),
             ] {
                 let mut m = fleet(0);
-                m.catalogued = Some(catalogue);
+                crate::fixtures::catalogued(&mut m, catalogue);
                 press(&mut m, crossterm::event::KeyCode::Char('p'));
                 let shown = screen(&render(&mut m, size)).join("\n");
                 assert!(shown.contains(says), "{size:?}\n{shown}");
@@ -7605,9 +7610,160 @@ mod tests {
                 shown.contains("path to a repo, like ~/code/shop"),
                 "{shown}"
             );
-            press(&mut m, KeyCode::Enter);
+            assert!(shown.contains("⏎ choose repo"), "{shown}");
+        }
+    }
+
+    /// The form with `prompt` in it and the keys in the repo field, over `n`
+    /// repos.
+    fn choosing_among(n: usize, prompt: &str) -> Model {
+        let mut m = fleet(0);
+        crate::fixtures::catalogued(&mut m, repos(n));
+        press(&mut m, crossterm::event::KeyCode::Char('n'));
+        crate::update::update(&mut m, crate::worker::Msg::Paste(prompt.into()));
+        press(&mut m, crossterm::event::KeyCode::BackTab);
+        m
+    }
+
+    #[test]
+    fn the_form_says_how_many_repos_there_are_and_lists_them_under_the_field() {
+        use crossterm::event::KeyCode;
+        for size in SIZES {
+            let context = format!("{size:?}");
+            let mut m = fleet(0);
+            crate::fixtures::catalogued(&mut m, repos(4));
+            press(&mut m, KeyCode::Char('n'));
             let shown = screen(&render(&mut m, size)).join("\n");
-            assert!(shown.contains("pick a repo"), "{shown}");
+            assert_says(&shown, &["repo    choose one of 4"], &context);
+            assert!(!shown.contains("zoo0"), "{shown}");
+
+            let mut m = choosing_among(4, "go");
+            let shown = screen(&render(&mut m, size)).join("\n");
+            let rows = [0, 1, 2, 3].map(|n| format!(" zoo{n}  /found/zoo{n}"));
+            assert_says(&shown, &rows.each_ref().map(String::as_str), &context);
+            assert_says(&shown, &["↑↓ choose"], &context);
+            assert!(!shown.contains('▌') && !shown.contains("⏎"), "{shown}");
+
+            for _ in 0..3 {
+                press(&mut m, KeyCode::Down);
+            }
+            let shown = screen(&render(&mut m, size)).join("\n");
+            assert_says(&shown, &["▌zoo2  /found/zoo2", "⏎ create"], &context);
+            press(&mut m, KeyCode::Tab);
+            let shown = screen(&render(&mut m, size)).join("\n");
+            assert_says(&shown, &["repo    zoo2 "], &context);
+            assert!(!shown.contains("zoo1"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn with_a_prompt_and_no_repo_the_form_says_to_choose_one() {
+        use crossterm::event::KeyCode;
+        for size in SIZES {
+            for (n, says) in [(4, "choose one of 4"), (1, "choose the repo")] {
+                let context = format!("{size:?}");
+                let mut m = fleet(0);
+                crate::fixtures::catalogued(&mut m, repos(n));
+                press(&mut m, KeyCode::Char('n'));
+                press(&mut m, KeyCode::Char('g'));
+                let shown = screen(&render(&mut m, size)).join("\n");
+                assert_says(&shown, &["⏎ choose repo", says], &context);
+                press(&mut m, KeyCode::Enter);
+                let shown = screen(&render(&mut m, size)).join("\n");
+                assert_says(&shown, &["↑↓ choose", " zoo0  /found/zoo0", says], &context);
+                assert!(!shown.contains("⏎") && !shown.contains("pick"), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_clones_of_one_name_read_apart_once_the_repo_field_is_left() {
+        use crossterm::event::KeyCode;
+        let long = "/found/a/long/way/down/to/where/all/of/the/clones/are/kept";
+        for (down, end) in [(1, "/far/zoo"), (2, "/near/zoo")] {
+            let mut m = fleet(0);
+            let paths = ["far", "near"].map(|at| format!("{long}/{at}/zoo"));
+            let found = paths.map(|path| agent_core::paths::RepoRoot::new(path.into()));
+            crate::fixtures::catalogued(&mut m, found.map(|repo| repo.expect("absolute")));
+            press(&mut m, KeyCode::Char('n'));
+            press(&mut m, KeyCode::BackTab);
+            for _ in 0..down {
+                press(&mut m, KeyCode::Down);
+            }
+            press(&mut m, KeyCode::Tab);
+            let rows = screen(&render(&mut m, (80, 24)));
+            let row = rows.iter().find(|row| row.contains("repo    zoo  …"));
+            assert!(row.is_some_and(|row| row.contains(end)), "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn with_nothing_to_name_an_agent_after_the_repo_field_says_enter_goes_on() {
+        for size in SIZES {
+            let mut m = choosing_among(4, "");
+            press(&mut m, crossterm::event::KeyCode::Down);
+            let shown = screen(&render(&mut m, size)).join("\n");
+            assert_says(&shown, &["⏎/Tab next", "↑↓ choose"], &format!("{size:?}"));
+        }
+    }
+
+    #[test]
+    fn the_chosen_repo_shows_however_little_room_a_long_prompt_leaves() {
+        for size in [24, 20, 16, 12, 10, 9, 8].map(|height| (80, height)) {
+            let mut m = choosing_among(30, &["line"; 12].join("\n"));
+            for _ in 0..10 {
+                press(&mut m, crossterm::event::KeyCode::Down);
+            }
+            let shown = screen(&render(&mut m, size)).join("\n");
+            assert_says(&shown, &["▌zoo17", " 10 of 30"], &format!("{size:?}"));
+        }
+    }
+
+    #[test]
+    fn the_picker_shows_repos_under_the_folder_they_come_from() {
+        use agent_core::discover::{Searched, SearchedFolder};
+        let root = |path: &str| agent_core::paths::RepoRoot::new(path.into()).expect("absolute");
+        for size in SIZES {
+            let mut m = fleet(2);
+            m.home = Some("/home/d".into());
+            m.catalogued = Some(vec![
+                Searched::Folder(SearchedFolder::new(
+                    "/home/d/repos".into(),
+                    "/disk/repos".into(),
+                    [root("/disk/repos/api"), root("/disk/repos/org/web")],
+                )),
+                Searched::Repo(root("/disk/dots")),
+            ]);
+            press(&mut m, crossterm::event::KeyCode::Char('p'));
+            let rows = screen(&render(&mut m, size));
+            let row = |said: &str| {
+                let at = rows.iter().position(|row| row.contains(said));
+                at.unwrap_or_else(|| panic!("{said} at {size:?}: {rows:#?}"))
+            };
+            let folder = row("~/repos  2 repos");
+            assert_eq!(row("▌api "), folder + 1);
+            assert!(!rows[folder + 1].contains("/disk/repos"), "{rows:#?}");
+            assert_eq!(row(" web "), folder + 2);
+            assert!(rows[folder + 2].contains("/disk/repos/org"), "{rows:#?}");
+            assert_eq!(row("elsewhere  "), folder + 3);
+            assert!(row(" dots ") > folder + 3);
+
+            press(&mut m, crossterm::event::KeyCode::Char('w'));
+            let shown = screen(&render(&mut m, size)).join("\n");
+            assert_says(&shown, &["▌web ", "/disk/repos/org"], &format!("{size:?}"));
+            assert!(!shown.contains("2 repos"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_switcher_with_nothing_to_switch_to_says_so() {
+        for size in SIZES {
+            for (agents, said) in [(0, true), (2, false)] {
+                let mut m = fleet(agents);
+                press(&mut m, crossterm::event::KeyCode::Char(' '));
+                let shown = screen(&render(&mut m, size)).join("\n");
+                assert_eq!(shown.contains("no agents yet"), said, "{size:?}\n{shown}");
+            }
         }
     }
 

@@ -129,7 +129,7 @@ When one should become a project, `agent move` moves its folder to a new path, m
 agent move ~/repos/stats
 ```
 
-`M` with a repo you already have moves nothing. Pick the repo in the box, or type part of its name, and a second agent starts there, knowing what the first was asked and where to look for what it left. The first one isn't changed
+`M` with a repo you already have moves nothing. Choose the repo in the box, or type part of its name, and a second agent starts there, knowing what the first was asked and where to look for what it left. The first one isn't changed
 
 ### Where things live
 
@@ -181,7 +181,7 @@ actions = "alt-x"
 Some terminals can't send every key. Run `agent keys` and press one to see if it works in yours.
 
 ### Repos
-The TUI lists repos you have used. `p` adds a repo, or a folder of them, by its path. A folder is saved in the config, and the repos in it, up to 4 levels down, are offered when you start an agent. You can also list repos and folders there yourself
+The TUI lists repos you have used. `p` adds a repo, or a folder of them, by its path. A folder is saved in the config, and the repos in it, up to 4 levels down, are listed when you start an agent. You can also list repos and folders there yourself
 ```toml
 [repos]
 dirs = ["~/repos", "~/.config"]

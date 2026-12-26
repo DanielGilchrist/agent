@@ -3,10 +3,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use agent_core::paths::{Typed, typed_path_from};
+use agent_core::paths::{RepoRoot, Typed, typed_path_from};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::model::{Model, Query, same_letter, starting};
+use crate::model::{Model, same_letter, starting};
 
 pub const MOST: usize = 1000;
 
@@ -102,6 +102,27 @@ pub fn choosing(key: &KeyEvent) -> Option<isize> {
         KeyCode::Char('p') if control => Some(-1),
         _ => None,
     }
+}
+
+/// Where moving `by` in a list of `len` rows leads, from the ends when none is
+/// highlighted.
+pub fn stepped(at: Option<usize>, by: isize, len: usize) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    Some(match at {
+        Some(at) => at.saturating_add_signed(by).min(last),
+        None if by < 0 => last,
+        None => 0,
+    })
+}
+
+/// Where `chosen` is in `rows`, first if it was no longer one of them.
+pub fn place_of<T: Clone + PartialEq>(rows: &mut Vec<T>, chosen: &T) -> usize {
+    rows.iter()
+        .position(|row| row == chosen)
+        .unwrap_or_else(|| {
+            rows.insert(0, chosen.clone());
+            0
+        })
 }
 
 impl Listed {
@@ -231,7 +252,9 @@ impl Folders {
 /// A field that takes a repo's name or a path.
 #[derive(Debug, Default, Clone)]
 pub struct PathField {
-    query: Query,
+    text: String,
+    /// The repo taken for what the text says, until that is edited.
+    chosen: Option<RepoRoot>,
     folders: Folders,
 }
 
@@ -245,11 +268,15 @@ pub enum FieldPress {
 
 impl PathField {
     pub fn text(&self) -> &str {
-        &self.query.text
+        &self.text
     }
 
-    pub fn query(&self) -> &Query {
-        &self.query
+    pub fn chosen(&self) -> Option<&RepoRoot> {
+        self.chosen.as_ref()
+    }
+
+    pub fn choose(&mut self, repo: RepoRoot) {
+        self.chosen = Some(repo);
     }
 
     pub fn folders(&self) -> &Folders {
@@ -260,15 +287,19 @@ impl PathField {
         completable(self.text(), &m.start_dir, m.home.as_deref())
     }
 
-    pub fn edit(&mut self, change: impl FnOnce(&mut Query)) {
-        change(&mut self.query);
-        self.folders.follow(&self.query.text);
+    pub fn edit(&mut self, change: impl FnOnce(&mut String)) {
+        let before = self.text.clone();
+        change(&mut self.text);
+        if self.text != before {
+            self.chosen = None;
+            self.folders.follow(&self.text);
+        }
     }
 
     pub fn paste(&mut self, text: &str) {
         self.put_away();
         let typed = text.chars().filter(|c| !c.is_control());
-        self.edit(|query| typed.for_each(|c| query.push(c)));
+        self.edit(|text| text.extend(typed));
     }
 
     pub fn put_away(&mut self) {
@@ -277,11 +308,11 @@ impl PathField {
 
     pub fn press(&mut self, key: &KeyEvent, base: &Path, home: Option<&Path>) -> FieldPress {
         let next = completable(self.text(), base, home);
-        match self.folders.press(key, &self.query.text, next) {
+        match self.folders.press(key, &self.text, next) {
             Pressed::Passed => FieldPress::Passed,
             Pressed::Taken => FieldPress::Taken,
-            Pressed::Wrote(text) => {
-                self.edit(|query| query.set_text(text));
+            Pressed::Wrote(new) => {
+                self.edit(|text| *text = new);
                 FieldPress::Taken
             }
             Pressed::Asks(read) => FieldPress::Asks(read),
@@ -289,8 +320,8 @@ impl PathField {
     }
 
     pub fn read(&mut self, asked: String, found: Result<Vec<String>, NoFolders>) {
-        if let Some(text) = self.folders.read(asked, found) {
-            self.edit(|query| query.set_text(text));
+        if let Some(new) = self.folders.read(asked, found) {
+            self.edit(|text| *text = new);
         }
     }
 }

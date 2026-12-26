@@ -12,7 +12,7 @@ use agent_core::actions::CommandLine;
 use agent_core::activity::{Activity, AgentId, Hold, Standing, TaskId, TranscriptRef};
 use agent_core::complete::{SOURCE_BUDGET, bounded};
 use agent_core::config::{SavedEntry, Sources, add_source};
-use agent_core::discover::{self, Catalogue, RepoFolder, SourceKind};
+use agent_core::discover::{self, Catalogue, RepoFolder, Searched, SourceKind};
 use agent_core::model::{Checkout, Group, Removable, Snapshot, Startable};
 use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
 use agent_core::ops::{
@@ -190,7 +190,7 @@ pub enum Msg {
     /// The repos under `[repos] dirs` and what couldn't be read there, when
     /// either changed or the dirs did.
     Catalogue {
-        repos: Vec<RepoRoot>,
+        searched: Vec<Searched>,
         warnings: Vec<String>,
     },
     /// Git facts about an agent's checkout.
@@ -1382,8 +1382,8 @@ struct Cataloguer {
 struct Searches<F> {
     search: Arc<F>,
     being_read: BeingRead,
-    /// The repos each source last gave, also one that took too long.
-    found: Arc<Mutex<HashMap<PathBuf, Vec<RepoRoot>>>>,
+    /// What each source last gave, also one that took too long.
+    found: Arc<Mutex<HashMap<PathBuf, Vec<Searched>>>>,
 }
 
 impl<F: Fn(&Path) -> Catalogue + Send + Sync + 'static> Searches<F> {
@@ -1395,16 +1395,16 @@ impl<F: Fn(&Path) -> Catalogue + Send + Sync + 'static> Searches<F> {
                 return None;
             }
             let read = self.source(dir);
-            all.repos.extend(read.repos);
+            all.searched.extend(read.searched);
             all.warnings.extend(read.warnings);
         }
-        all.repos = discover::by_name(all.repos);
         Some(all)
     }
 
-    fn keep<'a>(&self, dir: &Path, repos: impl Iterator<Item = &'a RepoRoot>) {
+    fn keep(&self, folder: &RepoFolder) {
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-        found.insert(dir.to_path_buf(), repos.cloned().collect());
+        let searched = vec![Searched::Folder(folder.searched())];
+        found.insert(folder.path().to_path_buf(), searched);
     }
 
     fn source(&self, dir: &Path) -> Catalogue {
@@ -1414,7 +1414,7 @@ impl<F: Fn(&Path) -> Catalogue + Send + Sync + 'static> Searches<F> {
             let read = bounded("searching a source", SOURCE_BUDGET, move || {
                 let read = search(&dir);
                 let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
-                found.insert(dir, read.repos.clone());
+                found.insert(dir, read.searched.clone());
                 drop(claim);
                 read
             });
@@ -1423,15 +1423,32 @@ impl<F: Fn(&Path) -> Catalogue + Send + Sync + 'static> Searches<F> {
         read.unwrap_or_else(|| {
             let found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
             Catalogue {
-                repos: found.get(dir).cloned().unwrap_or_default(),
+                searched: found.get(dir).cloned().unwrap_or_default(),
                 warnings: vec![discover::Warning::Slow { dir: dir.into() }],
             }
         })
     }
 }
 
-fn offer((repos, warnings): (Vec<RepoRoot>, Vec<String>)) -> Msg {
-    Msg::Catalogue { repos, warnings }
+fn offer((searched, warnings): (Vec<Searched>, Vec<String>)) -> Msg {
+    Msg::Catalogue { searched, warnings }
+}
+
+/// Puts the repos of a folder that was saved where the next search will.
+fn put(searched: &mut Vec<Searched>, folder: &RepoFolder, saved: &SavedEntry) {
+    let new = folder.searched();
+    let dir = match saved {
+        SavedEntry::Added => new.dir(),
+        SavedEntry::Covered(entry) => entry,
+    };
+    let there = searched.iter_mut().find_map(|searched| match searched {
+        Searched::Folder(there) if there.dir() == dir => Some(there),
+        Searched::Folder(_) | Searched::Repo(_) => None,
+    });
+    match there {
+        Some(there) => there.add(new.repos().iter().cloned()),
+        None => searched.insert(0, Searched::Folder(new)),
+    }
 }
 
 /// Reads the catalogue when asked, coalescing requests, and adds folders to
@@ -1455,7 +1472,7 @@ fn spawn_cataloguer(
         found: Arc::default(),
     };
     let thread = thread::spawn(move || {
-        let mut offered: Option<(Vec<RepoRoot>, Vec<String>)> = None;
+        let mut offered: Option<(Vec<Searched>, Vec<String>)> = None;
         while let Ok(first) = asked.recv() {
             for ask in std::iter::once(first).chain(asked.try_iter()) {
                 let Ask::Add(NewSource { folder, ticket }) = ask else {
@@ -1465,12 +1482,10 @@ fn spawn_cataloguer(
                 let saved = add_source(file, home.as_deref(), &backend.layout, &folder);
                 let result = saved.map_err(|e| Cause::of(&e)).map(|saved| {
                     sources = saved.sources;
-                    searches.keep(folder.path(), folder.repos());
-                    let (mut repos, warnings) = offered.take().unwrap_or_default();
-                    repos.extend(folder.repos().cloned());
-                    let new = (discover::by_name(repos), warnings);
+                    searches.keep(&folder);
+                    let new = offered.get_or_insert_default();
+                    put(&mut new.0, &folder, &saved.entry);
                     let _ = msgs.send(offer(new.clone()));
-                    offered = Some(new);
                     saved.entry
                 });
                 let _ = msgs.send(Msg::SourceAdded(SourceAdded {
@@ -1483,7 +1498,7 @@ fn spawn_cataloguer(
                 continue;
             };
             let warnings = catalogue.warnings.iter().map(ToString::to_string);
-            let found = (catalogue.repos.clone(), warnings.collect());
+            let found = (catalogue.searched.clone(), warnings.collect());
             *kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(catalogue));
             if offered.as_ref() != Some(&found) {
                 let _ = msgs.send(offer(found.clone()));
@@ -2049,6 +2064,8 @@ fn close_elsewhere(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use agent_core::discover::SearchedFolder;
+
     use super::*;
     use crate::fixtures::PATIENCE;
 
@@ -2575,7 +2592,11 @@ mod tests {
                 let _ = held.lock().expect("a lock").recv();
             }
             Catalogue {
-                repos: vec![RepoRoot::new(dir.join("repo")).expect("absolute")],
+                searched: vec![Searched::Folder(SearchedFolder::new(
+                    dir.into(),
+                    dir.into(),
+                    RepoRoot::new(dir.join("repo")),
+                ))],
                 warnings: Vec::new(),
             }
         };
@@ -2596,10 +2617,11 @@ mod tests {
     }
 
     fn offered(replies: &mpsc::Receiver<Msg>) -> (Vec<PathBuf>, usize) {
-        let Ok(Msg::Catalogue { repos, warnings }) = replies.recv_timeout(PATIENCE) else {
+        let Ok(Msg::Catalogue { searched, warnings }) = replies.recv_timeout(PATIENCE) else {
             panic!("a catalogue");
         };
-        let repos = repos.into_iter().map(PathBuf::from).collect();
+        let repos = discover::by_name(&searched).into_iter();
+        let repos = repos.map(|repo| repo.path().to_path_buf()).collect();
         (repos, warnings.len())
     }
 
@@ -2659,6 +2681,17 @@ mod tests {
         };
         assert_eq!(result, Ok(SavedEntry::Added));
         assert_eq!(offered(&replies), (vec![at.join("repo")], 0), "the config");
+    }
+
+    #[test]
+    fn repos_of_a_folder_an_entry_covers_go_under_that_entry() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let folder = new_source(dir.path()).folder;
+        let old = RepoRoot::new("/old/repo".into()).expect("absolute");
+        let mut searched = vec![crate::fixtures::searched("/old", [old.clone()])];
+        put(&mut searched, &folder, &SavedEntry::Covered("/old".into()));
+        let api = RepoRoot::new(folder.path().join("api")).expect("absolute");
+        assert_eq!(searched, [crate::fixtures::searched("/old", [api, old])]);
     }
 
     #[test]

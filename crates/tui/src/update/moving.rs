@@ -79,9 +79,7 @@ pub(super) fn on_key(m: &mut Model, mut open: Box<MoveBox>, key: &KeyEvent) -> V
                     Enter::Refused(_) | Enter::Nothing => {}
                 },
                 KeyCode::Tab => {
-                    let rows = open.rows(m);
-                    let row = open.index(&rows).and_then(|at| rows.get(at));
-                    if let Some(path) = row.and_then(|row| row.completion(m)) {
+                    if let Some(path) = open.chosen().and_then(|row| row.completion(m)) {
                         open.replace(&path);
                     }
                 }

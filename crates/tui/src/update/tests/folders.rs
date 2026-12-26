@@ -285,11 +285,14 @@ fn arrows_and_control_n_and_p_choose_in_every_list() {
 
             let mut m = typed(at, "zo");
             let repo = |path: &str| RepoRoot::new(path.into()).expect("absolute");
-            m.catalogued = Some(vec![repo("/far/zoo"), repo("/near/zoo")]);
+            crate::fixtures::catalogued(&mut m, vec![repo("/far/zoo"), repo("/near/zoo")]);
+            update(&mut m, Msg::Resize);
             let chosen = |m: &Model| match &m.overlay {
-                Overlay::Move(open) => open.index(&open.rows(m)).expect("highlighted"),
-                Overlay::New(form) => form.repo.query().index(2),
-                Overlay::Picker(picker) => picker.field.query().index(2),
+                Overlay::Move(open) => open.rows(m).1.expect("highlighted"),
+                Overlay::New(form) => m.derive(form).repos.at.expect("highlighted"),
+                Overlay::Picker(picker) => {
+                    picked(picker, &picks(m, picker)).expect("highlighted").0
+                }
                 _ => panic!("a field is open"),
             };
             for (code, to) in [(down, 1), (up, 0)] {
@@ -326,7 +329,7 @@ fn an_answer_that_changes_nothing_leaves_the_caret() {
 fn tab_on_a_name_writes_the_path_of_the_repo_that_is_chosen_and_nothing_for_a_new_one() {
     let mut m = typed(In::Move, "zo");
     let far = RepoRoot::new("/home/d/far/zoo".into()).expect("absolute");
-    m.catalogued = Some(vec![far.clone()]);
+    crate::fixtures::catalogued(&mut m, vec![far.clone()]);
     assert!(press(&mut m, KeyCode::Tab).is_empty());
     assert_eq!(text(&m), "zo", "a new repo is chosen");
     press(&mut m, KeyCode::Down);
@@ -335,7 +338,7 @@ fn tab_on_a_name_writes_the_path_of_the_repo_that_is_chosen_and_nothing_for_a_ne
     let Overlay::Move(open) = &m.overlay else {
         panic!("the box is open");
     };
-    assert_eq!(open.rows(&m), [To::Repo(far)]);
+    assert_eq!(open.rows(&m), (vec![To::Repo(far)], Some(0)));
 }
 
 #[test]

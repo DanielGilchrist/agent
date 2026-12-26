@@ -1,7 +1,7 @@
 //! A path typed in the repo picker, and adding the folder of repos at it.
 
 use super::*;
-use crate::fixtures::{fleet, source_at};
+use crate::fixtures::{fleet, searched, source_at};
 use crate::picker::REST;
 
 /// With the path in `text` being looked at.
@@ -38,8 +38,7 @@ fn verb(m: &Model) -> Option<&'static str> {
     let Overlay::Picker(picker) = &m.overlay else {
         panic!("the picker is open");
     };
-    let rows = picks(m, picker);
-    picker.field.query().pick(&rows).map(Pick::verb)
+    picked(picker, &picks(m, picker)).map(|(_, pick)| pick.verb())
 }
 
 /// A folder of two repos that was found at the typed path and `⏎` pressed on.
@@ -136,25 +135,35 @@ fn enter_does_nothing_where_no_repo_was_found() {
 }
 
 #[test]
-fn a_folder_that_was_added_closes_the_box() {
+fn a_folder_that_was_added_shows_in_the_box_on_its_first_repo() {
     let (_dir, mut m, ticket, folder) = adding();
     assert!(matches!(m.overlay, Overlay::Picker(_)), "until it is saved");
     assert_eq!(verb(&m), None);
     assert!(press(&mut m, KeyCode::Enter).is_empty(), "it is asked once");
     m.home = folder.path().parent().map(Path::to_path_buf);
     let name = folder.path().file_name().expect("a name").display();
+    let old = RepoRoot::new("/old/aa".into()).expect("absolute");
+    let searched = vec![searched("/old", [old]), Searched::Folder(folder.searched())];
+    let warnings = Vec::new();
+    update(&mut m, Msg::Catalogue { searched, warnings });
     update(&mut m, answered(ticket, &folder, Ok(SavedEntry::Added)));
-    assert!(matches!(m.overlay, Overlay::None));
+    let Overlay::Picker(picker) = &m.overlay else {
+        panic!("the box stays");
+    };
+    assert_eq!(picker.field.text(), "");
+    let rows = picks(&m, picker);
+    let chosen = picked(picker, &rows).and_then(|(_, pick)| pick.repo());
+    assert_eq!(chosen, folder.repos().next());
     assert_eq!(status(&m), format!("added ~/{name}, 2 repos"));
 }
 
 #[test]
-fn a_covered_folder_closes_the_box_and_says_which_entry_has_it() {
+fn a_covered_folder_leaves_the_box_open_and_says_which_entry_has_it() {
     let (_dir, mut m, ticket, folder) = adding();
     let around = folder.path().parent().expect("a parent").to_path_buf();
     let covered = |by: &Path| Ok(SavedEntry::Covered(by.into()));
     update(&mut m, answered(ticket, &folder, covered(&around)));
-    assert!(matches!(m.overlay, Overlay::None));
+    assert!(matches!(&m.overlay, Overlay::Picker(p) if p.field.text().is_empty()));
     let (path, around) = (folder.path().display(), around.display());
     assert_eq!(status(&m), format!("{around} already includes {path}"));
     update(&mut m, answered(ticket, &folder, covered(folder.path())));
@@ -190,8 +199,8 @@ fn no_repo_is_known_to_be_missing_until_the_catalogue_was_read() {
     let mut m = fleet(0);
     m.catalogued = None;
     assert!(!m.no_repo_known());
-    let (repos, warnings) = (Vec::new(), Vec::new());
-    update(&mut m, Msg::Catalogue { repos, warnings });
+    let (searched, warnings) = (Vec::new(), Vec::new());
+    update(&mut m, Msg::Catalogue { searched, warnings });
     assert!(m.no_repo_known());
 }
 
@@ -203,4 +212,49 @@ fn a_second_answer_about_a_path_leaves_a_folder_being_added_as_it_is() {
     let failed = answered(ticket, &folder, Err(Cause::message("no".into())));
     update(&mut m, failed);
     assert_eq!(verb(&m), Some("add"), "the try is still the box's");
+}
+
+fn repo(path: &str) -> RepoRoot {
+    RepoRoot::new(path.into()).expect("absolute")
+}
+
+#[test]
+fn a_catalogue_that_arrives_leaves_the_repo_that_was_chosen_in_the_box() {
+    for (down, to) in [(0, "/found/m"), (1, "/found/n")] {
+        let mut m = fleet(0);
+        press(&mut m, KeyCode::Char('p'));
+        crate::fixtures::catalogued(&mut m, [repo("/found/m"), repo("/found/n")]);
+        update(&mut m, Msg::Resize);
+        for _ in 0..down {
+            press(&mut m, KeyCode::Down);
+        }
+        let found = ["/found/a", "/found/m", "/found/n"].map(repo);
+        let searched = vec![searched("/found", found)];
+        let warnings = Vec::new();
+        update(&mut m, Msg::Catalogue { searched, warnings });
+        let effects = press(&mut m, KeyCode::Enter);
+        let listed = |effects: &[Effect]| match effects {
+            [Effect::Job(Job::ListRepo(dir))] => dir.clone(),
+            _ => panic!("a repo is listed"),
+        };
+        assert_eq!(listed(&effects), Path::new(to));
+    }
+}
+
+#[test]
+fn enter_focuses_a_repo_of_a_config_folder_also_by_its_path() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let at = dir.path().canonicalize().expect("exists").join("api");
+    std::fs::create_dir_all(at.join(".git")).expect("creates");
+    let mut m = fleet(0);
+    let known = RepoRoot::new(at.clone()).expect("absolute");
+    crate::fixtures::catalogued(&mut m, [known]);
+    press(&mut m, KeyCode::Char('p'));
+    assert_eq!(verb(&m), Some("focus"));
+    update(&mut m, Msg::Paste(at.display().to_string()));
+    looks_after(&mut m, REST);
+    answer(&mut m, &at, source_at(&at, &[]));
+    assert_eq!(verb(&m), Some("focus"));
+    let effects = press(&mut m, KeyCode::Enter);
+    assert!(matches!(effects.as_slice(), [Effect::Job(Job::ListRepo(dir))] if *dir == at));
 }

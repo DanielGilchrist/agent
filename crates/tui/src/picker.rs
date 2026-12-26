@@ -24,6 +24,8 @@ pub struct RepoPicker {
     pub field: PathField,
     /// Of the field's text, once [`RepoPicker::follow`] was told of a change.
     at: At,
+    /// The first row shown when it was last drawn.
+    pub offset: usize,
 }
 
 /// What the field's text stands for.

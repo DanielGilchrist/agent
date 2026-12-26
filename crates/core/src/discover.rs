@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::hash_map::{self, HashMap};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -400,45 +401,109 @@ const LEVELS: usize = 4;
 /// so a source as wide as a home directory has to end somewhere.
 const MOST_READ: usize = 2_000;
 
-/// The repos the pickers offer beyond the snapshot, by name: each of
-/// `dirs` is a repo itself (it has a `.git` directory) or is searched up to
-/// [`LEVELS`] down, so `~/repos` lists every clone in it. Nothing runs
-/// git: a `.git` directory is enough to offer it, and the repo is checked
+/// The repos the pickers offer beyond the snapshot: each of `dirs` is a repo
+/// itself (it has a `.git` directory) or is searched up to [`LEVELS`] down, so
+/// `~/repos` lists every clone in it. Nothing runs git: a `.git` directory is enough to offer it, and the repo is checked
 /// when it's picked. Paths are canonical, as git reports main checkouts,
 /// so a found repo matches its listing. Linked worktrees (a `.git` file)
 /// are left out, since they'd list under another name, and so is all a source
 /// holds of the agent worktrees root.
 #[derive(Debug, Default)]
 pub struct Catalogue {
-    pub repos: Vec<RepoRoot>,
+    pub searched: Vec<Searched>,
     pub warnings: Vec<Warning>,
 }
 
-pub fn catalogue(dirs: &[PathBuf], layout: &Layout) -> Catalogue {
-    let mut found = Vec::new();
-    let mut warnings = Vec::new();
-    for dir in dirs {
-        let search = Search::of(dir, layout, MOST_READ);
-        found.extend(search.repos);
-        warnings.extend(search.warnings);
-    }
-    Catalogue {
-        repos: by_name(found),
-        warnings,
+impl Catalogue {
+    pub fn repos(&self) -> Vec<&RepoRoot> {
+        by_name(&self.searched)
     }
 }
 
-/// `repos` as a [`Catalogue`] has them, each once.
-pub fn by_name(mut repos: Vec<RepoRoot>) -> Vec<RepoRoot> {
-    repos.sort_by(|a, b| a.name().cmp(&b.name()).then_with(|| a.cmp(b)));
+/// What an entry of `[repos] dirs` was found to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Searched {
+    Repo(RepoRoot),
+    Folder(SearchedFolder),
+}
+
+impl Searched {
+    pub fn repos(&self) -> &[RepoRoot] {
+        match self {
+            Self::Repo(repo) => std::slice::from_ref(repo),
+            Self::Folder(folder) => &folder.repos,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchedFolder {
+    dir: PathBuf,
+    real: PathBuf,
+    repos: Vec<RepoRoot>,
+}
+
+impl SearchedFolder {
+    /// `real` is `dir` with its links followed.
+    pub fn new(dir: PathBuf, real: PathBuf, repos: impl IntoIterator<Item = RepoRoot>) -> Self {
+        let mut folder = Self {
+            dir,
+            real,
+            repos: Vec::new(),
+        };
+        folder.add(repos);
+        folder
+    }
+
+    pub fn add(&mut self, repos: impl IntoIterator<Item = RepoRoot>) {
+        self.repos.extend(repos);
+        self.repos.sort_by(name_order);
+        self.repos.dedup();
+    }
+
+    /// As the config has it, with its links not followed.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Where the paths of its repos start, but for those behind a link in it.
+    pub fn real(&self) -> &Path {
+        &self.real
+    }
+
+    /// By name, each once.
+    pub fn repos(&self) -> &[RepoRoot] {
+        &self.repos
+    }
+}
+
+pub fn catalogue(dirs: &[PathBuf], layout: &Layout) -> Catalogue {
+    let mut found = Catalogue::default();
+    for dir in dirs {
+        let search = Search::of(dir, layout, MOST_READ);
+        found.searched.extend(search.searched);
+        found.warnings.extend(search.warnings);
+    }
+    found
+}
+
+/// Every repo that was found, each once also when several entries gave it.
+pub fn by_name(searched: &[Searched]) -> Vec<&RepoRoot> {
+    let mut repos: Vec<_> = searched.iter().flat_map(Searched::repos).collect();
+    repos.sort_by(|a, b| name_order(a, b));
     repos.dedup();
     repos
+}
+
+fn name_order(a: &RepoRoot, b: &RepoRoot) -> Ordering {
+    a.name().cmp(&b.name()).then_with(|| a.cmp(b))
 }
 
 /// What looking through one source found.
 #[derive(Default)]
 struct Search {
-    repos: BTreeSet<RepoRoot>,
+    /// None for a source that can't be reached.
+    searched: Option<Searched>,
     /// The real paths of the source and the folders reached from it.
     reached: HashSet<PathBuf>,
     warnings: Vec<Warning>,
@@ -461,7 +526,7 @@ impl Search {
                 };
             }
         };
-        let mut repos = BTreeSet::new();
+        let mut repos = Vec::new();
         let mut reached = HashSet::from([source.clone()]);
         let mut waiting = VecDeque::from([(source.clone(), 0)]);
         let mut read = 0;
@@ -475,7 +540,15 @@ impl Search {
             }
             let git = at.join(".git");
             if git.is_dir() {
-                repos.extend(RepoRoot::new(at).ok());
+                let repo = RepoRoot::new(at).ok();
+                if depth == 0 {
+                    return Self {
+                        searched: repo.map(Searched::Repo),
+                        reached,
+                        warnings: Vec::new(),
+                    };
+                }
+                repos.extend(repo);
                 continue;
             }
             if depth == LEVELS || depth > 0 && git.symlink_metadata().is_ok() {
@@ -514,8 +587,9 @@ impl Search {
                 }
             }
         }
+        let folder = SearchedFolder::new(dir.to_path_buf(), source, repos);
         Self {
-            repos,
+            searched: Some(Searched::Folder(folder)),
             reached,
             warnings: unread.into_iter().chain(cut).collect(),
         }
@@ -581,11 +655,13 @@ impl SourceKind {
         if too_wide(&real, home) {
             return Self::TooWide;
         }
-        let Catalogue { repos, warnings } = catalogue(std::slice::from_ref(&path), layout);
-        let mut repos = repos.into_iter();
+        let search = Search::of(&path, layout, MOST_READ);
+        let warnings = search.warnings;
+        let mut repos = search.searched.iter().flat_map(Searched::repos).cloned();
         match repos.next() {
             Some(first) => Self::Folder(RepoFolder {
                 path,
+                real,
                 first,
                 rest: repos.collect(),
                 warnings,
@@ -609,6 +685,7 @@ pub fn too_wide(dir: &Path, home: Option<&Path>) -> bool {
 #[derive(Debug)]
 pub struct RepoFolder {
     path: PathBuf,
+    real: PathBuf,
     first: RepoRoot,
     rest: Vec<RepoRoot>,
     warnings: Vec<Warning>,
@@ -628,6 +705,11 @@ impl RepoFolder {
         NonZeroUsize::MIN.saturating_add(self.rest.len())
     }
 
+    /// As it is found once it is an entry of the config.
+    pub fn searched(&self) -> SearchedFolder {
+        SearchedFolder::new(self.path.clone(), self.real.clone(), self.repos().cloned())
+    }
+
     /// What kept some of it from being searched, so it may hold more repos.
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
@@ -638,8 +720,9 @@ impl RepoFolder {
     /// folder wouldn't find the next one made there.
     pub(crate) fn is_covered_by(&self, dir: &Path, layout: &Layout) -> bool {
         let search = Search::of(dir, layout, MOST_READ);
+        let found = search.searched.as_ref().map_or(&[][..], Searched::repos);
         search.reached.contains(&resolved(&self.path))
-            && self.repos().all(|repo| search.repos.contains(repo))
+            && self.repos().all(|repo| found.contains(repo))
     }
 }
 
@@ -756,7 +839,7 @@ pub fn assemble_checked(
         .repos
         .iter()
         .map(|(root, _)| root)
-        .chain(&catalogue.repos)
+        .chain(catalogue.repos())
         .filter_map(|root| HostedRepo::admit(limit, root.clone()).ok())
         .map(|repo| repo.host().session().clone())
         .collect();
@@ -1347,14 +1430,18 @@ mod tests {
         std::os::unix::fs::symlink(&single, &via_link).expect("links");
         let missing = base.path().join("nowhere");
         let found = catalogue(&[repos.clone(), via_link, missing.clone()], &layout());
-        let names: Vec<String> = found.repos.iter().map(|r| r.name().into_owned()).collect();
+        let names: Vec<String> = found
+            .repos()
+            .iter()
+            .map(|r| r.name().into_owned())
+            .collect();
         assert_eq!(
             names,
             ["api", "dots", "web"],
             "linked worktrees are left out"
         );
         assert_eq!(
-            found.repos[1].path(),
+            found.repos()[1].path(),
             single.canonicalize().expect("exists"),
             "a symlinked dir is offered by its real path"
         );
@@ -1364,6 +1451,47 @@ mod tests {
             "{:?}",
             found.warnings
         );
+    }
+
+    #[test]
+    fn a_repo_in_two_dirs_is_under_both_and_offered_once() {
+        let (_base, at) = made(&["src/org/api/.git", "src/web/.git"]);
+        let dirs = [at.join("src/org"), at.join("src")];
+        let found = catalogue(&dirs, &layout());
+        let repo = |path: &str| RepoRoot::new(at.join(path)).expect("absolute");
+        let (api, web) = (repo("src/org/api"), repo("src/web"));
+        let folder =
+            |dir: PathBuf, repos| Searched::Folder(SearchedFolder::new(dir.clone(), dir, repos));
+        let [org, src] = dirs;
+        assert_eq!(
+            found.searched,
+            [
+                folder(org, vec![api.clone()]),
+                folder(src, vec![api.clone(), web.clone()])
+            ]
+        );
+        assert_eq!(found.repos(), [&api, &web]);
+    }
+
+    #[test]
+    fn an_entry_that_links_to_a_repo_is_one_and_a_linked_folder_keeps_both_its_paths() {
+        let (_base, at) = made(&["src/api/.git"]);
+        let link = |to: &str, name: &str| {
+            let link = at.join(name);
+            std::os::unix::fs::symlink(at.join(to), &link).expect("links");
+            link
+        };
+        let (dir, repo) = (link("src", "code"), link("src/api", "dots"));
+        let api = RepoRoot::new(at.join("src/api")).expect("absolute");
+        let folder = SearchedFolder::new(dir.clone(), at.join("src"), [api.clone()]);
+        assert_eq!(
+            catalogue(&[dir.clone(), repo], &layout()).searched,
+            [Searched::Folder(folder.clone()), Searched::Repo(api)]
+        );
+        let SourceKind::Folder(found) = SourceKind::of(&dir, None, &layout()) else {
+            panic!("a folder");
+        };
+        assert_eq!(found.searched(), folder);
     }
 
     fn made(dirs: &[&str]) -> (tempfile::TempDir, PathBuf) {
@@ -1383,7 +1511,12 @@ mod tests {
     fn offered(source: &Path) -> Vec<PathBuf> {
         let found = catalogue(&[source.to_path_buf()], &layout_in(source));
         assert!(found.warnings.is_empty(), "{:?}", found.warnings);
-        found.repos.into_iter().map(PathBuf::from).collect()
+        found
+            .repos()
+            .into_iter()
+            .cloned()
+            .map(PathBuf::from)
+            .collect()
     }
 
     #[test]
@@ -1440,10 +1573,11 @@ mod tests {
     fn a_source_with_too_many_folders_says_so_once_and_keeps_the_nearest_repos() {
         let (_base, at) = made(&["a/deep/far/.git", "b/x", "c/x", "near/.git"]);
         let Search {
-            repos, warnings, ..
+            searched, warnings, ..
         } = Search::of(&at, &layout_in(&at), 2);
-        let found: Vec<PathBuf> = repos.into_iter().map(PathBuf::from).collect();
-        assert_eq!(found, [at.join("near")]);
+        let found = searched.expect("it was searched");
+        assert_eq!(found.repos()[0].path(), at.join("near"));
+        assert_eq!(found.repos().len(), 1);
         assert!(
             matches!(warnings.as_slice(), [Warning::SearchCut { dir, read: 2 }] if *dir == at),
             "{warnings:?}"
@@ -1463,7 +1597,7 @@ mod tests {
         set(0o000);
         let found = catalogue(std::slice::from_ref(&at), &layout_in(&at));
         set(0o755);
-        assert_eq!(found.repos.len(), 1);
+        assert_eq!(found.repos().len(), 1);
         assert!(
             matches!(
                 found.warnings.as_slice(),
@@ -1579,8 +1713,9 @@ mod tests {
             (at.join("worktrees/.no-repo/essay"), Vec::new()),
         ] {
             let layout = layout_in(&at);
-            let listed = catalogue(std::slice::from_ref(&source), &layout).repos;
-            let listed: Vec<PathBuf> = listed.into_iter().map(PathBuf::from).collect();
+            let listed = catalogue(std::slice::from_ref(&source), &layout);
+            let listed = listed.repos().into_iter().map(RepoRoot::path);
+            let listed: Vec<PathBuf> = listed.map(Path::to_path_buf).collect();
             assert_eq!(listed, found);
             let kind = SourceKind::of(&source, None, &layout);
             assert_eq!(matches!(kind, SourceKind::Repo(_)), !found.is_empty());
@@ -1756,7 +1891,7 @@ mod tests {
         let mut obs = api_with(&["a"]);
         obs.sessions = listing(&[exited("sess")]);
         let catalogue = Catalogue {
-            repos: vec![root("/src/unlisted")],
+            searched: vec![Searched::Repo(root("/src/unlisted"))],
             warnings: Vec::new(),
         };
         let pins = [name("api"), name("unlisted"), name("a"), name("sess")];
@@ -1814,7 +1949,7 @@ mod tests {
         ));
         assert_eq!(vanished(&found), [] as [&str; 0]);
         let unreadable = Catalogue {
-            repos: Vec::new(),
+            searched: Vec::new(),
             warnings: vec![Warning::Catalogue {
                 dir: "/c".into(),
                 error: io::Error::other("denied"),

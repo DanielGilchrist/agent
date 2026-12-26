@@ -9,14 +9,14 @@ use agent_core::paths::RepoRoot;
 use agent_core::predecessor::Predecessor;
 
 use crate::cause::Cause;
-use crate::folders::{Completable, Folders, completable};
+use crate::folders::{Completable, Folders, completable, place_of, stepped};
 use crate::model::{Mention, Model, Ticket, repo_matches};
 use crate::typed::Message;
 
 pub struct MoveBox {
     pub from: Predecessor,
     pub text: Message,
-    /// The row last moved to since the text changed.
+    /// The row highlighted, and so taken by `⏎`, until the text is edited.
     chosen: Option<To>,
     pub folders: Folders,
     /// Where a name alone goes, as of when it opened.
@@ -96,8 +96,27 @@ impl MoveBox {
 
     /// What the text can mean, the new repo first, and every repo the user has
     /// while it is empty. There is no new one where the user has a repo already,
-    /// or while the text ends in a `/`, which still needs a name.
-    pub fn rows(&self, m: &Model) -> Vec<To> {
+    /// or while the text ends in a `/`, which still needs a name. With them is
+    /// the place of the one chosen, which is listed whatever the text means now.
+    pub fn rows(&self, m: &Model) -> (Vec<To>, Option<usize>) {
+        let mut rows = self.matches(m);
+        let chosen = self.chosen.as_ref();
+        let at = chosen.map(|chosen| place_of(&mut rows, chosen));
+        (rows, at)
+    }
+
+    pub fn chosen(&self) -> Option<&To> {
+        self.chosen.as_ref()
+    }
+
+    /// Chooses for a text that has nothing chosen.
+    pub fn choose_first(&mut self, m: &Model) {
+        if self.chosen.is_none() && !self.text.as_str().trim().is_empty() {
+            self.chosen = self.matches(m).into_iter().next();
+        }
+    }
+
+    fn matches(&self, m: &Model) -> Vec<To> {
         let typed = self.text.as_str().trim();
         let repos = |query| repo_matches(m.snapshot(), m.catalogue(), query).into_iter();
         let to = self.destination(m).ok();
@@ -115,9 +134,7 @@ impl MoveBox {
     }
 
     pub fn enter(&self, m: &Model) -> Enter {
-        let rows = self.rows(m);
-        let at = self.index(&rows);
-        self.enter_on(m, at.and_then(|at| rows.into_iter().nth(at)))
+        self.enter_on(m, self.chosen.clone())
     }
 
     /// What [`MoveBox::enter`] is with `row` highlighted.
@@ -138,24 +155,10 @@ impl MoveBox {
         }
     }
 
-    /// Which of `rows` is highlighted, and so taken by `⏎`. None of them until
-    /// one is moved to or something is typed.
-    pub fn index(&self, rows: &[To]) -> Option<usize> {
-        let chosen = self.chosen.as_ref();
-        let at = rows.iter().position(|row| Some(row) == chosen);
-        let typed = !self.text.as_str().trim().is_empty();
-        at.or_else(|| (typed && !rows.is_empty()).then_some(0))
-    }
-
     pub fn step(&mut self, m: &Model, by: isize) {
-        let mut rows = self.rows(m);
-        let last = rows.len().saturating_sub(1);
-        let to = match self.index(&rows) {
-            Some(at) => at.saturating_add_signed(by).min(last),
-            None if by < 0 => last,
-            None => 0,
-        };
-        self.chosen = (!rows.is_empty()).then(|| rows.swap_remove(to));
+        let (mut rows, at) = self.rows(m);
+        let to = stepped(at, by, rows.len());
+        self.chosen = to.map(|to| rows.swap_remove(to));
     }
 
     pub fn completable(&self, m: &Model) -> Option<Completable> {

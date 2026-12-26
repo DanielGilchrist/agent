@@ -304,7 +304,7 @@ fn the_switcher_says_whether_a_pick_is_switched_to_or_started() {
     let m = model(&[]);
     for (query, verb) in [("fix", "switch"), ("idle", "start"), ("api", "resurrect")] {
         let mut switcher = Switcher::default();
-        switcher.query.set_text(query.into());
+        switcher.query.text = query.into();
         let rows = switcher::rows(&m, &switcher);
         assert_eq!(rows[0].verb(&m), Some(verb), "{query}");
     }

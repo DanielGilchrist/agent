@@ -266,7 +266,7 @@ fn repos_within(svc: Services<'_>, sources: &Sources, budget: Duration) -> Compl
     let offered = listed
         .iter()
         .map(|repo| (repo, "listed"))
-        .chain(found.repos.iter().map(|repo| (repo, "found")));
+        .chain(found.repos().into_iter().map(|repo| (repo, "found")));
     let mut seen = Vec::new();
     for (repo, note) in offered {
         let path = repo.path();

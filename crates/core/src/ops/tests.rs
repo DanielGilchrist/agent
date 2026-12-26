@@ -1447,7 +1447,9 @@ fn pins_survive_exited_sessions_idle_worktrees_and_repo_sessions_listed_or_not()
         pin_in(&w, name);
     }
     let catalogue = discover::Catalogue {
-        repos: vec![RepoRoot::new("/src/elsewhere".into()).expect("absolute")],
+        searched: vec![discover::Searched::Repo(
+            RepoRoot::new("/src/elsewhere".into()).expect("absolute"),
+        )],
         warnings: Vec::new(),
     };
     let all = [
@@ -1536,7 +1538,7 @@ fn a_missing_catalogue_dir_doesnt_withhold_pruning_but_an_unreadable_one_does() 
     w.existing_worktree("fix");
     pin_in(&w, "gone");
     let unreadable = |kind: io::ErrorKind| discover::Catalogue {
-        repos: Vec::new(),
+        searched: Vec::new(),
         warnings: vec![Warning::Catalogue {
             dir: "/repos".into(),
             error: kind.into(),

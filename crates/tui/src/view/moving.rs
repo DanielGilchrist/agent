@@ -17,7 +17,7 @@ use super::{
     truncate_start, warning, windowed, wrapped,
 };
 use crate::folders::{Folders, NoFolders};
-use crate::model::{Model, repo_matches};
+use crate::model::Model;
 use crate::moving::{Enter, MoveBox, Stage, To};
 
 const PROMPT: &str = " to › ";
@@ -68,12 +68,11 @@ fn typing(m: &Model, open: &MoveBox, room: usize, inner: usize, height: u16) -> 
             text: Text::Editable,
         };
     }
-    let rows = open.rows(m);
-    let at = open.index(&rows);
-    let row = at.and_then(|at| rows.get(at));
-    let choose = (rows.len() > usize::from(at.is_some())).then_some(("↑↓", "choose"));
-    let tab = open.completable(m).is_some() || row.is_some_and(|row| row.completion(m).is_some());
-    let every: Vec<RepoRoot> = repo_matches(m.snapshot(), m.catalogue(), "");
+    let (rows, at) = open.rows(m);
+    let choose = folders::choose(rows.len(), at);
+    let tab = open.completable(m).is_some()
+        || open.chosen().is_some_and(|row| row.completion(m).is_some());
+    let every = m.known_repos();
     let columns = inner.saturating_sub(2);
     let says = |enter: &Enter| outcome(m, open, enter, &every, columns);
     let enter = open.enter(m);
@@ -118,7 +117,7 @@ fn typing(m: &Model, open: &MoveBox, room: usize, inner: usize, height: u16) -> 
 }
 
 /// `repo`'s path, where its name is also that of another the user has.
-fn told_apart(m: &Model, every: &[RepoRoot], repo: &RepoRoot) -> Option<String> {
+pub(super) fn told_apart(m: &Model, every: &[RepoRoot], repo: &RepoRoot) -> Option<String> {
     let name = repo.name();
     let shared = every.iter().filter(|other| other.name() == name);
     (shared.count() > 1).then(|| shown_path(repo.path(), m.home.as_deref()))

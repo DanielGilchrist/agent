@@ -59,11 +59,18 @@ pub(super) fn keys(open: &Open, text: &str) -> Vec<(&'static str, &'static str)>
     match open {
         Open::Reading { .. } => vec![("Esc", "cancel")],
         Open::Listed(listed) => {
-            let choose = (listed.rows(text).0.len() > 1).then_some(("↑↓", "choose"));
+            let (names, at) = listed.rows(text);
+            let choose = choose(names.len(), Some(at));
             let keys = [("⏎/Tab", "complete")].into_iter().chain(choose);
             keys.chain([("Esc", "back")]).collect()
         }
     }
+}
+
+/// The hint for the keys that choose among `len` rows, unless the only one is
+/// highlighted.
+pub(super) fn choose(len: usize, at: Option<usize>) -> Option<(&'static str, &'static str)> {
+    (len > usize::from(at.is_some())).then_some(("↑↓", "choose"))
 }
 
 /// Up to [`CHOICES`] of `rows`, with the one at `at` among them, then how many
