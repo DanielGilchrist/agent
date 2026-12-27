@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use nix::unistd::{AccessFlags, access};
+
 use super::background::{BackgroundFate, beside};
 use super::restart::{Seen, Stops, would_stop};
 use super::stop::{StoppedAgent, Stopping, reserve};
@@ -15,12 +17,13 @@ use super::{
 };
 use crate::brand::says;
 use crate::contents::Inode;
-use crate::contents::first_commit::{self, Committed};
+use crate::contents::own_repo::OwnRepo;
 use crate::conversation::OwnConversation;
 use crate::model::{HostedRepo, Hosting, Presence, RepoKey, Startable, ToStop};
 use crate::names::SessionName;
 use crate::paths::{OwnFolder, RepoRoot, Typed, normalise, typed_path_from};
 use crate::ports::{AgentRecord, HostError, Moving, Replaced, StoreError};
+use crate::process::CommandError;
 use crate::sentence::Sentence;
 use crate::tenancy::{Holder, Leaving, SessionFate, ShownHolder};
 
@@ -35,6 +38,18 @@ pub enum MoveError {
     AmongAgents(PathBuf),
     #[error("{0:?} is on another disk, and the folder can only be renamed")]
     OtherDisk(PathBuf),
+    #[error("{0:?} can't be written to")]
+    Unwritable(PathBuf),
+    #[error("{0:?} is in the way. Move it aside first")]
+    InTheWay(PathBuf),
+    #[error("its folder's .git isn't a directory, so its repo is kept somewhere else")]
+    RepoElsewhere,
+    #[error("its folder is a bare repo, which has no files to work on")]
+    Bare,
+    #[error("git doesn't take its folder for a repo of its own: {0}")]
+    NotWhole(CommandError),
+    #[error("its repo has other worktrees, which moving it would break. Remove them first")]
+    Worktrees,
     #[error("{}", self.told())]
     HasRepo(SessionName),
     #[error("{}", self.told())]
@@ -81,6 +96,12 @@ impl MoveError {
             | Self::InRepo { .. }
             | Self::AmongAgents(_)
             | Self::OtherDisk(_)
+            | Self::Unwritable(_)
+            | Self::InTheWay(_)
+            | Self::RepoElsewhere
+            | Self::Bare
+            | Self::NotWhole(_)
+            | Self::Worktrees
             | Self::NameTaken(_) => self.to_string().into(),
         }
     }
@@ -184,6 +205,9 @@ fn destination(
     }
     if !inode.is_on_the_disk_of(&found) {
         return Err(MoveError::OtherDisk(at).into());
+    }
+    if access(&parent, AccessFlags::W_OK).is_err() {
+        return Err(MoveError::Unwritable(parent).into());
     }
     let repo = listable(svc, &RepoRoot::new(at)?)?;
     let name = repo.host().session();
@@ -293,12 +317,14 @@ pub(super) fn settle(svc: Services<'_>, at: Startable) -> Result<Settled> {
 }
 
 impl Landed {
-    /// Moves the folder, which is what makes it land. A rename can only
-    /// replace a directory that is empty.
-    fn by_rename(begun: &Begun<'_>, to: &HostedRepo) -> Result<Self> {
+    /// Makes the folder a repo and moves it, which is what makes it land. It
+    /// is one first, so what lands always is. A rename can only replace a
+    /// directory that is empty.
+    fn by_rename(begun: &Begun<'_>, to: &HostedRepo, makes: OwnRepo) -> Result<Self> {
         let at = to.root().path();
         begun.check_folder()?;
         refuse_occupied(at)?;
+        makes.make(begun.svc.vcs, &begun.folder)?;
         let context = format!("moving the folder to {:?}", at.to_string_lossy());
         std::fs::rename(begun.folder.path(), at).map_err(io_error(context))?;
         Ok(Self {
@@ -364,7 +390,7 @@ struct Whole {
     folder: OwnFolder,
     inode: Inode,
     to: HostedRepo,
-    makes: first_commit::Plan,
+    makes: OwnRepo,
     shown: ShownHolder,
     stops: Option<Stops>,
     background: BackgroundFate,
@@ -483,7 +509,7 @@ impl From<&OwnConversation> for GoesOn {
 pub enum Does<'a> {
     Move {
         /// How its folder becomes a repo.
-        makes: &'a first_commit::Plan,
+        makes: &'a OwnRepo,
         /// Whether its session runs, and is stopped.
         presence: Presence,
         /// What the agent is doing that is stopped.
@@ -524,7 +550,6 @@ pub fn plan_move(
 #[derive(Debug)]
 pub struct Moved {
     pub repo: RepoRoot,
-    pub committed: Committed,
     pub background: BackgroundFate,
     pub new_repo_notice: Option<&'static str>,
     /// An agent that didn't start is started as any main checkout's is.
@@ -551,7 +576,6 @@ pub(super) fn move_within(
             let arrived = landed.finish(svc)?;
             Ok(Moved {
                 repo,
-                committed: Committed::Earlier,
                 background: BackgroundFate::NoneFound,
                 new_repo_notice: new_repo_notice(svc, &arrived.at().name()),
                 launch: start_settled(svc, &arrived, svc.harnesses.default_harness(), None),
@@ -662,7 +686,6 @@ impl<'a> Begun<'a> {
 struct Left<'a> {
     landed: Landed,
     leaving: Leaving<'a>,
-    committed: Committed,
     background: BackgroundFate,
 }
 
@@ -695,7 +718,7 @@ impl Whole {
             },
         };
         let whole = Self {
-            makes: first_commit::Plan::of(svc.vcs, svc.layout, folder, to.root())?,
+            makes: OwnRepo::of(svc.vcs, folder)?,
             folder: folder.clone(),
             inode,
             to,
@@ -724,7 +747,7 @@ impl Whole {
             && now.to == self.to
             && self.shown.covers(&now.shown)
             && now.background.stops() <= self.background.stops()
-            && self.makes.covers(&now.makes);
+            && now.makes == self.makes;
         if same {
             Ok(to_stop)
         } else {
@@ -754,7 +777,6 @@ impl Whole {
         let arrived = left.landed.finish_with(svc, Ok(left.leaving))?;
         Ok(Moved {
             repo,
-            committed: left.committed,
             background: left.background,
             new_repo_notice: new_repo_notice(svc, &arrived.at().name()),
             launch: start_settled(svc, &arrived, svc.harnesses.default_harness(), None),
@@ -765,18 +787,16 @@ impl Whole {
     /// leaves it where it was.
     fn leave<'a>(self, begun: &Begun<'a>, stopped: StoppedAgent<'_>) -> Result<Left<'a>> {
         let svc = begun.svc;
-        let committed = self.makes.carry_out(svc.vcs, svc.layout)?;
         let doomed = stopped.reserve(svc)?;
         let leaving = doomed.leaving(&begun.at.name(), &begun.by)?;
         let to = self.to.root();
         // Listed before it is there, so its files are never somewhere no agent
         // is shown for.
         svc.store.list_repo(to)?;
-        let landed = Landed::by_rename(begun, &self.to)?;
+        let landed = Landed::by_rename(begun, &self.to, self.makes)?;
         Ok(Left {
             landed,
             leaving,
-            committed,
             background: stopped.into_background(),
         })
     }

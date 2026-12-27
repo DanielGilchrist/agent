@@ -1,7 +1,7 @@
 //! In-memory ports for exercising use cases without git, a session host or a disk store.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,7 +13,7 @@ use crate::activity::{
     Activity, Current, Event, InConversation, Input, Launched, MainEvent, Move, Reported, Standing,
     Talk, TaskId, ToolId, TranscriptRef,
 };
-use crate::contents::first_commit::{FirstCommitError, Listed};
+use crate::contents::own_repo::Stage;
 use crate::contents::{NestedRepo, Unsaved, Work};
 use crate::conversation::OwnConversation;
 use crate::model::{
@@ -23,15 +23,15 @@ use crate::names::{BranchName, GivenTitle, HostName, NameLimit, Prompt, PullRequ
 use crate::ops::{Backend, Services};
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Searchable};
 use crate::ports::{
-    AgentRecord, Attachment, Began, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches,
-    CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared, ConfigFile,
-    DiffBase, Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError, HarnessId,
-    Harnesses, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching, ListError, Listing,
-    Liveness, LocalBranch, Lookup, Maker, Observation, PaneCommand, PendingPrompt, Probe,
+    AgentRecord, Attachment, Base, Began, BranchAge, BranchLog, BranchPullRequest, BranchState,
+    Branches, CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared,
+    ConfigFile, DiffBase, Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError,
+    HarnessId, Harnesses, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching, ListError,
+    Listing, Liveness, LocalBranch, Lookup, Maker, Observation, PaneCommand, PendingPrompt, Probe,
     PullRequestHead, ReadTo, RemoteBranch, RemoteRef, Rendering, ReplaceError, Replaced,
-    RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo, SessionStatus, StartedRepo, Stop,
-    Store, StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp, Unlisted, Unlisting,
-    Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
+    RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo, SessionStatus, Stop, Store,
+    StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp, Unlisted, Unlisting, Vcs,
+    WhenDown, Word, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
@@ -191,70 +191,9 @@ pub struct FakeVcs {
     pub branch_names: Mutex<Branches>,
     /// Origin's default branch.
     pub trunk: Mutex<Option<RemoteRef>>,
+    /// No repo has a commit.
+    pub unborn: Mutex<bool>,
     pub journal: Journal,
-}
-
-/// A repo whose files are those there are, with nothing ignored.
-struct FakeStarted {
-    folder: PathBuf,
-    journal: Journal,
-}
-
-fn files_in(dir: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).expect("lists") {
-        let path = entry.expect("reads").path();
-        if path.is_dir() {
-            found.extend(files_in(&path));
-        } else {
-            found.push(path);
-        }
-    }
-    found
-}
-
-impl StartedRepo for FakeStarted {
-    fn list(&self) -> Result<Vec<(PathBuf, Listed)>, FirstCommitError> {
-        let ignores = std::fs::read_to_string(self.folder.join(".gitignore")).unwrap_or_default();
-        let listed = files_in(&self.folder).into_iter().map(|path| {
-            let inside = path.strip_prefix(&self.folder).expect("inside").to_owned();
-            let line = format!("/{}", inside.display());
-            let ignored = ignores.lines().any(|ignored| ignored == line);
-            (
-                inside,
-                if ignored {
-                    Listed::Ignored
-                } else {
-                    Listed::File
-                },
-            )
-        });
-        Ok(listed.collect())
-    }
-
-    fn ignore(&self, file: &Path, lines: &BTreeSet<OsString>) -> Result<(), FirstCommitError> {
-        self.changes("ignoring")?;
-        let lines: Vec<_> = lines.iter().map(|line| line.to_string_lossy()).collect();
-        std::fs::write(self.folder.join(file), lines.join("\n")).expect("writes");
-        Ok(())
-    }
-
-    fn commit(self: Box<Self>, _: &BTreeSet<PathBuf>) -> Result<(), FirstCommitError> {
-        self.changes("committing")?;
-        std::fs::create_dir(self.folder.join(".git")).expect("creates");
-        Ok(())
-    }
-}
-
-impl FakeStarted {
-    fn changes(&self, context: &str) -> Result<(), FirstCommitError> {
-        self.journal
-            .change()
-            .map_err(|source| FirstCommitError::Io {
-                context: context.into(),
-                source,
-            })
-    }
 }
 
 impl FakeVcs {
@@ -281,6 +220,7 @@ impl FakeVcs {
             listing_fails: Mutex::default(),
             branch_names: Mutex::default(),
             trunk: Mutex::default(),
+            unborn: Mutex::default(),
             journal: Journal::default(),
         }
     }
@@ -328,7 +268,7 @@ impl Vcs for FakeVcs {
             return Ok(None);
         }
         if let Some(other) = self.other_repos.lock().expect("lock").get(dir) {
-            return Ok(Some(other.clone()));
+            return Ok(dir.is_dir().then(|| other.clone()));
         }
         Ok(Some(self.root.clone()))
     }
@@ -390,7 +330,7 @@ impl Vcs for FakeVcs {
         )
         .expect("writes");
         let head = match start {
-            WorktreeStart::DefaultBase => Head::Detached,
+            WorktreeStart::DefaultBase(_) => Head::Detached,
             WorktreeStart::Branch(local) => Head::Branch(local.name().clone()),
             WorktreeStart::TrackRemote(remote) | WorktreeStart::AtRemote(remote) => {
                 Head::Branch(remote.name().clone())
@@ -560,15 +500,20 @@ impl Vcs for FakeVcs {
             .collect())
     }
 
-    fn start_repo(
-        &self,
-        folder: &OwnFolder,
-        _: &RepoRoot,
-    ) -> Result<Box<dyn StartedRepo>, FirstCommitError> {
-        Ok(Box::new(FakeStarted {
-            folder: folder.path().to_path_buf(),
-            journal: self.journal.clone(),
-        }))
+    fn init(&self, at: &Stage) -> Result<(), CommandError> {
+        self.journal
+            .change()
+            .map_err(|source| CommandError::Spawn {
+                command: "git init".into(),
+                source,
+            })?;
+        std::fs::create_dir(at.path().join(".git")).expect("creates");
+        Ok(())
+    }
+
+    fn base(&self, _: &RepoRoot) -> Result<Option<Base>, CommandError> {
+        let unborn = *self.unborn.lock().expect("lock");
+        Ok((!unborn).then_some(Base::Head))
     }
 
     fn branch_age(
@@ -1866,7 +1811,7 @@ impl World {
             .layout
             .worktree(&self.vcs.root, name.parse().expect("parses"));
         self.vcs
-            .add_worktree(&self.vcs.root, &wt, &WorktreeStart::DefaultBase)
+            .add_worktree(&self.vcs.root, &wt, &WorktreeStart::DefaultBase(Base::Head))
             .expect("succeeds");
         wt
     }

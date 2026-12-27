@@ -11,7 +11,6 @@ use crate::activity::{
     Activity, AgentId, Hold, Launched, Lineage, MainEvent, Move, Reported, Run, Standing, TaskId,
     TranscriptRef,
 };
-use crate::contents::first_commit::FirstCommitError;
 use crate::conversation::OwnConversation;
 use crate::discover::{self, Warning};
 use crate::model::{
@@ -49,8 +48,6 @@ pub enum Error {
     #[error(transparent)]
     Harness(#[from] HarnessError),
     #[error(transparent)]
-    FirstCommit(#[from] FirstCommitError),
-    #[error(transparent)]
     Move(#[from] MoveError),
     #[error("{context}: {source}")]
     Io {
@@ -71,6 +68,8 @@ pub enum Error {
     NoRepo,
     #[error("{0} is not inside a git repository")]
     NotARepo(PathBuf),
+    #[error("{} is on a branch with no commits. Make one first", .0.path().display())]
+    NoCommits(RepoRoot),
     #[error("{0} can't be listed: paths must be UTF-8 without newlines")]
     Unstorable(PathBuf),
     #[error("{0} already exists. Move it aside first")]
@@ -310,13 +309,13 @@ impl Error {
             | Self::Command(_)
             | Self::Store(_)
             | Self::Harness(_)
-            | Self::FirstCommit(_)
             | Self::Io { .. }
             | Self::Hazards(_)
             | Self::Ambiguous { .. }
             | Self::Creating(_)
             | Self::NoRepo
             | Self::NotARepo(_)
+            | Self::NoCommits(_)
             | Self::Unstorable(_)
             | Self::Occupied(_)
             | Self::NamedRepo(_)
@@ -827,8 +826,9 @@ pub fn plan(svc: Services<'_>, name: &AgentName, made_in: MadeIn<'_>) -> Result<
         layout: svc.layout,
         limit: svc.host.name_limit(),
     })?;
-    if let Plan::Start(Start::New { worktree, .. }) = &plan.0 {
+    if let Plan::Start(Start::New { worktree, repo }) = &plan.0 {
         NewWorktree::find(svc, worktree)?;
+        default_base(svc, repo)?;
     }
     Ok(plan)
 }
@@ -849,6 +849,12 @@ fn plan_checkout(
         layout: svc.layout,
         limit: svc.host.name_limit(),
     })
+}
+
+fn default_base(svc: Services<'_>, repo: &RepoRoot) -> Result<WorktreeStart> {
+    let base = svc.vcs.base(repo)?;
+    let base = base.ok_or_else(|| Error::NoCommits(repo.clone()))?;
+    Ok(WorktreeStart::DefaultBase(base))
 }
 
 /// `git worktree add`, removing whatever it left behind if it fails.
@@ -1282,7 +1288,7 @@ fn make_new<'a>(
     let session = at.at().name();
     let installed = Installed::for_agent(svc, &session, harness)?;
     let new = NewWorktree::find(svc, worktree)?;
-    create_worktree(svc, repo, &new, &WorktreeStart::DefaultBase)?;
+    create_worktree(svc, repo, &new, &default_base(svc, repo)?)?;
     let before = svc.store.record(&session)?;
     let opened = AgentRecord::in_new_worktree(installed.0.id().clone(), inheritance);
     recorded::replace(svc, &session, before.as_ref(), &opened)?;
@@ -1317,10 +1323,11 @@ pub fn execute(
         // The session is live while git checks the files out again, so the
         // TUI lists it as an orphan until the next refresh after this.
         Plan::Recreate { worktree, repo } => {
+            let base = default_base(svc, &repo)?;
             let clear = task.map(|_| check_typeable(svc, &session)).transpose()?;
             let new = NewWorktree::again(&worktree);
             let at = new.hosted().at();
-            create_worktree(svc, &repo, &new, &WorktreeStart::DefaultBase)?;
+            create_worktree(svc, &repo, &new, &base)?;
             let delivery = match clear.zip(task) {
                 Some((clear, task)) => {
                     type_into(svc, &clear, Injection::Message(task))?;

@@ -56,6 +56,26 @@ pub fn parse(out: &str) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
+/// A log as git keeps it in a file, which is oldest first:
+/// `<old> <new> <name> <<email>> <secs> <zone>\t<subject>`.
+pub fn parse_file(log: &str) -> Result<Vec<Entry>, String> {
+    log.lines()
+        .map(|line| {
+            let (change, subject) = line.split_once('\t').unwrap_or((line, ""));
+            let commit = change.split(' ').nth(1);
+            let at = change.rsplit(' ').nth(1).and_then(|at| at.parse().ok());
+            let (Some(commit), Some(at)) = (commit, at) else {
+                return Err(format!("unreadable reflog entry {line:?}"));
+            };
+            Ok(Entry {
+                at,
+                commit: commit.to_string(),
+                subject: subject.to_string(),
+            })
+        })
+        .collect()
+}
+
 enum Move<'a> {
     Checkout { from: &'a str, to: &'a str },
     Rename { from: &'a str, to: &'a str },

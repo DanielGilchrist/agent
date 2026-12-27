@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use agent_core::contents::first_commit::{Plan, Selection};
 use agent_core::ops::{DestinationError, Does, GoesOn, MovePlan};
 use agent_core::paths::RepoRoot;
 use ratatui::Frame;
@@ -12,9 +11,9 @@ use unicode_width::UnicodeWidthStr;
 use super::folders::MOST_ROWS;
 use super::{
     CardRoom, ConfirmCard, Heading, MARGIN_ROWS, TALK_WIDTH, accent, background_line, box_width,
-    capitalised, centred, clear_around, cut_to_fit, dim, disconnects, draw_card, error, folders,
-    heading_room, hints, input_row, overlay_block, shown_path, spinner, truncate_end,
-    truncate_start, warning, windowed, wrapped,
+    capitalised, centred, clear_around, dim, disconnects, draw_card, error, folders, heading_room,
+    hints, input_row, overlay_block, shown_path, spinner, truncate_end, truncate_start, warning,
+    windowed, wrapped,
 };
 use crate::folders::{Folders, NoFolders};
 use crate::model::Model;
@@ -22,8 +21,6 @@ use crate::moving::{Enter, MoveBox, Stage, To};
 
 const PROMPT: &str = " to › ";
 const NEW_REPO: &str = "new repo";
-/// The most of what is left out that is listed.
-const LEFT_OUT_ROWS: usize = 10;
 
 pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, open: &MoveBox) {
     let inner = usize::from(box_width(frame.area().width, TALK_WIDTH).saturating_sub(2));
@@ -241,7 +238,6 @@ fn heading(m: &Model, open: &MoveBox) -> Heading {
     Heading::about("Move", m.called(&open.from.name()))
 }
 
-/// Only what is left out gives way when `room` is short.
 fn plan_card(m: &Model, open: &MoveBox, plan: &MovePlan, room: CardRoom) -> ConfirmCard {
     let to = shown_path(plan.destination().path(), m.home.as_deref());
     let to_after = |lead: &str| {
@@ -259,16 +255,15 @@ fn plan_card(m: &Model, open: &MoveBox, plan: &MovePlan, room: CardRoom) -> Conf
         } => {
             let wrapped = |text: String, style| wrapped(&text, style, room.columns);
             let mut body = vec![to_after("to ")];
-            let made = capitalised(&makes.to_string());
+            let made = format!("{}.", capitalised(&makes.to_string()));
             body.extend(wrapped(made, Style::new()));
-            let mut after = Vec::new();
             if let Some(said) = agent_term::move_stops(presence, stops) {
                 let style = stops.map_or_else(Style::new, |_| warning());
-                after.extend(wrapped(format!("{}.", capitalised(&said)), style));
+                body.extend(wrapped(format!("{}.", capitalised(&said)), style));
             }
-            after.extend(m.company(&open.from.name()).windows().map(disconnects));
+            body.extend(m.company(&open.from.name()).windows().map(disconnects));
             let background = background_line(m, background).into_iter();
-            after.extend(background.flat_map(|text| wrapped(text, Style::new())));
+            body.extend(background.flat_map(|text| wrapped(text, Style::new())));
             let new = plan.session();
             let continues = match goes_on {
                 GoesOn::InItsConversation => {
@@ -278,12 +273,7 @@ fn plan_card(m: &Model, open: &MoveBox, plan: &MovePlan, room: CardRoom) -> Conf
                     format!("It starts there as {new}, with its task sent again.")
                 }
             };
-            after.extend(wrapped(continues, Style::new()));
-            if let Plan::Commit(first) = makes {
-                let left = room.rows.saturating_sub(body.len() + after.len());
-                body.extend(left_out_rows(first.selection(), room.columns, left));
-            }
-            body.extend(after);
+            body.extend(wrapped(continues, Style::new()));
             (body, "move")
         }
     };
@@ -293,28 +283,4 @@ fn plan_card(m: &Model, open: &MoveBox, plan: &MovePlan, room: CardRoom) -> Conf
         keys: hints(&[("⏎", go), ("Esc", "back")]),
         border: warning(),
     }
-}
-
-/// A row for each thing left out and why, under a heading, in at most `rows`.
-/// What doesn't fit is counted.
-fn left_out_rows(selection: &Selection, columns: usize, rows: usize) -> Vec<Line<'static>> {
-    let left_out = selection.left_out();
-    if left_out.is_empty() {
-        return Vec::new();
-    }
-    let most = rows.saturating_sub(1).clamp(1, LEFT_OUT_ROWS);
-    let (shown, more) = cut_to_fit(left_out.len(), most);
-    let row = |(path, why): (&std::path::PathBuf, &_)| {
-        let why = format!("  {why}");
-        let room = columns.saturating_sub(2 + why.width());
-        let path = truncate_start(&shown_path(path, None), room);
-        Line::from(vec![
-            Span::raw(format!("  {path}")),
-            Span::styled(why, dim()),
-        ])
-    };
-    std::iter::once(Line::raw("Left out:"))
-        .chain(left_out.iter().take(shown).map(row))
-        .chain((more > 0).then(|| Line::styled(format!("  +{more} more"), dim())))
-        .collect()
 }

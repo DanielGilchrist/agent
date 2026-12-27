@@ -1205,7 +1205,7 @@ pub const BINDINGS: &[Binding] = &[
         PANELS,
         RankBy(|s| s.moves().then_some(s.row_rank())),
         By(|s| s.moves().then_some("move")),
-        "Turn the folder of an agent with no repo into a new repo at the path or name you type, where Tab completes folders, after showing what is committed, left out and stopped. Or choose a repo you have, where Tab writes its path: another agent starts there, told what this one was asked and where what it left is.",
+        "Turn the folder of an agent with no repo into a new repo at the path or name you type, where Tab completes folders, after showing what is stopped. Or choose a repo you have, where Tab writes its path: another agent starts there, told what this one was asked and where what it left is.",
     ),
     Binding::new(
         &["r"],

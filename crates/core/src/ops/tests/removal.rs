@@ -690,6 +690,7 @@ fn removing_a_session_with_no_worktree_stops_its_background_session_and_deletes_
 /// A main checkout of another repo, called `name`.
 fn listed_repo(w: &World, name: &str) -> PathBuf {
     let path = w.vcs.root.path().with_file_name(name);
+    std::fs::create_dir_all(&path).expect("creates");
     let root = RepoRoot::new(path.clone()).expect("absolute");
     w.store.list_repo(&root).expect("lists");
     let mut others = w.vcs.other_repos.lock().expect("lock");

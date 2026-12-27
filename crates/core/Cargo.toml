@@ -5,6 +5,7 @@ license.workspace = true
 edition.workspace = true
 
 [dependencies]
+nix.workspace = true
 tempfile = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

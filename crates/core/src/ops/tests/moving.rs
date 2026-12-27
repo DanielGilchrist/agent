@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::contents::Work;
-use crate::contents::first_commit::{Committed, Plan as FolderPlan};
+use crate::contents::own_repo::OwnRepo;
 use crate::model::{Entry, EntryState, Revival};
 use crate::names::Title;
 use crate::ops::moving::{landed, move_within};
@@ -216,24 +216,19 @@ fn an_agent_moves_with_its_files_conversation_pin_and_scratch_directory() {
         let plan = idea.plan();
         assert_eq!(plan.destination().path(), idea.to);
         assert_eq!(*plan.session(), session("stats"));
-        let Does::Move {
-            makes: FolderPlan::Commit(first),
-            ..
-        } = plan.does()
-        else {
-            panic!("a first commit");
-        };
-        assert_eq!(first.selection().files().len(), 1);
-        assert_eq!(first.selection().left_out().len(), 1);
+        let becomes_one = matches!(
+            plan.does(),
+            Does::Move {
+                makes: OwnRepo::New(_),
+                ..
+            }
+        );
+        assert!(becomes_one);
         idea.assert_here("planned");
 
         let moved = idea.go(plan).expect("moves");
         assert_eq!(moved.launch.expect("starts").session, session("stats"));
         assert_eq!(moved.repo.path(), idea.to);
-        let Committed::Now(committed) = moved.committed else {
-            panic!("committed");
-        };
-        assert!(committed.files().contains(Path::new("notes.md")));
         idea.assert_there("moved");
         assert!(idea.to.join(".git").is_dir());
         assert_eq!(idea.launches(), (continues(), Vec::new()));
@@ -402,24 +397,19 @@ fn a_prompt_its_conversation_hasnt_seen_is_sent_there_without_the_intro() {
 #[test]
 fn a_folder_that_is_a_repo_moves_as_it_is() {
     let idea = Idea::live();
-    let work = Work {
-        uncommitted_files: 1,
-        ..Work::default()
-    };
-    idea.w.nested(idea.folder.path().to_path_buf(), Some(work));
+    let root = idea.folder.path().to_path_buf();
+    idea.w.nested(root, Some(Work::default()));
     let plan = idea.plan();
-    let Does::Move {
-        makes: FolderPlan::Already { work, .. },
-        ..
-    } = plan.does()
-    else {
-        panic!("a repo");
-    };
-    assert!(work.is_some());
-    let committed = idea.go(plan).expect("moves").committed;
-    assert_eq!(committed, Committed::WasARepo);
+    let is_one = matches!(
+        plan.does(),
+        Does::Move {
+            makes: OwnRepo::Already,
+            ..
+        }
+    );
+    assert!(is_one);
+    idea.go(plan).expect("moves");
     idea.assert_there("moved");
-    assert!(!idea.to.join(".gitignore").exists());
 }
 
 #[test]
@@ -556,7 +546,7 @@ fn sweep_mishaps(to: &str, mishap: Mishap, then: Then, with_session: bool) {
         go_on(&idea, then, planned, &context);
     }
     let after_the_rename = if to == "idea" { 3 } else { 6 };
-    assert!(left[0] >= after_the_rename && left[1] >= 4, "{left:?}");
+    assert!(left[0] >= after_the_rename && left[1] >= 3, "{left:?}");
 }
 
 /// Cuts a move short just after its folder was renamed.
@@ -715,7 +705,7 @@ fn an_agent_removed_or_moved_by_another_run_meanwhile_isnt_started_again() {
         let plan = idea.plan();
         let records = Arc::clone(&idea.w.store.records);
         let folder = idea.folder.path().to_path_buf();
-        // The third change is what goes in `.gitignore`.
+        // The third change, with the agent stopped, lists the repo.
         idea.w.journal().meanwhile(move |nth| {
             if nth == 2 {
                 change(&mut records.lock().expect("lock"), &folder);
@@ -870,18 +860,18 @@ fn the_conversations_it_was_in_before_go_with_it_to_every_launch() {
 
 #[test]
 fn a_repo_with_other_worktrees_or_that_git_doesnt_take_is_refused_before_the_stop() {
-    type Refused = fn(&FirstCommitError) -> bool;
+    type Refused = fn(&MoveError) -> bool;
     let changes: [(Change, Refused); 2] = [
         (
             |idea| {
                 let linked = idea.folder.path().join(".git/worktrees/fix");
                 std::fs::create_dir_all(linked).expect("creates");
             },
-            |e| matches!(e, FirstCommitError::Worktrees),
+            |e| matches!(e, MoveError::Worktrees),
         ),
         (
             |idea| idea.w.nested(idea.folder.path().to_path_buf(), None),
-            |e| matches!(e, FirstCommitError::NotWhole(_)),
+            |e| matches!(e, MoveError::NotWhole(_)),
         ),
     ];
     for (change, refused) in changes {
@@ -896,10 +886,7 @@ fn a_repo_with_other_worktrees_or_that_git_doesnt_take_is_refused_before_the_sto
                 Some(plan) => idea.go(plan).map(drop),
             };
             let error = error.expect_err("refused");
-            assert!(
-                matches!(&error, Error::FirstCommit(e) if refused(e)),
-                "{error}"
-            );
+            assert!(matches!(&error, Error::Move(e) if refused(e)), "{error}");
             assert_eq!(idea.w.host.killed(), []);
             assert_eq!(idea.stored().leaving(), None);
         }
@@ -910,14 +897,23 @@ fn a_repo_with_other_worktrees_or_that_git_doesnt_take_is_refused_before_the_sto
 fn a_move_whose_folder_cant_be_renamed_starts_the_agent_again_and_lists_no_repo() {
     use std::os::unix::fs::PermissionsExt;
     let idea = Idea::live();
-    let repos = idea.to.parent().expect("a parent");
-    let allow = |mode| {
+    let repos = idea.to.parent().expect("a parent").to_path_buf();
+    let allow = move |mode| {
         let mode = std::fs::Permissions::from_mode(mode);
-        std::fs::set_permissions(repos, mode).expect("allowed");
+        std::fs::set_permissions(&repos, mode).expect("allowed");
     };
     let plan = idea.plan();
     allow(0o500);
+    let refused = idea.try_plan();
+    allow(0o700);
+    assert!(matches!(
+        refused,
+        Err(Error::Move(MoveError::Unwritable(_)))
+    ));
+    let forbid = allow.clone();
+    idea.w.journal().meanwhile(move |_| forbid(0o500));
     let failed = idea.go(plan);
+    idea.w.journal().alone();
     allow(0o700);
     assert!(matches!(failed, Err(Error::Io { .. })), "{failed:?}");
     idea.assert_here("not renamed");
@@ -927,7 +923,7 @@ fn a_move_whose_folder_cant_be_renamed_starts_the_agent_again_and_lists_no_repo(
     let makes_none = matches!(
         plan.does(),
         Does::Move {
-            makes: FolderPlan::Already { .. },
+            makes: OwnRepo::Already,
             ..
         }
     );
@@ -1171,29 +1167,119 @@ fn what_changed_since_it_was_shown_is_refused_before_the_stop() {
 }
 
 #[test]
-fn a_file_the_plan_left_out_that_would_be_committed_by_now_is_refused_before_the_stop() {
-    let idea = Idea::live();
-    let nested = idea.folder.path().join("site");
-    std::fs::create_dir_all(nested.join(".git")).expect("creates");
-    std::fs::write(nested.join("index.html"), "").expect("writes");
-    let plan = idea.plan();
-    std::fs::remove_dir(nested.join(".git")).expect("removes");
-    assert!(matches!(idea.go(plan), Err(Error::Changed(_))));
-    assert_eq!(idea.w.host.killed(), []);
-    idea.assert_here("refused");
-}
-
-#[test]
 fn a_file_written_as_the_agent_is_stopped_goes_with_the_rest() {
     let idea = Idea::live();
     let last = idea.folder.path().join("last.md");
     *idea.w.host.writes_when_killed.lock().expect("lock") = Some(last);
-    let moved = idea.go(idea.plan()).expect("moves");
-    let Committed::Now(committed) = moved.committed else {
-        panic!("committed");
-    };
-    assert!(committed.files().contains(Path::new("last.md")));
+    idea.go(idea.plan()).expect("moves");
     assert!(idea.to.join("last.md").exists());
+}
+
+fn stage(at: &Path) -> PathBuf {
+    at.join(format!(".{}-init", crate::command::installed()))
+}
+
+#[test]
+fn what_a_killed_git_init_left_goes_with_the_next_move() {
+    for is_repo in [false, true] {
+        let idea = Idea::live();
+        if is_repo {
+            let root = idea.folder.path().to_path_buf();
+            idea.w.nested(root, Some(Work::default()));
+        }
+        let left = stage(idea.folder.path()).join(".git");
+        std::fs::create_dir_all(left.join("objects/pack")).expect("creates");
+        std::fs::write(left.join("config.lock"), "").expect("writes");
+        idea.go(idea.plan()).expect("moves").launch.expect("starts");
+        idea.assert_there("again");
+        assert!(!stage(&idea.to).exists());
+        assert!(!idea.to.join(".git/config.lock").exists());
+    }
+}
+
+#[test]
+fn what_is_the_users_where_the_repo_is_made_is_refused_before_the_stop_and_kept() {
+    let theirs: [fn(&Path); 5] = [
+        |at| std::fs::write(at, "mine").expect("writes"),
+        |at| std::os::unix::fs::symlink(at.with_file_name("gone"), at).expect("links"),
+        |at| std::fs::create_dir_all(at.join("notes")).expect("creates"),
+        |at| {
+            std::fs::create_dir(at).expect("creates");
+            std::fs::write(at.join(".git"), "gitdir: ../other").expect("writes");
+        },
+        |at| {
+            std::fs::create_dir_all(at.join(".git/objects/ab")).expect("creates");
+            std::fs::write(at.join(".git/objects/ab/cd"), "").expect("writes");
+        },
+    ];
+    let in_the_way = |refused: &Error, at: &Path| {
+        let named = matches!(refused, Error::Move(MoveError::InTheWay(path)) if path == at);
+        assert!(named, "{refused}");
+        assert!(at.symlink_metadata().is_ok());
+    };
+    for write in theirs {
+        let idea = Idea::live();
+        let at = stage(idea.folder.path());
+        let plan = idea.plan();
+        write(&at);
+        in_the_way(&idea.try_plan().expect_err("refused"), &at);
+        in_the_way(&idea.go(plan).expect_err("refused"), &at);
+        assert_eq!(idea.w.host.killed(), []);
+
+        let idea = Idea::live();
+        let at = stage(idea.folder.path());
+        let plan = idea.plan();
+        let late = at.clone();
+        idea.w.journal().meanwhile(move |nth| {
+            if nth == 0 {
+                write(&late);
+            }
+        });
+        in_the_way(&idea.go(plan).expect_err("refused"), &at);
+        idea.w.journal().alone();
+        assert_eq!(idea.w.host.killed(), [session("idea")]);
+        idea.assert_here("written as it was stopped");
+
+        let idea = Idea::live();
+        let root = idea.folder.path().to_path_buf();
+        write(&stage(&root));
+        idea.w.nested(root, Some(Work::default()));
+        idea.go(idea.plan()).expect("moves");
+        assert!(stage(&idea.to).symlink_metadata().is_ok());
+    }
+}
+
+#[test]
+fn a_move_whose_repo_is_made_goes_on_when_where_it_was_made_cant_be_cleared() {
+    let idea = Idea::live();
+    let plan = idea.plan();
+    let made_in = stage(idea.folder.path());
+    idea.w.journal().meanwhile(move |_| {
+        if made_in.exists() {
+            std::fs::write(made_in.join("late"), "").expect("writes");
+        }
+    });
+    idea.go(plan).expect("moves").launch.expect("starts");
+    idea.w.journal().alone();
+    idea.assert_there("moved");
+    assert!(stage(&idea.to).join("late").exists());
+}
+
+#[test]
+fn a_folder_that_became_a_repo_as_the_agent_was_stopped_is_left_as_it_is() {
+    let idea = Idea::live();
+    let plan = idea.plan();
+    let theirs = idea.folder.path().join(".git/theirs");
+    let made = theirs.clone();
+    idea.w.journal().meanwhile(move |nth| {
+        if nth == 0 {
+            std::fs::create_dir_all(&made).expect("creates");
+        }
+    });
+    assert!(matches!(idea.go(plan), Err(Error::Changed(_))));
+    idea.w.journal().alone();
+    assert!(theirs.exists());
+    idea.assert_here("refused");
 }
 
 #[test]

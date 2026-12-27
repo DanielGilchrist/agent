@@ -3,7 +3,6 @@
 use std::ffi::OsStr;
 
 use agent_core::command;
-use agent_core::contents::first_commit::{Plan, Selection};
 use agent_core::names::SessionName;
 use agent_core::ops::{
     self, BackgroundFate, Does, HandOver, MovePlan, Moved, Planned, Services, movable,
@@ -14,9 +13,6 @@ use anyhow::{Context, Result, bail};
 
 use crate::restart::{OnStops, Terminal};
 use crate::{Frontend, and_background, confirmed, cwd, detached_self, entry_around, finish};
-
-/// How many left out files are named before the rest are counted.
-const NAMED: usize = 10;
 
 /// Moves the agent `agent`, or with none the one meant, to what `to` says.
 /// With nobody to read it, a failure goes to the error log.
@@ -153,9 +149,6 @@ fn show(name: &SessionName, plan: &MovePlan) {
         } => {
             say(&format!("{name} to {to}{as_new}"));
             let mut lines = vec![makes.to_string()];
-            if let Plan::Commit(first) = makes {
-                lines.extend(left_out(first.selection()));
-            }
             lines.extend(move_stops(presence, stops));
             lines.extend(stopped_beside(background));
             for line in lines {
@@ -163,21 +156,6 @@ fn show(name: &SessionName, plan: &MovePlan) {
             }
         }
     }
-}
-
-fn left_out(selection: &Selection) -> Vec<String> {
-    let left_out = selection.left_out();
-    if left_out.is_empty() {
-        return Vec::new();
-    }
-    let mut lines = vec!["left out:".to_string()];
-    for (path, why) in left_out.iter().take(NAMED) {
-        lines.push(format!("  {}: {why}", path.display()));
-    }
-    if let Some(more @ 1..) = left_out.len().checked_sub(NAMED) {
-        lines.push(format!("  and {more} more"));
-    }
-    lines
 }
 
 fn stopped_beside(background: &BackgroundFate) -> Option<String> {

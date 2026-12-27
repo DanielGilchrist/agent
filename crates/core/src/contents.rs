@@ -19,7 +19,7 @@ use crate::process::parallel_map;
 use crate::several::Several;
 use crate::tenancy::SessionFate;
 
-pub mod first_commit;
+pub mod own_repo;
 
 /// Once this many files were found no other folder is read.
 const COUNTED: usize = 50_000;

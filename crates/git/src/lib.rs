@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::ErrorKind;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,26 +7,26 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use agent_core::contents::first_commit::FirstCommitError;
+use agent_core::contents::own_repo::Stage;
 use agent_core::contents::{NestedRepo, Unsaved, Work};
 use agent_core::model::{self, Head, Worktree};
 use agent_core::names::{self, BranchName, NameError, PullRequest};
-use agent_core::paths::{AgentWorktree, OwnFolder, RepoRoot, Searchable, resolved};
+use agent_core::paths::{AgentWorktree, RepoRoot, Searchable, resolved};
 use agent_core::ports::{
-    Added, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change, ChangeKind,
-    Checkout, Compared, DiffBase, Edit, Fetch, FileDiff, FileState, Forge, Lines, ListError,
-    LocalBranch, PullRequestHead, PullRequestState, RemoteBranch, RemoteRef, RepoWorktrees,
-    StartedRepo, TrackedState, Uncommitted, Unlisted, Vcs, WorktreeFacts, WorktreeStart,
+    Added, Base, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change,
+    ChangeKind, Checkout, Compared, DiffBase, Edit, Fetch, FileDiff, FileState, Forge, Lines,
+    ListError, LocalBranch, PullRequestHead, PullRequestState, RemoteBranch, RemoteRef,
+    RepoWorktrees, TrackedState, Uncommitted, Unlisted, Vcs, WorktreeFacts, WorktreeStart,
     reviewed_pull_request,
 };
 use agent_core::process::{self, Capped, CommandError};
 use serde_json::Value;
 
-mod first_commit;
+#[cfg(test)]
+mod moving;
 mod nested;
 mod reflog;
 
-use first_commit::Beside;
 use nested::NestedGit;
 
 /// A diff over this many lines keeps only the first of them.
@@ -374,6 +375,13 @@ fn saving_remotes(listed: &str) -> Vec<&str> {
     saving.map(|(name, _)| name).collect()
 }
 
+struct Against {
+    /// The empty tree when HEAD has no commit yet.
+    last_commit: String,
+    /// `None` too when HEAD has no commit, which forked from nothing.
+    base: Option<RemoteRef>,
+}
+
 /// Bytes left to read untracked files with.
 struct Budget(u64);
 
@@ -672,9 +680,7 @@ impl Git {
             _ => return Err(process::failed(&ls, &out)),
         }
         let tracking = format!("refs/remotes/{remote}/{branch}");
-        let mut verify = git(repo.path());
-        verify.args(["rev-parse", "--verify", "--quiet", &tracking]);
-        if query(&mut verify)?
+        if Self::resolves(repo.path(), &tracking)?
             && Self::count(repo.path(), &[&format!("{tracking}..{branch}")])? == 0
         {
             return Ok(BranchState::Safe);
@@ -688,14 +694,30 @@ impl Git {
         dir: &Path,
         branch: &BranchName,
     ) -> Result<Option<LocalBranch>, CommandError> {
-        let mut cmd = git(dir);
-        cmd.args(["rev-parse", "--verify", "--quiet"])
-            .arg(format!("refs/heads/{branch}"));
-        Ok(query(&mut cmd)?.then(|| LocalBranch::found(branch.clone())))
+        let found = Self::resolves(dir, &format!("refs/heads/{branch}"))?;
+        Ok(found.then(|| LocalBranch::found(branch.clone())))
     }
 
-    /// `reference`'s reflog as seen from `dir`, oldest first. `HEAD` is the
-    /// worktree's own.
+    /// The log of the worktree's own HEAD, oldest first.
+    fn head_log(dir: &Path) -> Result<Vec<reflog::Entry>, CommandError> {
+        // Git doesn't show the log of a HEAD whose branch has no commit yet.
+        if Self::resolves(dir, "HEAD")? {
+            Self::reflog(dir, "HEAD")
+        } else {
+            Self::head_log_file(dir)
+        }
+    }
+
+    /// `branch`'s log, oldest first, empty when it has no commit.
+    fn branch_log(dir: &Path, branch: &BranchName) -> Result<Vec<reflog::Entry>, CommandError> {
+        let reference = format!("refs/heads/{branch}");
+        if Self::resolves(dir, &reference)? {
+            Self::reflog(dir, &reference)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     fn reflog(dir: &Path, reference: &str) -> Result<Vec<reflog::Entry>, CommandError> {
         let mut cmd = git(dir);
         cmd.args([
@@ -708,6 +730,18 @@ impl Git {
         ]);
         let out = process::run(&mut cmd)?;
         reflog::parse(&out).map_err(|e| parse_error(&cmd, e))
+    }
+
+    fn head_log_file(dir: &Path) -> Result<Vec<reflog::Entry>, CommandError> {
+        let mut cmd = git(dir);
+        cmd.args(["rev-parse", "--git-path", "logs/HEAD"]);
+        let file = dir.join(process::run(&mut cmd)?.trim_end_matches('\n'));
+        let log = match std::fs::read(file) {
+            Ok(log) => log,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(parse_error(&cmd, e.to_string())),
+        };
+        reflog::parse_file(&String::from_utf8_lossy(&log)).map_err(|e| parse_error(&cmd, e))
     }
 
     fn checkout(dir: &Path) -> Result<Checkout, CommandError> {
@@ -725,8 +759,28 @@ impl Git {
         ))
     }
 
+    fn resolves(dir: &Path, reference: &str) -> Result<bool, CommandError> {
+        query(git(dir).args(["rev-parse", "--verify", "--quiet", reference]))
+    }
+
+    /// What the work in `dir` is compared with.
+    fn against(dir: &Path) -> Result<Against, CommandError> {
+        if Self::resolves(dir, "HEAD")? {
+            return Ok(Against {
+                last_commit: "HEAD".to_string(),
+                base: Self::default_base(dir)?,
+            });
+        }
+        let mut cmd = git(dir);
+        cmd.args(["hash-object", "-t", "tree", "/dev/null"]);
+        Ok(Against {
+            last_commit: process::run(&mut cmd)?.trim().to_string(),
+            base: None,
+        })
+    }
+
     /// Origin's default branch, as seen from `dir` (any of the repo's
-    /// worktrees: refs are shared).
+    /// worktrees: refs are shared). `origin/HEAD` can name one that is gone.
     fn default_base(dir: &Path) -> Result<Option<RemoteRef>, CommandError> {
         let mut cmd = git(dir);
         cmd.args([
@@ -736,11 +790,9 @@ impl Git {
             "refs/remotes/origin/HEAD",
         ]);
         let out = process::output(&mut cmd)?;
-        if out.status.success() {
-            let name = String::from_utf8_lossy(&out.stdout);
-            return parsed(&cmd, name.trim()).map(Some);
-        }
-        for candidate in ["origin/main", "origin/master"] {
+        let named = String::from_utf8_lossy(&out.stdout);
+        let named = out.status.success().then(|| named.trim());
+        for candidate in named.into_iter().chain(["origin/main", "origin/master"]) {
             let mut cmd = git(dir);
             cmd.args(["rev-parse", "--verify", "--quiet", candidate]);
             if query(&mut cmd)? {
@@ -775,8 +827,12 @@ impl Git {
     /// Every file `status` lists, counted against the last commit where a
     /// diff has counts for it. One with no diff left, such as a staged edit
     /// reverted in the working tree, is still uncommitted work.
-    fn pending(dir: &Path, status: &Status) -> Result<Vec<Change>, CommandError> {
-        let mut changes = Self::overlay(Self::numstat(dir, "HEAD")?, status);
+    fn pending(
+        dir: &Path,
+        last_commit: &str,
+        status: &Status,
+    ) -> Result<Vec<Change>, CommandError> {
+        let mut changes = Self::overlay(Self::numstat(dir, last_commit)?, status);
         let counted: HashSet<PathBuf> = changes.iter().map(|c| c.path.clone()).collect();
         changes.extend(
             status
@@ -858,6 +914,14 @@ impl Vcs for Git {
         Self::head_at(checkout.path())
     }
 
+    fn base(&self, repo: &RepoRoot) -> Result<Option<Base>, CommandError> {
+        let repo = repo.path();
+        if let Some(branch) = Self::default_base(repo)? {
+            return Ok(Some(Base::DefaultBranch(branch)));
+        }
+        Ok(Self::resolves(repo, "HEAD")?.then_some(Base::Head))
+    }
+
     fn add_worktree(
         &self,
         repo: &RepoRoot,
@@ -874,11 +938,12 @@ impl Vcs for Git {
             "add",
         ]);
         match start {
-            WorktreeStart::DefaultBase => {
+            WorktreeStart::DefaultBase(base) => {
                 cmd.arg("--detach").arg(at.path());
-                if let Some(base) = Self::default_base(repo.path())? {
-                    cmd.arg(base.as_str());
-                }
+                match base {
+                    Base::DefaultBranch(branch) => cmd.arg(branch.as_str()),
+                    Base::Head => cmd.arg("HEAD"),
+                };
             }
             WorktreeStart::Branch(local) => {
                 cmd.arg(at.path()).arg(local.name().as_str());
@@ -932,10 +997,8 @@ impl Vcs for Git {
         repo: &RepoRoot,
         branch: &BranchName,
     ) -> Result<Option<RemoteBranch>, CommandError> {
-        let mut cmd = git(repo.path());
-        cmd.args(["rev-parse", "--verify", "--quiet"])
-            .arg(format!("refs/remotes/origin/{branch}"));
-        Ok(query(&mut cmd)?.then(|| RemoteBranch::found(branch.clone())))
+        let found = Self::resolves(repo.path(), &format!("refs/remotes/origin/{branch}"))?;
+        Ok(found.then(|| RemoteBranch::found(branch.clone())))
     }
 
     fn fetch(&self, repo: &RepoRoot, what: &Fetch) -> Result<(), CommandError> {
@@ -1032,19 +1095,15 @@ impl Vcs for Git {
         NestedGit::check_whole(repo)
     }
 
-    fn start_repo(
-        &self,
-        folder: &OwnFolder,
-        destination: &RepoRoot,
-    ) -> Result<Box<dyn StartedRepo>, FirstCommitError> {
-        Ok(Box::new(Beside::start(folder, destination)?))
+    fn init(&self, at: &Stage) -> Result<(), CommandError> {
+        process::run(git(at.path()).args(["init", "-q"])).map(drop)
     }
 
     fn facts(&self, checkout: &model::Checkout) -> Result<WorktreeFacts, CommandError> {
         let worktree = checkout.path();
         let status = Status::read(worktree, Self::status(worktree)?);
-        let pending = Self::pending(worktree, &status)?;
-        let base = Self::default_base(worktree)?;
+        let Against { last_commit, base } = Self::against(worktree)?;
+        let pending = Self::pending(worktree, &last_commit, &status)?;
         let compared = Compared::of(Self::checkout(worktree)?, base.clone());
         let Some(base) = base else {
             return Ok(WorktreeFacts {
@@ -1066,7 +1125,7 @@ impl Vcs for Git {
     fn branch_log(&self, checkout: &model::Checkout) -> Result<BranchLog, CommandError> {
         let worktree = checkout.path();
         let uncommitted = Self::status(worktree)?;
-        let Some(base) = Self::default_base(worktree)? else {
+        let Some(base) = Self::against(worktree)?.base else {
             return Ok(BranchLog {
                 commits: Vec::new(),
                 uncommitted,
@@ -1127,9 +1186,10 @@ impl Vcs for Git {
                 ..
             } => return Ok(binary()),
             ChangeKind::Tracked { .. } => {
-                let since = match (base, Self::default_base(worktree)?) {
+                let against = Self::against(worktree)?;
+                let since = match (base, against.base) {
                     (DiffBase::Fork, Some(default)) => Self::fork_point(worktree, &default)?,
-                    (DiffBase::Fork, None) | (DiffBase::Head, _) => "HEAD".to_string(),
+                    (DiffBase::Fork, None) | (DiffBase::Head, _) => against.last_commit,
                 };
                 cmd.arg(since).arg("--").arg(path);
                 false
@@ -1161,13 +1221,13 @@ impl Vcs for Git {
     fn created_branches(&self, worktree: &AgentWorktree) -> Result<Vec<LocalBranch>, CommandError> {
         let worktree = worktree.path();
         let current = Self::head_at(worktree)?.into_branch();
-        let arrivals = reflog::arrivals(&Self::reflog(worktree, "HEAD")?, current.as_ref());
+        let arrivals = reflog::arrivals(&Self::head_log(worktree)?, current.as_ref());
         let mut created = Vec::new();
         for branch in reflog::candidates(&arrivals) {
             let Some(local) = Self::local_branch_in(worktree, &branch)? else {
                 continue;
             };
-            let log = Self::reflog(worktree, &format!("refs/heads/{branch}"))?;
+            let log = Self::branch_log(worktree, &branch)?;
             if reflog::created_by(&arrivals, &branch, &log) {
                 created.push(local);
             }
@@ -1182,8 +1242,8 @@ impl Vcs for Git {
     ) -> Result<BranchAge, CommandError> {
         let worktree = worktree.path();
         Ok(reflog::age(
-            &Self::reflog(worktree, "HEAD")?,
-            &Self::reflog(worktree, &format!("refs/heads/{branch}"))?,
+            &Self::head_log(worktree)?,
+            &Self::branch_log(worktree, branch)?,
         ))
     }
 
@@ -2053,6 +2113,106 @@ mod tests {
             }),
             "a mode change alone has no hunks"
         );
+    }
+
+    #[test]
+    fn a_worktree_on_a_branch_with_no_commit_yet_created_the_branches_before_it() {
+        let (tmp, _origin, work) = clone_with(&[("a.txt", "one\n")]);
+        let root = RepoRoot::new(work.clone()).expect("absolute");
+        let layout = agent_core::paths::Layout::new(tmp.path().join("w")).expect("absolute");
+        let worktree = layout.worktree(&root, "fix".parse().expect("parses"));
+        let base = Git.base(&root).expect("asks").expect("one");
+        Git.add_worktree(&root, &worktree, &WorktreeStart::DefaultBase(base))
+            .expect("adds");
+        run_git(worktree.path(), &["checkout", "-q", "-b", "mine"]);
+        for unborn in ["z", "mine/z"] {
+            run_git(worktree.path(), &["checkout", "-q", "--orphan", unborn]);
+            let created = Git.created_branches(&worktree).expect("reads");
+            assert_eq!(created, [LocalBranch::found(branch("mine"))]);
+            let age = Git.branch_age(&worktree, &branch(unborn)).expect("reads");
+            assert_eq!(age, BranchAge::Unproven);
+        }
+    }
+
+    /// A repo with no commit, a file staged and one untracked, and a remote
+    /// whose default branch has one when it is `fetched`.
+    fn unborn(fetched: bool) -> (tempfile::TempDir, PathBuf) {
+        let (tmp, origin, _) = clone_with(&[("theirs.txt", "one\n")]);
+        let new = tmp.path().join("new");
+        std::fs::create_dir(&new).expect("creates");
+        run_git(&new, &["init", "-q", "-b", "main"]);
+        std::fs::write(new.join("staged.txt"), "a\nb\n").expect("writes");
+        run_git(&new, &["add", "staged.txt"]);
+        std::fs::write(new.join("new.txt"), "c\n").expect("writes");
+        if fetched {
+            let origin = origin.to_str().expect("UTF-8");
+            run_git(&new, &["remote", "add", "origin", origin]);
+            run_git(&new, &["fetch", "-q", "origin"]);
+        }
+        (tmp, new)
+    }
+
+    #[test]
+    fn a_checkout_with_no_commit_yet_shows_its_files_as_new() {
+        for fetched in [false, true] {
+            let (_tmp, new) = unborn(fetched);
+            let facts = Git.facts(&at(&new)).expect("reads");
+            let checkout = Checkout::Branch(branch("main"));
+            assert_eq!(facts.compared, Compared::NoBase { checkout });
+            assert_eq!((facts.ahead, facts.behind), (0, 0));
+            assert_eq!(facts.changed, facts.pending);
+            let paths: Vec<_> = facts.pending.iter().map(|c| c.path.clone()).collect();
+            assert_eq!(paths, [Path::new("staged.txt"), Path::new("new.txt")]);
+            assert_eq!(
+                facts.pending[0].kind,
+                ChangeKind::Tracked {
+                    lines: Lines::Counted {
+                        added: 2,
+                        removed: 0
+                    },
+                    state: TrackedState::Staged(Edit::Added),
+                }
+            );
+            for change in &facts.pending {
+                for base in [DiffBase::Fork, DiffBase::Head] {
+                    let diff = Git.file_diff(&at(&new), change, base).expect("reads");
+                    assert!(matches!(diff, FileDiff::Text { lines, .. } if lines.len() > 1));
+                }
+            }
+            let log = Git.branch_log(&at(&new)).expect("reads");
+            assert_eq!(log.commits, [] as [String; 0]);
+            assert_eq!(log.uncommitted.len(), 2);
+        }
+    }
+
+    #[test]
+    fn an_agent_starts_from_a_remotes_default_branch_with_no_local_commit_and_from_nothing_without_one()
+     {
+        let (_tmp, new) = unborn(false);
+        let root = |new: &Path| RepoRoot::new(new.to_path_buf()).expect("absolute");
+        assert_eq!(Git.base(&root(&new)).expect("asks"), None);
+        run_git(&new, &["commit", "-qm", "one"]);
+        let head = Some(Base::Head);
+        assert_eq!(Git.base(&root(&new)).expect("asks"), head);
+        let gone = [
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/x",
+        ];
+        run_git(&new, &gone);
+        assert_eq!(Git.base(&root(&new)).expect("asks"), head);
+
+        let (tmp, new) = unborn(true);
+        run_git(&new, &gone);
+        let base = Git.base(&root(&new)).expect("asks").expect("one");
+        let main: RemoteRef = "origin/main".parse().expect("parses");
+        assert_eq!(base, Base::DefaultBranch(main.clone()));
+        assert_eq!(Git.trunk(&root(&new)).expect("asks"), Some(main));
+        let layout = agent_core::paths::Layout::new(tmp.path().join("w")).expect("absolute");
+        let worktree = layout.worktree(&root(&new), "fix".parse().expect("parses"));
+        Git.add_worktree(&root(&new), &worktree, &WorktreeStart::DefaultBase(base))
+            .expect("adds");
+        assert!(worktree.path().join("theirs.txt").exists());
     }
 
     #[test]

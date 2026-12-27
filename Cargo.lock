@@ -31,6 +31,7 @@ dependencies = [
 name = "agent-core"
 version = "0.1.2"
 dependencies = [
+ "nix 0.31.3",
  "serde",
  "serde_json",
  "shell-words",
@@ -45,7 +46,6 @@ name = "agent-git"
 version = "0.1.2"
 dependencies = [
  "agent-core",
- "nix 0.31.3",
  "serde_json",
  "tempfile",
 ]

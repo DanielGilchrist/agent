@@ -169,6 +169,8 @@ enum Cmd {
     },
     /// Turn the folder of an agent with no repo into a repo, and carry on there.
     ///
+    /// Its files are left uncommitted.
+    ///
     /// With only a destination, moves the agent it runs in or whose folder it is run from. A
     /// destination with a / or starting with ~ is a path. A name alone goes in the directory with
     /// the most listed repos. Asks first in a terminal. With no terminal it goes ahead, but refuses

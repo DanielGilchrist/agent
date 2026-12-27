@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -14,14 +14,14 @@ use crate::activity::{
     TaskId, ToolId, TranscriptRef,
 };
 use crate::command;
-use crate::contents::first_commit::{FirstCommitError, Listed};
+use crate::contents::own_repo::Stage;
 use crate::contents::{FileNumber, NestedRepo, Unsaved};
 use crate::conversation::OwnConversation;
 use crate::model::{self, Group, Head, Presence, Running, Worktree};
 use crate::names::{
     BranchName, GivenTitle, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName,
 };
-use crate::paths::{AgentWorktree, OwnFolder, RepoRoot, Searchable};
+use crate::paths::{AgentWorktree, RepoRoot, Searchable};
 use crate::predecessor::Inheritance;
 use crate::process::{CommandError, LaunchSpec};
 use crate::sentence::Sentence;
@@ -511,10 +511,19 @@ impl RemoteBranch {
     }
 }
 
+/// What a new agent starts from, which has a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Base {
+    /// Origin's.
+    DefaultBranch(RemoteRef),
+    /// The main checkout's.
+    Head,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeStart {
-    /// Detached at origin's default branch, or at HEAD if there is no origin.
-    DefaultBase,
+    /// Detached.
+    DefaultBase(Base),
     Branch(LocalBranch),
     /// A new local branch tracking origin's.
     TrackRemote(RemoteBranch),
@@ -552,24 +561,13 @@ pub enum BranchState {
     Unknown,
 }
 
-/// A repo that isn't in its folder until it has a commit. Dropping it deletes
-/// it. Paths are inside the folder, spelt as git spells them.
-pub trait StartedRepo {
-    /// Everything in the folder but what is no file or link. Fails when some
-    /// of it, or a `.gitignore`, can't be read.
-    fn list(&self) -> Result<Vec<(PathBuf, Listed)>, FirstCommitError>;
-    /// Adds `lines` to the end of the `.gitignore` at `file`, in one write.
-    fn ignore(&self, file: &Path, lines: &BTreeSet<OsString>) -> Result<(), FirstCommitError>;
-    /// Commits `files` as the user and puts the repo in the folder, or neither
-    /// when the commit doesn't have exactly those.
-    fn commit(self: Box<Self>, files: &BTreeSet<PathBuf>) -> Result<(), FirstCommitError>;
-}
-
 pub trait Vcs: Send + Sync {
     /// The repo containing `dir`, or `None` when it isn't in one.
     fn repo_of(&self, dir: Searchable<'_>) -> Result<Option<RepoRoot>, CommandError>;
     fn worktrees(&self, repo: &RepoRoot) -> Result<RepoWorktrees, CommandError>;
     fn head(&self, checkout: &model::Checkout) -> Result<Head, CommandError>;
+    /// `None` when the repo has no commit to start from.
+    fn base(&self, repo: &RepoRoot) -> Result<Option<Base>, CommandError>;
     fn add_worktree(
         &self,
         repo: &RepoRoot,
@@ -612,14 +610,10 @@ pub trait Vcs: Send + Sync {
     /// Fails unless git takes the directory of `repo` for a main worktree that
     /// keeps its commits in its own `.git`.
     fn check_whole(&self, repo: &NestedRepo) -> Result<(), CommandError>;
-    /// A new repo for the files of `folder`, kept beside `destination` so the
-    /// user's git config applies as it will there. Fails before making
-    /// anything when that doesn't say who they are.
-    fn start_repo(
-        &self,
-        folder: &OwnFolder,
-        destination: &RepoRoot,
-    ) -> Result<Box<dyn StartedRepo>, FirstCommitError>;
+    /// Makes a repo in the directory `at`, as the user's own config says to
+    /// there. What it says of where the repo goes next (`includeIf "gitdir:"`)
+    /// isn't followed.
+    fn init(&self, at: &Stage) -> Result<(), CommandError>;
     /// The local branches created in `worktree` while it existed, read from
     /// reflogs, which `git worktree prune` deletes with the worktree's
     /// admin dir: call it before. A branch counts when its own reflog

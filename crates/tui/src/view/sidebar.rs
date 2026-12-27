@@ -4359,7 +4359,7 @@ mod tests {
                 (Focused::Agents, move_with_folders_to_choose_from),
                 (Focused::Agents, continuing_form),
                 (Focused::Agents, move_being_checked),
-                (Focused::Agents, move_that_leaves_something_out),
+                (Focused::Agents, move_that_makes_a_repo),
             ];
             for (panel, overlay) in cases {
                 let mut m = fleet(8);
@@ -5328,8 +5328,8 @@ mod tests {
         move_box(m, "docs-sweep-6", "ideas", Stage::Checking { to, ticket })
     }
 
-    fn move_that_leaves_something_out(m: &Model) -> Overlay {
-        let plan = move_plan(&stats_world(&["a", ".env"], &[]), "stats", "ideas");
+    fn move_that_makes_a_repo(m: &Model) -> Overlay {
+        let plan = move_plan(&stats_world(&[], &[]), "stats", "ideas");
         move_box(m, "docs-sweep-6", "ideas", Stage::Planned(plan))
     }
 
@@ -5756,7 +5756,7 @@ mod tests {
     }
 
     #[test]
-    fn a_move_says_what_it_commits_leaves_out_and_stops_at_every_size() {
+    fn a_move_says_that_a_repo_is_made_and_what_it_stops_at_every_size() {
         for size in SIZES {
             for title in [
                 "pull stats",
@@ -5772,15 +5772,14 @@ mod tests {
                     move_box(m, "stats", "ideas", Stage::Planned(plan))
                 });
                 let start: String = title.chars().take(4).filter(|c| *c != ' ').collect();
-                assert_says(&shown, &["First commit, no files"], title);
+                assert_says(&shown, &["Its folder becomes a repo."], title);
                 let joined = shown.replace(' ', "");
                 assert!(joined.contains(&format!("Move{start}")), "{shown}");
-                assert!(!shown.contains("Left out"), "{shown}");
                 assert!(!shown.contains("Stops its session"), "{shown}");
             }
             let shown = move_screen("pull stats", size, |m| {
                 m.track(&name("stats")).company = crate::fixtures::in_nvim();
-                let world = stats_world(&["fetch.py", "data/a.csv", ".env", "node_modules/a"], &[]);
+                let world = stats_world(&[], &[]);
                 let plan = move_plan(&world, "stats", "ideas");
                 move_box(m, "stats", "ideas", Stage::Planned(plan))
             });
@@ -5789,10 +5788,7 @@ mod tests {
                 &[
                     "Move pull stats",
                     "/repos/ideas",
-                    "First commit, 2 files, 8 bytes",
-                    "Left out:",
-                    ".env  looks like a secret",
-                    "node_modules  dependencies, build output or a system file",
+                    "Its folder becomes a repo.",
                     "Stops its session.",
                     "its window disconnects",
                     "Its conversation continues there as ideas.",
@@ -5801,27 +5797,6 @@ mod tests {
                 ],
                 &format!("{size:?}"),
             );
-        }
-    }
-
-    #[test]
-    fn a_move_with_much_left_out_counts_what_does_not_fit_and_keeps_the_rest() {
-        let files: Vec<String> = (10..70).map(|n| format!(".env.{n}")).collect();
-        let files: Vec<&str> = files.iter().map(String::as_str).collect();
-        for size in SIZES.into_iter().chain([(80, 14), (40, 14)]) {
-            let shown = move_screen("pull stats", size, |m| {
-                let plan = move_plan(&stats_world(&files, &[]), "stats", "ideas");
-                move_box(m, "stats", "ideas", Stage::Planned(plan))
-            });
-            let context = format!("{size:?}");
-            let says = [
-                "First commit, no files",
-                " more",
-                "Stops its session.",
-                "⏎ move",
-            ];
-            assert_says(&shown, &says, &context);
-            assert_says(&shown, &["Its conversation", "as ideas."], &context);
         }
     }
 
@@ -5898,7 +5873,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repo_already_says_what_is_unsaved_and_a_move_cut_short_only_that_it_finishes() {
+    fn a_repo_already_is_said_to_be_one_and_a_move_cut_short_only_that_it_finishes() {
         for size in SIZES {
             let context = format!("{size:?}");
             let shown = move_screen("pull stats", size, |m| {
@@ -5907,14 +5882,14 @@ mod tests {
                 let plan = move_plan(&world, "stats", "ideas");
                 move_box(m, "stats", "ideas", Stage::Planned(plan))
             });
-            let repo = "Its folder is a repo already, which has 2 uncommitted files and 3";
+            let repo = "Its folder is a repo already.";
             assert_says(&shown, &[repo], &context);
             let shown = move_screen("pull stats", size, |m| {
                 move_box(m, "stats", "ideas", Stage::Planned(move_cut_short()))
             });
             let says = ["Move pull stats", "Finishes its move to ", "⏎ finish"];
             assert_says(&shown, &says, &context);
-            assert!(!shown.contains("commit") && !shown.contains("conversation"));
+            assert!(!shown.contains("repo.") && !shown.contains("conversation"));
         }
     }
 

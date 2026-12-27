@@ -349,6 +349,22 @@ fn create_fix(w: &World, task: Option<&str>) -> Result<Launch> {
 }
 
 #[test]
+fn a_repo_with_no_commits_is_said_before_anything_is_made() {
+    let w = World::new();
+    *w.vcs.unborn.lock().expect("lock") = true;
+    let refused = create_fix(&w, None);
+    assert!(
+        matches!(&refused, Err(Error::NoCommits(repo)) if *repo == w.vcs.root),
+        "{refused:?}"
+    );
+    let created = create(w.svc(), &agent("fix"), &w.vcs.root, None, w.harness());
+    assert!(matches!(created, Err(Error::NoCommits(_))));
+    assert!(w.vcs.heads.lock().expect("lock").is_empty());
+    assert!(w.store.records.lock().expect("lock").is_empty());
+    assert_eq!(w.store.repos().expect("reads"), []);
+}
+
+#[test]
 fn a_new_worktrees_intro_goes_before_every_prompt_until_the_agent_has_seen_it() {
     let w = World::new();
     create_fix(&w, Some("first")).expect("creates");
@@ -1711,6 +1727,7 @@ fn a_repo_whose_name_cant_be_a_session_isnt_listed() {
     let world = World::new();
     let svc = world.svc();
     let long = world.vcs.root.path().join("../a-very-long-repository-name");
+    std::fs::create_dir_all(&long).expect("creates");
     let long = RepoRoot::new(long).expect("absolute");
     world
         .vcs

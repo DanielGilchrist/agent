@@ -38,7 +38,7 @@ impl Scratch {
         std::fs::create_dir_all(scratch.path("home/.claude")).expect("creates");
         std::fs::write(
             scratch.path("home/.gitconfig"),
-            "[user]\n\tname = T\n\temail = t@example.com\n",
+            "[init]\n\tdefaultBranch = trunk\n",
         )
         .expect("writes");
         let api = scratch.path("repos/api");
@@ -151,7 +151,7 @@ fn write(folder: &std::path::Path, files: &[&str]) {
 fn a_move_says_what_goes_where_and_the_agent_runs_in_the_new_repo() {
     let scratch = Scratch::new();
     let folder = scratch.new_agent("stats");
-    write(&folder, &["fetch.py", "data.csv", ".env"]);
+    write(&folder, &["fetch.py", ".env"]);
     let to = scratch.path("repos/stats");
     let dest = to.to_str().expect("utf-8");
 
@@ -161,16 +161,41 @@ fn a_move_says_what_goes_where_and_the_agent_runs_in_the_new_repo() {
         said,
         format!(
             "agent move: stats to {dest}\n\
-             \x20 first commit, 2 files, 8 bytes\n\
-             \x20 left out:\n\
-             \x20   .env: looks like a secret\n\
+             \x20 its folder becomes a repo\n\
              \x20 stops its session\n\
              agent move: stats is now in {dest}\n\
              agent: stats is running. Attach with `agent attach stats`\n\
              agent move: Claude Code will ask you to trust the new folder"
         )
     );
-    assert!(!folder.exists() && to.join(".git").is_dir() && to.join(".env").exists());
+    assert!(!folder.exists());
+    let status = git_at(&to, 60, &["status", "--porcelain", "--branch"]);
+    assert_eq!(status, "## No commits yet on trunk\n?? .env\n?? fetch.py");
+}
+
+#[test]
+fn an_agent_in_a_repo_with_no_commits_is_refused_until_it_has_one() {
+    let scratch = Scratch::new();
+    scratch.new_agent("stats");
+    let to = scratch.path("repos/stats");
+    let dest = to.to_str().expect("utf-8");
+    scratch.ran(&["move", "stats", dest]);
+    let listed = scratch.ran(&["ls"]);
+    assert!(listed.contains("stats"), "{listed}");
+    assert_eq!(scratch.ran(&["merged"]), "");
+
+    let attach = ["attach", "fix", "--no-prompt", "--repo", dest];
+    let no_commits = format!("Error: {dest} is on a branch with no commits. Make one first");
+    assert_eq!(scratch.refused(&attach), no_commits);
+    let worktree = scratch.path("wt/stats/fix");
+    assert!(!worktree.exists());
+
+    git_at(&to, 60, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    git_at(&to, 60, &["checkout", "-q", "--orphan", "other"]);
+    assert_eq!(scratch.refused(&attach), no_commits);
+    git_at(&to, 60, &["checkout", "-q", "trunk"]);
+    scratch.ran(&attach);
+    assert!(worktree.join(".git").exists());
 }
 
 #[test]
@@ -193,21 +218,15 @@ fn a_destination_alone_moves_the_agent_whose_folder_it_is_run_in() {
 }
 
 #[test]
-fn a_name_alone_goes_where_the_listed_repos_are_and_a_long_left_out_list_is_counted() {
+fn a_name_alone_goes_where_the_listed_repos_are() {
     let scratch = Scratch::new();
-    let folder = scratch.new_agent("stats");
-    for at in 10..22 {
-        write(&folder, &[&format!(".env.{at}")]);
-    }
+    scratch.new_agent("stats");
 
     let said = scratch.ran(&["move", "stats", "named"]);
 
     let to = scratch.path("repos/named");
     let first = format!("agent move: stats to {}, as named\n", to.display());
     assert!(said.starts_with(&first), "{said}");
-    assert!(said.contains("\n  first commit, no files\n"), "{said}");
-    assert!(said.contains(".env.19: looks like a secret\n    and 2 more\n"));
-    assert!(!said.contains(".env.20"), "{said}");
     assert!(to.join(".git").is_dir());
 }
 

@@ -238,7 +238,11 @@ fn worktree_of_web(w: &World) -> AgentWorktree {
     let web = RepoRoot::new(w.vcs.root.path().with_file_name("web")).expect("absolute");
     let worktree = w.layout.worktree(&web, agent("fix"));
     w.vcs
-        .add_worktree(&web, &worktree, &WorktreeStart::DefaultBase)
+        .add_worktree(
+            &web,
+            &worktree,
+            &WorktreeStart::DefaultBase(crate::ports::Base::Head),
+        )
         .expect("adds");
     let mut others = w.vcs.other_repos.lock().expect("lock");
     others.insert(worktree.path().to_path_buf(), web);
