@@ -11,7 +11,7 @@ use agent_core::brand::{self, says};
 use agent_core::command;
 use agent_core::config::{self, Config};
 use agent_core::editor::{Editor, EditorError, Target};
-use agent_core::model::{Entry, ListedSession, Presence, Removable};
+use agent_core::model::{Called, Entry, ListedSession, Presence, Removable, Snapshot};
 use agent_core::names::{AgentName, BranchName, Checkout, InvalidPrompt, Prompt, SessionName};
 use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, Consent, Deletes, Delivery, DoomedBranch, Hazard,
@@ -206,7 +206,7 @@ enum Cmd {
     /// Replace this program with the newest published build, from the channel this one came from
     /// unless another is given
     Update(update::Wanted),
-    /// List agents by repo
+    /// List agents by repo, with their titles
     Ls,
     /// Keep a repo listed in the TUI with nothing running in it (defaults to the cwd's)
     Add { path: Option<PathBuf> },
@@ -1290,7 +1290,22 @@ fn ls(svc: Services<'_>) -> Result<()> {
     for warning in warnings {
         eprintln!("{me}: {warning}", me = command::name());
     }
-    let rows: Vec<[String; 5]> = snapshot
+    let lines = table(&snapshot);
+    if lines.is_empty() {
+        println!("{}", says("no agents"));
+    }
+    for line in lines {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The most columns of a title `ls` prints.
+const TITLE_WIDTH: usize = 60;
+
+/// The header and a line for each agent, or nothing when there are none.
+fn table(snapshot: &Snapshot) -> Vec<String> {
+    let rows: Vec<([String; 5], Option<String>)> = snapshot
         .entries()
         .map(|(repo, e)| {
             let state = match e.presence() {
@@ -1306,32 +1321,36 @@ fn ls(svc: Services<'_>) -> Result<()> {
                 .path()
                 .map_or_else(|| "-".into(), |p| p.display().to_string());
             let group = repo.name().map_or_else(|| "-".into(), Cow::into_owned);
-            [group, e.name().to_string(), state.into(), pin, path]
+            let title = match e.called() {
+                Called::Title(title) => Some(title),
+                Called::Name(_) => e.title_beside(),
+            };
+            let title = title.map(|title| {
+                let title = agent_term::printable(title.as_str(), agent_term::Lines::Flatten);
+                agent_term::truncate_end(&title, TITLE_WIDTH)
+            });
+            let cells = [group, e.name().to_string(), state.into(), pin, path];
+            (cells, title)
         })
         .collect();
     if rows.is_empty() {
-        println!("{}", says("no agents"));
-        return Ok(());
+        return Vec::new();
     }
+    let titled = rows.iter().any(|(_, title)| title.is_some());
     let header = ["REPO", "NAME", "STATE", "PIN", "PATH"].map(String::from);
-    let widths: Vec<usize> = (0..5)
-        .map(|i| {
-            rows.iter()
-                .chain([&header])
-                .map(|r| r[i].chars().count())
-                .max()
-                .unwrap_or(0)
+    let header = (header, titled.then(|| "TITLE".to_string()));
+    let rows: Vec<_> = std::iter::once(header).chain(rows).collect();
+    let widths: [usize; 5] = std::array::from_fn(|i| {
+        let cells = rows.iter().map(|(cells, _)| cells[i].chars().count());
+        cells.max().unwrap_or(0)
+    });
+    rows.into_iter()
+        .map(|(cells, title)| {
+            let padded = cells.iter().zip(widths).map(|(c, w)| format!("{c:<w$}"));
+            let line: Vec<String> = padded.chain(title).collect();
+            line.join("  ").trim_end().to_string()
         })
-        .collect();
-    for row in std::iter::once(&header).chain(&rows) {
-        let cells: Vec<String> = row
-            .iter()
-            .zip(&widths)
-            .map(|(c, w)| format!("{c:<w$}"))
-            .collect();
-        println!("{}", cells.join("  ").trim_end());
-    }
-    Ok(())
+        .collect()
 }
 
 /// Tells whoever started the session why, when the harness doesn't replace
@@ -1697,10 +1716,48 @@ fn run(command: Cmd, harness: Option<&HarnessId>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use agent_core::activity::{MainEvent, Reported, TranscriptRef};
+    use agent_core::ports::{SessionStatus, Store};
+    use agent_core::testing::World;
+
     use super::*;
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
+    }
+
+    /// The lines of `ls` for a repo's main checkout, its conversation titled
+    /// `title`.
+    fn listed(title: Option<&str>) -> Vec<String> {
+        let world = World::new();
+        let name: SessionName = "api".parse().expect("a name");
+        let cwd = Some(world.vcs.root.path().to_path_buf());
+        world.add_session("api", SessionStatus::Live { cwd });
+        world.converses("api");
+        let at = TranscriptRef::new("/t/api");
+        let started = Reported::main(MainEvent::Started).at_transcript(Some(at.clone()));
+        world.store.report(&name, started).expect("reports");
+        if let Some(title) = title {
+            let title = title.parse().expect("a title");
+            world.store.entitle(&name, &at, &title).expect("stores");
+        }
+        let (snapshot, _) = ops::snapshot(world.svc()).expect("discovers");
+        table(&snapshot)
+    }
+
+    #[test]
+    fn ls_shows_the_title_of_a_main_checkout_cut_to_sixty_columns() {
+        let lines = listed(Some(&"venues ".repeat(20)));
+        assert!(lines[0].ends_with("  TITLE"), "{lines:?}");
+        let cut = format!("  {}ven…", "venues ".repeat(8));
+        assert!(lines[1].ends_with(&cut), "{lines:?}");
+    }
+
+    #[test]
+    fn ls_has_no_title_column_when_no_agent_has_a_title() {
+        let lines = listed(None);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].ends_with("  PATH"), "{lines:?}");
     }
 
     #[test]

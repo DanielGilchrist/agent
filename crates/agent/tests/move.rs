@@ -361,3 +361,20 @@ fn finishing_a_move_that_was_cut_short_says_only_that() {
     );
     assert!(said.starts_with(&first), "{said}");
 }
+
+#[test]
+fn ls_shows_the_title_of_an_agent_with_no_repo_beside_its_name() {
+    let scratch = Scratch::new();
+    scratch.ran(&["new", "Clean up a CSV export"]);
+    let listed = scratch.ran(&["ls"]);
+    let lines: Vec<&str> = listed.lines().collect();
+    assert!(lines[0].ends_with("  TITLE"), "{listed}");
+    let row = lines
+        .iter()
+        .find(|line| line.contains(" clean-csv-export "));
+    assert!(
+        row.is_some_and(|row| row.ends_with("  Clean up a CSV export")),
+        "{listed}"
+    );
+    scratch.ran(&["rm", "--force", "clean-csv-export"]);
+}
