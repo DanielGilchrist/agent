@@ -692,10 +692,16 @@ fn a_process_that_has_the_program_it_runs_under_killed_survives_it() {
          syswrite($s, pack(\"H*\", \"{asks}\"));",
         sandbox.socket(&name).as_path().display()
     );
+    let gate = sandbox.gate("up");
     let host = sandbox.host(
         "asks",
-        &format!("{}; read x", stray.start_then("HUP", &then)),
+        &format!(
+            "{}; {}; read x",
+            gate.wait(),
+            stray.start_then("HUP", &then)
+        ),
     );
+    gate.open();
     let status = host.finish().expect("ends");
     assert!(matches!(status, ExitStatus::Signal(_)), "{status:?}");
     assert!(stray.is_alive());
