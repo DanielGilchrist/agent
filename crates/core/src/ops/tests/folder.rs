@@ -607,7 +607,8 @@ fn what_another_agent_of_the_name_needs_stays_and_so_does_its_session() {
         assert!(matches!(removed, Removed::Folder { .. }));
         assert!(!stats.folder.path().exists());
         assert!(worktree.path().exists());
-        assert_eq!(stats.kept(), [true; 4]);
+        let others = !launched_in_folder;
+        assert_eq!(stats.kept(), [others, others, true, others]);
         assert_eq!(stats.sessions(), usize::from(!launched_in_folder));
         let killed = stats.w.host.killed();
         assert_eq!(killed.len(), usize::from(launched_in_folder));

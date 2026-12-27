@@ -46,6 +46,13 @@ fn head_of(w: &World, repo: &RepoRoot, name: AgentName) -> Head {
     w.vcs.head(&checkout).expect("succeeds")
 }
 
+fn removable(svc: Services<'_>, name: &SessionName) -> Result<Removable> {
+    match to_remove(svc, name)? {
+        ToRemove::Agent(target) => Ok(target),
+        ToRemove::Record(record) => panic!("only a record: {record:?}"),
+    }
+}
+
 #[test]
 fn checkout_fetches_a_branch_it_doesnt_know_and_refuses_one_it_cant_find() {
     let w = World::new();
@@ -292,6 +299,13 @@ fn exec_spec(svc: Services<'_>, name: &SessionName, workdir: &Path) -> Result<La
     exec(svc, name, workdir, Ok)
 }
 
+/// Where the agent `fix` was started, or `/x` when it never was.
+fn works_in(w: &World) -> PathBuf {
+    let record = w.store.record(&session("fix")).expect("reads");
+    let home = record.and_then(|record| record.home().map(Path::to_path_buf));
+    home.unwrap_or_else(|| "/x".into())
+}
+
 fn create_fails(w: &World, fails: bool) {
     *w.host.create_fails.lock().expect("lock") = fails;
 }
@@ -440,7 +454,7 @@ fn a_start_that_cannot_mark_its_launch_withdraws_its_prompt_and_creates_nothing(
         start_fix(&w, &at, Some("go")),
         Err(Error::Store(StoreError::Io { .. }))
     ));
-    assert_eq!(stored(&w), before);
+    assert_eq!(stored(&w), before.at_home(at.cwd()));
     assert!(w.host.created.lock().expect("lock").is_empty());
 }
 
@@ -456,7 +470,7 @@ fn a_launch_leaves_a_record_replaced_before_it_could_acknowledge_the_prompt() {
         .insert(session("fix"), pending);
     w.harnesses.0.active.store(true, Ordering::SeqCst);
     overtaken_by(&w, "winner");
-    let spec = exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("launches");
+    let spec = exec_spec(w.svc(), &session("fix"), &works_in(&w)).expect("launches");
     assert!(spec.arguments().is_empty(), "{spec:?}");
     assert_eq!(pending_text(&stored(&w)).as_deref(), Some("winner"));
     assert_eq!(
@@ -476,7 +490,7 @@ fn last_in(at: &str) -> OwnConversation {
 }
 
 fn exec_fix(w: &World) {
-    exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("launches");
+    exec_spec(w.svc(), &session("fix"), &works_in(w)).expect("launches");
 }
 
 #[test]
@@ -506,7 +520,7 @@ fn an_agent_is_not_started_unless_the_conversation_it_opens_is_stored() {
     let w = World::new();
     create_fix(&w, None).expect("starts");
     w.store.records.lock().expect("lock").clear();
-    let refused = exec_spec(w.svc(), &session("fix"), Path::new("/x"));
+    let refused = exec_spec(w.svc(), &session("fix"), &works_in(&w));
     assert!(matches!(refused, Err(Error::NoRecord(_))), "{refused:?}");
 }
 
@@ -554,7 +568,7 @@ fn a_first_launch_that_cannot_report_its_conversation_fails_and_the_next_starts_
     create_fix(&w, None).expect("starts");
     ends_late_in_another_conversation(&w);
     *w.store.report_fails.lock().expect("lock") = true;
-    let unreported = exec_spec(w.svc(), &session("fix"), Path::new("/x"));
+    let unreported = exec_spec(w.svc(), &session("fix"), &works_in(&w));
     *w.store.report_fails.lock().expect("lock") = false;
     exec_fix(&w);
     assert_eq!(launched_in(&w).last(), Some(&OwnConversation::NotYet));
@@ -633,8 +647,8 @@ fn pending_prompts_are_resent_until_the_agent_shows_activity() {
         w.harness(),
     )
     .expect("succeeds");
-    let crashed = exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("succeeds");
-    let retried = exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("succeeds");
+    let crashed = exec_spec(w.svc(), &session("fix"), &works_in(&w)).expect("succeeds");
+    let retried = exec_spec(w.svc(), &session("fix"), &works_in(&w)).expect("succeeds");
     assert_eq!(crashed.arguments().len(), 1);
     assert_eq!(
         retried.arguments().len(),
@@ -643,7 +657,7 @@ fn pending_prompts_are_resent_until_the_agent_shows_activity() {
     );
 
     w.harnesses.0.active.store(true, Ordering::SeqCst);
-    let resurrected = exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("succeeds");
+    let resurrected = exec_spec(w.svc(), &session("fix"), &works_in(&w)).expect("succeeds");
     assert_eq!(resurrected.arguments(), &[] as &[std::ffi::OsString]);
     assert!(
         w.store
@@ -681,7 +695,7 @@ fn restarting_without_a_prompt_keeps_the_undelivered_first_prompt() {
         .expect("recorded");
     assert_eq!(after.pending(), before.pending());
     assert!(after.pending().is_some());
-    let spec = exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("succeeds");
+    let spec = exec_spec(w.svc(), &session("fix"), &works_in(&w)).expect("succeeds");
     assert_eq!(spec.arguments().len(), 1);
 }
 
@@ -1327,7 +1341,7 @@ fn launching_gives_the_harness_a_scratch_directory_as_tmpdir_and_removal_deletes
     let w = World::new();
     let repo = w.vcs.root.clone();
     attach(w.svc(), &agent("fix"), None, Some(&repo), w.harness()).expect("succeeds");
-    let spec = exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("succeeds");
+    let spec = exec_spec(w.svc(), &session("fix"), &works_in(&w)).expect("succeeds");
     let scratch = crate::testing::MemStore::scratch_path(&session("fix"));
     assert_eq!(
         spec.environment(),
@@ -1348,7 +1362,7 @@ fn command_output_is_read_in_the_scratch_directory_only_while_it_exists() {
         command_output(w.svc(), &session("fix"), Path::new("/x"), &task).expect("succeeds");
     };
     read();
-    exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("succeeds");
+    exec_spec(w.svc(), &session("fix"), &works_in(&w)).expect("succeeds");
     read();
     remove(w.svc(), approved_removal(&w, "fix")).expect("succeeds");
     read();
@@ -1833,14 +1847,14 @@ fn opening_a_repo_whose_name_is_another_repos_agent_is_refused_untouched() {
         assert!(
             matches!(
                 &refused,
-                Err(Error::SessionElsewhere { name, path })
+                Err(Error::Taken { name, path })
                     if name.as_str() == "api" && path == holder.path()
             ),
             "{refused:?}"
         );
         assert_eq!(
             refused.expect_err("refused").to_string(),
-            format!("api is already the session for {}", holder.path().display())
+            format!("api is taken by {}", holder.path().display())
         );
         assert_eq!(world.journal().steps(), []);
         assert_eq!(*world.host.sessions.lock().expect("lock"), sessions);
@@ -1910,7 +1924,7 @@ fn a_session_launched_in_a_deleted_agent_worktree_is_not_a_repos_of_the_same_nam
         assert!(
             matches!(
                 &refused,
-                Err(Error::SessionElsewhere { path, .. }) if path == deleted.path()
+                Err(Error::Taken { path, .. }) if path == deleted.path()
             ),
             "{refused:?}"
         );
@@ -2015,7 +2029,7 @@ fn launching_marks_a_previously_finished_agent_as_booting() {
         .expect("lock")
         .insert(session("fix"), done);
 
-    exec_spec(w.svc(), &session("fix"), Path::new("/x")).expect("succeeds");
+    exec_spec(w.svc(), &session("fix"), &works_in(&w)).expect("succeeds");
     let activity = w
         .store
         .activities
@@ -2095,14 +2109,14 @@ fn a_launch_mark_that_cannot_be_written_does_not_stop_the_launch() {
     let w = World::new();
     w.records("fix");
     *w.store.mark_fails.lock().expect("lock") = true;
-    let spec = exec_spec(w.svc(), &session("fix"), Path::new("/x"));
+    let spec = exec_spec(w.svc(), &session("fix"), &works_in(&w));
     assert!(spec.is_ok(), "{spec:?}");
 }
 
 #[test]
 fn a_launch_that_cannot_start_the_harness_ends_instead_of_booting_for_good() {
     let w = World::new();
-    let result = exec_spec(w.svc(), &session("fix"), Path::new("/x"));
+    let result = exec_spec(w.svc(), &session("fix"), &works_in(&w));
     assert!(matches!(result, Err(Error::NoRecord(_))), "{result:?}");
     assert_eq!(hold_of_fix(&w), Some(Hold::Ended));
 }
@@ -2522,6 +2536,7 @@ mod folder;
 mod launch;
 mod moving;
 mod no_repo;
+mod own_record;
 mod removal;
 mod restart;
 mod start_no_repo;

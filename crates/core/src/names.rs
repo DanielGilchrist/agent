@@ -151,6 +151,12 @@ impl NameLimit {
 pub struct SessionName(String);
 string_newtype!(SessionName);
 
+impl SessionName {
+    pub fn is_other_case_of(&self, name: &Self) -> bool {
+        self != name && same_ignoring_case(&self.0, &name.0)
+    }
+}
+
 impl FromStr for SessionName {
     type Err = NameError;
 
@@ -162,6 +168,11 @@ impl FromStr for SessionName {
         }
         Ok(Self(s.into()))
     }
+}
+
+/// Whether a disk that ignores case can take one name for the other.
+pub(crate) fn same_ignoring_case(one: &str, other: &str) -> bool {
+    one.to_lowercase() == other.to_lowercase()
 }
 
 /// The name of an agent worktree: a single safe path component that is also a
@@ -463,6 +474,19 @@ impl FromStr for Checkout {
 mod tests {
     use super::*;
     use crate::testing::NAME_LIMIT;
+
+    #[test]
+    fn a_name_is_another_case_of_one_that_is_the_same_in_lower_case() {
+        let name = |text: &str| text.parse::<SessionName>().expect("parses");
+        for (one, other, is) in [
+            ("api", "API", true),
+            ("\u{e9}", "\u{c9}", true),
+            ("api", "api", false),
+            ("\u{e9}", "e\u{301}", false),
+        ] {
+            assert_eq!(name(one).is_other_case_of(&name(other)), is, "{one}");
+        }
+    }
 
     #[test]
     fn a_given_title_is_one_clean_line_of_a_set_length() {

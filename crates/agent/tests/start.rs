@@ -345,7 +345,7 @@ fn naming_a_repo_never_types_into_an_agent_with_no_repo_of_that_name() {
     let refused = scratch.agent(&["attach", agent, "-e", "go on", "--repo", work]);
     assert!(!refused.status.success());
     let why = said(&refused.stderr);
-    assert!(why.contains("is already the session for"), "{why}");
+    assert!(why.contains("is taken by"), "{why}");
 }
 
 #[test]
@@ -377,7 +377,7 @@ fn a_worktree_agent_never_takes_over_what_is_kept_under_its_name_in_another_case
     let refused = attach("Pull-GitHub-Stats");
     assert!(!refused.status.success());
     let why = said(&refused.stderr);
-    let whose = format!("{one_off} is already the session for ");
+    let whose = format!("{one_off} is taken by ");
     assert!(why.contains(&whose), "{why}");
     assert_eq!(std::fs::read_to_string(&record).expect("reads"), before);
 

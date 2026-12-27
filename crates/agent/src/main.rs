@@ -15,7 +15,8 @@ use agent_core::model::{Called, Entry, ListedSession, Presence, Removable, Snaps
 use agent_core::names::{AgentName, BranchName, Checkout, InvalidPrompt, Prompt, SessionName};
 use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, Consent, Deletes, Delivery, DoomedBranch, Hazard,
-    Hazardous, Launch, MadeIn, Own, OwnRemoval, Planned, Reached, RemovalPlan, Removed, Services,
+    Hazardous, Launch, MadeIn, Own, OwnRemoval, Planned, Reached, RecordOnly, RemovalPlan, Removed,
+    Services, ToRemove,
 };
 use agent_core::paths::{self, Layout, RepoRoot, WorktreeState};
 use agent_core::ports::{
@@ -155,7 +156,9 @@ enum Cmd {
     /// repo, with its session and scratch directory unless they may belong to another agent
     /// (inferred from the cwd).
     ///
-    /// A background session known to be its own is stopped too, and nothing is removed if that fails
+    /// A background session known to be its own is stopped too, and nothing is removed if that fails.
+    /// With a name that only the record of an idle agent has, such as a repo's, that is removed, so
+    /// another agent can have the name
     Rm {
         name: Option<SessionName>,
         /// Discard uncommitted files, unmerged commits and the files of an agent with no repo
@@ -1017,6 +1020,17 @@ fn carry_out(svc: Services<'_>, approved: Approved) -> Result<String> {
     })
 }
 
+fn remove_record(svc: Services<'_>, name: &SessionName, agent: RecordOnly) -> Result<String> {
+    let home = agent.home().map(|home| format!(" in {}", home.display()));
+    let (background, scratch) = agent.remove(svc)?;
+    Ok(format!(
+        "forgot {name}{}{}{}. It had no session or worktree to remove",
+        home.unwrap_or_default(),
+        and_background(&background),
+        scratch_too(&scratch)
+    ))
+}
+
 fn warn_of(warnings: &[String]) {
     for warning in warnings {
         eprintln!("{me} rm: warning: {warning}", me = command::name());
@@ -1144,21 +1158,20 @@ fn rm_one(
     handed_over: HandedOver,
     consent: Consent,
 ) -> Result<()> {
-    let target = match (name, handed_over.target(svc)?) {
+    let done = match (name, handed_over.target(svc)?) {
         (_, Some(target)) => {
             return remove(svc, &target, consent).map(drop).inspect_err(|e| {
                 svc.store
                     .note(&format!("{me} rm: {e:#}", me = command::name()));
             });
         }
-        (Some(name), None) => ops::removable(svc, &name)?,
-        (None, None) => infer_removable(svc)?,
+        (Some(name), None) => match ops::to_remove(svc, &name)? {
+            ToRemove::Agent(target) => remove(svc, &target, consent)?,
+            ToRemove::Record(agent) => remove_record(svc, &name, *agent)?,
+        },
+        (None, None) => remove(svc, &infer_removable(svc)?, consent)?,
     };
-    println!(
-        "{me} rm: {}",
-        remove(svc, &target, consent)?,
-        me = command::name()
-    );
+    println!("{me} rm: {done}", me = command::name());
     Ok(())
 }
 

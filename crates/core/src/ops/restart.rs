@@ -9,7 +9,7 @@ use crate::conversation::OwnConversation;
 use crate::model::{Entry, Presence, Running, Startable, ToStop};
 use crate::names::SessionName;
 use crate::ports::{HarnessId, Lookup, SessionInfo, SurvivorState};
-use crate::tenancy::ShownSessions;
+use crate::tenancy::{OwnRecord, ShownSessions};
 
 /// How long to wait for something that settles on its own, as polls `every`.
 #[derive(Debug, Clone, Copy)]
@@ -425,10 +425,8 @@ fn plan_for(
     then: OnExited,
 ) -> Result<Planned<RestartApproval, OwnRestart>> {
     let name = at.name();
-    let record = svc
-        .store
-        .record(&name)?
-        .ok_or_else(|| Error::NoRecord(name.clone()))?;
+    let record = OwnRecord::read(svc, &at)?;
+    let record = record.get().ok_or_else(|| Error::NoRecord(name.clone()))?;
     let harness = svc.harness(record.harness())?;
     let own = OwnConversation::of(svc.store, &name)?;
     let activity = svc.store.activities()?.remove(&name);
@@ -523,6 +521,7 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
     if !plan.saw.cover(&find_session(svc, &name)?.into()) {
         return Err(Error::Changed(name));
     }
+    OwnRecord::read(svc, at.at())?;
     let own = OwnConversation::of(svc.store, &name)?;
     let activity = svc.store.activities()?.remove(&name);
     let looked = || match harness.survivor(Some(at.at().cwd()), &own)? {

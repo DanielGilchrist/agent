@@ -143,11 +143,11 @@ mod tests {
                 "zebrafish hasn't started yet. Attach to see what it's waiting for",
             ),
             (
-                Error::SessionElsewhere {
+                Error::Taken {
                     name: name(),
                     path: path(),
                 },
-                "zebrafish is already the session for /w/web",
+                "zebrafish is taken by /w/web",
             ),
             (Error::Host(host()), "reaching zebrafish: refused"),
             (

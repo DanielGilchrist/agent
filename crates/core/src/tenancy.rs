@@ -9,14 +9,14 @@ use std::path::{Path, PathBuf};
 use crate::conversation::OwnConversation;
 use crate::discover::{self, Warning};
 use crate::model::{
-    Checkout, EntryKind, Head, HostedRepo, ListedSession, Presence, Running, ToStop,
+    Checkout, EntryKind, Head, HostedRepo, ListedSession, Presence, Running, Startable, ToStop,
 };
-use crate::names::SessionName;
+use crate::names::{SessionName, same_ignoring_case};
 use crate::ops::{self, Home, Landed};
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, WorktreeState, resolved};
 use crate::ports::{
     AgentRecord, HostError, Launches, Moving, Replaced, Reserved, SessionHost, SessionInfo,
-    SessionStatus, Store,
+    SessionStatus, Store, StoreError,
 };
 use crate::process::parallel_map;
 
@@ -76,6 +76,173 @@ impl LaunchDir {
             real,
         }
     }
+
+    /// Where the agent of `record`, kept under `name`, works. An older binary
+    /// says so only of an agent with no repo.
+    fn home(record: &AgentRecord, name: &SessionName, layout: &Layout) -> Self {
+        let in_folder = || {
+            let name = record.task().and_then(|_| name.as_str().parse().ok())?;
+            Some(layout.own_folder(name).path().to_path_buf())
+        };
+        let home = record.home().map(Path::to_path_buf).or_else(in_folder);
+        home.map_or(Self::Unknown, |home| Self::look(home, layout))
+    }
+
+    fn or(self, other: &Self) -> Self {
+        match self {
+            Self::Unknown => other.clone(),
+            Self::Known { .. } => self,
+        }
+    }
+
+    fn is(&self, path: &Path) -> bool {
+        match self {
+            Self::Unknown => false,
+            Self::Known { launched, real, .. } => {
+                launched == path || real == path || *real == resolved(path)
+            }
+        }
+    }
+
+    /// The directory, when it isn't `path` and still stands or was an agent's,
+    /// so `path` can't be where it was moved to.
+    fn elsewhere(&self, path: &Path) -> Option<&Path> {
+        match self {
+            Self::Known {
+                launched,
+                now: Now::Standing | Now::RemovedAgent,
+                ..
+            } if !self.is(path) => Some(launched),
+            Self::Known { .. } | Self::Unknown => None,
+        }
+    }
+
+    /// Whether an agent can still work here, as one can in a listed repo on a
+    /// volume that isn't mounted. That has no folder around it either, unlike
+    /// one that was moved or deleted. Asks git about every repo.
+    fn has_a_site(&self, svc: ops::Services<'_>) -> Result<bool, ops::Error> {
+        if let Self::Known {
+            launched,
+            now: Now::Gone,
+            ..
+        } = self
+            && launched.parent().is_some_and(Path::is_dir)
+        {
+            return Ok(false);
+        }
+        let sites = Sites::look(svc, &SessionListing::look(svc.host, svc.layout)?)?;
+        let found = sites.found.iter().map(Site::path);
+        let mut paths = found.chain(sites.listed.iter().map(RepoRoot::path));
+        let hidden =
+            |warning: &Warning| warning.may_hide(&sites.listed, |root| self.is(root.path()));
+        Ok(paths.any(|path| self.is(path)) || sites.warnings.iter().any(hidden))
+    }
+}
+
+fn record_and_home(
+    store: &dyn Store,
+    layout: &Layout,
+    site: &Site,
+) -> Option<(AgentRecord, LaunchDir)> {
+    let name = site.name();
+    let record = store.record(&name).ok()??;
+    let home = LaunchDir::home(&record, &name, layout);
+    Some((record, home))
+}
+
+/// Whether the record kept under the name of `site` says it is that one's. One
+/// that can't be read says nothing.
+pub(crate) fn has_record(store: &dyn Store, layout: &Layout, site: &Site) -> bool {
+    record_and_home(store, layout, site).is_some_and(|(_, home)| home.is(site.path()))
+}
+
+/// The record kept under the name of `site`, unless it says it is another's.
+pub(crate) fn shown_record(store: &dyn Store, layout: &Layout, site: &Site) -> Option<AgentRecord> {
+    let (record, home) = record_and_home(store, layout, site)?;
+    (home == LaunchDir::Unknown || home.is(site.path())).then_some(record)
+}
+
+/// The record kept under an agent's name, as that agent may use it.
+#[derive(Debug)]
+pub(crate) enum OwnRecord {
+    Missing,
+    Own(Box<AgentRecord>),
+    /// Of an agent that is gone, so it is only replaced.
+    Left(Box<AgentRecord>),
+}
+
+impl OwnRecord {
+    /// Refused when the record, or the session of a main checkout, is of an
+    /// agent somewhere else. Reads the disk, and asks git about every repo
+    /// unless the record is the agent's own.
+    pub(crate) fn read(svc: ops::Services<'_>, at: &Startable) -> Result<Self, ops::Error> {
+        let session = ops::find_session(svc, &at.name())?;
+        let launched = session.as_ref().and_then(SessionInfo::cwd);
+        Self::of(svc, &at.name(), at.cwd(), launched)
+    }
+
+    /// [`read`](Self::read) when the session of `name` was `launched` there, or
+    /// there is none that says.
+    pub(crate) fn of(
+        svc: ops::Services<'_>,
+        name: &SessionName,
+        at: &Path,
+        launched: Option<&Path>,
+    ) -> Result<Self, ops::Error> {
+        let session = launched.map_or(LaunchDir::Unknown, |launched| {
+            LaunchDir::look(launched.to_path_buf(), svc.layout)
+        });
+        let taken = |path: &Path| {
+            let (name, path) = (name.clone(), path.to_path_buf());
+            Err(ops::Error::Taken { name, path })
+        };
+        let is_main = svc.layout.enclosing(at).is_none() && !svc.layout.among_own_folders(at);
+        if is_main && let Some(launched) = session.elsewhere(at) {
+            return taken(launched);
+        }
+        let Some(record) = svc.store.record(name)?.map(Box::new) else {
+            return Ok(Self::Missing);
+        };
+        let home = LaunchDir::home(&record, name, svc.layout).or(&session);
+        if home.is(at) {
+            return Ok(Self::Own(record));
+        }
+        match &home {
+            LaunchDir::Known {
+                launched,
+                now: Now::Standing | Now::Gone,
+                ..
+            } if home.has_a_site(svc)? => taken(launched),
+            LaunchDir::Known {
+                now: Now::Standing | Now::RemovedAgent,
+                ..
+            } => Ok(Self::Left(record)),
+            LaunchDir::Known { now: Now::Gone, .. } | LaunchDir::Unknown => {
+                match ops::holder(svc, name)? {
+                    Some(first) if resolved(&first) != resolved(at) => taken(&first),
+                    Some(_) | None if is_main || home == LaunchDir::Unknown => {
+                        Ok(Self::Own(record))
+                    }
+                    Some(_) | None => Ok(Self::Left(record)),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<&AgentRecord> {
+        match self {
+            Self::Own(record) => Some(record),
+            Self::Missing | Self::Left(_) => None,
+        }
+    }
+
+    /// What is stored under the name now, for replacing it.
+    pub(crate) fn stored(&self) -> Option<&AgentRecord> {
+        match self {
+            Self::Own(record) | Self::Left(record) => Some(record),
+            Self::Missing => None,
+        }
+    }
 }
 
 /// The folder of an agent with no repo that `session` was launched in, while
@@ -108,6 +275,10 @@ struct SeenSession {
 }
 
 impl SeenSession {
+    fn look(session: SessionInfo, layout: &Layout) -> Self {
+        Self::placed(session, |cwd| LaunchDir::look(cwd, layout))
+    }
+
     fn placed(session: SessionInfo, place: impl FnOnce(PathBuf) -> LaunchDir) -> Self {
         Self {
             dir: session
@@ -133,7 +304,7 @@ impl SessionListing {
 
     pub(crate) fn seen(sessions: &[SessionInfo], layout: &Layout) -> Self {
         Self(parallel_map(sessions, |session| {
-            SeenSession::placed(session.clone(), |cwd| LaunchDir::look(cwd, layout))
+            SeenSession::look(session.clone(), layout)
         }))
     }
 
@@ -155,22 +326,13 @@ impl SessionListing {
         let Some(session) = self.0.iter().find(|s| s.info.name == name) else {
             return Tenancy::Vacant(Vacancy(()));
         };
-        match &session.dir {
-            LaunchDir::Known { launched, real, .. }
-                if launched == site.path() || real == site.path() =>
-            {
-                Tenancy::Ours(OurSession(session.clone()))
-            }
-            LaunchDir::Known {
-                launched,
-                now: Now::Standing | Now::RemovedAgent,
-                ..
-            } => Tenancy::Theirs {
-                at: launched.clone(),
-            },
-            LaunchDir::Known { now: Now::Gone, .. } | LaunchDir::Unknown => {
-                Tenancy::Unplaced(UnplacedSession(session.clone()))
-            }
+        if let Some(launched) = session.dir.elsewhere(site.path()) {
+            let at = launched.to_path_buf();
+            Tenancy::Theirs { at }
+        } else if session.dir.is(site.path()) {
+            Tenancy::Ours(OurSession(session.clone()))
+        } else {
+            Tenancy::Unplaced(UnplacedSession(session.clone()))
         }
     }
 
@@ -352,33 +514,6 @@ impl Tenancy {
         sessions.retain(|session| session.name == name);
         Ok(SessionListing::seen(&sessions, layout).tenancy(site))
     }
-
-    /// Who has the name of the folder this is the tenancy of. A `checkout`
-    /// with the name has it unless the session was launched in the folder. It
-    /// is looked for only when the session doesn't say.
-    pub(crate) fn in_folder<E>(
-        self,
-        checkout: impl FnOnce() -> Result<Option<PathBuf>, E>,
-    ) -> Result<Named, E> {
-        let occupant: Occupant = match self {
-            Self::Ours(session) => return Ok(Named::Folder(session.into())),
-            Self::Theirs { at } => return Ok(Named::Other(at)),
-            Self::Vacant(vacancy) => vacancy.into(),
-            Self::Unplaced(session) => session.into(),
-        };
-        Ok(match checkout()? {
-            Some(at) => Named::Other(at),
-            None => Named::Folder(occupant),
-        })
-    }
-}
-
-/// Who has a name that an own folder wants.
-#[derive(Debug)]
-pub(crate) enum Named {
-    Folder(Occupant),
-    /// The checkout or launch directory at this path.
-    Other(PathBuf),
 }
 
 /// The session a checkout is shown and opened with, or that it has none.
@@ -557,19 +692,11 @@ impl Picked {
         svc: ops::Services<'_>,
         shown: &ScratchFate,
     ) -> Result<Option<Stopped>, ops::Error> {
-        let name = self.name().clone();
-        let record = svc.store.record(&name)?.map(Box::new);
-        let (kept, scratch) = self.kept(svc)?;
+        let name = self.name();
+        let claim = self.claim(svc)?;
         Ok(match self.presence() {
-            Presence::Exited if scratch == *shown => Some(Stopped {
-                kept: match (kept, scratch) {
-                    (Kept::Own, ScratchFate::Goes) => Some(KeptUnder::all(name, record)),
-                    (
-                        Kept::Own,
-                        ScratchFate::Missing | ScratchFate::MayBeInUse | ScratchFate::Stays(_),
-                    ) => Some(KeptUnder::but_scratch(name, record)),
-                    (Kept::Shared(_), _) => None,
-                },
+            Presence::Exited if claim.scratch(svc, name)? == *shown => Some(Stopped {
+                kept: claim.kept_under(name.clone()),
                 session: Some(DeletableSession((&self.0).into())),
             }),
             Presence::Exited | Presence::Live => None,
@@ -583,28 +710,28 @@ impl Picked {
     /// What removing it does to the scratch directory of its name. Reads the
     /// disk and asks git about every repo.
     pub(crate) fn scratch(&self, svc: ops::Services<'_>) -> Result<ScratchFate, ops::Error> {
-        self.kept(svc).map(|(_, scratch)| scratch)
+        self.claim(svc)?.scratch(svc, self.name())
     }
 
-    fn kept(&self, svc: ops::Services<'_>) -> Result<(Kept, ScratchFate), ops::Error> {
+    /// A session whose directory isn't known is of the agent whose record was
+    /// stored to start it.
+    fn claim(&self, svc: ops::Services<'_>) -> Result<Claim, ops::Error> {
         let name = self.name();
-        let listing = SessionListing::seen(std::slice::from_ref(&self.0), svc.layout);
-        let kept = Kept::of(svc, name, |site, named| match site {
+        let session = SeenSession::look(self.0.clone(), svc.layout);
+        let whose = |record: &AgentRecord| {
+            let home = LaunchDir::home(record, name, svc.layout).or(&session.dir);
+            Whose::of(svc, &home, self.0.cwd())
+        };
+        let listing = SessionListing(vec![session.clone()]);
+        let is_it = |site: &Site, named| match site {
             Site::Main(_) => match listing.tenancy(site) {
                 Tenancy::Ours(_) => true,
                 Tenancy::Unplaced(_) => named == 1,
                 Tenancy::Vacant(_) | Tenancy::Theirs { .. } => false,
             },
             Site::Agent(_) | Site::NoRepo(_) => false,
-        })?;
-        let scratch = match &kept {
-            Kept::Own => OwnScratch::look(svc, name)?.into(),
-            Kept::Shared(keeper) => match svc.store.existing_scratch(name)? {
-                Some(_) => ScratchFate::Stays(keeper.clone()),
-                None => ScratchFate::Missing,
-            },
         };
-        Ok((kept, scratch))
+        Claim::look(svc, name, svc.store.record(name), whose, is_it)
     }
 
     pub(crate) fn look_again(
@@ -669,6 +796,14 @@ impl Conversant {
         Ok(Picked::look(host, session.listed())?.map(|picked| picked.conversant()))
     }
 
+    /// The agent of `record`, which has no session.
+    pub(crate) fn recorded(name: &SessionName, record: &AgentRecord) -> Self {
+        Self {
+            name: name.clone(),
+            workdir: record.home().map(Path::to_path_buf),
+        }
+    }
+
     pub(crate) fn name(&self) -> &SessionName {
         &self.name
     }
@@ -679,11 +814,12 @@ impl Conversant {
     }
 }
 
-/// Why what is kept under a name outlives a session, worktree or folder of it.
+/// Why the scratch directory of a name outlives a session, worktree or folder
+/// of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Keeper {
-    /// The checkout at this path has the name too, and starts with what is
-    /// kept under it.
+    /// The record says the agent of the name works at this path, or a checkout
+    /// or folder there has the name too.
     Namesake(PathBuf),
     /// A repo or the own folders couldn't be read, and may have the name.
     Unread(String),
@@ -719,7 +855,7 @@ pub const SCRATCH_MAY_BE_IN_USE: &str =
     "Its scratch directory stays, since a background session may still be using it";
 
 /// [`ScratchFate`] for a name no other checkout has.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum OwnScratch {
     Missing,
     Goes,
@@ -774,21 +910,47 @@ pub enum SessionFate {
     /// Deleted, if there is any, with all that is kept but the scratch
     /// directory, as with [`ScratchFate::MayBeInUse`].
     GoesButScratch,
-    /// Deleted, if there is any. All that is kept stays.
+    /// Deleted, if there is any, with a record that is its agent's. The scratch
+    /// directory stays.
     GoesAlone(Keeper),
     Stays(Bystander),
 }
 
-/// Whose what is kept under a name is: the record, activity, pin and scratch
-/// directory.
-#[derive(Debug)]
-pub(crate) enum Kept {
-    Own,
-    Shared(Keeper),
+/// Whose the record kept under an agent's name is, and with it the activity and
+/// pin.
+enum Whose {
+    Its,
+    /// Of the agent that works at this path, which stands or can't be reached.
+    Anothers(PathBuf),
+    /// It says nowhere, or a place that is gone.
+    Unsaid,
 }
 
-impl Kept {
-    /// Looks for an agent worktree, main checkout or own folder called `name`
+impl Whose {
+    /// `home` is where the agent of the record works, and `at` where the one
+    /// that is asked about does. Asks git about every repo when `home` is gone.
+    fn of(svc: ops::Services<'_>, home: &LaunchDir, at: Option<&Path>) -> Result<Self, ops::Error> {
+        let LaunchDir::Known { launched, now, .. } = home else {
+            return Ok(Self::Unsaid);
+        };
+        if at.is_none_or(|at| home.is(at)) {
+            return Ok(Self::Its);
+        }
+        let remains = match now {
+            Now::Standing => true,
+            Now::RemovedAgent => false,
+            Now::Gone => home.has_a_site(svc)?,
+        };
+        Ok(if remains {
+            Self::Anothers(launched.clone())
+        } else {
+            Self::Unsaid
+        })
+    }
+}
+
+impl Keeper {
+    /// `None` when the name is unshared. Looks for an agent worktree, main checkout or own folder called `name`
     /// other than the one `is_it` picks, which is told how many have the name.
     /// Case is ignored, since the store's files can be on a disk that ignores
     /// it. Reads the disk and asks git about every repo.
@@ -796,22 +958,20 @@ impl Kept {
         svc: ops::Services<'_>,
         name: &SessionName,
         is_it: impl Fn(&Site, usize) -> bool,
-    ) -> Result<Self, ops::Error> {
-        let has_name = |site: &Site| site.name().as_str().eq_ignore_ascii_case(name.as_str());
+    ) -> Result<Option<Self>, ops::Error> {
+        let has_name = |site: &Site| same_ignoring_case(site.name().as_str(), name.as_str());
         let sites = Sites::look(svc, &SessionListing::look(svc.host, svc.layout)?)?;
         let named: Vec<&Site> = sites.found.iter().filter(|site| has_name(site)).collect();
         let other = |site: &Site| has_name(site) && !is_it(site, named.len());
         if let Some(site) = named.iter().find(|site| other(site)) {
-            return Ok(Self::Shared(Keeper::Namesake(site.path().to_path_buf())));
+            return Ok(Some(Self::Namesake(site.path().to_path_buf())));
         }
         let wanted = |root: &RepoRoot| Site::main(svc, root).is_some_and(|site| other(&site));
         Ok(sites
             .warnings
             .iter()
             .find(|warning| warning.may_hide(&sites.listed, wanted))
-            .map_or(Self::Own, |warning| {
-                Self::Shared(Keeper::Unread(warning.to_string()))
-            }))
+            .map(|warning| Self::Unread(warning.to_string())))
     }
 }
 
@@ -825,15 +985,79 @@ pub(crate) enum Holder {
     Bystander(Bystander),
 }
 
-/// [`Kept`] for a worktree or folder, with the record and what becomes of the scratch
-/// directory when the name is its own.
+/// What goes with an agent of what is kept under its name.
 #[derive(Debug)]
 pub(crate) enum Claim {
     Own {
         scratch: OwnScratch,
         record: Option<Box<AgentRecord>>,
     },
-    Shared(Keeper),
+    Shared {
+        keeper: Keeper,
+        /// `None` when it isn't known to be the agent's own.
+        record: Option<Box<AgentRecord>>,
+    },
+}
+
+impl Claim {
+    /// The scratch directory of a record that stays does too, and any other
+    /// goes by [`Keeper::of`], as does a record that doesn't say `whose` it
+    /// is. A record that can't be read only matters when the name is unshared.
+    fn look(
+        svc: ops::Services<'_>,
+        name: &SessionName,
+        record: Result<Option<AgentRecord>, StoreError>,
+        whose: impl FnOnce(&AgentRecord) -> Result<Whose, ops::Error>,
+        is_it: impl Fn(&Site, usize) -> bool,
+    ) -> Result<Self, ops::Error> {
+        let whose = match &record {
+            Ok(Some(record)) => whose(record)?,
+            Ok(None) | Err(_) => Whose::Unsaid,
+        };
+        let keeper = match &whose {
+            Whose::Anothers(at) => Some(Keeper::Namesake(at.clone())),
+            Whose::Its | Whose::Unsaid => Keeper::of(svc, name, is_it)?,
+        };
+        let its_own = matches!(whose, Whose::Its);
+        Ok(match keeper {
+            None => Self::Own {
+                record: record?.map(Box::new),
+                scratch: OwnScratch::look(svc, name)?,
+            },
+            Some(keeper) => Self::Shared {
+                keeper,
+                record: record.ok().flatten().filter(|_| its_own).map(Box::new),
+            },
+        })
+    }
+
+    fn scratch(
+        &self,
+        svc: ops::Services<'_>,
+        name: &SessionName,
+    ) -> Result<ScratchFate, ops::Error> {
+        Ok(match self {
+            Self::Own { scratch, .. } => (*scratch).into(),
+            Self::Shared { keeper, .. } => match svc.store.existing_scratch(name)? {
+                Some(_) => ScratchFate::Stays(keeper.clone()),
+                None => ScratchFate::Missing,
+            },
+        })
+    }
+
+    fn kept_under(self, name: SessionName) -> Option<KeptUnder> {
+        let (record, scratch) = match self {
+            Self::Own { record, scratch } => {
+                let goes = matches!(scratch, OwnScratch::Goes);
+                (record, goes.then(|| OwnName(name.clone())))
+            }
+            Self::Shared { record, .. } => (Some(record?), None),
+        };
+        Some(KeptUnder {
+            record: Deletable { name, record },
+            scratch,
+        })
+    }
 }
 
 /// What removing a worktree or folder, or moving a folder, was shown to do to
@@ -873,22 +1097,6 @@ struct KeptUnder {
     scratch: Option<OwnName>,
 }
 
-impl KeptUnder {
-    fn all(name: SessionName, record: Option<Box<AgentRecord>>) -> Self {
-        Self {
-            scratch: Some(OwnName(name.clone())),
-            ..Self::but_scratch(name, record)
-        }
-    }
-
-    fn but_scratch(name: SessionName, record: Option<Box<AgentRecord>>) -> Self {
-        Self {
-            record: Deletable { name, record },
-            scratch: None,
-        }
-    }
-}
-
 /// What goes with an agent that is removed, or on to the repo it is moved to,
 /// and proof that no session of its own was running. Nothing can be done to it
 /// before it is reserved.
@@ -899,6 +1107,24 @@ pub(crate) struct Stopped {
 }
 
 impl Stopped {
+    /// The agent of `record`, which has no session, worktree or folder to
+    /// remove, and what becomes of its scratch directory.
+    pub(crate) fn recorded(
+        svc: ops::Services<'_>,
+        name: &SessionName,
+        record: AgentRecord,
+    ) -> Result<(Self, ScratchFate), ops::Error> {
+        let home = LaunchDir::home(&record, name, svc.layout);
+        let is_it = |site: &Site, _| home.is(site.path());
+        let claim = Claim::look(svc, name, Ok(Some(record)), |_| Ok(Whose::Its), is_it)?;
+        let scratch = claim.scratch(svc, name)?;
+        let stopped = Self {
+            session: None,
+            kept: claim.kept_under(name.clone()),
+        };
+        Ok((stopped, scratch))
+    }
+
     /// [`HostError::Replaced`] when the session was started since the look.
     pub(crate) fn reserve(self, host: &dyn SessionHost) -> Result<Doomed<'_>, HostError> {
         let session = self.session.map(|session| host.reserve(&session));
@@ -1032,8 +1258,7 @@ impl Holder {
     pub(crate) fn look(svc: ops::Services<'_>, home: &Home) -> Result<Self, ops::Error> {
         let site = Site::from(home.clone());
         let name = site.name();
-        // Before the session, so a start since is in one or the other. One
-        // that can't be read only matters when the name is the agent's own.
+        // Before the session, so a start since is in one or the other.
         let record = svc.store.record(&name);
         let session = match Tenancy::look(svc.host, svc.layout, &site)? {
             Tenancy::Vacant(Vacancy(())) => None,
@@ -1051,20 +1276,20 @@ impl Holder {
             (Home::Folder(_), Ok(Some(record))) => record
                 .leaving()
                 .filter(|by| by.accounts_for_its_repo())
-                .map(Moving::to),
+                .map(|by| by.to().clone()),
             (Home::Folder(_), Ok(None) | Err(_)) | (Home::Worktree(_), _) => None,
         };
         let is_it = |other: &Site, _| match other {
-            Site::Main(repo) => Some(repo.root()) == its_repo,
+            Site::Main(repo) => Some(repo.root()) == its_repo.as_ref(),
             Site::Agent(_) | Site::NoRepo(_) => *other == site,
         };
-        let claim = match Kept::of(svc, &name, is_it)? {
-            Kept::Own => Claim::Own {
-                record: record?.map(Box::new),
-                scratch: OwnScratch::look(svc, &name)?,
-            },
-            Kept::Shared(keeper) => Claim::Shared(keeper),
+        let whose = |record: &AgentRecord| {
+            let session = session.as_ref().map(|ours| &ours.0.dir);
+            let home = LaunchDir::home(record, &name, svc.layout);
+            let home = home.or(session.unwrap_or(&LaunchDir::Unknown));
+            Whose::of(svc, &home, Some(site.path()))
         };
+        let claim = Claim::look(svc, &name, record, whose, is_it)?;
         Ok(Self::Agent { session, claim })
     }
 
@@ -1077,26 +1302,13 @@ impl Holder {
 
     fn fate(&self) -> SessionFate {
         match self {
-            Self::Agent {
-                claim:
-                    Claim::Own {
-                        scratch: OwnScratch::Missing | OwnScratch::Goes,
-                        ..
-                    },
-                ..
-            } => SessionFate::Goes,
-            Self::Agent {
-                claim:
-                    Claim::Own {
-                        scratch: OwnScratch::MayBeInUse,
-                        ..
-                    },
-                ..
-            } => SessionFate::GoesButScratch,
-            Self::Agent {
-                claim: Claim::Shared(keeper),
-                ..
-            } => SessionFate::GoesAlone(keeper.clone()),
+            Self::Agent { claim, .. } => match claim {
+                Claim::Own { scratch, .. } => match scratch {
+                    OwnScratch::Missing | OwnScratch::Goes => SessionFate::Goes,
+                    OwnScratch::MayBeInUse => SessionFate::GoesButScratch,
+                },
+                Claim::Shared { keeper, .. } => SessionFate::GoesAlone(keeper.clone()),
+            },
             Self::Bystander(bystander) => SessionFate::Stays(bystander.clone()),
         }
     }
@@ -1106,22 +1318,14 @@ impl Holder {
     pub(crate) fn conversant(&self, home: &Home) -> Option<Conversant> {
         match self {
             Self::Agent {
-                session: Some(_), ..
-            }
-            | Self::Agent {
                 session: None,
-                claim: Claim::Own { .. },
-                ..
-            } => Some(Conversant {
+                claim: Claim::Shared { record: None, .. },
+            }
+            | Self::Bystander(_) => None,
+            Self::Agent { .. } => Some(Conversant {
                 name: home.name().session(),
                 workdir: Some(home.path().to_path_buf()),
             }),
-            Self::Agent {
-                session: None,
-                claim: Claim::Shared(_),
-                ..
-            }
-            | Self::Bystander(_) => None,
         }
     }
 
@@ -1159,17 +1363,7 @@ impl Holder {
             }),
             (Presence::Exited, Self::Agent { session, claim }) => Some(Stopped {
                 session: session.map(|ours| DeletableSession((&ours.0.info).into())),
-                kept: match claim {
-                    Claim::Own {
-                        scratch: OwnScratch::Goes,
-                        record,
-                    } => Some(KeptUnder::all(name, record)),
-                    Claim::Own {
-                        scratch: OwnScratch::Missing | OwnScratch::MayBeInUse,
-                        record,
-                    } => Some(KeptUnder::but_scratch(name, record)),
-                    Claim::Shared(_) => None,
-                },
+                kept: claim.kept_under(name),
             }),
         }
     }

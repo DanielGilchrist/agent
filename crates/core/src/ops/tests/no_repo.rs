@@ -443,7 +443,7 @@ fn checking_out_the_branch_of_a_worktree_never_opens_the_folders_agent() {
             attach_here(w.svc(), &worktree, w.harness()),
         ] {
             assert!(
-                matches!(&refused, Err(Error::InOwnFolder { folder: at, .. }) if *at == folder),
+                matches!(&refused, Err(Error::Taken { path: at, .. }) if at == folder.path()),
                 "{refused:?}"
             );
         }
@@ -486,7 +486,7 @@ fn checking_out_a_branch_whose_name_is_a_folders_session_makes_no_worktree() {
         w.add_session("topic", status(Some(folder.path().into())));
         let refused = check_out(&w, "topic");
         assert!(
-            matches!(&refused, Err(Error::InOwnFolder { folder: at, .. }) if *at == folder),
+            matches!(&refused, Err(Error::Taken { path: at, .. }) if at == folder.path()),
             "{refused:?}"
         );
         assert_eq!(w.layout.scan_states().expect("scans"), []);
@@ -552,7 +552,7 @@ fn reach_and_remove(w: &World) -> Option<Keeper> {
 }
 
 #[test]
-fn folders_that_cant_be_read_stop_no_checkout_and_keep_what_is_shared() {
+fn folders_that_cant_be_read_stop_no_checkout_and_keep_a_scratch_directory() {
     let w = checkouts_beside();
     let stats = w.own_folder("stats");
     let dir = w.layout.own_folders_dir();
@@ -566,7 +566,6 @@ fn folders_that_cant_be_read_stop_no_checkout_and_keep_what_is_shared() {
     let keeper = reach_and_remove(&w);
     mode(0o755).expect("changes");
     assert!(matches!(keeper, Some(Keeper::Unread(_))), "{keeper:?}");
-    assert!(w.store.record(&session("fix")).expect("reads").is_some());
 }
 
 fn asked_for_in_the_repo(w: &World, name: &str) -> Result<Plan> {
@@ -611,7 +610,7 @@ fn naming_a_repo_never_reaches_an_agent_with_no_repo() {
         }
         let refused = asked_for_in_the_repo(&w, "stats");
         assert!(
-            matches!(&refused, Err(Error::InOwnFolder { folder: at, .. }) if *at == folder),
+            matches!(&refused, Err(Error::Taken { path, .. }) if path == folder.path()),
             "{refused:?}"
         );
     }
@@ -629,7 +628,7 @@ fn naming_a_repo_never_reaches_an_agent_whose_folder_is_gone() {
             w.add_session("stats", status(Some(gone.path().into())));
             let refused = asked_for_in_the_repo(&w, "stats");
             assert!(
-                matches!(&refused, Err(Error::InOwnFolder { folder: at, .. }) if *at == gone),
+                matches!(&refused, Err(Error::Taken { path: at, .. }) if at == gone.path()),
                 "{refused:?}"
             );
         }
@@ -664,7 +663,7 @@ fn checking_out_a_branch_under_a_folders_name_is_refused_before_a_worktree_is_ma
         w.harness(),
     );
     assert!(
-        matches!(&refused, Err(Error::InOwnFolder { folder: at, .. }) if *at == folder),
+        matches!(&refused, Err(Error::Taken { path, .. }) if path == folder.path()),
         "{refused:?}"
     );
     assert_eq!(w.layout.scan_states().expect("scans"), []);
@@ -690,7 +689,7 @@ fn a_restart_starts_the_agent_in_its_folder_again() {
 }
 
 #[test]
-fn removing_a_checkouts_agent_leaves_what_is_kept_under_the_name_to_the_folder() {
+fn removing_a_checkouts_agent_leaves_the_scratch_directory_of_the_name_to_the_folder() {
     let w = World::new();
     w.agent("fix", Doing::Idle);
     w.store.scratch(&session("fix")).expect("makes one");
@@ -703,7 +702,7 @@ fn removing_a_checkouts_agent_leaves_what_is_kept_under_the_name_to_the_folder()
     ));
     remove(w.svc(), approved).expect("removes");
     assert!(folder.path().exists());
-    assert!(w.store.record(&session("fix")).expect("reads").is_some());
+    assert_eq!(w.store.record(&session("fix")).expect("reads"), None);
     assert!(
         w.store
             .existing_scratch(&session("fix"))

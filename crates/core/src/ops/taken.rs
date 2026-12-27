@@ -4,9 +4,9 @@
 use super::{Error, NamedRepo, Result, Services, io_error};
 use crate::discover::Warning;
 use crate::model::HostedWorktree;
-use crate::names::{NameError, NameLimit, SessionName};
-use crate::paths::{Layout, RepoRoot, resolved};
-use crate::ports::{SessionInfo, SessionStatus};
+use crate::names::{NameError, NameLimit, SessionName, same_ignoring_case};
+use crate::paths::{Layout, RepoRoot};
+use crate::ports::{OtherCase, SessionInfo, SessionStatus, StoreError};
 use crate::tenancy::{SessionListing, Site, Sites};
 
 /// Every name something goes by, or has kept something under.
@@ -50,7 +50,8 @@ impl Names {
         Ok(self.site(name).is_some()
             || self.listed(name).any(|repo| Some(repo) != free)
             || self.others(name).next().is_some()
-            || svc.store.existing_scratch(name)?.is_some())
+            || svc.store.existing_scratch(name)?.is_some()
+            || svc.store.other_case(name).is_some())
     }
 
     fn site(&self, name: &SessionName) -> Option<&Site> {
@@ -67,7 +68,7 @@ impl Names {
 }
 
 fn same(one: impl AsRef<str>, other: &SessionName) -> bool {
-    one.as_ref().eq_ignore_ascii_case(other.as_str())
+    same_ignoring_case(one.as_ref(), other.as_str())
 }
 
 /// As [`Names::take`].
@@ -115,14 +116,10 @@ impl<'a> NewWorktree<'a> {
         let names = Names::look(svc)?;
         if let Some(site) = names.site(name) {
             return Err(match site {
-                Site::NoRepo(folder) => Error::InOwnFolder {
-                    name: site.name(),
-                    folder: folder.clone(),
-                },
                 Site::Main(repo) => NamedRepo::There(repo.root().clone()).into(),
-                Site::Agent(worktree) => Error::SessionElsewhere {
+                Site::NoRepo(_) | Site::Agent(_) => Error::Taken {
                     name: site.name(),
-                    path: worktree.path().to_path_buf(),
+                    path: site.path().to_path_buf(),
                 },
             });
         }
@@ -133,14 +130,11 @@ impl<'a> NewWorktree<'a> {
             };
             return Err(named(repo.clone()).into());
         }
-        if let Some(other) = names.others(name).find(|other| *other != name) {
-            return Err(Error::OtherCase(other.clone()));
-        }
-        let scratch = svc.store.existing_scratch(name)?.map(|dir| resolved(&dir));
-        let spelled = scratch.as_deref().and_then(|dir| dir.file_name()?.to_str());
-        match spelled.and_then(|name| name.parse::<SessionName>().ok()) {
-            Some(other) if other != *name && same(&other, name) => Err(Error::OtherCase(other)),
-            Some(_) | None => Ok(Self(worktree)),
+        let other = names.others(name).find(|other| *other != name);
+        let other = other.cloned().map(OtherCase::Agent);
+        match other.or_else(|| svc.store.other_case(name)) {
+            Some(other) => Err(StoreError::OtherCase(other).into()),
+            None => Ok(Self(worktree)),
         }
     }
 

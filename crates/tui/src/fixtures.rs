@@ -769,7 +769,10 @@ pub fn planned_removal(
     world: &agent_core::testing::World,
     agent: &str,
 ) -> agent_core::ops::RemovalPlan {
-    let target = agent_core::ops::removable(world.svc(), &name(agent)).expect("removable");
+    let found = agent_core::ops::to_remove(world.svc(), &name(agent)).expect("removable");
+    let agent_core::ops::ToRemove::Agent(target) = found else {
+        panic!("only a record: {found:?}");
+    };
     agent_core::ops::plan_removal(world.svc(), target)
         .expect("plans")
         .elsewhere()

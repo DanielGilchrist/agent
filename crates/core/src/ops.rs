@@ -29,7 +29,7 @@ use crate::ports::{
 use crate::predecessor::{Inheritance, Predecessor};
 use crate::process::{CommandError, LaunchSpec, can_run};
 use crate::sentence::Sentence;
-use crate::tenancy::{self, Named, Occupant, SessionListing, Site, Tenancy};
+use crate::tenancy::{self, Occupant, OwnRecord, SessionListing, Site, Tenancy, has_record};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -121,16 +121,9 @@ pub enum Error {
     #[error("{}", self.told())]
     NotStartedYet(SessionName),
     #[error("{}", self.told())]
-    SessionElsewhere { name: SessionName, path: PathBuf },
-    #[error("{}", self.told())]
-    InOwnFolder {
-        name: SessionName,
-        folder: OwnFolder,
-    },
+    Taken { name: SessionName, path: PathBuf },
     #[error(transparent)]
     NamedRepo(#[from] NamedRepo),
-    #[error("{0} has that name, since case is ignored")]
-    OtherCase(SessionName),
     #[error("{0} appeared since it was checked. Try again")]
     Appeared(AgentName),
     #[error("{branch} is checked out at {}, {}", .path.display(), says("outside the agent worktrees"))]
@@ -287,14 +280,9 @@ impl Error {
                 name,
                 " hasn't started yet. Attach to see what it's waiting for",
             ),
-            Self::SessionElsewhere { name, path } => Sentence::opening(
-                name,
-                format!(" is already the session for {}", path.display()),
-            ),
-            Self::InOwnFolder { name, folder } => Sentence::opening(
-                name,
-                format!(" is already the session for {}", folder.path().display()),
-            ),
+            Self::Taken { name, path } => {
+                Sentence::opening(name, format!(" is taken by {}", path.display()))
+            }
             Self::NoRecord(name) => Sentence::naming(
                 format!("{} for ", says("no agent record")),
                 name,
@@ -319,7 +307,6 @@ impl Error {
             | Self::Unstorable(_)
             | Self::Occupied(_)
             | Self::NamedRepo(_)
-            | Self::OtherCase(_)
             | Self::Appeared(_)
             | Self::CheckedOutElsewhere { .. }
             | Self::BranchNotFound(_)
@@ -531,9 +518,9 @@ fn checkout_session(svc: Services<'_>, name: &SessionName) -> Result<Option<Sess
         .as_ref()
         .and_then(|session| tenancy::own_folder(session, svc.layout));
     match folder {
-        Some(folder) => Err(Error::InOwnFolder {
+        Some(folder) => Err(Error::Taken {
             name: name.clone(),
-            folder,
+            path: folder.path().to_path_buf(),
         }),
         None => Ok(session),
     }
@@ -575,8 +562,8 @@ impl Home {
 }
 
 /// Where the agent `name` works, if it has a directory. `session` is the one of
-/// its name. Whether a folder has the name is up to [`Tenancy::in_folder`], as
-/// in discovery, and is settled before any worktree is looked for.
+/// its name. Whether a folder has the name goes as in discovery, and is settled
+/// before any worktree is looked for.
 fn find_home(
     svc: Services<'_>,
     name: &AgentName,
@@ -588,9 +575,15 @@ fn find_home(
         Err(unread) => (None, Some(unread)),
     };
     if let Some(folder) = folder {
-        let holder = || holder(svc, &name.session());
-        let tenancy = sessions.tenancy(&Site::NoRepo(folder.clone()));
-        if let Named::Folder(_) = tenancy.in_folder(holder)? {
+        let site = Site::NoRepo(folder.clone());
+        let has_the_name = match sessions.tenancy(&site) {
+            Tenancy::Ours(_) => true,
+            Tenancy::Theirs { .. } => false,
+            Tenancy::Unplaced(_) | Tenancy::Vacant(_) => {
+                holder(svc, &name.session())?.is_none() || has_record(svc.store, svc.layout, &site)
+            }
+        };
+        if has_the_name {
             return Ok(Some(Home::Folder(folder)));
         }
     }
@@ -606,7 +599,7 @@ fn find_home(
 
 /// Where the checkout that discovery finds under `name` is. Asks git about
 /// every repo.
-fn holder(svc: Services<'_>, name: &SessionName) -> Result<Option<PathBuf>> {
+pub(crate) fn holder(svc: Services<'_>, name: &SessionName) -> Result<Option<PathBuf>> {
     let listed = svc.store.repos()?;
     Ok(discover::checkout_named(svc, &listed, name)?)
 }
@@ -809,9 +802,9 @@ pub fn plan(svc: Services<'_>, name: &AgentName, made_in: MadeIn<'_>) -> Result<
                     .and_then(|session| tenancy::launch_folder(session, svc.layout)),
             };
             if let Some(folder) = folder {
-                return Err(Error::InOwnFolder {
+                return Err(Error::Taken {
                     name: name.session(),
-                    folder,
+                    path: folder.path().to_path_buf(),
                 });
             }
             Some(repo)
@@ -971,11 +964,15 @@ impl<'a> Installed<'a> {
         }
     }
 
-    /// The harness `name` would start with: its own when it has a record,
-    /// else `harness`.
-    fn for_agent(svc: Services<'a>, name: &SessionName, harness: &'a dyn Harness) -> Result<Self> {
-        Self::find(match svc.store.record(name)? {
-            Some(record) => harness_of(svc, &record)?,
+    /// The harness the agent `at` would start with: its own when it has a
+    /// record, else `harness`.
+    fn for_agent(svc: Services<'a>, at: &Startable, harness: &'a dyn Harness) -> Result<Self> {
+        Self::of(svc, &OwnRecord::read(svc, at)?, harness)
+    }
+
+    fn of(svc: Services<'a>, record: &OwnRecord, harness: &'a dyn Harness) -> Result<Self> {
+        Self::find(match record.get() {
+            Some(record) => harness_of(svc, record)?,
             None => harness,
         })
     }
@@ -991,7 +988,13 @@ fn harness_of<'a>(svc: Services<'a>, record: &AgentRecord) -> Result<&'a dyn Har
 /// caller about to ask the user for something first.
 pub fn check_installed(svc: Services<'_>, plan: &AttachPlan, harness: &dyn Harness) -> Result<()> {
     match &plan.0 {
-        Plan::Start(_) => Installed::for_agent(svc, &plan.session(), harness).map(|_| ()),
+        Plan::Start(start) => {
+            let at = match start {
+                Start::Existing(at) => at.clone(),
+                Start::New { worktree, .. } => worktree.clone().into(),
+            };
+            Installed::for_agent(svc, &at, harness).map(|_| ())
+        }
         Plan::Attach { .. } | Plan::Recreate { .. } | Plan::FinishMove(_) => Ok(()),
     }
 }
@@ -1285,13 +1288,12 @@ fn make_new<'a>(
     harness: &'a dyn Harness,
 ) -> Result<(Settled, Installed<'a>)> {
     let at = settle(svc, worktree.clone().into())?;
-    let session = at.at().name();
-    let installed = Installed::for_agent(svc, &session, harness)?;
+    let before = OwnRecord::read(svc, at.at())?;
+    let installed = Installed::of(svc, &before, harness)?;
     let new = NewWorktree::find(svc, worktree)?;
     create_worktree(svc, repo, &new, &default_base(svc, repo)?)?;
-    let before = svc.store.record(&session)?;
     let opened = AgentRecord::in_new_worktree(installed.0.id().clone(), inheritance);
-    recorded::replace(svc, &session, before.as_ref(), &opened)?;
+    recorded::replace(svc, at.at(), &before, opened)?;
     Ok((at, installed))
 }
 
@@ -1397,7 +1399,7 @@ fn start_settled(
     harness: &dyn Harness,
     prompt: Option<Prompt>,
 ) -> Result<Launch> {
-    let installed = Installed::for_agent(svc, &at.at().name(), harness)?;
+    let installed = Installed::for_agent(svc, at.at(), harness)?;
     start_found(svc, at, installed, prompt)
 }
 
@@ -1427,7 +1429,7 @@ pub fn open_repo(svc: Services<'_>, repo: &RepoRoot, harness: &dyn Harness) -> R
     let at = settle(svc, Startable::main(hosted.clone()))?;
     let name = hosted.host().session().clone();
     let occupant: Occupant = match tenancy(svc, &Site::Main(hosted))? {
-        Tenancy::Theirs { at } => return Err(Error::SessionElsewhere { name, path: at }),
+        Tenancy::Theirs { at } => return Err(Error::Taken { name, path: at }),
         Tenancy::Ours(session) => session.into(),
         Tenancy::Unplaced(session) => session.into(),
         Tenancy::Vacant(vacancy) => vacancy.into(),
@@ -1507,11 +1509,9 @@ fn launch_spec(
     workdir: &Path,
 ) -> Result<LaunchSpec> {
     let name = name.name();
-    let read = svc
-        .store
-        .record(name)?
-        .ok_or_else(|| Error::NoRecord(name.clone()))?;
-    let mut record = read.clone();
+    let read = OwnRecord::of(svc, name, workdir, Some(workdir))?;
+    let read = read.get().ok_or_else(|| Error::NoRecord(name.clone()))?;
+    let mut record = read.clone().at_home(workdir);
     let Installed(harness) = Installed::find(svc.harness(record.harness())?)?;
     let own = OwnConversation::of(svc.store, name)?;
     drop_seen(&mut record, harness, workdir, &own);
@@ -1546,7 +1546,7 @@ fn launch_spec(
         Launches::Unrecorded | Launches::Into(_) => Run::Again,
     };
     let spec = launching
-        .recorded(svc.store, name, run, read, record)?
+        .recorded(svc.store, name, run, read.clone(), record)?
         .ok_or_else(|| Error::NoRecord(name.clone()))?;
     let spec = match scratch {
         Some(scratch) => spec.env("TMPDIR", scratch),
@@ -1647,10 +1647,10 @@ fn checkout_from(
         });
     }
     let hosted = HostedWorktree::admit(svc.host.name_limit(), at)?;
-    settle(svc, hosted.clone().into())?;
+    let settled = settle(svc, hosted.clone().into())?;
     let new = NewWorktree::find(svc, &hosted)?;
     checkout_session(svc, hosted.host().session())?;
-    Installed::for_agent(svc, hosted.host().session(), harness)?;
+    Installed::for_agent(svc, settled.at(), harness)?;
     let start = match fetch {
         Fetch::PullRequest(_) => {
             svc.vcs.fetch(repo, fetch)?;
@@ -1795,7 +1795,8 @@ use recorded::Recorded;
 mod removal;
 pub use removal::{
     Approved, BranchLoss, Consent, Deletes, Doom, DoomedBranch, Hazard, Hazardous, OwnRemoval,
-    RemovalPlan, Removed, counted_losses, merged, plan_removal, removable, remove,
+    RecordOnly, RemovalPlan, Removed, ToRemove, counted_losses, merged, plan_removal, remove,
+    to_remove,
 };
 
 mod restart;

@@ -11,13 +11,17 @@ use agent_core::activity::{Activity, Move, Reported, TranscriptRef};
 use agent_core::model::Group;
 use agent_core::names::{GivenTitle, SessionName};
 use agent_core::paths::{PathError, RepoRoot, home};
-use agent_core::ports::{AgentRecord, Hint, Listing, Replaced, Store, StoreError, Unlisting};
+use agent_core::ports::{
+    AgentRecord, Hint, Listing, OtherCase, Replaced, Store, StoreError, Unlisting,
+};
 use agent_core::tenancy::{Deletable, OwnName};
 use nix::fcntl::{Flock, FlockArg};
 
 mod config;
+mod slot;
 
 pub use config::FsConfigFile;
+use slot::Slot;
 
 /// Pins and agent records under `$XDG_STATE_HOME/<name>`, by the
 /// name the program is installed under. Read-modify-write
@@ -38,12 +42,15 @@ impl FsStore {
         change: impl FnOnce(Activity) -> Activity,
     ) -> Result<(), StoreError> {
         let _lock = self.lock()?;
-        let path = self.activity_path(name);
-        let Some(activity) = Self::read_activity(&path)? else {
+        let slot = self.activity_slot(name);
+        let Ok(path) = slot.path() else {
+            return Ok(());
+        };
+        let Some(activity) = Self::read_activity(path)? else {
             return Ok(());
         };
         let json = serde_json::to_vec(&change(activity)).expect("activity serializes");
-        write_atomic(&path, &json)
+        write_atomic(path, &json)
     }
 
     pub fn new(dir: PathBuf) -> Self {
@@ -82,29 +89,29 @@ impl FsStore {
         self.dir.join("selected.json")
     }
 
-    fn record_path(&self, name: &SessionName) -> PathBuf {
-        self.dir.join("records").join(format!("{name}.json"))
+    fn record_slot(&self, name: &SessionName) -> Slot {
+        Slot::new(&self.dir.join("records"), name, ".json")
     }
 
     /// `.` and `..` are session names too, and would name the scratch root
     /// or the state directory itself, so they have no scratch directory.
-    fn scratch_path(&self, name: &str) -> Result<PathBuf, StoreError> {
-        let path = self.dir.join("scratch").join(name);
-        if matches!(name, "." | "..") {
+    fn scratch_slot(&self, name: &SessionName) -> Result<Slot, StoreError> {
+        let dir = self.dir.join("scratch");
+        if matches!(name.as_str(), "." | "..") {
             return Err(StoreError::Io {
-                path,
+                path: dir.join(name.as_str()),
                 source: io::Error::new(io::ErrorKind::InvalidInput, "not a directory of its own"),
             });
         }
-        Ok(path)
+        Ok(Slot::new(&dir, name, ""))
     }
 
     fn activity_dir(&self) -> PathBuf {
         self.dir.join("activity")
     }
 
-    fn activity_path(&self, name: &SessionName) -> PathBuf {
-        self.activity_dir().join(format!("{name}.json"))
+    fn activity_slot(&self, name: &SessionName) -> Slot {
+        Slot::new(&self.activity_dir(), name, ".json")
     }
 
     fn read_activity(path: &Path) -> Result<Option<Activity>, StoreError> {
@@ -224,11 +231,14 @@ impl FsStore {
         before: Option<&AgentRecord>,
         record: &AgentRecord,
     ) -> Result<Replaced, StoreError> {
+        if let Some(other) = self.other_case(name) {
+            return Err(StoreError::OtherCase(other));
+        }
         if self.record(name)?.as_ref() != before {
             return Ok(Replaced::Changed);
         }
         let json = serde_json::to_vec_pretty(record).expect("records serialize");
-        write_atomic(&self.record_path(name), &json)?;
+        write_atomic(self.record_slot(name).path()?, &json)?;
         Ok(Replaced::Done)
     }
 }
@@ -416,14 +426,17 @@ impl Store for FsStore {
     }
 
     fn record(&self, name: &SessionName) -> Result<Option<AgentRecord>, StoreError> {
-        let path = self.record_path(name);
-        let Some(contents) = read_optional(&path, std::fs::read_to_string)? else {
+        let slot = self.record_slot(name);
+        let Ok(path) = slot.path() else {
+            return Ok(None);
+        };
+        let Some(contents) = read_optional(path, std::fs::read_to_string)? else {
             return Ok(None);
         };
         serde_json::from_str(&contents)
             .map(Some)
             .map_err(|e| StoreError::Corrupt {
-                path,
+                path: path.to_path_buf(),
                 detail: e.to_string(),
             })
     }
@@ -450,6 +463,18 @@ impl Store for FsStore {
             return Ok(Replaced::Changed);
         }
         self.write_record_if(name, before, record)
+    }
+
+    fn other_case(&self, name: &SessionName) -> Option<OtherCase> {
+        [self.record_slot(name), self.activity_slot(name)]
+            .into_iter()
+            .find_map(|slot| slot.other_case())
+            .map(OtherCase::Agent)
+            .or_else(|| {
+                let other = self.scratch_slot(name).ok()?.other_case()?;
+                let path = self.dir.join("scratch").join(other.as_str());
+                Some(OtherCase::Scratch(path))
+            })
     }
 
     fn recorded(&self) -> Result<Vec<SessionName>, StoreError> {
@@ -494,12 +519,16 @@ impl Store for FsStore {
     fn forget(&self, session: &Deletable) -> Result<Replaced, StoreError> {
         let name = session.name();
         let lock = self.lock()?;
+        let (record, activity) = (self.record_slot(name), self.activity_slot(name));
+        if session.record().is_some() {
+            record.path()?;
+        }
         if self.record(name)?.as_ref() != session.record() {
             return Ok(Replaced::Changed);
         }
-        for path in [self.record_path(name), self.activity_path(name)] {
-            match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_err(&path)(e)),
+        for path in [record.path(), activity.path()].into_iter().flatten() {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_err(path)(e)),
                 _ => {}
             }
         }
@@ -509,55 +538,65 @@ impl Store for FsStore {
     }
 
     fn scratch(&self, name: &SessionName) -> Result<PathBuf, StoreError> {
-        let path = self.scratch_path(name.as_str())?;
+        let _lock = self.lock()?;
+        let slot = self.scratch_slot(name)?;
+        let path = slot.path()?;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&path)
-            .map_err(io_err(&path))?;
-        Ok(path)
+            .create(path)
+            .map_err(io_err(path))?;
+        Ok(path.to_path_buf())
     }
 
     fn existing_scratch(&self, name: &SessionName) -> Result<Option<PathBuf>, StoreError> {
-        let path = self.scratch_path(name.as_str())?;
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => Ok(Some(path)),
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io_err(&path)(e)),
-        }
+        let slot = self.scratch_slot(name)?;
+        let Ok(path) = slot.path() else {
+            return Ok(None);
+        };
+        let found = read_optional(path, std::fs::symlink_metadata)?;
+        Ok(found
+            .filter(std::fs::Metadata::is_dir)
+            .map(|_| path.to_path_buf()))
     }
 
     fn move_scratch(&self, from: &Deletable, to: &SessionName) -> Result<(), StoreError> {
-        let to = self.scratch_path(to.as_str())?;
+        let _lock = self.lock()?;
+        let to = self.scratch_slot(to)?;
+        let to = to.path()?;
         match self.existing_scratch(from.name())? {
-            Some(path) => std::fs::rename(&path, &to).map_err(io_err(&to)),
+            Some(path) => std::fs::rename(&path, to).map_err(io_err(to)),
             None => Ok(()),
         }
     }
 
     fn remove_scratch(&self, own: &OwnName) -> Result<(), StoreError> {
-        let path = self.scratch_path(own.name().as_str())?;
-        match std::fs::remove_dir_all(&path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_err(&path)(e)),
+        let slot = self.scratch_slot(own.name())?;
+        let lock = self.lock()?;
+        let path = slot.path()?;
+        // Deleting can be slow, and everyone's reports wait for the lock.
+        drop(lock);
+        match std::fs::remove_dir_all(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_err(path)(e)),
             _ => Ok(()),
         }
     }
 
     fn report(&self, name: &SessionName, event: Reported) -> Result<(), StoreError> {
         let _lock = self.lock()?;
-        let path = self.activity_path(name);
-        let previous = match Self::read_activity(&path) {
+        let slot = self.activity_slot(name);
+        let path = slot.path()?;
+        let previous = match Self::read_activity(path) {
             Ok(previous) => previous,
             Err(corrupt @ StoreError::Corrupt { .. }) => {
-                self.quarantine(&path, &corrupt);
+                self.quarantine(path, &corrupt);
                 None
             }
             Err(e) => return Err(e),
         };
         let next = Activity::next(previous, event, SystemTime::now());
         let json = serde_json::to_vec(&next).expect("activity serializes");
-        write_atomic(&path, &json)
+        write_atomic(path, &json)
     }
 
     fn acknowledge(&self, name: &SessionName) -> Result<(), StoreError> {
@@ -578,7 +617,8 @@ impl Store for FsStore {
     }
 
     fn activity(&self, name: &SessionName) -> Result<Option<Activity>, StoreError> {
-        Self::read_activity(&self.activity_path(name))
+        let slot = self.activity_slot(name);
+        slot.path().map_or(Ok(None), Self::read_activity)
     }
 
     /// Unreadable files (corrupt, or from an older format) are left out
@@ -611,6 +651,7 @@ mod tests {
     use super::*;
     use agent_core::activity::{MainEvent, TranscriptRef};
     use agent_core::ports::{Probe, TranscriptStamp};
+    use std::sync::atomic::Ordering;
 
     fn name(s: &str) -> SessionName {
         s.parse().expect("parses")
@@ -880,6 +921,101 @@ mod tests {
         forget(store, Some(&record));
         assert_eq!(store.record(&name("a")).expect("succeeds"), None);
         assert_eq!(store.pinned().expect("succeeds"), [name("b")]);
+    }
+
+    const SPELLINGS: [[&str; 2]; 2] = [["api", "API"], ["\u{e9}", "\u{c9}"]];
+
+    fn another_spelling_of_a_name_reaches_only_what_is_its_own(
+        store: &dyn Store,
+        [api, other]: [&str; 2],
+        ignores: bool,
+    ) {
+        let (api, other) = (name(api), name(other));
+        let record = asking("theirs");
+        let started = || Reported::main(MainEvent::Started);
+        let refused = |changed: Result<(), StoreError>| match changed {
+            Err(StoreError::OtherCase(OtherCase::Agent(name))) => assert!(ignores && name == api),
+            changed => assert!(!ignores && changed.is_ok(), "{changed:?}"),
+        };
+        put(store, api.as_str(), &record);
+        store.report(&api, started()).expect("reports");
+        store.scratch(&api).expect("makes one");
+        store.pin(&api).expect("pins");
+        let activity = store.activity(&api).expect("reads");
+
+        assert_eq!(
+            store.other_case(&other),
+            ignores.then(|| OtherCase::Agent(api.clone()))
+        );
+        assert_eq!(store.other_case(&api), None);
+        assert_eq!(store.record(&other).expect("reads"), None);
+        assert_eq!(store.activity(&other).expect("reads"), None);
+        assert_eq!(store.existing_scratch(&other).expect("reads"), None);
+
+        store.acknowledge(&other).expect("has nothing to change");
+        store.pin(&other).expect("pins");
+        let nothing = Deletable::for_testing(other.clone(), None);
+        assert_eq!(store.forget(&nothing).expect("forgets"), Replaced::Done);
+        let read = Deletable::for_testing(other.clone(), Some(record.clone()));
+        refused(store.forget(&read).map(drop));
+        refused(store.remove_scratch(&OwnName::for_testing(other.clone())));
+        for before in [None, Some(&record)] {
+            let replaced = store.replace_record(&other, before, &asking("mine"));
+            if before.is_some() && !ignores {
+                assert_eq!(replaced.expect("reads"), Replaced::Changed);
+            } else {
+                refused(replaced.map(drop));
+            }
+        }
+        put(store, "b", &record);
+        let from = Deletable::for_testing(name("b"), Some(record.clone()));
+        let mine = asking("mine");
+        let before = (!ignores).then_some(&mine);
+        refused(
+            store
+                .replace_record_from(&from, &other, before, &mine)
+                .map(drop),
+        );
+        refused(store.report(&other, started()));
+        store.scratch(&name("b")).expect("makes one");
+        refused(store.move_scratch(&from, &other));
+        refused(store.scratch(&other).map(drop));
+
+        assert_eq!(store.record(&api).expect("reads"), Some(record.clone()));
+        assert_eq!(store.activity(&api).expect("reads"), activity);
+        assert!(store.existing_scratch(&api).expect("reads").is_some());
+        assert_eq!(store.pinned().expect("reads"), std::slice::from_ref(&api));
+        if ignores {
+            let its_own = Deletable::for_testing(api.clone(), Some(record));
+            assert_eq!(store.forget(&its_own).expect("forgets"), Replaced::Done);
+            let left = store.existing_scratch(&api).expect("reads").expect("one");
+            assert_eq!(store.other_case(&other), Some(OtherCase::Scratch(left)));
+            let replaced = store.replace_record(&other, None, &asking("mine"));
+            assert!(
+                matches!(replaced, Err(StoreError::OtherCase(OtherCase::Scratch(_)))),
+                "{replaced:?}"
+            );
+            let own = OwnName::for_testing(api);
+            store.remove_scratch(&own).expect("removes");
+            put(store, other.as_str(), &asking("mine"));
+        }
+    }
+
+    #[test]
+    fn both_stores_keep_the_spellings_of_a_name_apart_on_either_kind_of_disk() {
+        for spellings in SPELLINGS {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let [probe, other] = spellings.map(|name| dir.path().join(name));
+            std::fs::write(probe, "").expect("writes");
+            let ignores = other.exists();
+            let store = FsStore::new(dir.path().to_path_buf());
+            another_spelling_of_a_name_reaches_only_what_is_its_own(&store, spellings, ignores);
+            for ignores in [true, false] {
+                let store = agent_core::testing::MemStore::default();
+                store.ignores_case.store(ignores, Ordering::SeqCst);
+                another_spelling_of_a_name_reaches_only_what_is_its_own(&store, spellings, ignores);
+            }
+        }
     }
 
     #[test]

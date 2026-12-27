@@ -2,7 +2,7 @@ use crate::brand::says;
 use std::fmt;
 use std::io;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::background::{BackgroundFate, Halted, Kill, Shown, beside, halt};
 use super::moving::unmoved;
@@ -11,12 +11,15 @@ use super::{
     Error, Home, Own, Patience, Planned, Result, Services, find_home, find_session, io_error,
 };
 use crate::contents::{Contents, FileCount, Gap, Held, Place, RepoLoss, RepoWork, Tally, plural};
-use crate::model::{Checkout, ListedSession, Removable, Running, ToStop};
+use crate::model::{Checkout, ListedSession, Presence, Removable, Running, ToStop};
 use crate::names::{AgentName, BranchName, SessionName};
 use crate::paths::{AgentWorktree, OwnFolder, RepoRoot, TrashSlot};
-use crate::ports::{BranchAge, BranchState};
+use crate::ports::{AgentRecord, BranchAge, BranchState};
 use crate::several::Several;
-use crate::tenancy::{Holder, Keeper, Picked, Relook, ScratchFate, SessionFate, ShownHolder};
+use crate::tenancy::{
+    Conversant, Holder, Keeper, OwnRecord, Picked, Relook, ScratchFate, SessionFate, ShownHolder,
+    Stopped,
+};
 
 /// Something a removal would destroy that exists nowhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -734,22 +737,65 @@ impl RemovalPlan {
     }
 }
 
-/// What `name` refers to for removal: its agent worktree or folder if it has one,
-/// otherwise its session.
-pub fn removable(svc: Services<'_>, name: &SessionName) -> Result<Removable> {
+/// What a name refers to for removal.
+#[derive(Debug)]
+pub enum ToRemove {
+    Agent(Removable),
+    Record(Box<RecordOnly>),
+}
+
+/// An agent that only its record keeps under its name: it has no session, and
+/// any worktree or folder of the name is another's.
+#[derive(Debug)]
+pub struct RecordOnly {
+    name: SessionName,
+    record: AgentRecord,
+}
+
+/// The agent worktree or folder that has `name`, otherwise its session,
+/// otherwise its record.
+pub fn to_remove(svc: Services<'_>, name: &SessionName) -> Result<ToRemove> {
     unmoved(svc, name)?;
     let session = find_session(svc, name)?;
-    if let Ok(agent) = name.as_str().parse::<AgentName>()
-        && let Some(home) = find_home(svc, &agent, session.as_ref())?
+    let mut home = match name.as_str().parse::<AgentName>() {
+        Ok(agent) => find_home(svc, &agent, session.as_ref())?,
+        Err(_) => None,
+    };
+    if session.is_none()
+        && let Some(at) = &home
+        && let Err(Error::Taken { .. }) = OwnRecord::of(svc, name, at.path(), None)
     {
-        return Ok(match home {
-            Home::Worktree(worktree) => Removable::Worktree(worktree),
-            Home::Folder(folder) => Removable::Folder(folder),
-        });
+        home = None;
     }
-    match session {
-        Some(session) => Ok(Removable::Session(ListedSession::from(&session))),
-        None => Err(Error::NotFound(name.clone())),
+    let removable = match (home, session) {
+        (Some(Home::Worktree(worktree)), _) => Removable::Worktree(worktree),
+        (Some(Home::Folder(folder)), _) => Removable::Folder(folder),
+        (None, Some(session)) => Removable::Session(ListedSession::from(&session)),
+        (None, None) => {
+            let record = svc.store.record(name)?;
+            let record = record.ok_or_else(|| Error::NotFound(name.clone()))?;
+            let name = name.clone();
+            return Ok(ToRemove::Record(Box::new(RecordOnly { name, record })));
+        }
+    };
+    Ok(ToRemove::Agent(removable))
+}
+
+impl RecordOnly {
+    /// Where it works, when its record says.
+    pub fn home(&self) -> Option<&Path> {
+        self.record.home()
+    }
+
+    /// Frees its name. What it was working on stays.
+    pub fn remove(self, svc: Services<'_>) -> Result<(BackgroundFate, ScratchFate)> {
+        let Self { name, record } = self;
+        let agent = || Some(Conversant::recorded(&name, &record));
+        let shown = beside(svc, &name, agent(), Presence::Exited)?;
+        let halted = halt(svc, &name, agent(), None, &shown, Patience::SETTLE)?;
+        let (stopped, scratch) = Stopped::recorded(svc, &name, record)?;
+        stopped.reserve(svc.host)?.delete(svc.store)?;
+        Ok((halted.into_background(), scratch))
     }
 }
 

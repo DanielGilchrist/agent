@@ -1,7 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::hash_map::{self, HashMap};
 use std::collections::{BTreeSet, HashSet, VecDeque};
-use std::convert::Infallible;
 use std::fmt;
 use std::fs::DirEntry;
 use std::io;
@@ -21,7 +20,7 @@ use crate::paths::{
 };
 use crate::ports::{AgentRecord, HostError, RepoWorktrees, SessionHost, SessionInfo, Store, Vcs};
 use crate::process::{CommandError, parallel_map};
-use crate::tenancy::{Named, Occupant, SessionListing, Site, Stray, Tenancy};
+use crate::tenancy::{self, Occupant, SessionListing, Site, Stray, Tenancy};
 
 /// Something discovery skipped, without failing as a whole.
 #[derive(Debug)]
@@ -165,9 +164,9 @@ pub struct SeenFolder {
 }
 
 impl SeenFolder {
-    fn look(store: &dyn Store, folder: OwnFolder) -> Self {
+    fn look(store: &dyn Store, layout: &Layout, folder: OwnFolder) -> Self {
         let name = folder.name().session();
-        let record = store.record(&name).ok().flatten();
+        let record = tenancy::shown_record(store, layout, &Site::NoRepo(folder.clone()));
         let metadata = std::fs::metadata(folder.path());
         let about = OneOff {
             made: metadata.and_then(|folder| folder.created()).ok(),
@@ -175,7 +174,9 @@ impl SeenFolder {
                 .as_ref()
                 .and_then(AgentRecord::task)
                 .and_then(Title::of),
-            given: conversation::title(store, &name),
+            given: record
+                .as_ref()
+                .and_then(|record| conversation::title(store, &name, record)),
         };
         Self { folder, about }
     }
@@ -190,6 +191,8 @@ pub struct Observation {
     pub folders: Vec<SeenFolder>,
     /// What the conversations of main checkouts are called.
     pub titles: HashMap<SessionName, GivenTitle>,
+    /// The checkouts and folders whose name's record says it is theirs.
+    pub recorded: HashSet<PathBuf>,
     pub warnings: Vec<Warning>,
 }
 
@@ -262,20 +265,34 @@ pub fn observe(
         .iter()
         .filter_map(|(root, _)| HostedRepo::admit(limit, root.clone()).ok())
         .filter_map(|repo| {
-            let name = repo.host().session();
-            Some((name.clone(), conversation::title(store, name)?))
+            let site = Site::Main(repo);
+            let record = tenancy::shown_record(store, layout, &site)?;
+            let name = site.name();
+            let title = conversation::title(store, &name, &record)?;
+            Some((name, title))
         })
         .collect();
-    Ok(Observation {
+    let mut seen = Observation {
         sessions,
         titles,
         repos,
         folders: folders
             .into_iter()
-            .map(|folder| SeenFolder::look(store, folder))
+            .map(|folder| SeenFolder::look(store, layout, folder))
             .collect(),
+        recorded: HashSet::new(),
         warnings,
-    })
+    };
+    let in_repos = seen.in_repos(layout, limit, &mut Vec::new());
+    let folders = seen.folders.iter().map(|seen| seen.folder.clone());
+    let sites = in_repos.iter().map(Found::site);
+    let sites: Vec<Site> = sites.chain(folders.map(Site::NoRepo)).collect();
+    seen.recorded = sites
+        .into_iter()
+        .filter(|site| tenancy::has_record(store, layout, site))
+        .map(|site| site.path().to_path_buf())
+        .collect();
+    Ok(seen)
 }
 
 struct ObservedRepos {
@@ -729,12 +746,12 @@ impl RepoFolder {
 /// Joins sessions to checkouts. An entry's identity is its session name: the
 /// main checkout is named after the repo and agent worktrees after their
 /// directory. A checkout whose name is wanted elsewhere gets it when the
-/// session was launched there, then in the order the repos came. One that is
+/// session was launched there, or doesn't say and the record is the
+/// checkout's, then in the order the repos came. One that is
 /// [`Tenancy::Theirs`] never does, and is hidden with a warning. Any session
 /// left joins the innermost checkout holding its cwd, or becomes a
 /// single-entry orphan repo. The folder of an agent with no repo makes its
-/// entry, with or without a session, when [`Tenancy::in_folder`] says it has
-/// the name.
+/// entry, with or without a session, after every checkout.
 pub fn assemble(
     obs: &Observation,
     layout: &Layout,
@@ -743,6 +760,7 @@ pub fn assemble(
 ) -> (Snapshot, Vec<Warning>) {
     let mut warnings = Vec::new();
     let found = obs.in_repos(layout, limit, &mut warnings);
+    let folders = obs.folders.iter().cloned().map(Found::NoRepo);
     let mut claims = Claims {
         limit,
         titles: &obs.titles,
@@ -752,27 +770,28 @@ pub fn assemble(
     };
 
     let mut unproven = Vec::new();
-    for found in found {
+    for found in found.into_iter().chain(folders) {
         let site = found.site();
-        match obs.sessions.tenancy(&site) {
-            Tenancy::Ours(session) => claims.claim(found, &session.into()),
-            Tenancy::Unplaced(session) => unproven.push((found, session.into())),
-            Tenancy::Vacant(vacancy) => unproven.push((found, vacancy.into())),
-            Tenancy::Theirs { at } => claims.hide(&site, at),
+        let occupant: Occupant = match obs.sessions.tenancy(&site) {
+            Tenancy::Ours(session) => {
+                claims.claim(found, &session.into());
+                continue;
+            }
+            Tenancy::Theirs { at } => {
+                claims.hide(&site, at);
+                continue;
+            }
+            Tenancy::Unplaced(session) => session.into(),
+            Tenancy::Vacant(vacancy) => vacancy.into(),
+        };
+        if obs.recorded.contains(site.path()) {
+            claims.claim(found, &occupant);
+        } else {
+            unproven.push((found, occupant));
         }
     }
     for (found, occupant) in unproven {
         claims.claim(found, &occupant);
-    }
-    for seen in &obs.folders {
-        let found = Found::NoRepo(seen.clone());
-        let site = found.site();
-        let holder = || Ok::<_, Infallible>(claims.holders.get(&site.name()).cloned());
-        let Ok(named) = obs.sessions.tenancy(&site).in_folder(holder);
-        match named {
-            Named::Folder(occupant) => claims.claim(found, &occupant),
-            Named::Other(at) => claims.hide(&site, at),
-        }
     }
 
     let checkouts: Vec<(&RepoRoot, &Worktree, Checkout)> = obs

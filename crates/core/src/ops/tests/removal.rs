@@ -184,7 +184,8 @@ fn removing_a_worktree_leaves_what_another_of_its_name_needs_and_deletes_only_it
         assert!(other.exists());
         assert_eq!(w.journal().steps(), steps);
         assert_eq!(sessions(&w), []);
-        assert_eq!(kept(&w), [true; 4]);
+        let unknown = status.is_none();
+        assert_eq!(kept(&w), [unknown, unknown, true, unknown]);
     }
 }
 
@@ -780,7 +781,7 @@ fn a_main_checkout_or_worktree_of_the_name_in_any_case_or_one_that_cant_be_read_
 }
 
 #[test]
-fn a_removed_sessions_record_and_scratch_stay_while_a_repo_that_may_have_the_name_cant_be_read() {
+fn a_removed_sessions_scratch_stays_while_a_repo_that_may_have_the_name_cant_be_read() {
     let w = World::new();
     let [live, _] = LAUNCHED;
     lone(&w, live);
@@ -794,7 +795,8 @@ fn a_removed_sessions_record_and_scratch_stay_while_a_repo_that_may_have_the_nam
     ));
     remove_within(w.svc(), approved, NOW).expect("removes");
     assert_eq!(sessions(&w), []);
-    assert!(kept(&w)[0] && kept(&w)[2]);
+    let [record, _, scratch, _] = kept(&w);
+    assert_eq!([record, scratch], [false, true]);
 }
 
 #[test]
@@ -954,7 +956,7 @@ fn nothing_is_said_to_stay_for_an_agent_under_a_shared_name_that_was_never_launc
 }
 
 #[test]
-fn a_moved_repos_checkout_owns_its_session_only_when_it_alone_has_the_name() {
+fn a_scratch_directory_goes_with_a_moved_repos_session_only_when_no_other_has_the_name() {
     let [_, exited] = LAUNCHED;
     for (others, alone) in [(0, true), (1, false)] {
         let w = World::new();
@@ -980,7 +982,7 @@ fn a_moved_repos_checkout_owns_its_session_only_when_it_alone_has_the_name() {
         );
         remove_within(w.svc(), approved, NOW).expect("removes");
         let [record, _, scratch, _] = kept(&w);
-        assert_eq!([record, scratch], [!alone; 2]);
+        assert_eq!([record, scratch], [false, !alone]);
     }
 }
 

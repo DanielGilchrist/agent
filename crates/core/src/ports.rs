@@ -2169,6 +2169,10 @@ pub struct AgentRecord {
     /// An older binary drops it as it does `task`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     moved: Option<Side>,
+    /// Where the agent works. `None` in a record from an older binary, or one
+    /// it rewrote, and for a path that isn't UTF-8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<PathBuf>,
 }
 
 impl AgentRecord {
@@ -2179,7 +2183,24 @@ impl AgentRecord {
             launches: Launches::Never,
             task: None,
             moved: None,
+            home: None,
         }
+    }
+
+    pub(crate) fn at_home(self, home: &Path) -> Self {
+        Self {
+            home: home.to_str().map(PathBuf::from),
+            ..self
+        }
+    }
+
+    /// An earlier build says it of an agent it moved only by the move.
+    pub(crate) fn home(&self) -> Option<&Path> {
+        let moved_to = || match &self.moved {
+            Some(Side::Arrived(by)) => Some(by.to.path()),
+            Some(Side::Leaving(_)) | None => None,
+        };
+        self.home.as_deref().or_else(moved_to)
     }
 
     /// The move its folder is on, or was when that was cut short.
@@ -2242,7 +2263,9 @@ impl AgentRecord {
             launches,
             task: None,
             moved: Some(Side::Arrived(by.clone())),
+            home: None,
         }
+        .at_home(by.to.path())
     }
 
     /// The record of an agent with no repo that was started to do `task`.
@@ -2365,6 +2388,18 @@ pub enum StoreError {
     },
     #[error("{path}: {detail}")]
     Corrupt { path: PathBuf, detail: String },
+    #[error(transparent)]
+    OtherCase(#[from] OtherCase),
+}
+
+/// What is kept under another spelling of a name, on a disk that ignores case.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OtherCase {
+    #[error("{0} has that name, since case is ignored")]
+    Agent(SessionName),
+    /// Only this scratch directory, so no agent is found by its name.
+    #[error("{} is in the way, since case is ignored", .0.display())]
+    Scratch(PathBuf),
 }
 
 /// Why the config wasn't replaced. It is as it was.
@@ -2406,6 +2441,9 @@ impl Hint {
     }
 }
 
+/// On a disk that ignores case, what is kept under a name can be another
+/// spelling's. Reading it then finds nothing, and changing it is refused as
+/// [`StoreError::OtherCase`].
 pub trait Store: Send + Sync {
     /// Whether `hint` was shown before.
     fn hint_shown(&self, hint: Hint) -> Result<bool, StoreError>;
@@ -2419,7 +2457,8 @@ pub trait Store: Send + Sync {
     fn unpin(&self, name: &SessionName) -> Result<(), StoreError>;
     fn record(&self, name: &SessionName) -> Result<Option<AgentRecord>, StoreError>;
     /// Stores `record` for `name` if its record is still `before`, in one step
-    /// no other write can come between. Otherwise nothing is written.
+    /// no other write can come between. Otherwise nothing is written. Refused
+    /// for any name with an [`other_case`](Self::other_case).
     fn replace_record(
         &self,
         name: &SessionName,
@@ -2437,7 +2476,8 @@ pub trait Store: Send + Sync {
         record: &AgentRecord,
     ) -> Result<Replaced, StoreError>;
     /// Drops the session's pin, record and activity if its record is still
-    /// the one `session` was made with. Otherwise nothing is dropped.
+    /// the one `session` was made with. Otherwise nothing is dropped. With no
+    /// record there is none to refuse for, so another spelling's is left.
     fn forget(&self, session: &Deletable) -> Result<Replaced, StoreError>;
     /// `name`'s own directory for temporary files, made if missing. It
     /// outlives the session, and only [`remove_scratch`](Self::remove_scratch)
@@ -2471,6 +2511,9 @@ pub trait Store: Send + Sync {
     ) -> Result<(), StoreError>;
     /// The sessions that have a record, without reading the records.
     fn recorded(&self) -> Result<Vec<SessionName>, StoreError>;
+    /// What another spelling of `name` has where it would be kept under
+    /// `name`.
+    fn other_case(&self, name: &SessionName) -> Option<OtherCase>;
     /// `name`'s latest activity, if it has any.
     fn activity(&self, name: &SessionName) -> Result<Option<Activity>, StoreError>;
     /// Every agent's latest activity.

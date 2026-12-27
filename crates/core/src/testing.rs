@@ -27,11 +27,11 @@ use crate::ports::{
     Branches, CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared,
     ConfigFile, DiffBase, Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError,
     HarnessId, Harnesses, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching, ListError,
-    Listing, Liveness, LocalBranch, Lookup, Maker, Observation, PaneCommand, PendingPrompt, Probe,
-    PullRequestHead, ReadTo, RemoteBranch, RemoteRef, Rendering, ReplaceError, Replaced,
-    RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo, SessionStatus, Stop, Store,
-    StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp, Unlisted, Unlisting, Vcs,
-    WhenDown, Word, WorktreeFacts, WorktreeStart,
+    Listing, Liveness, LocalBranch, Lookup, Maker, Observation, OtherCase, PaneCommand,
+    PendingPrompt, Probe, PullRequestHead, ReadTo, RemoteBranch, RemoteRef, Rendering,
+    ReplaceError, Replaced, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo, SessionStatus,
+    Stop, Store, StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp, Unlisted,
+    Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
@@ -1082,6 +1082,9 @@ pub struct MemStore {
     /// Another writer's record for the same agent, which lands just before
     /// the next replace.
     pub overtaking: Mutex<Option<AgentRecord>>,
+    /// Another writer's record for an agent, which lands once there is
+    /// something at the path.
+    pub once_there: Mutex<Option<(PathBuf, SessionName, AgentRecord)>>,
     pub last_selected: Mutex<Option<SessionName>>,
     pub activities: Mutex<HashMap<SessionName, Activity>>,
     pub repos: Mutex<Vec<RepoRoot>>,
@@ -1098,6 +1101,8 @@ pub struct MemStore {
     pub scratches_in: Mutex<Option<PathBuf>>,
     /// Deleting a scratch directory fails.
     pub scratch_fails: AtomicBool,
+    /// It is kept on a disk that ignores case.
+    pub ignores_case: AtomicBool,
     pub journal: Journal,
 }
 
@@ -1113,6 +1118,37 @@ impl MemStore {
         Self {
             journal,
             ..Self::default()
+        }
+    }
+
+    fn refuse_other_case<'a>(
+        &self,
+        name: &SessionName,
+        kept: impl IntoIterator<Item = &'a SessionName>,
+    ) -> Result<(), StoreError> {
+        let ignored = self.ignores_case.load(Ordering::SeqCst);
+        let mut kept = kept.into_iter();
+        match kept.find(|other| ignored && other.is_other_case_of(name)) {
+            Some(other) => Err(OtherCase::Agent(other.clone()).into()),
+            None => Ok(()),
+        }
+    }
+
+    fn refuse_any_other_case(&self, name: &SessionName) -> Result<(), StoreError> {
+        self.refuse_other_case(name, self.records.lock().expect("lock").keys())?;
+        self.refuse_other_case(name, self.activities.lock().expect("lock").keys())?;
+        match self.refuse_other_case(name, &*self.scratches.lock().expect("lock")) {
+            Err(StoreError::OtherCase(OtherCase::Agent(other))) => {
+                Err(OtherCase::Scratch(Self::scratch_path(&other)).into())
+            }
+            refused => refused,
+        }
+    }
+
+    fn land_once_there(&self) {
+        let mut waiting = self.once_there.lock().expect("lock");
+        if let Some((_, name, theirs)) = waiting.take_if(|(path, _, _)| path.exists()) {
+            self.records.lock().expect("lock").insert(name, theirs);
         }
     }
 }
@@ -1166,6 +1202,7 @@ impl Store for MemStore {
     }
 
     fn record(&self, name: &SessionName) -> Result<Option<AgentRecord>, StoreError> {
+        self.land_once_there();
         self.record_reads.lock().expect("lock").push(name.clone());
         if self.record_fails.load(Ordering::SeqCst) {
             return Err(StoreError::Corrupt {
@@ -1183,6 +1220,8 @@ impl Store for MemStore {
         record: &AgentRecord,
     ) -> Result<Replaced, StoreError> {
         self.journal.change_store()?;
+        self.land_once_there();
+        self.refuse_any_other_case(name)?;
         let mut records = self.records.lock().expect("lock");
         if let Some(theirs) = self.overtaking.lock().expect("lock").take() {
             records.insert(name.clone(), theirs);
@@ -1202,12 +1241,20 @@ impl Store for MemStore {
         record: &AgentRecord,
     ) -> Result<Replaced, StoreError> {
         self.journal.change_store()?;
+        self.refuse_any_other_case(name)?;
         let mut records = self.records.lock().expect("lock");
         if records.get(from.name()) != from.record() || records.get(name) != before {
             return Ok(Replaced::Changed);
         }
         records.insert(name.clone(), record.clone());
         Ok(Replaced::Done)
+    }
+
+    fn other_case(&self, name: &SessionName) -> Option<OtherCase> {
+        match self.refuse_any_other_case(name) {
+            Err(StoreError::OtherCase(other)) => Some(other),
+            Err(_) | Ok(()) => None,
+        }
     }
 
     fn recorded(&self) -> Result<Vec<SessionName>, StoreError> {
@@ -1218,6 +1265,9 @@ impl Store for MemStore {
         self.journal.change_store()?;
         let name = session.name();
         let mut records = self.records.lock().expect("lock");
+        if session.record().is_some() {
+            self.refuse_other_case(name, records.keys())?;
+        }
         if let Some(theirs) = self.overtaking.lock().expect("lock").take() {
             records.insert(name.clone(), theirs);
         }
@@ -1232,6 +1282,7 @@ impl Store for MemStore {
 
     fn scratch(&self, name: &SessionName) -> Result<std::path::PathBuf, StoreError> {
         let mut scratches = self.scratches.lock().expect("lock");
+        self.refuse_other_case(name, &*scratches)?;
         if !scratches.contains(name) {
             scratches.push(name.clone());
         }
@@ -1255,6 +1306,7 @@ impl Store for MemStore {
 
     fn move_scratch(&self, from: &Deletable, to: &SessionName) -> Result<(), StoreError> {
         self.journal.change_store()?;
+        self.refuse_other_case(to, &*self.scratches.lock().expect("lock"))?;
         let Some(path) = self.existing_scratch(from.name())? else {
             return Ok(());
         };
@@ -1274,10 +1326,9 @@ impl Store for MemStore {
                 source: std::io::Error::other("read-only"),
             });
         }
-        self.scratches
-            .lock()
-            .expect("lock")
-            .retain(|s| s != own.name());
+        let mut scratches = self.scratches.lock().expect("lock");
+        self.refuse_other_case(own.name(), &*scratches)?;
+        scratches.retain(|s| s != own.name());
         Ok(())
     }
 
@@ -1297,6 +1348,7 @@ impl Store for MemStore {
             });
         }
         let mut activities = self.activities.lock().expect("lock");
+        self.refuse_other_case(name, activities.keys())?;
         let next = Activity::next(activities.remove(name), event, SystemTime::now());
         activities.insert(name.clone(), next);
         Ok(())

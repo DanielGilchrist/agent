@@ -10,6 +10,7 @@ use crate::names::Prompt;
 use crate::naming;
 use crate::paths::{ClaimedFolder, OwnFolder};
 use crate::ports::{AgentRecord, Harness, HostError};
+use crate::tenancy::OwnRecord;
 
 /// Makes the folder of the first name for `task` that nothing has. Making it
 /// is what settles whose the name is when two start at once.
@@ -39,7 +40,7 @@ fn record(
 ) -> Result<Startable> {
     let at = Hosting::admit(svc.host.name_limit(), folder.clone()).startable()?;
     let record = AgentRecord::with_no_repo(harness.id().clone(), task.clone());
-    recorded::replace(svc, &at.name(), None, &record)?;
+    recorded::replace(svc, &at, &OwnRecord::Missing, record)?;
     Ok(at)
 }
 

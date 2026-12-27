@@ -3,6 +3,7 @@ use crate::conversation::OwnConversation;
 use crate::model::Startable;
 use crate::names::{Prompt, SessionName};
 use crate::ports::{AgentRecord, Harness, HostError, PaneCommand, Replaced, StoreError, Word};
+use crate::tenancy::OwnRecord;
 
 /// An agent whose record is stored for the session [`create`](Self::create)
 /// starts. It is the only source of the `agent exec` command, which reads the
@@ -31,14 +32,16 @@ impl<'a> Recorded<'a> {
         if is_live(svc, &at.name())? {
             return Err(HostError::Live(at.name()).into());
         }
-        let before = svc.store.record(&at.name())?;
+        let before = OwnRecord::read(svc, at)?;
         let mut without_this_start = before
-            .clone()
+            .get()
+            .cloned()
             .unwrap_or_else(|| AgentRecord::new(harness.id().clone(), None));
         let own = OwnConversation::of(svc.store, &at.name())?;
         drop_seen(&mut without_this_start, harness, at.cwd(), &own);
-        let stored = without_this_start.clone().relaunched(prompt);
-        replace(svc, &at.name(), before.as_ref(), &stored)?;
+        let opened = without_this_start.clone().relaunched(prompt);
+        let stored = replace(svc, at, &before, opened)?;
+        let without_this_start = stored.clone().with_pending_of(&without_this_start);
         Ok(Self {
             svc,
             at,
@@ -108,15 +111,18 @@ impl<'a> Recorded<'a> {
     }
 }
 
-/// Stores `record` for `name` unless another start replaced `before` first.
+/// Stores `record` for the agent `at`, which works there, unless another start
+/// replaced the one it read `before`. Returns it as it is stored.
 pub(super) fn replace(
     svc: Services<'_>,
-    name: &SessionName,
-    before: Option<&AgentRecord>,
-    record: &AgentRecord,
-) -> Result<()> {
-    match svc.store.replace_record(name, before, record)? {
-        Replaced::Done => Ok(()),
-        Replaced::Changed => Err(Error::ChangedWhileStarting(name.clone())),
+    at: &Startable,
+    before: &OwnRecord,
+    record: AgentRecord,
+) -> Result<AgentRecord> {
+    let name = at.name();
+    let record = record.at_home(at.cwd());
+    match svc.store.replace_record(&name, before.stored(), &record)? {
+        Replaced::Done => Ok(record),
+        Replaced::Changed => Err(Error::ChangedWhileStarting(name)),
     }
 }

@@ -788,7 +788,7 @@ impl Snapshot {
     /// is compared.
     pub fn namesake(&self, name: &str) -> Option<&Entry> {
         let mut entries = self.entries().map(|(_, entry)| entry);
-        entries.find(|entry| entry.name.as_str().eq_ignore_ascii_case(name))
+        entries.find(|entry| crate::names::same_ignoring_case(entry.name.as_str(), name))
     }
 
     /// Pinned entries in pin order.
