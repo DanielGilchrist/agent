@@ -691,8 +691,9 @@ impl SourceKind {
     }
 }
 
-/// Whether the real path `dir` is `home` or holds it.
+/// Whether `dir` is `home` or holds it, with links followed.
 pub fn too_wide(dir: &Path, home: Option<&Path>) -> bool {
+    let dir = resolved(dir);
     dir.parent().is_none() || home.is_some_and(|home| resolved(home).starts_with(dir))
 }
 
