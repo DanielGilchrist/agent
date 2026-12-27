@@ -2085,6 +2085,8 @@ impl Moment {
 #[derive(Default)]
 pub struct Areas {
     pub terminal: Rect,
+    /// The rows above the status bar that a long status covers.
+    pub status: Rect,
     /// Inside the sidebar's border, empty while it's hidden.
     pub sidebar: Rect,
     pub rows: Vec<(u16, Cursor)>,

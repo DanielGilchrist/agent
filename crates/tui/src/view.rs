@@ -26,11 +26,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use agent_core::activity::{BackgroundCommands, Busy, counted_commands};
 use agent_core::ops::{End, Fleet, Interrupts, Restart, Stops, WouldStop};
-use agent_term::{CommandsShown, Remainder, truncate_end};
+use agent_term::{CommandsShown, Lines, Remainder, printable, truncate_end};
 
 use crate::cause::Cause;
 use crate::folders::Folders;
@@ -138,15 +138,14 @@ fn truncate_start(text: &str, width: usize) -> String {
     }
     let mut kept = Vec::new();
     let mut used = 1;
-    for c in text.chars().rev() {
-        let w = c.width().unwrap_or(0);
-        if used + w > width {
+    for grapheme in text.graphemes(true).rev() {
+        used += grapheme.width();
+        if used > width {
             break;
         }
-        used += w;
-        kept.push(c);
+        kept.push(grapheme);
     }
-    std::iter::once('…').chain(kept.into_iter().rev()).collect()
+    std::iter::once("…").chain(kept.into_iter().rev()).collect()
 }
 
 fn line_width(spans: &[Span<'_>]) -> usize {
@@ -424,7 +423,7 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
         draw_terminal(frame, m, terminal);
     }
 
-    draw_status_bar(frame, m, footer);
+    drawn.areas.status = draw_status_bar(frame, m, footer);
 
     draw_peek(frame, m, terminal);
 
@@ -928,12 +927,50 @@ fn status_counts(m: &Model, focus: &Focus<'_>, nav: &str) -> Vec<Span<'static>> 
     counts
 }
 
+/// The most rows a status too long for the status bar takes above it.
+const STATUS_ROWS: usize = 4;
+
+enum StatusRow {
+    Bar,
+    AboveBar,
+}
+
+/// The status as it is shown, `room` being what the bar has beside its badge
+/// and counts. It goes above the bar only while nothing there is in use.
+fn placed_status(
+    m: &Model,
+    focus: &Focus<'_>,
+    hints: &[Hint<'_>],
+    room: usize,
+) -> Option<(StatusRow, String, StatusKind)> {
+    let (text, kind) = m.shown_status()?;
+    let text = printable(&text, Lines::Flatten);
+    let kept = hints.iter().max_by_key(|h| h.rank);
+    let kept = kept.map_or(0, |h| hints_width(std::slice::from_ref(h)));
+    Some(match focus {
+        Focus::Nav(_) if !m.peeking() => {
+            let spared = match kind {
+                StatusKind::Info => hints_width(hints),
+                StatusKind::Error | StatusKind::Warning => kept,
+            };
+            if text.width() + spared <= room {
+                (StatusRow::Bar, text, kind)
+            } else {
+                (StatusRow::AboveBar, text, kind)
+            }
+        }
+        Focus::Nav(_) | Focus::Agent(_) | Focus::Overlay(_) => {
+            let text = truncate_middle(&text, room.saturating_sub(kept));
+            (StatusRow::Bar, text, kind)
+        }
+    })
+}
+
 /// The mode badge, then context hints, then the status message on the
 /// right. Hints that don't fit are dropped least important first (`? keys`
-/// always stays). An error or a warning gets its room before the hints do.
-/// Info is cut to what they leave, so the row doesn't jitter as it comes and
-/// goes.
-fn draw_status_bar(frame: &mut Frame<'_>, m: &Model, area: Rect) {
+/// always stays). Returns the rows above the bar that the status covers,
+/// empty when it covers none.
+fn draw_status_bar(frame: &mut Frame<'_>, m: &Model, area: Rect) -> Rect {
     let focus = m.focus();
     let spelling = Spelling::of(&m.keys);
     let nav = spelling.nav();
@@ -996,26 +1033,25 @@ fn draw_status_bar(frame: &mut Frame<'_>, m: &Model, area: Rect) {
             counts => counts + 3,
         };
     let width = usize::from(area.width);
-    let said = m.shown_status();
-    let reserved = match &said {
-        Some((text, StatusKind::Error | StatusKind::Warning)) => text.width() + 3,
-        Some((_, StatusKind::Info)) | None => 0,
-    };
-    drop_to_fit(&mut hints, width.saturating_sub(badge_width + reserved));
-    let room_for_status = width.saturating_sub(badge_width + hints_width(&hints) + 3);
-    let mut status = match said {
-        Some((text, kind)) if room_for_status > 0 => {
-            let style = match kind {
-                StatusKind::Error => error(),
-                StatusKind::Warning => warning(),
-                StatusKind::Info => Style::new(),
-            };
-            let mut spans = fit(vec![Span::styled(text, style)], room_for_status);
-            spans.push(Span::raw(" "));
-            spans
+    drop_to_fit(&mut hints, width.saturating_sub(badge_width));
+    let room = width.saturating_sub(badge_width + 3);
+    let mut status = Vec::new();
+    let mut covered = Rect::default();
+    if let Some((row, text, kind)) = placed_status(m, &focus, &hints, room) {
+        let style = match kind {
+            StatusKind::Error => error(),
+            StatusKind::Warning => warning(),
+            StatusKind::Info => Style::new(),
+        };
+        match row {
+            StatusRow::Bar => {
+                let room = width.saturating_sub(badge_width + text.width() + 3);
+                drop_to_fit(&mut hints, room);
+                status.extend([Span::styled(text, style), Span::raw(" ")]);
+            }
+            StatusRow::AboveBar => covered = draw_status_above(frame, &text, style, area),
         }
-        _ => Vec::new(),
-    };
+    }
     if !counts.is_empty() {
         status.push(Span::raw(" "));
         status.extend(counts);
@@ -1025,6 +1061,38 @@ fn draw_status_bar(frame: &mut Frame<'_>, m: &Model, area: Rect) {
     left.extend(hints.into_iter().flat_map(|h| h.spans));
     left.pop();
     frame.render_widget(Paragraph::new(justify(left, status, width)), area);
+    covered
+}
+
+/// `text` in at most `width` columns, losing its middle, so a path at its end
+/// still shows.
+fn truncate_middle(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    if width < 2 {
+        return truncate_end(text, width);
+    }
+    let head = truncate_end(text, width / 2);
+    let tail = truncate_start(text, width - width / 2);
+    format!("{head}{}", tail.trim_start_matches('…'))
+}
+
+/// `text` over the rows above `footer`, which it returns.
+fn draw_status_above(frame: &mut Frame<'_>, text: &str, style: Style, footer: Rect) -> Rect {
+    let block = Block::new().padding(PANE_PADDING);
+    let columns = usize::from(block.inner(footer).width);
+    let mut lines = wrapped(text, style, columns);
+    let mut budget = columns * STATUS_ROWS;
+    while lines.len() > STATUS_ROWS && budget > 0 {
+        budget -= 1;
+        lines = wrapped(&truncate_middle(text, budget), style, columns);
+    }
+    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(footer.y);
+    let area = Rect::new(footer.x, footer.y - height, footer.width, height);
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+    area
 }
 
 /// A centred rect of at most `width` x `height` (at least 5 tall), leaving
@@ -3920,6 +3988,33 @@ fn draw_description(frame: &mut Frame<'_>, area: Rect, state: &HelpState, text: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cut_text_fits_its_room_and_never_splits_a_character() {
+        let family = "👨‍👩‍👧";
+        let warned = "a/⚠️⚠️⚠️⚠️.md";
+        assert_eq!(
+            truncate_start(&format!("abcdef{family}"), 3),
+            format!("…{family}")
+        );
+        for text in [warned, &format!("one {family}{family}{family} two")] {
+            for width in 0..=text.width() {
+                assert!(
+                    truncate_start(text, width).width() <= width,
+                    "{text} in {width}"
+                );
+                assert!(
+                    truncate_middle(text, width).width() <= width,
+                    "{text} in {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_cut_to_one_column_says_it_was_cut() {
+        assert_eq!(truncate_middle("dropped", 1), "…");
+    }
+
     #[test]
     fn a_space_typed_at_the_end_of_the_prompt_moves_the_caret() {
         use super::*;

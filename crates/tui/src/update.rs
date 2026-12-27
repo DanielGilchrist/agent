@@ -4877,7 +4877,7 @@ fn on_mouse(m: &mut Model, mouse: MouseEvent) -> Vec<Effect> {
     if let Focus::Overlay(_) = m.focus() {
         return Vec::new();
     }
-    if m.peeking() {
+    if m.peeking() || m.areas.status.contains(at) {
         return Vec::new();
     }
     let scrolling = matches!(

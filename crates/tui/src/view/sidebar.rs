@@ -4398,7 +4398,7 @@ mod tests {
                 }
                 m.panel = panel;
                 m.overlay = overlay(&m);
-                m.error("failed");
+                m.error(format!("failed {}", "at length ".repeat(30)));
                 let terminal = render(&mut m, size);
                 let buffer = terminal.backend().buffer();
                 let mut used = HashSet::new();
@@ -6299,9 +6299,9 @@ mod tests {
             crate::update::update(&mut m, Msg::Removed { name, result });
         }
         let rows = screen(&render(&mut m, (80, 24)));
-        let bar = rows.last().expect("a status bar");
+        let above = rows[..rows.len() - 1].join("\n");
         let said = "2 not removed: alpha, beta · alpha changed";
-        assert!(bar.contains(said), "{bar}");
+        assert!(above.contains(said), "{above}");
     }
 
     #[test]
@@ -7256,18 +7256,102 @@ mod tests {
                     assert!(footer.contains(failed), "{size:?} {footer}");
                     assert!(footer.contains("? keys"), "{size:?} {footer}");
                 }
-                m.error(format!("{failed} {}", "at length ".repeat(40)));
-                let long = footer_of(&mut m, size);
-                assert!(long.contains(failed), "{size:?} {long}");
-                assert!(long.contains('…') && long.contains("? keys"), "{long}");
                 m.info(failed);
-                let told = footer_of(&mut m, size);
+                let told = screen(&render(&mut m, size));
+                assert!(told.join("\n").contains(failed), "{size:?} {told:?}");
+                let footer = told.last().expect("a footer");
                 assert!(
-                    hint_words(&quiet).iter().all(|hint| told.contains(hint)),
-                    "{size:?} {told}"
+                    hint_words(&quiet).iter().all(|hint| footer.contains(hint)),
+                    "{size:?} {footer}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_status_longer_than_the_bar_wraps_above_it_and_loses_only_its_middle() {
+        let end = "kept in /var/folders/ab/T/agent-one-off-message-x1.md";
+        let long = format!(
+            "the edited message was dropped: {}{end}",
+            "gone ".repeat(20)
+        );
+        let endless = format!(
+            "the edited message was dropped: {}{end}",
+            "gone ".repeat(200)
+        );
+        for size in SIZES {
+            let mut m = fleet(10);
+            let quiet = footer_of(&mut m, size);
+            for (said, rows) in [(&long, 1..=3), (&endless, 4..=4)] {
+                let says: [fn(&mut Model, &str); 2] = [|m, t| m.error(t), |m, t| m.info(t)];
+                for say in says {
+                    say(&mut m, said);
+                    let shown = screen(&render(&mut m, size));
+                    assert_eq!(shown.last(), Some(&quiet), "{size:?}");
+                    let above = &shown[shown.len() - 5..shown.len() - 1];
+                    let first = above
+                        .iter()
+                        .position(|row| row.contains("the edited message"))
+                        .unwrap_or_else(|| panic!("{size:?} {above:?}"));
+                    let text: Vec<&str> = above[first..].iter().map(|r| r.trim()).collect();
+                    let text = text.join(" ");
+                    assert!(rows.contains(&(4 - first)), "{size:?} {text}");
+                    assert!(text.ends_with(end), "{size:?} {text}");
+                    if said == &long {
+                        assert_eq!(&text, said, "{size:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_stays_in_the_bar_while_what_is_above_it_is_in_use() {
+        let end = "agent-one-off-message-x1.md";
+        let long = format!("the message was dropped: {}{end}", "gone ".repeat(40));
+        let used: [fn(&mut Model); 3] = [
+            |m| {
+                crate::fixtures::connect(m, "obs-layout-4", crate::model::Mode::Agent);
+            },
+            |m| m.peek = Some(crate::model::Peek::Pane),
+            |m| m.overlay = Overlay::Help(crate::model::HelpState::default()),
+        ];
+        for size in SIZES {
+            for (case, using) in used.into_iter().enumerate() {
+                let says: [fn(&mut Model, &str); 2] = [|m, t| m.error(t), |m, t| m.info(t)];
+                for say in says {
+                    let mut m = fleet(10);
+                    using(&mut m);
+                    say(&mut m, &long);
+                    let shown = screen(&render(&mut m, size));
+                    let footer = shown.last().expect("a footer");
+                    assert!(footer.contains("the mess"), "{case} {size:?} {footer}");
+                    assert!(footer.contains('…'), "{case} {size:?} {footer}");
+                    assert!(footer.contains("x1.md"), "{case} {size:?} {footer}");
+                    let above = shown[..shown.len() - 1].join("\n");
+                    assert!(!above.contains("x1.md"), "{case} {size:?} {above}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_rows_a_status_covers_does_nothing() {
+        let mut m = fleet(10);
+        m.error("gone ".repeat(80));
+        render(&mut m, (80, 24));
+        let changes = m.areas.changes_panel;
+        let covered = m.areas.status;
+        let row = changes.bottom().min(covered.bottom()) - 1;
+        assert!(covered.contains((changes.x + 1, row).into()), "{changes:?}");
+        let click = crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: changes.x + 1,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        crate::update::update(&mut m, crate::worker::Msg::Mouse(click));
+        assert!(matches!(m.panel, Focused::Agents), "{:?}", m.panel);
     }
 
     fn talking(m: &mut Model, quote: Option<crate::log::Quote>, text: &str) {

@@ -36,7 +36,7 @@ Three panels are stacked on the left and one fills the right.
 
 ### Status bar
 
-One row: the mode, the key hints, then the status message, then how many agents need you. Hints that don't fit are dropped by rank, `? keys` last. An error or a warning gets the room it needs before the hints do, and is cut at the end when it is longer than the row, so what to do comes before why. Info is cut to fit and never pushes a hint out. Errors stay until the next key. Warnings and info expire.
+One row: the mode, the key hints, then the status message, then how many agents need you. Hints that don't fit are dropped by rank, `? keys` last. An error or a warning gets the room it needs before the hints do. While the lists have the keys, info never pushes a hint out, and a status with no room in the row wraps above the bar on up to four rows. Inside an agent, in a peek or with a box open, every status stays in the row, info too, and takes the room of all hints but the most important. A status too long for its room loses its middle, so a path at its end still shows. Errors stay until the next key. Warnings and info expire.
 
 ### Truncation
 
