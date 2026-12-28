@@ -2043,9 +2043,24 @@ impl HarnessRows {
     }
 }
 
-/// State of the centered harness picker popup opened from `New one-off`.
+/// What the harness picker popup is choosing a harness for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum HarnessTarget {
+    /// Setting the harness for the `New one-off` composer.
+    #[default]
+    NewNoRepo,
+    /// Switching an existing repo main checkout session to a different harness.
+    SwitchRepo {
+        name: SessionName,
+        repo: RepoRoot,
+        current: Option<HarnessId>,
+    },
+}
+
+/// State of the centered harness picker popup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HarnessPicker {
+    pub target: HarnessTarget,
     pub field: HarnessField,
 }
 

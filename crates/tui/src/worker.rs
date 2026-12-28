@@ -382,6 +382,12 @@ pub enum Job {
         root: PathBuf,
         ticket: Ticket,
     },
+    /// Switch a repo main checkout session to a different harness.
+    SwitchRepo {
+        repo: RepoRoot,
+        harness: HarnessId,
+        ticket: Ticket,
+    },
     /// Probe which registered harnesses are currently installed.
     DetectHarnesses {
         ticket: Ticket,
@@ -450,6 +456,7 @@ impl Job {
             Self::Start { .. }
             | Self::Resurrect { .. }
             | Self::Launch { .. }
+            | Self::SwitchRepo { .. }
             | Self::Kill(_)
             | Self::Remove(_)
             | Self::Pin(_)
@@ -1806,6 +1813,34 @@ fn set_default_harness_msg(
     Msg::DefaultHarnessSet { ticket, result }
 }
 
+fn run_start(
+    svc: agent_core::ops::Services<'_>,
+    at: &Startable,
+    harness: &HarnessId,
+    ticket: Ticket,
+    msgs: &Sender<Msg>,
+) -> Option<Msg> {
+    let result = svc
+        .harness(harness)
+        .and_then(|h| ops::start(svc, at, h, None))
+        .map_err(|e| Cause::of(&e));
+    launched(ticket, result, msgs)
+}
+
+fn run_switch_repo(
+    svc: agent_core::ops::Services<'_>,
+    repo: &RepoRoot,
+    harness: &HarnessId,
+    ticket: Ticket,
+    msgs: &Sender<Msg>,
+) -> Option<Msg> {
+    let result = svc
+        .harness(harness)
+        .and_then(|h| ops::open_repo_with(svc, repo, h, ops::RepoSwitch::Switch))
+        .map_err(|e| Cause::of(&e));
+    launched(ticket, result, msgs)
+}
+
 /// Runs `job`, returning its reply. An action replies later from its own
 /// thread instead.
 fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
@@ -1824,17 +1859,16 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
             at,
             harness,
             ticket,
-        } => {
-            let result = svc
-                .harness(&harness)
-                .and_then(|h| ops::start(svc, &at, h, None))
-                .map_err(err);
-            return launched(ticket, result, msgs);
-        }
+        } => return run_start(svc, &at, &harness, ticket, msgs),
         Job::Resurrect { name, ticket } => {
             let result = ops::resurrect(svc, &name).map_err(err);
             return launched(ticket, result, msgs);
         }
+        Job::SwitchRepo {
+            repo,
+            harness,
+            ticket,
+        } => return run_switch_repo(svc, &repo, &harness, ticket, msgs),
         Job::Launch {
             launch,
             harness,

@@ -198,6 +198,7 @@ pub struct AgentKeys {
     pub remove: Avail,
     pub restart: Avail,
     pub moves: Avail,
+    pub switch_harness: Avail,
     pub send: Avail,
     pub peek: Avail,
     pub actions: Avail,
@@ -544,6 +545,12 @@ impl Situation {
             remove,
             restart,
             moves,
+            switch_harness: Avail::from(
+                entry.is_main()
+                    && m.has_harness_picker()
+                    && !moves_here
+                    && matches!(reach, Reach::Other { .. }),
+            ),
             send: Avail::from(m.reachable(entry).is_ok()),
             peek,
             actions: Avail::from(!m.actions.is_empty()),
@@ -1228,6 +1235,16 @@ pub const BINDINGS: &[Binding] = &[
         "Restart every agent's harness, resuming each conversation. It lists the agents it would interrupt and asks first. An exited agent whose harness still runs has it stopped and stays exited.",
     ),
     Binding::new(
+        &["H"],
+        PANELS,
+        Hidden,
+        By(|s| {
+            (s.marked.is_none() && s.can(|a| a.switch_harness) == Avail::Offered)
+                .then_some("switch harness")
+        }),
+        "Switch a repo's main checkout session to another harness. Stops the session if live and resumes its latest conversation if one exists.",
+    ),
+    Binding::new(
         &["x", "{actions}"],
         PANELS,
         RankBy(|s| s.can(|a| a.actions).then_some(0)),
@@ -1422,6 +1439,7 @@ mod tests {
             remove: Avail::Offered,
             restart: Avail::Offered,
             moves: Avail::Offered,
+            switch_harness: Avail::Absent,
             send: Avail::Offered,
             peek: Avail::Offered,
             actions: Avail::Offered,

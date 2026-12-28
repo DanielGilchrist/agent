@@ -39,7 +39,7 @@ impl OwnConversation {
             Launches::Continuing { current, earlier } => {
                 return Ok(Self::Last { current, earlier });
             }
-            Launches::Unrecorded | Launches::Into(_) => {}
+            Launches::Unrecorded | Launches::Into(_) | Launches::ResumeLatest => {}
         }
         let mut activities = store.activities()?;
         let own = activities.remove(name);
@@ -75,7 +75,7 @@ impl OwnConversation {
 /// either says.
 fn current(launches: &Launches, activity: Option<&Activity>) -> Option<InConversation> {
     let launched_into = match launches {
-        Launches::Never => return None,
+        Launches::Never | Launches::ResumeLatest => return None,
         Launches::Continuing { current, .. } => return Some(current.clone()),
         Launches::Unrecorded => None,
         Launches::Into(at) => Some(at.clone()),

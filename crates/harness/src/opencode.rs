@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -127,6 +128,32 @@ impl OpenCode {
         };
         let id = session_id_of(current.current.at.path())?;
         Some((id, current.current.talk))
+    }
+
+    fn newest_unclaimed(&self, workdir: &Path, others: &BTreeSet<TranscriptRef>) -> Option<SafeId> {
+        #[derive(Deserialize)]
+        struct Row {
+            id: String,
+            directory: String,
+        }
+        let sql = "SELECT id, directory FROM session_v2 \
+                   WHERE parent_id IS NULL AND time_archived IS NULL \
+                   ORDER BY time_updated DESC;";
+        let rows = sqlite_query_json::<Row>(&self.db_path(), sql).ok()??;
+        for row in rows {
+            let dir = Path::new(&row.directory);
+            if dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()) != workdir {
+                continue;
+            }
+            let Some(id) = SafeId::parse(&row.id) else {
+                continue;
+            };
+            let tr = TranscriptRef::new(self.session_ref(&id).to_string_lossy());
+            if !others.contains(&tr) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     fn known_parents(&self) -> Vec<(String, String)> {
@@ -775,9 +802,19 @@ impl Harness for OpenCode {
         let scratch = ctx
             .scratch
             .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
-        let (session_id, talk) = match Self::resumable(ctx.conversation) {
-            Some((id, talk)) => (id, talk),
-            None => (new_session_id(), Talk::Unspoken),
+        let (session_id, talk) = match ctx.conversation {
+            OwnConversation::Last { current, .. } => match session_id_of(current.current.at.path())
+            {
+                Some(id) => (id, current.current.talk),
+                None => (new_session_id(), Talk::Unspoken),
+            },
+            OwnConversation::Unrecorded { others, .. } => {
+                match self.newest_unclaimed(&workdir, others) {
+                    Some(id) => (id, Talk::Spoken),
+                    None => (new_session_id(), Talk::Unspoken),
+                }
+            }
+            OwnConversation::NotYet { .. } => (new_session_id(), Talk::Unspoken),
         };
         let plugin_dir = match scratch.as_deref() {
             Some(scratch) => Some(
@@ -1500,5 +1537,43 @@ INSERT INTO session_part VALUES ('l2', 'ses_len', 0, 'text', NULL, 2000, 3000, '
             len_detail.log.outcome,
             agent_core::ports::Outcome::Finished { .. }
         ));
+    }
+
+    #[test]
+    fn unrecorded_launch_resumes_newest_unclaimed_session_for_workdir() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let work = temp.path().join("repo");
+        std::fs::create_dir_all(&work).expect("work");
+        let work_canon = work.canonicalize().expect("canon");
+        let oc = OpenCode::with_dirs(
+            temp.path().join("opencode"),
+            "opencode".into(),
+            OpenCodeSettings::default(),
+        );
+        create_test_db(
+            &oc.db_path(),
+            &format!(
+                "CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, directory text NOT NULL, time_updated integer NOT NULL, time_archived integer); \
+                 INSERT INTO session_v2 VALUES ('ses_old', NULL, '{}', 1000, NULL); \
+                 INSERT INTO session_v2 VALUES ('ses_new', NULL, '{}', 2000, NULL); \
+                 INSERT INTO session_v2 VALUES ('ses_child', 'ses_new', '{}', 3000, NULL); \
+                 INSERT INTO session_v2 VALUES ('ses_arch', NULL, '{}', 4000, 4000);",
+                work_canon.display(),
+                work_canon.display(),
+                work_canon.display(),
+                work_canon.display(),
+            ),
+        );
+        let new_id = SafeId::parse("ses_new").expect("safe");
+        let old_id = SafeId::parse("ses_old").expect("safe");
+        assert_eq!(
+            oc.newest_unclaimed(&work_canon, &BTreeSet::new()),
+            Some(new_id.clone())
+        );
+        let mut others = BTreeSet::new();
+        others.insert(TranscriptRef::new(
+            oc.session_ref(&new_id).to_string_lossy(),
+        ));
+        assert_eq!(oc.newest_unclaimed(&work_canon, &others), Some(old_id));
     }
 }

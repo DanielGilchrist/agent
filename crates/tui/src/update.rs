@@ -3538,6 +3538,7 @@ fn action_key(m: &mut Model, key: &KeyEvent, selected: Option<Entry>) -> Option<
         KeyCode::Char('M') => moving::open(m),
         KeyCode::Char('r') => return Some(restart::request_restart(m)),
         KeyCode::Char('R') => return Some(restart::request_restarts(m)),
+        KeyCode::Char('H') => return Some(open_switch_harness(m)),
         KeyCode::Char('a') => {
             let here = m.visible_session().cloned();
             let next = m
@@ -4180,7 +4181,12 @@ fn on_harnesses_detected(
     if !m.has_harness_picker() {
         match &mut m.overlay {
             Overlay::New(form) if form.focus == Field::Harness => form.focus = Field::Task,
-            Overlay::HarnessPicker(_) => m.overlay = Overlay::Talk(Recipient::NoRepo),
+            Overlay::HarnessPicker(picker) => {
+                m.overlay = match picker.target {
+                    crate::model::HarnessTarget::NewNoRepo => Overlay::Talk(Recipient::NoRepo),
+                    crate::model::HarnessTarget::SwitchRepo { .. } => Overlay::None,
+                };
+            }
             _ => {}
         }
     }
@@ -4221,6 +4227,58 @@ fn on_default_harness_set(
     Vec::new()
 }
 
+fn open_switch_harness(m: &mut Model) -> Vec<Effect> {
+    if m.marks().is_some() || !m.has_harness_picker() {
+        return Vec::new();
+    }
+    let Some((repo, Some(entry))) = m.selected() else {
+        return Vec::new();
+    };
+    if !entry.is_main() || !matches!(m.reach(entry), Reach::Other { .. }) {
+        return Vec::new();
+    }
+    let Some(root) = repo.key().root().cloned() else {
+        return Vec::new();
+    };
+    let name = entry.name().clone();
+    if m.moves_here().is_some_and(|(n, _)| n == &name) {
+        return Vec::new();
+    }
+    if m.elsewhere(&name) {
+        m.info(format!("{} is open in another window", m.called(&name)));
+        return Vec::new();
+    }
+    if entry.presence() == Some(agent_core::model::Presence::Live)
+        && m.activity(&name).is_some_and(|a| {
+            matches!(
+                a.state,
+                agent_core::activity::State::Working { .. }
+                    | agent_core::activity::State::Delegating
+            ) || a.waiting().is_some()
+        })
+    {
+        m.info(format!(
+            "{} is busy · stop it first before switching",
+            m.called(&name)
+        ));
+        return Vec::new();
+    }
+    let current = entry.harness().cloned();
+    let mut field = crate::model::HarnessField::default();
+    if let Some(id) = current.clone() {
+        field.choose(id);
+    }
+    m.overlay = Overlay::HarnessPicker(crate::model::HarnessPicker {
+        target: crate::model::HarnessTarget::SwitchRepo {
+            name,
+            repo: root,
+            current,
+        },
+        field,
+    });
+    Vec::new()
+}
+
 fn on_harness_picker_key(
     m: &mut Model,
     mut picker: crate::model::HarnessPicker,
@@ -4237,7 +4295,11 @@ fn on_harness_picker_key(
     match key.code {
         KeyCode::Esc => {
             if picker.field.text().is_empty() {
-                m.overlay = Overlay::Talk(Recipient::NoRepo);
+                if matches!(picker.target, crate::model::HarnessTarget::NewNoRepo) {
+                    m.overlay = Overlay::Talk(Recipient::NoRepo);
+                } else {
+                    m.overlay = Overlay::None;
+                }
             } else {
                 picker.field.clear_filter();
                 m.overlay = Overlay::HarnessPicker(picker);
@@ -4245,8 +4307,38 @@ fn on_harness_picker_key(
         }
         KeyCode::Enter => {
             if let Some(id) = m.highlighted_harness(&picker.field) {
-                m.errand.set_harness(id);
-                m.overlay = Overlay::Talk(Recipient::NoRepo);
+                match picker.target {
+                    crate::model::HarnessTarget::NewNoRepo => {
+                        m.errand.set_harness(id);
+                        m.overlay = Overlay::Talk(Recipient::NoRepo);
+                    }
+                    crate::model::HarnessTarget::SwitchRepo {
+                        name,
+                        repo,
+                        current,
+                    } => {
+                        m.overlay = Overlay::None;
+                        let label = m.harness_label_of(&id).to_owned();
+                        if current.as_ref() == Some(&id) {
+                            m.info(format!("{} already uses {label}", m.called(&name)));
+                            return Vec::new();
+                        }
+                        let ticket = m.ticket();
+                        start_reached(m, &name, Starting::Asked(ticket));
+                        await_client(m, &name, ticket, Landing::Preview);
+                        m.follow = Some(Follow::Started {
+                            name: Some(name.clone()),
+                            ticket,
+                        });
+                        m.launching.push((ticket, name.clone()));
+                        m.info(format!("switching {} to {label}…", m.called(&name)));
+                        return vec![Effect::Job(Job::SwitchRepo {
+                            repo,
+                            harness: id,
+                            ticket,
+                        })];
+                    }
+                }
             } else {
                 m.info("no harness matches");
                 m.overlay = Overlay::HarnessPicker(picker);

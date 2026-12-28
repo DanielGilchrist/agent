@@ -1515,6 +1515,12 @@ impl Default for FakeHarness {
 }
 
 impl FakeHarness {
+    #[must_use]
+    pub fn with_id(mut self, id: HarnessId) -> Self {
+        self.id = id;
+        self
+    }
+
     pub fn with(journal: Journal) -> Self {
         Self {
             id: "fake".parse().expect("parses"),

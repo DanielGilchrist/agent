@@ -2684,6 +2684,99 @@ fn a_missing_harness_is_named_with_where_it_was_looked_for() {
 }
 
 #[test]
+fn switching_a_repo_session_harness_stops_live_replaces_record_and_checks_target_first() {
+    let w = World::new();
+    let other_id: HarnessId = "other".parse().expect("id");
+    let other = crate::testing::FakeHarness::default().with_id(other_id.clone());
+
+    let name = session("api");
+    let cwd = w.vcs.root.path().to_path_buf();
+    w.add_session(
+        "api",
+        SessionStatus::Live {
+            cwd: Some(cwd.clone()),
+        },
+    );
+    let old_record = AgentRecord::new(w.harness().id().clone(), None)
+        .at_home(&cwd)
+        .launched_into(TranscriptRef::new("/t/old.jsonl"));
+    assert_eq!(
+        w.store
+            .replace_record(&name, None, &old_record)
+            .expect("stores old"),
+        crate::ports::Replaced::Done
+    );
+
+    open_repo_with(w.svc(), &w.vcs.root, w.harness(), RepoSwitch::Switch).expect("joins");
+    assert_eq!(w.host.killed(), Vec::<SessionName>::new());
+
+    other.missing.store(true, Ordering::SeqCst);
+    assert!(not_installed(&open_repo_with(
+        w.svc(),
+        &w.vcs.root,
+        &other,
+        RepoSwitch::Switch
+    )));
+    assert_eq!(w.host.killed(), Vec::<SessionName>::new());
+    assert_eq!(
+        w.store
+            .record(&name)
+            .expect("reads")
+            .expect("some")
+            .harness(),
+        w.harness().id()
+    );
+
+    other.missing.store(false, Ordering::SeqCst);
+    let mut own_svc = w.svc();
+    own_svc.own = Some(&name);
+    assert!(matches!(
+        open_repo_with(own_svc, &w.vcs.root, &other, RepoSwitch::Switch),
+        Err(Error::OwnSession(n)) if n == name
+    ));
+
+    open_repo_with(w.svc(), &w.vcs.root, &other, RepoSwitch::Switch).expect("switches");
+    assert_eq!(w.host.killed(), vec![name.clone()]);
+    let updated = w.store.record(&name).expect("reads").expect("some");
+    assert_eq!(updated.harness(), &other_id);
+    assert_eq!(updated.launches(), &Launches::ResumeLatest);
+    // Even with the old harness's activity still in the store, OwnConversation::of
+    // ignores it and asks the new harness for its newest unclaimed conversation.
+    w.store
+        .report(
+            &name,
+            Reported::main(MainEvent::Started)
+                .at_transcript(Some(TranscriptRef::new("/t/old.jsonl"))),
+        )
+        .expect("reports");
+    assert!(matches!(
+        crate::conversation::OwnConversation::of(&w.store, &name).expect("own"),
+        crate::conversation::OwnConversation::Unrecorded { .. }
+    ));
+}
+
+#[test]
+fn switching_an_idle_repo_with_an_existing_record_replaces_its_harness() {
+    let w = World::new();
+    let other_id: HarnessId = "other".parse().expect("id");
+    let other = crate::testing::FakeHarness::default().with_id(other_id.clone());
+
+    let name = session("api");
+    let cwd = w.vcs.root.path().to_path_buf();
+    let old_record = AgentRecord::new(w.harness().id().clone(), None).at_home(&cwd);
+    assert_eq!(
+        w.store
+            .replace_record(&name, None, &old_record)
+            .expect("stores old"),
+        crate::ports::Replaced::Done
+    );
+
+    open_repo_with(w.svc(), &w.vcs.root, &other, RepoSwitch::Switch).expect("switches idle");
+    let updated = w.store.record(&name).expect("reads").expect("some");
+    assert_eq!(updated.harness(), &other_id);
+}
+
+#[test]
 fn silent_launching_marks_the_session_live_immediately_and_keeps_its_join() {
     let w = World::new();
     let name = session("api");

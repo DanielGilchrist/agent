@@ -50,7 +50,7 @@ mod update;
     about = "Coding agents in git worktrees, each in a session that outlives its terminal"
 )]
 struct Cli {
-    /// Harness for new agents (e.g. claude, agy)
+    /// Harness for new agents (e.g. claude, agy, opencode)
     #[arg(long, global = true)]
     harness: Option<HarnessId>,
 
@@ -64,9 +64,10 @@ enum Cmd {
     Tui,
     /// Attach to the session for the repo's main checkout, starting it if needed.
     ///
-    /// Inside an agent worktree, attaches that agent instead, whatever --repo says. It waits up
-    /// to 30 seconds for a harness it starts, and says why if that can't run. With no terminal to
-    /// attach, it then returns
+    /// With `--harness`, switches an existing repo session to that harness and resumes its latest
+    /// conversation if one exists. Inside an agent worktree, attaches that agent instead, whatever --repo says.
+    /// It waits up to 30 seconds for a harness it starts, and says why if that can't run. With no
+    /// terminal to attach, it then returns
     Repo {
         /// The repo (defaults to the one containing the cwd)
         #[arg(long)]
@@ -553,6 +554,7 @@ fn repo_session(
     repo: Option<PathBuf>,
     frontend: Frontend,
     harness: &dyn Harness,
+    switch: ops::RepoSwitch,
 ) -> Result<()> {
     if let Some((worktree, WorktreeState::Ready | WorktreeState::Initialising)) =
         svc.layout.enclosing_state(&cwd()?)
@@ -567,7 +569,7 @@ fn repo_session(
         return finish(ops::attach_here(svc, &worktree, harness)?, frontend);
     }
     let repo = repo_arg(svc, repo)?.ok_or(ops::Error::NoRepo)?;
-    finish(ops::open_repo(svc, &repo, harness)?, frontend)
+    finish(ops::open_repo_with(svc, &repo, harness, switch)?, frontend)
 }
 
 fn add(svc: Services<'_>, path: Option<PathBuf>) -> Result<()> {
@@ -1628,12 +1630,12 @@ fn main() -> Result<()> {
     run(command, cli.harness.as_ref())
 }
 
-fn run(command: Cmd, harness: Option<&HarnessId>) -> Result<()> {
+fn run(command: Cmd, requested_harness: Option<&HarnessId>) -> Result<()> {
     let editor = Editor::from_env();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let backend = backend(attachment_for(&argv))?;
     let svc = backend.services();
-    let harness = chosen_harness(svc, harness)?;
+    let harness = chosen_harness(svc, requested_harness)?;
     match command {
         Cmd::Tui => agent_tui::run(agent_tui::Options {
             config: config()?,
@@ -1646,7 +1648,9 @@ fn run(command: Cmd, harness: Option<&HarnessId>) -> Result<()> {
         }),
         Cmd::Keys { explain } => keys(explain.as_deref()),
         Cmd::Repo { repo, headless } => {
-            repo_session(svc, repo, Frontend::from_flag(headless), harness)
+            let switch =
+                requested_harness.map_or(ops::RepoSwitch::Keep, |_| ops::RepoSwitch::Switch);
+            repo_session(svc, repo, Frontend::from_flag(headless), harness, switch)
         }
         Cmd::Completions { shell } => {
             print!("{}", completion::script(shell, &grammar()));

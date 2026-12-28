@@ -1814,7 +1814,18 @@ fn draw_harness_picker(frame: &mut Frame<'_>, m: &Model, picker: &crate::model::
         Span::styled("█", dim()),
     ])];
     let listed = folders::choices(&rows.rows, rows.at, inner, max_rows, |(id, label)| {
-        let detail = (id == &m.harness).then(|| "default".to_owned());
+        let detail = match &picker.target {
+            crate::model::HarnessTarget::NewNoRepo => {
+                (id == &m.harness).then(|| "default".to_owned())
+            }
+            crate::model::HarnessTarget::SwitchRepo { current, .. } => {
+                if current.as_ref() == Some(id) {
+                    Some("current".to_owned())
+                } else {
+                    (id == &m.harness).then(|| "default".to_owned())
+                }
+            }
+        };
         (label.clone(), detail)
     });
     if listed.is_empty() {
@@ -1832,12 +1843,16 @@ fn draw_harness_picker(frame: &mut Frame<'_>, m: &Model, picker: &crate::model::
     let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
     let area = centred(frame, width, height);
     clear_around(frame, area);
-    let mut keys = vec![("⏎", "choose"), ("↑↓", "move")];
+    let (title, enter_label, esc_label) = match &picker.target {
+        crate::model::HarnessTarget::NewNoRepo => ("Choose harness", "choose", "back"),
+        crate::model::HarnessTarget::SwitchRepo { .. } => ("Switch harness", "switch", "close"),
+    };
+    let mut keys = vec![("⏎", enter_label), ("↑↓", "move")];
     if can_default {
         keys.push(("⌃D", "default"));
     }
-    keys.push(("Esc", "back"));
-    let block = overlay_block("Choose harness", hints(&keys), accent());
+    keys.push(("Esc", esc_label));
+    let block = overlay_block(title, hints(&keys), accent());
     let inside = block.inner(area);
     let inside = inside.inner(ratatui::layout::Margin::new(1, 0));
     frame.render_widget(block, area);

@@ -533,3 +533,61 @@ fn detecting_one_harness_closes_the_harness_picker_and_clears_the_ticket() {
     assert_eq!(m.harnesses_ticket, None);
     assert!(matches!(m.overlay, Overlay::Talk(Recipient::NoRepo)));
 }
+
+#[test]
+fn switch_harness_key_opens_picker_for_main_checkout_and_emits_switch_repo_job() {
+    let mut m = fleet(8);
+    let claude: agent_core::ports::HarnessId = "claude".parse().expect("id");
+    let agy: agent_core::ports::HarnessId = "agy".parse().expect("id");
+    m.harness = claude.clone();
+    m.harnesses = vec![
+        (claude.clone(), "Claude".into()),
+        (agy.clone(), "agy".into()),
+    ];
+    for _ in 0..20 {
+        if m.selected_entry()
+            .is_some_and(agent_core::model::Entry::is_main)
+        {
+            break;
+        }
+        update(&mut m, key(KeyCode::Char('j')));
+    }
+    let main_name = m
+        .selected_entry()
+        .filter(|e| e.is_main())
+        .expect("main entry selected")
+        .name()
+        .clone();
+
+    // Own session cannot open switch picker.
+    m.own_session = Some(main_name.clone());
+    update(&mut m, key(KeyCode::Char('H')));
+    assert!(matches!(m.overlay, Overlay::None));
+    m.own_session = None;
+
+    // Idle main checkout opens switch picker and Esc closes it.
+    m.activities.get_or_insert_default().insert(
+        main_name.clone(),
+        reported(agent_core::activity::State::Idle, 5),
+    );
+    update(&mut m, key(KeyCode::Char('H')));
+    assert!(matches!(
+        m.overlay,
+        Overlay::HarnessPicker(crate::model::HarnessPicker {
+            target: crate::model::HarnessTarget::SwitchRepo { .. },
+            ..
+        })
+    ));
+    update(&mut m, key(KeyCode::Esc));
+    assert!(matches!(m.overlay, Overlay::None));
+
+    // Choosing a different harness emits Job::SwitchRepo.
+    update(&mut m, key(KeyCode::Char('H')));
+    update(&mut m, key(KeyCode::Down));
+    let effects = update(&mut m, key(KeyCode::Enter));
+    assert!(matches!(m.overlay, Overlay::None));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::Job(Job::SwitchRepo { harness, .. }) if *harness == agy
+    )));
+}

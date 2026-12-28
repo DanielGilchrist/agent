@@ -14,7 +14,7 @@ use crate::activity::{
 use crate::conversation::OwnConversation;
 use crate::discover::{self, Warning};
 use crate::model::{
-    self, HostedRepo, HostedWorktree, Hosting, Presence, Snapshot, Startable, Unremovable,
+    self, HostedRepo, HostedWorktree, Hosting, Presence, Snapshot, Startable, ToStop, Unremovable,
 };
 use crate::names::{
     AgentName, BranchName, Checkout, InvalidPrompt, NameError, NameLimit, Prompt, SessionName,
@@ -1449,11 +1449,35 @@ fn start_found(
     Ok(launch_to(svc, &at.name(), cwd, word, delivery))
 }
 
+/// What opening a repo's main checkout does when a session is already there
+/// running a different harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoSwitch {
+    /// Join an existing live session whatever harness it runs, and resume an
+    /// exited one with its recorded harness.
+    Keep,
+    /// When the existing session runs a different harness, stop it if live,
+    /// replace its record with the requested harness, and resume its latest
+    /// conversation in that repo if one exists.
+    Switch,
+}
+
 /// Attach to the session for `repo`'s main checkout, starting it if there
 /// isn't one (named after the repo, running `harness`). Either way the
 /// repo joins the list, so it stays shown once the session is gone.
 /// Refused when the session of that name was launched in another directory.
 pub fn open_repo(svc: Services<'_>, repo: &RepoRoot, harness: &dyn Harness) -> Result<Launch> {
+    open_repo_with(svc, repo, harness, RepoSwitch::Keep)
+}
+
+/// Like [`open_repo`], optionally switching an existing session on the repo's
+/// main checkout to `harness` when it runs a different one.
+pub fn open_repo_with(
+    svc: Services<'_>,
+    repo: &RepoRoot,
+    harness: &dyn Harness,
+    switch: RepoSwitch,
+) -> Result<Launch> {
     let hosted = listable(svc, repo)?;
     // Before the session is looked at, since the one of the name can be what
     // is left of the move.
@@ -1465,12 +1489,75 @@ pub fn open_repo(svc: Services<'_>, repo: &RepoRoot, harness: &dyn Harness) -> R
         Tenancy::Unplaced(session) => session.into(),
         Tenancy::Vacant(vacancy) => vacancy.into(),
     };
-    let launch = match occupant.presence() {
-        Some(Presence::Live) => join_in(svc, &name, None, Some(repo.path().to_path_buf()))?,
-        Some(Presence::Exited) | None => start_settled(svc, &at, harness, None)?,
+    let launch = match (occupant.presence(), switch) {
+        (Some(Presence::Live), RepoSwitch::Keep) => {
+            join_in(svc, &name, None, Some(repo.path().to_path_buf()))?
+        }
+        (Some(Presence::Exited) | None, RepoSwitch::Keep) => {
+            start_settled(svc, &at, harness, None)?
+        }
+        (presence, RepoSwitch::Switch) => {
+            let before = OwnRecord::read(svc, at.at())?;
+            let same = before
+                .get()
+                .is_some_and(|record| record.harness() == harness.id());
+            if same {
+                if presence == Some(Presence::Live) {
+                    join_in(svc, &name, None, Some(repo.path().to_path_buf()))?
+                } else {
+                    start_settled(svc, &at, harness, None)?
+                }
+            } else {
+                switch_harness_in_place(svc, &at, &before, occupant.session(), harness)?
+            }
+        }
     };
     svc.store.list_repo(repo)?;
     Ok(launch)
+}
+
+fn switch_harness_in_place(
+    svc: Services<'_>,
+    at: &Settled,
+    before: &OwnRecord,
+    session: Option<SessionInfo>,
+    harness: &dyn Harness,
+) -> Result<Launch> {
+    let name = at.at().name();
+    let installed = Installed::find(harness)?;
+    if let Some(session) = session {
+        match ToStop::of(&session, svc.own) {
+            ToStop::Kill(running) => {
+                svc.host.kill(&running)?;
+                if !Patience::SETTLE.wait(|| Ok(!is_live(svc, &name)?))? {
+                    return Err(Error::Lingers(name));
+                }
+            }
+            ToStop::Caller => return Err(Error::OwnSession(name)),
+            ToStop::Nothing => {
+                if is_live(svc, &name)? {
+                    return Err(Error::Lingers(name));
+                }
+            }
+        }
+    } else if is_live(svc, &name)? {
+        return Err(Error::Lingers(name));
+    }
+    if let Some(old_harness) = before
+        .get()
+        .and_then(|record| svc.harnesses.get(record.harness()))
+    {
+        let own = OwnConversation::of(svc.store, &name)?;
+        restart::clear(
+            &name,
+            old_harness.label(),
+            || Ok(old_harness.survivor(Some(at.at().cwd()), &own)?),
+            Patience::SETTLE,
+        )?;
+    }
+    let fresh = AgentRecord::new(harness.id().clone(), None).resume_latest();
+    recorded::replace(svc, at.at(), before, fresh)?;
+    start_found(svc, at, installed, None)
 }
 
 /// Attach to the agent whose worktree is `worktree`, starting its session
@@ -1566,7 +1653,7 @@ fn launch_spec(
         scratch: scratch.as_deref(),
     })?;
     let run = match read.launches() {
-        Launches::Never => Run::First {
+        Launches::Never | Launches::ResumeLatest => Run::First {
             current: None,
             earlier: BTreeMap::new(),
         },

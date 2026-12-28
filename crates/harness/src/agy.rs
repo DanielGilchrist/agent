@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,9 @@ use uuid::Uuid;
 
 use crate::output::{Refusal, tail_regular};
 use crate::settings::{Word, expand_dirs};
-use crate::shared::{SafeId, bracketed_paste, clip, db_read_to, sqlite_query_text};
+use crate::shared::{
+    SafeId, bracketed_paste, clip, db_read_to, sqlite_query_json, sqlite_query_text,
+};
 use crate::{LONG, SNIPPET};
 
 mod transcript;
@@ -202,6 +204,62 @@ impl Agy {
             .and_then(|m| m.modified())
             .ok()
     }
+
+    fn newest_unclaimed(&self, workdir: &Path, others: &BTreeSet<TranscriptRef>) -> Option<Uuid> {
+        #[derive(Deserialize)]
+        struct Row {
+            conversation_id: String,
+            workspace_uris: String,
+        }
+        let sql = "SELECT conversation_id, workspace_uris FROM conversation_summaries \
+                   WHERE non_top_level = 0 ORDER BY last_modified_time DESC;";
+        let rows = sqlite_query_json::<Row>(&self.summaries_db(), sql).ok()??;
+        for row in rows {
+            let Ok(uris) = serde_json::from_str::<Vec<String>>(&row.workspace_uris) else {
+                continue;
+            };
+            let matches = uris.iter().any(|uri| {
+                uri.strip_prefix("file://")
+                    .map(percent_decode_path)
+                    .is_some_and(|p| p.canonicalize().unwrap_or(p) == workdir)
+            });
+            if !matches {
+                continue;
+            }
+            let Ok(uuid) = Uuid::try_parse(&row.conversation_id) else {
+                continue;
+            };
+            let path = self.transcript_path(uuid);
+            if !path.is_file() {
+                continue;
+            }
+            let tr = TranscriptRef::new(path.to_string_lossy());
+            if !others.contains(&tr) {
+                return Some(uuid);
+            }
+        }
+        None
+    }
+}
+
+fn percent_decode_path(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn hooks_json(report: &Path, session: &str) -> String {
@@ -478,7 +536,22 @@ impl Harness for Agy {
                     }
                 }
             }
-            OwnConversation::NotYet { .. } | OwnConversation::Unrecorded { .. } => {
+            OwnConversation::Unrecorded { others, .. } => {
+                if let Some(id) = self.newest_unclaimed(&workdir, others) {
+                    spec = spec.args(["--conversation", &id.hyphenated().to_string()]);
+                    Current {
+                        at: TranscriptRef::new(self.transcript_path(id).to_string_lossy()),
+                        talk: Talk::Spoken,
+                    }
+                } else {
+                    let placeholder = Uuid::new_v4();
+                    Current {
+                        at: TranscriptRef::new(self.transcript_path(placeholder).to_string_lossy()),
+                        talk: Talk::Unspoken,
+                    }
+                }
+            }
+            OwnConversation::NotYet { .. } => {
                 let placeholder = Uuid::new_v4();
                 Current {
                     at: TranscriptRef::new(self.transcript_path(placeholder).to_string_lossy()),
@@ -1061,6 +1134,53 @@ mod tests {
             calls[1].state,
             agent_core::ports::CallState::Done { .. }
         ));
+    }
+
+    #[test]
+    fn unrecorded_launch_resumes_newest_unclaimed_conversation_for_workdir() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let work = temp.path().join("repo");
+        std::fs::create_dir_all(&work).expect("work");
+        let work_canon = work.canonicalize().expect("canon");
+        let agy = Agy::with_program(temp.path(), "agy".into(), AgySettings::default());
+
+        let older = Uuid::new_v4();
+        let newer = Uuid::new_v4();
+        for id in [older, newer] {
+            let p = agy.transcript_path(id);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("dir");
+            std::fs::write(&p, "{}\n").expect("writes");
+        }
+        let db = agy.summaries_db();
+        std::fs::create_dir_all(db.parent().expect("parent")).expect("dir");
+        let uris =
+            serde_json::to_string(&vec![format!("file://{}", work_canon.display())]).expect("json");
+        let status = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(format!(
+                "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, workspace_uris text NOT NULL, non_top_level numeric NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL); \
+                 INSERT INTO conversation_summaries VALUES ('{}', '{}', 0, '2026-12-28 10:00:00+00:00'); \
+                 INSERT INTO conversation_summaries VALUES ('{}', '{}', 0, '2026-12-28 11:00:00+00:00');",
+                older.hyphenated(),
+                uris.replace('\'', "''"),
+                newer.hyphenated(),
+                uris.replace('\'', "''"),
+            ))
+            .status()
+            .expect("sqlite3 runs");
+        assert!(status.success());
+
+        // With `newer` claimed by another agent, resumes `older`.
+        let mut others = BTreeSet::new();
+        others.insert(TranscriptRef::new(
+            agy.transcript_path(newer).to_string_lossy(),
+        ));
+        assert_eq!(agy.newest_unclaimed(&work_canon, &others), Some(older));
+        // With nothing claimed, resumes `newer`.
+        assert_eq!(
+            agy.newest_unclaimed(&work_canon, &BTreeSet::new()),
+            Some(newer)
+        );
     }
 
     #[test]

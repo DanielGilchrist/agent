@@ -2142,6 +2142,10 @@ pub enum Launches {
         current: InConversation,
         earlier: BTreeMap<TranscriptRef, SystemTime>,
     },
+    /// Switched to another harness: drop the previous harness's activity on
+    /// launch and ask the new harness to resume its newest unclaimed
+    /// conversation in this directory.
+    ResumeLatest,
 }
 
 /// The move of an agent's folder to a new repo, stored before anything is
@@ -2361,6 +2365,13 @@ impl AgentRecord {
             Some(_) => Intro::OwnFolder,
             None => Intro::Worktree,
         }
+    }
+
+    /// Switch to this harness and resume its newest unclaimed conversation in
+    /// the directory on first launch, dropping the previous harness's activity.
+    pub(crate) fn resume_latest(mut self) -> Self {
+        self.launches = Launches::ResumeLatest;
+        self
     }
 
     /// Launched by a binary that didn't record the conversation.
