@@ -6,6 +6,7 @@ use std::time::Duration;
 use agent_core::names::Prompt;
 use agent_core::ports::{Excerpt, ReadTo, Summary, TranscriptStamp};
 use agent_core::process::{output_within, quiet};
+use serde::de::DeserializeOwned;
 
 pub(crate) const SAID: usize = 1200;
 pub(crate) const INPUT: usize = 1000;
@@ -119,6 +120,44 @@ pub(crate) fn sqlite_query_text(db: &Path, sql: &str) -> io::Result<Option<Strin
         )));
     }
     Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
+/// Runs a read-only SQLite query returning JSON rows with a busy timeout.
+/// Returns `Ok(None)` when the database file does not exist; returns
+/// `Ok(Some(Vec::new()))` when the query matches zero rows.
+pub(crate) fn sqlite_query_json<T: DeserializeOwned>(
+    db: &Path,
+    sql: &str,
+) -> io::Result<Option<Vec<T>>> {
+    if !db.is_file() {
+        return Ok(None);
+    }
+    let mut cmd = quiet("sqlite3");
+    cmd.args([
+        "-json",
+        "-cmd",
+        ".timeout 2000",
+        "-cmd",
+        "PRAGMA query_only = ON;",
+    ])
+    .arg(db)
+    .arg(sql);
+    let out = output_within(&mut cmd, SQLITE_TIMEOUT).map_err(io::Error::other)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(io::Error::other(format!(
+            "sqlite3 failed: {}",
+            stderr.trim()
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    serde_json::from_str(trimmed)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 #[cfg(test)]

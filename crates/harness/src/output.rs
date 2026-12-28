@@ -171,6 +171,18 @@ pub(crate) fn tail_regular(path: &Path) -> Result<CommandOutput, Refusal> {
     tail_file(file, OUTPUT_BYTES).map_err(|e| Refusal::Unreadable(e.kind()))
 }
 
+/// Decodes the last [`OUTPUT_BYTES`] of an in-memory buffer with the same
+/// line-boundary and UTF-8 rules as [`tail_regular`].
+pub(crate) fn tail_bytes(bytes: &[u8]) -> CommandOutput {
+    let total = bytes.len() as u64;
+    if total <= OUTPUT_BYTES {
+        return decode(bytes, 0);
+    }
+    let start = total - OUTPUT_BYTES;
+    let from = usize::try_from(start - 1).unwrap_or(0);
+    decode(&bytes[from..], start)
+}
+
 fn tail_file(mut file: File, window: u64) -> io::Result<CommandOutput> {
     let meta = file.metadata()?;
     let Window { bytes, start } = read_window(&mut file, meta.len(), window)?;

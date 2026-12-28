@@ -194,7 +194,10 @@ fn a_hung_session_host_costs_the_states_and_not_the_prompt() {
 
 #[test]
 fn harnesses_are_the_registrys_ids() {
-    assert_eq!(Scratch::new().complete(&["harnesses"]), "claude\nagy\n");
+    assert_eq!(
+        Scratch::new().complete(&["harnesses"]),
+        "claude\nagy\nopencode\n"
+    );
 }
 
 #[test]
@@ -434,10 +437,13 @@ fn fish_still_offers_flags_and_the_harness_ids() {
     let flags = fish_offers(&scratch, "agent attach --");
     assert!(flags.iter().any(|l| l.starts_with("--seed")), "{flags:?}");
     assert!(!flags.iter().any(|l| l.starts_with("fix")), "{flags:?}");
-    assert_eq!(fish_offers(&scratch, "agent --harness "), ["agy", "claude"]);
+    assert_eq!(
+        fish_offers(&scratch, "agent --harness "),
+        ["agy", "claude", "opencode"]
+    );
     assert_eq!(
         fish_offers(&scratch, "agent attach x --harness "),
-        ["agy", "claude"]
+        ["agy", "claude", "opencode"]
     );
 }
 
@@ -471,7 +477,10 @@ fn bash_completes_the_name_after_attach_and_the_value_after_repo() {
     );
     assert_eq!(offered("agent attach f", 2), ["fix"]);
     assert!(!offered("agent attach fix ''", 3).iter().any(|l| l == "old"));
-    assert_eq!(offered("agent --harness ''", 2), ["claude", "agy"]);
+    assert_eq!(
+        offered("agent --harness ''", 2),
+        ["claude", "agy", "opencode"]
+    );
 }
 
 #[test]
@@ -505,7 +514,7 @@ fn zsh_describes_the_name_after_attach_with_its_note_and_falls_back_after_it() {
     assert_eq!(names[2], "gone:exited");
     assert_eq!(names[3], "old:exited · api");
     assert_eq!(run("agent attach fix ''", 4), ["FALLBACK"]);
-    assert_eq!(run("agent --harness ''", 3), ["claude", "agy"]);
+    assert_eq!(run("agent --harness ''", 3), ["claude", "agy", "opencode"]);
     assert_eq!(run("agent attach -", 3), ["FALLBACK"]);
 }
 

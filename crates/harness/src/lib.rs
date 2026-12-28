@@ -25,6 +25,7 @@ use serde::Deserialize;
 use crate::agy::{Agy, AgySettings, AgySettingsError, agy_id};
 use crate::background::{Found, JobId, ProcStart, Survivor};
 use crate::conversation::{Chains, Conversation, SessionId};
+use crate::opencode::{OpenCode, OpenCodeSettings, OpenCodeSettingsError, opencode_id};
 use crate::output::{Located, Locations, OUTPUT_BYTES, OutputFile, Refusal, TaskFiles};
 use crate::settings::{ClaudeSettings, SettingsError};
 use crate::stopping::{Patience, Processes};
@@ -35,6 +36,7 @@ mod background;
 mod conversation;
 #[cfg(test)]
 mod fixtures;
+mod opencode;
 mod output;
 mod settings;
 mod shared;
@@ -1109,6 +1111,8 @@ pub enum RegistryError {
     Claude(#[from] SettingsError),
     #[error(transparent)]
     Agy(#[from] AgySettingsError),
+    #[error(transparent)]
+    OpenCode(#[from] OpenCodeSettingsError),
     #[error("harness.{0} isn't a harness")]
     Unknown(HarnessId),
     #[error("harness.default: {0} isn't a harness")]
@@ -1119,11 +1123,13 @@ pub enum RegistryError {
 enum Builtin {
     Claude,
     Agy,
+    OpenCode,
 }
 
 pub struct Registry {
     claude: Claude,
     agy: Agy,
+    opencode: OpenCode,
     default: Builtin,
 }
 
@@ -1131,20 +1137,24 @@ impl Registry {
     pub fn new(home: &Path, mut tables: HarnessTables) -> Result<Self, RegistryError> {
         let claude_id = claude_id();
         let agy_id = agy_id();
+        let opencode_id = opencode_id();
         let default = match tables.take_default() {
             None => Builtin::Claude,
             Some(id) if id == claude_id => Builtin::Claude,
             Some(id) if id == agy_id => Builtin::Agy,
+            Some(id) if id == opencode_id => Builtin::OpenCode,
             Some(unknown) => return Err(RegistryError::UnknownDefault(unknown)),
         };
         let claude_settings = ClaudeSettings::parse(tables.take(&claude_id), home)?;
         let agy_settings = AgySettings::parse(tables.take(&agy_id), home)?;
+        let opencode_settings = OpenCodeSettings::parse(tables.take(&opencode_id), home)?;
         if let Some(unknown) = tables.unclaimed() {
             return Err(RegistryError::Unknown(unknown.clone()));
         }
         Ok(Self {
             claude: Claude::new(home, claude_settings),
             agy: Agy::new(home, agy_settings),
+            opencode: OpenCode::new(home, opencode_settings),
             default,
         })
     }
@@ -1159,11 +1169,12 @@ impl Harnesses for Registry {
         match self.default {
             Builtin::Claude => &self.claude,
             Builtin::Agy => &self.agy,
+            Builtin::OpenCode => &self.opencode,
         }
     }
 
     fn all(&self) -> Vec<&dyn Harness> {
-        vec![&self.claude, &self.agy]
+        vec![&self.claude, &self.agy, &self.opencode]
     }
 }
 

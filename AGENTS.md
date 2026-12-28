@@ -54,7 +54,7 @@ Repos, worktrees and sessions are discovered into a `Snapshot`. Each agent's `Ac
 | Crate | What it holds |
 |---|---|
 | `core` | The domain, with no I/O beyond `process` helpers and the checks its use cases need. `ports` has the traits adapters implement, `ops` the use cases over them, `activity` an agent's state machine, `conversation` which conversation is its own, `names` and `paths` the parsed inputs, `config` what the user's config says and the edit that adds a folder to it, `testing` the in-memory ports |
-| `harness` | The `Registry` of `Harness` implementations (`Claude`, `Agy`). Everything specific to a coding harness (launch commands, hooks, transcripts, background sessions) lives here |
+| `harness` | The `Registry` of `Harness` implementations (`Claude`, `Agy`, `OpenCode`). Everything specific to a coding harness (launch commands, hooks, transcripts, background sessions) lives here |
 | `git` | `Git` (`Vcs`) and `GitHub` (`Forge`, through `gh`) |
 | `host` | The session host's wire protocol, with no sockets or processes |
 | `session` | The session host process and its raw client |
