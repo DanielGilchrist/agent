@@ -282,6 +282,14 @@ impl<E: Emulator> Terminal<E> {
     pub fn render(&self, area: Rect, buf: &mut Buffer, show_cursor: bool) {
         self.emulator.render(area, buf, show_cursor);
     }
+
+    pub fn scroll(&mut self, delta: isize) -> usize {
+        self.emulator.scroll(delta)
+    }
+
+    pub fn reset_scrollback(&mut self) {
+        self.emulator.reset_scrollback();
+    }
 }
 
 /// Keeps the end of `tail`. A cut lands mid-sequence or mid-character, so

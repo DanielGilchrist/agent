@@ -75,6 +75,11 @@ pub trait Emulator {
     fn resize(&mut self, size: TermSize);
     fn modes(&self) -> Modes;
     fn render(&self, area: Rect, buf: &mut Buffer, show_cursor: bool);
+    /// Adjusts the scrollback offset by `delta` (positive scrolls up into
+    /// history, negative scrolls back toward the live screen) and returns the
+    /// resulting offset.
+    fn scroll(&mut self, delta: isize) -> usize;
+    fn reset_scrollback(&mut self);
 }
 
 impl<E: Emulator + ?Sized> Emulator for Box<E> {
@@ -92,6 +97,14 @@ impl<E: Emulator + ?Sized> Emulator for Box<E> {
 
     fn render(&self, area: Rect, buf: &mut Buffer, show_cursor: bool) {
         (**self).render(area, buf, show_cursor);
+    }
+
+    fn scroll(&mut self, delta: isize) -> usize {
+        (**self).scroll(delta)
+    }
+
+    fn reset_scrollback(&mut self) {
+        (**self).reset_scrollback();
     }
 }
 

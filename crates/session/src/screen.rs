@@ -69,7 +69,7 @@ pub(crate) trait Screen {
     /// update, so a replay now would show half a frame.
     fn synchronized(&self) -> bool;
     /// Bytes that rebuild this screen on a terminal that has never seen it.
-    fn replay(&self) -> Vec<u8>;
+    fn replay(&mut self) -> Vec<u8>;
     /// Styled text rows for people: the screen, or its scrollback too.
     fn dump(&mut self, scrollback: Scrollback, style: Style) -> Vec<u8>;
 }
@@ -258,6 +258,22 @@ impl Vt100Screen {
                 .collect(),
         }
     }
+
+    fn scrollback_rows(&mut self, style: Style) -> Vec<Vec<u8>> {
+        let (rows, _) = self.parser.screen().size();
+        let rows = usize::from(rows);
+        let mut lines = Vec::new();
+        self.parser.screen_mut().set_scrollback(usize::MAX);
+        let mut left = self.parser.screen().scrollback();
+        while left > 0 {
+            self.parser.screen_mut().set_scrollback(left);
+            let taken = left.min(rows);
+            lines.extend(self.rows(style).into_iter().take(taken));
+            left -= taken;
+        }
+        self.parser.screen_mut().set_scrollback(0);
+        lines
+    }
 }
 
 impl Screen for Vt100Screen {
@@ -301,7 +317,7 @@ impl Screen for Vt100Screen {
         self.ledger.synchronized()
     }
 
-    fn replay(&self) -> Vec<u8> {
+    fn replay(&mut self) -> Vec<u8> {
         let grid = self.grid();
         let mut out = b"\x1b[0m".to_vec();
         if grid == Grid::Alternate {
@@ -309,6 +325,18 @@ impl Screen for Vt100Screen {
                 out.extend(main);
             }
             out.extend(b"\x1b[?1049h");
+        } else {
+            let history = self.scrollback_rows(Style::Styled);
+            if !history.is_empty() {
+                for line in history {
+                    out.extend(line);
+                    out.extend(b"\r\n");
+                }
+                let rows = usize::from(self.parser.screen().size().0);
+                for _ in 1..rows {
+                    out.extend(b"\r\n");
+                }
+            }
         }
         out.extend(self.visible_state(grid));
         for mode in self
@@ -338,20 +366,11 @@ impl Screen for Vt100Screen {
     }
 
     fn dump(&mut self, scrollback: Scrollback, style: Style) -> Vec<u8> {
-        let (rows, _) = self.parser.screen().size();
-        let rows = usize::from(rows);
-        let mut lines = Vec::new();
-        if scrollback == Scrollback::Full {
-            self.parser.screen_mut().set_scrollback(usize::MAX);
-            let mut left = self.parser.screen().scrollback();
-            while left > 0 {
-                self.parser.screen_mut().set_scrollback(left);
-                let taken = left.min(rows);
-                lines.extend(self.rows(style).into_iter().take(taken));
-                left -= taken;
-            }
-            self.parser.screen_mut().set_scrollback(0);
-        }
+        let mut lines = if scrollback == Scrollback::Full {
+            self.scrollback_rows(style)
+        } else {
+            Vec::new()
+        };
         lines.extend(self.rows(style));
         lines.join(&b"\r\n"[..])
     }
@@ -376,7 +395,7 @@ mod tests {
         crate::testing::screen_differences(left, right)
     }
 
-    fn client_of(source: &Vt100Screen) -> vt100::Parser {
+    fn client_of(source: &mut Vt100Screen) -> vt100::Parser {
         let (rows, cols) = source.parser.screen().size();
         let mut client = vt100::Parser::new(rows, cols, 0);
         client.process(&source.replay());
@@ -398,7 +417,7 @@ mod tests {
                 .as_bytes(),
         );
         source.feed_plain(b"\x1b[3;7r\x1b[5;5Hxyz\x1b[?25l");
-        let client = client_of(&source);
+        let client = client_of(&mut source);
         assert_eq!(
             differences(source.parser.screen(), client.screen()),
             Vec::<String>::new()
@@ -411,7 +430,7 @@ mod tests {
         let mut source = screen(10, 40);
         source.feed_plain(b"$ ls\r\nfile one\r\nfile two\r\n$ vim\r\n");
         source.feed_plain(b"\x1b[?1049h\x1b[2J\x1b[Hediting\x1b[5;1Hmore");
-        let mut client = client_of(&source);
+        let mut client = client_of(&mut source);
         assert!(client.screen().alternate_screen());
         feed_both(&mut source, &mut client, LEAVE);
         feed_both(&mut source, &mut client, b"$ ");
@@ -439,7 +458,7 @@ mod tests {
             source.feed_plain(format!("\x1b[{row};1Hrow {row}").as_bytes());
         }
         source.feed_plain(b"\x1b[3;8r\x1b[8;1H");
-        let mut client = client_of(&source);
+        let mut client = client_of(&mut source);
         for line in 0..6 {
             feed_both(
                 &mut source,
@@ -476,7 +495,7 @@ mod tests {
     fn the_replay_carries_a_cursor_saved_with_esc_7() {
         let mut source = screen(10, 20);
         source.feed_plain(b"\x1b[4;6H\x1b7\x1b[9;1Hfooter");
-        let mut client = client_of(&source);
+        let mut client = client_of(&mut source);
         feed_both(&mut source, &mut client, b"\x1b8!");
         assert_eq!(
             differences(source.parser.screen(), client.screen()),
@@ -490,7 +509,7 @@ mod tests {
         let mut source = screen(6, 20);
         source.feed_plain(b"main text\x1b[?10");
         source.feed_plain(b"49h\x1b[2Jalt");
-        let mut client = client_of(&source);
+        let mut client = client_of(&mut source);
         feed_both(&mut source, &mut client, LEAVE);
         assert_eq!(
             differences(source.parser.screen(), client.screen()),
@@ -523,7 +542,7 @@ mod tests {
     fn a_program_that_enters_the_alternate_screen_twice_keeps_the_first_main_screen() {
         let mut source = screen(6, 20);
         source.feed_plain(b"shell\x1b[?1049h\x1b[2Jone\x1b[?1049l\x1b[?1049h\x1b[2Jtwo");
-        let mut client = client_of(&source);
+        let mut client = client_of(&mut source);
         feed_both(&mut source, &mut client, LEAVE);
         assert_eq!(
             differences(source.parser.screen(), client.screen()),
@@ -536,7 +555,7 @@ mod tests {
         let mut source = screen(6, 20);
         source.feed_plain(b"shell\x1b[?1049h\x1b[2Jalt");
         source.resize(size(8, 30));
-        let client = client_of(&source);
+        let client = client_of(&mut source);
         assert!(client.screen().alternate_screen());
         assert_eq!(client.screen().size(), (8, 30));
     }
@@ -546,7 +565,7 @@ mod tests {
         let mut source = screen(6, 20);
         source.feed_plain(b"shell\x1b[?1049h\x1b[2Jalt\x1b[?47l");
         assert!(!source.parser.screen().alternate_screen());
-        let client = client_of(&source);
+        let client = client_of(&mut source);
         assert!(!client.screen().alternate_screen());
         assert_eq!(
             differences(source.parser.screen(), client.screen()),
@@ -571,7 +590,7 @@ mod tests {
     {
         let mut source = screen(10, 20);
         source.feed_plain(b"\x1b[?1049h\x1b[3;8r\x1b[?47l\x1b[5;9r");
-        let client = client_of(&source);
+        let client = client_of(&mut source);
         assert!(!client.screen().alternate_screen());
         assert_eq!(
             source.regions[Grid::Main.index()],
@@ -1083,5 +1102,22 @@ mod tests {
                 "late against live, {context}"
             );
         }
+    }
+
+    #[test]
+    fn a_replay_restores_main_screen_scrollback_for_a_late_client() {
+        let mut source = screen(6, 40);
+        for i in 1..=20 {
+            source.feed_plain(format!("row-{i:02}\r\n").as_bytes());
+        }
+        let mut client = vt100::Parser::new(6, 40, 100);
+        client.process(&source.replay());
+        assert_eq!(
+            differences(source.parser.screen(), client.screen()),
+            Vec::<String>::new()
+        );
+        client.screen_mut().set_scrollback(usize::MAX);
+        assert!(client.screen().scrollback() >= 14);
+        assert!(client.screen().contents().contains("row-01"));
     }
 }

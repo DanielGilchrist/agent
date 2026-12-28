@@ -2398,11 +2398,12 @@ fn on_key(m: &mut Model, key: KeyEvent) -> Vec<Effect> {
     {
         return chord;
     }
-    if let Some(c) = m.pane.connection().filter(|c| c.mode == Mode::Agent) {
+    if let Some(c) = m.pane.connection_mut().filter(|c| c.mode == Mode::Agent) {
         if m.keys.leaves_agent(&key) {
             let name = c.name.clone();
             back_to_nav(m, name);
         } else {
+            c.term.reset_scrollback();
             return vec![Effect::Pty {
                 to: c.name.clone(),
                 bytes: encode_key(key, c.term.modes()),
@@ -3278,32 +3279,47 @@ fn enter_selected(m: &mut Model) -> Vec<Effect> {
     activate(m, &name, intent)
 }
 
-/// Wheel notches that scroll the previewed agent by half its screen, sent
-/// as the mouse would: only a program that asked for mouse reports hears
-/// them.
-fn scroll_preview(m: &Model, direction: Direction) -> Vec<Effect> {
-    let Focus::Nav(Some(connection)) = m.focus() else {
-        return Vec::new();
-    };
+/// Scrolls the previewed agent by half its screen: via SGR wheel notches when
+/// the program asked for mouse reports, or via the terminal's main-screen
+/// scrollback buffer otherwise. Returns `Some(effects)` when handled.
+fn scroll_preview(m: &mut Model, direction: Direction) -> Option<Vec<Effect>> {
     let area = m.areas.terminal;
-    let Some(at) = CellPos::within(
+    let at = CellPos::within(
         area,
         Position::new(area.x + area.width / 2, area.y + area.height / 2),
-    ) else {
-        return Vec::new();
-    };
+    )?;
     let kind = match direction {
         Direction::Forward => MouseEventKind::ScrollDown,
         Direction::Back => MouseEventKind::ScrollUp,
     };
-    let Some(notch) = encode_mouse(kind, at, connection.term.modes()) else {
-        return Vec::new();
+    let (name, modes) = match m.focus() {
+        Focus::Nav(Some(c)) => (c.name.clone(), c.term.modes()),
+        Focus::Nav(None) | Focus::Agent(_) | Focus::Overlay(_) => return None,
     };
-    let notches = (usize::from(area.height) / 2 / WHEEL_LINES).max(1);
-    vec![Effect::Pty {
-        to: connection.name.clone(),
-        bytes: notch.repeat(notches),
-    }]
+    if let Some(notch) = encode_mouse(kind, at, modes) {
+        let notches = (usize::from(area.height) / 2 / WHEEL_LINES).max(1);
+        return Some(vec![Effect::Pty {
+            to: name,
+            bytes: notch.repeat(notches),
+        }]);
+    }
+    if modes.screen == agent_term::Screen::Main
+        && let Some(connection) = m.pane.connection_mut()
+    {
+        let half = isize::try_from(area.height / 2)
+            .unwrap_or(isize::MAX)
+            .max(1);
+        let delta = match direction {
+            Direction::Back => half,
+            Direction::Forward => -half,
+        };
+        let before = connection.term.scroll(0);
+        let after = connection.term.scroll(delta);
+        if after != before {
+            return Some(Vec::new());
+        }
+    }
+    None
 }
 
 fn scroll_key(m: &mut Model, key: &KeyEvent) -> Option<Vec<Effect>> {
@@ -3313,8 +3329,7 @@ fn scroll_key(m: &mut Model, key: &KeyEvent) -> Option<Vec<Effect>> {
             KeyCode::Char('u') if ctrl(key, 'u') => Some(Direction::Back),
             _ => None,
         };
-        let effects = direction.map(|direction| scroll_preview(m, direction));
-        if let Some(effects) = effects.filter(|effects| !effects.is_empty()) {
+        if let Some(effects) = direction.and_then(|direction| scroll_preview(m, direction)) {
             return Some(effects);
         }
     }
@@ -5206,21 +5221,29 @@ fn on_mouse(m: &mut Model, mouse: MouseEvent) -> Vec<Effect> {
             m.docs.scroll_by(if up { -SCROLL } else { SCROLL });
             return Vec::new();
         }
-        let forward = match m.focus() {
-            Focus::Agent(c) => Some(c),
-            Focus::Nav(Some(c)) if scrolling => Some(c),
-            Focus::Nav(_) | Focus::Overlay(_) => None,
+        let forward = match m.pane.connection_mut() {
+            Some(c) if c.mode == Mode::Agent => Some(c),
+            Some(c) if c.mode == Mode::Nav && scrolling => Some(c),
+            _ => None,
         };
-        return forward
-            .and_then(|c| {
-                let bytes = encode_mouse(mouse.kind, cell, c.term.modes())?;
-                Some(Effect::Pty {
+        if let Some(c) = forward {
+            let modes = c.term.modes();
+            if let Some(bytes) = encode_mouse(mouse.kind, cell, modes) {
+                return vec![Effect::Pty {
                     to: c.name.clone(),
                     bytes,
-                })
-            })
-            .into_iter()
-            .collect();
+                }];
+            }
+            if scrolling && modes.screen == agent_term::Screen::Main {
+                let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                    SCROLL
+                } else {
+                    -SCROLL
+                };
+                c.term.scroll(delta);
+            }
+        }
+        return Vec::new();
     }
     let scrolling = matches!(
         mouse.kind,

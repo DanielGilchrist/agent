@@ -5,12 +5,14 @@ use tui_term::widget::{Cursor, PseudoTerminal};
 
 use crate::{Emulator, KittyFlags, Modes, MouseReporting, Screen, TermSize};
 
+const SCROLLBACK: usize = 10_000;
+
 pub struct Vt100(vt100::Parser, KittyFlags);
 
 impl Vt100 {
     pub fn new(size: TermSize) -> Self {
         Self(
-            vt100::Parser::new(size.rows.get(), size.cols.get(), 0),
+            vt100::Parser::new(size.rows.get(), size.cols.get(), SCROLLBACK),
             KittyFlags::default(),
         )
     }
@@ -52,11 +54,21 @@ impl Emulator for Vt100 {
 
     fn render(&self, area: Rect, buf: &mut Buffer, show_cursor: bool) {
         let mut cursor = Cursor::default();
-        if !show_cursor {
+        if !show_cursor || self.0.screen().scrollback() > 0 {
             cursor.hide();
         }
         PseudoTerminal::new(self.0.screen())
             .cursor(cursor)
             .render(area, buf);
+    }
+
+    fn scroll(&mut self, delta: isize) -> usize {
+        let next = self.0.screen().scrollback().saturating_add_signed(delta);
+        self.0.screen_mut().set_scrollback(next);
+        self.0.screen().scrollback()
+    }
+
+    fn reset_scrollback(&mut self) {
+        self.0.screen_mut().set_scrollback(0);
     }
 }
