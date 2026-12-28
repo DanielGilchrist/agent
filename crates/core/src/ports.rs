@@ -1189,6 +1189,12 @@ impl TryFrom<String> for HarnessId {
     }
 }
 
+impl HarnessId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl From<HarnessId> for String {
     fn from(id: HarnessId) -> String {
         id.0
@@ -1216,6 +1222,16 @@ pub struct LaunchCtx<'a> {
     pub scratch: Option<&'a Path>,
 }
 
+/// Whether a harness reports its own startup event once ready for input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Startup {
+    #[default]
+    Reports,
+    /// The harness emits no event when idle on launch or resume, so `agent`
+    /// transitions the session directly to live once the launch is recorded.
+    Silent,
+}
+
 /// How to start a harness, and the conversation it opens, which the harness
 /// settles before it starts. The command to run only comes out by storing that,
 /// so no agent runs in a conversation that isn't known to be its own.
@@ -1223,11 +1239,22 @@ pub struct LaunchCtx<'a> {
 pub struct Launching {
     spec: LaunchSpec,
     opens: Current,
+    startup: Startup,
 }
 
 impl Launching {
     pub fn new(spec: LaunchSpec, opens: Current) -> Self {
-        Self { spec, opens }
+        Self {
+            spec,
+            opens,
+            startup: Startup::Reports,
+        }
+    }
+
+    #[must_use]
+    pub fn silent(mut self) -> Self {
+        self.startup = Startup::Silent;
+        self
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -1238,6 +1265,11 @@ impl Launching {
     #[cfg(any(test, feature = "testing"))]
     pub fn opens(&self) -> &Current {
         &self.opens
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn startup(&self) -> Startup {
+        self.startup
     }
 
     /// Reports the conversation, then stores `record` in place of `read` with
@@ -1259,6 +1291,9 @@ impl Launching {
             run,
         };
         store.report(name, Reported::main(MainEvent::Launched(launched)))?;
+        if self.startup == Startup::Silent {
+            store.report(name, Reported::main(MainEvent::Ready))?;
+        }
         loop {
             record.launches = Launches::Into(self.opens.at.clone());
             match store.replace_record(name, Some(&read), &record)? {
@@ -1639,11 +1674,17 @@ impl TranscriptStamp {
     }
 }
 
-/// How far into which file a transcript was read for its title.
+/// How far into a file or database a transcript was read for its title.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadTo {
-    pub file: PathBuf,
-    pub bytes: u64,
+pub enum ReadTo {
+    /// An append-only transcript file read up to `bytes`.
+    Offset { file: PathBuf, bytes: u64 },
+    /// A database file (and optional WAL) observed at these stamps.
+    Database {
+        file: PathBuf,
+        db: TranscriptStamp,
+        wal: Option<TranscriptStamp>,
+    },
 }
 
 /// What [`Harness::title`] read, and where the next read starts.

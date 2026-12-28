@@ -22,6 +22,7 @@ use agent_core::ports::{
 use agent_core::process::{LaunchSpec, quiet};
 use serde::Deserialize;
 
+use crate::agy::{Agy, AgySettings, AgySettingsError, agy_id};
 use crate::background::{Found, JobId, ProcStart, Survivor};
 use crate::conversation::{Chains, Conversation, SessionId};
 use crate::output::{Located, Locations, OUTPUT_BYTES, OutputFile, Refusal, TaskFiles};
@@ -29,12 +30,14 @@ use crate::settings::{ClaudeSettings, SettingsError};
 use crate::stopping::{Patience, Processes};
 
 mod activity;
+mod agy;
 mod background;
 mod conversation;
 #[cfg(test)]
 mod fixtures;
 mod output;
 mod settings;
+mod shared;
 mod stopping;
 mod transcript;
 
@@ -1086,7 +1089,7 @@ impl Harness for Claude {
 
     /// Bracketed paste keeps a multi-line prompt as one message. Enter submits it.
     fn submit(&self, prompt: &Prompt) -> Vec<u8> {
-        format!("\x1b[200~{prompt}\x1b[201~\r").into_bytes()
+        shared::bracketed_paste(prompt)
     }
 
     /// Claude Code reads the clipboard's image itself on ctrl-v.
@@ -1104,23 +1107,45 @@ fn claude_id() -> HarnessId {
 pub enum RegistryError {
     #[error(transparent)]
     Claude(#[from] SettingsError),
+    #[error(transparent)]
+    Agy(#[from] AgySettingsError),
     #[error("harness.{0} isn't a harness")]
     Unknown(HarnessId),
+    #[error("harness.default: {0} isn't a harness")]
+    UnknownDefault(HarnessId),
+}
+
+#[derive(Clone, Copy)]
+enum Builtin {
+    Claude,
+    Agy,
 }
 
 pub struct Registry {
     claude: Claude,
+    agy: Agy,
+    default: Builtin,
 }
 
 impl Registry {
     pub fn new(home: &Path, mut tables: HarnessTables) -> Result<Self, RegistryError> {
-        let id = claude_id();
-        let settings = ClaudeSettings::parse(tables.take(&id), home)?;
+        let claude_id = claude_id();
+        let agy_id = agy_id();
+        let default = match tables.take_default() {
+            None => Builtin::Claude,
+            Some(id) if id == claude_id => Builtin::Claude,
+            Some(id) if id == agy_id => Builtin::Agy,
+            Some(unknown) => return Err(RegistryError::UnknownDefault(unknown)),
+        };
+        let claude_settings = ClaudeSettings::parse(tables.take(&claude_id), home)?;
+        let agy_settings = AgySettings::parse(tables.take(&agy_id), home)?;
         if let Some(unknown) = tables.unclaimed() {
             return Err(RegistryError::Unknown(unknown.clone()));
         }
         Ok(Self {
-            claude: Claude::new(home, settings),
+            claude: Claude::new(home, claude_settings),
+            agy: Agy::new(home, agy_settings),
+            default,
         })
     }
 }
@@ -1131,11 +1156,14 @@ impl Harnesses for Registry {
     }
 
     fn default_harness(&self) -> &dyn Harness {
-        &self.claude
+        match self.default {
+            Builtin::Claude => &self.claude,
+            Builtin::Agy => &self.agy,
+        }
     }
 
     fn all(&self) -> Vec<&dyn Harness> {
-        vec![&self.claude]
+        vec![&self.claude, &self.agy]
     }
 }
 
@@ -1273,9 +1301,10 @@ fn has_user_prompt(path: &Path) -> io::Result<bool> {
 fn read_title(file: PathBuf, from: Option<&ReadTo>) -> io::Result<TitleRead> {
     let mut opened = std::fs::File::open(&file)?;
     let len = opened.metadata()?.len();
-    let start = from
-        .filter(|from| from.file == file && from.bytes <= len)
-        .map_or(0, |from| from.bytes);
+    let start = match from {
+        Some(ReadTo::Offset { file: prev, bytes }) if *prev == file && *bytes <= len => *bytes,
+        _ => 0,
+    };
     opened.seek(io::SeekFrom::Start(start))?;
     let session = session_of(&file);
     let mut newest = None;
@@ -1287,7 +1316,7 @@ fn read_title(file: PathBuf, from: Option<&ReadTo>) -> io::Result<TitleRead> {
     })?;
     Ok(TitleRead {
         newest,
-        to: ReadTo { file, bytes },
+        to: ReadTo::Offset { file, bytes },
     })
 }
 
@@ -2050,6 +2079,13 @@ mod tests {
             .err()
             .expect("refused");
         assert_eq!(unknown.to_string(), "harness.cladue isn't a harness");
+        let bad_default = registry("[harness]\ndefault = 'nope'")
+            .err()
+            .expect("refused");
+        assert_eq!(
+            bad_default.to_string(),
+            "harness.default: nope isn't a harness"
+        );
     }
 
     #[test]
@@ -4496,7 +4532,10 @@ mod tests {
             );
             let (newest, to) = written.read(None);
             assert_eq!(newest.as_deref(), Some("Newest"));
-            assert_eq!(to.bytes, written.file.metadata().expect("there").len());
+            let ReadTo::Offset { bytes, .. } = &to else {
+                panic!("expected Offset");
+            };
+            assert_eq!(*bytes, written.file.metadata().expect("there").len());
         }
 
         #[test]
@@ -4527,11 +4566,14 @@ mod tests {
         fn a_shorter_or_another_file_is_read_whole() {
             let written = Written::new(&title("First", SESSION));
             let (_, whole) = written.read(None);
-            let past = ReadTo {
-                bytes: whole.bytes + 1,
-                ..whole
+            let ReadTo::Offset { file, bytes } = whole else {
+                panic!("expected Offset");
             };
-            let other = ReadTo {
+            let past = ReadTo::Offset {
+                file,
+                bytes: bytes + 1,
+            };
+            let other = ReadTo::Offset {
                 file: "/t/other.jsonl".into(),
                 bytes: 5,
             };

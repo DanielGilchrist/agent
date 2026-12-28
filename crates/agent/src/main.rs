@@ -50,7 +50,7 @@ mod update;
     about = "Coding agents in git worktrees, each in a session that outlives its terminal"
 )]
 struct Cli {
-    /// Harness for new agents (e.g. claude)
+    /// Harness for new agents (e.g. claude, agy)
     #[arg(long, global = true)]
     harness: Option<HarnessId>,
 

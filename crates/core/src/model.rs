@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use crate::names::{BranchName, GivenTitle, HostName, NameError, NameLimit, SessionName, Title};
 use crate::paths::{AgentDir, AgentWorktree, OwnFolder, RepoRoot};
-use crate::ports::{Identity, SessionInfo};
+use crate::ports::{HarnessId, Identity, SessionInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Head {
@@ -364,6 +364,7 @@ pub struct Entry {
     name: SessionName,
     kind: EntryKind,
     pin: Option<Pin>,
+    harness: Option<HarnessId>,
 }
 
 /// A session seen running that isn't the caller's own: the only thing a
@@ -424,7 +425,16 @@ impl Entry {
             name,
             kind,
             pin: None,
+            harness: None,
         }
+    }
+
+    pub fn harness(&self) -> Option<&HarnessId> {
+        self.harness.as_ref()
+    }
+
+    pub(crate) fn set_harness(&mut self, harness: HarnessId) {
+        self.harness = Some(harness);
     }
 
     pub(crate) fn pin_at(&mut self, position: usize) {

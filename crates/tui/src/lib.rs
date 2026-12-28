@@ -800,6 +800,35 @@ fn load_closed(m: &mut Model, store: &dyn Store) {
     }
 }
 
+fn init_model(
+    rt: &Runtime,
+    m: &mut Model,
+    config: Config,
+    palette: Palette,
+    keys: Keyboard,
+) -> Result<()> {
+    m.harnesses = rt
+        .backend
+        .harnesses
+        .all()
+        .into_iter()
+        .map(|h| (h.id().clone(), h.label().to_owned()))
+        .collect();
+    m.follow = rt
+        .backend
+        .store
+        .last_selected()
+        .ok()
+        .flatten()
+        .map(model::Follow::Restored);
+    rt.start_keys(m, keys, &config)?;
+    load_closed(m, rt.backend.store.as_ref());
+    m.actions = config.actions;
+    m.palette = palette;
+    m.config_path = rt.backend.config.path().to_path_buf();
+    Ok(())
+}
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     options: Options,
@@ -825,18 +854,16 @@ fn event_loop(
         options.home,
         Moment::now(),
     );
-    m.follow = rt
-        .backend
-        .store
-        .last_selected()
-        .ok()
-        .flatten()
-        .map(model::Follow::Restored);
-    rt.start_keys(&mut m, keys, &options.config)?;
-    load_closed(&mut m, rt.backend.store.as_ref());
-    m.actions = options.config.actions;
-    m.palette = palette;
-    m.config_path = rt.backend.config.path().to_path_buf();
+    init_model(&rt, &mut m, options.config, palette, keys)?;
+    let detect_ticket = m.ticket();
+    m.harnesses_ticket = Some(detect_ticket);
+    rt.apply(
+        &mut m,
+        terminal,
+        vec![Effect::Job(Job::DetectHarnesses {
+            ticket: detect_ticket,
+        })],
+    )?;
     let mut last_refresh = m.clock.mono();
     let mut last_selection = None;
     let mut last_title = String::new();

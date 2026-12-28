@@ -490,3 +490,46 @@ fn it_leaves_another_box_open_and_the_pane_alone_when_it_is_made() {
     assert_ne!(chosen(&m), Some(MADE));
     assert_ne!(m.pane.session(), Some(&name(MADE)));
 }
+
+#[test]
+fn picking_a_harness_for_a_one_off_does_not_overwrite_the_configured_default() {
+    let mut m = fleet(8);
+    let claude: agent_core::ports::HarnessId = "claude".parse().expect("id");
+    let agy: agent_core::ports::HarnessId = "agy".parse().expect("id");
+    m.harness = claude.clone();
+    m.harnesses = vec![
+        (claude.clone(), "Claude".into()),
+        (agy.clone(), "agy".into()),
+    ];
+    update(&mut m, key(KeyCode::Char('N')));
+    update(&mut m, key(KeyCode::Tab));
+    assert!(matches!(m.overlay, Overlay::HarnessPicker(_)));
+    update(&mut m, key(KeyCode::Down));
+    update(&mut m, key(KeyCode::Enter));
+    assert!(matches!(m.overlay, Overlay::Talk(Recipient::NoRepo)));
+    assert_eq!(m.harness, claude);
+    assert_eq!(m.errand_harness(), Some(&agy));
+}
+
+#[test]
+fn detecting_one_harness_closes_the_harness_picker_and_clears_the_ticket() {
+    let mut m = fleet(8);
+    let claude: agent_core::ports::HarnessId = "claude".parse().expect("id");
+    let agy: agent_core::ports::HarnessId = "agy".parse().expect("id");
+    m.harness = claude.clone();
+    m.harnesses = vec![(claude.clone(), "Claude".into()), (agy, "agy".into())];
+    let ticket = m.ticket();
+    m.harnesses_ticket = Some(ticket);
+    update(&mut m, key(KeyCode::Char('N')));
+    update(&mut m, key(KeyCode::Tab));
+    assert!(matches!(m.overlay, Overlay::HarnessPicker(_)));
+    update(
+        &mut m,
+        Msg::HarnessesDetected {
+            ticket,
+            installed: vec![claude],
+        },
+    );
+    assert_eq!(m.harnesses_ticket, None);
+    assert!(matches!(m.overlay, Overlay::Talk(Recipient::NoRepo)));
+}

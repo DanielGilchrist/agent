@@ -2682,3 +2682,37 @@ fn a_missing_harness_is_named_with_where_it_was_looked_for() {
         "claude isn't installed: /opt/claude isn't a program that can be run"
     );
 }
+
+#[test]
+fn silent_launching_marks_the_session_live_immediately_and_keeps_its_join() {
+    let w = World::new();
+    let name = session("api");
+    let record = AgentRecord::new(w.harness().id().clone(), None);
+    assert_eq!(
+        w.store
+            .replace_record(&name, None, &record)
+            .expect("stores"),
+        crate::ports::Replaced::Done
+    );
+    let opens = Current {
+        at: TranscriptRef::new("/t/agy.jsonl"),
+        talk: Talk::Spoken,
+    };
+    let launching = crate::ports::Launching::new(LaunchSpec::new("agy"), opens).silent();
+    let expected_join = launching.spec().join();
+    launching
+        .recorded(&w.store, &name, Run::Again, record.clone(), record)
+        .expect("records")
+        .expect("spec");
+
+    let activity = w.store.activity(&name).expect("reads").expect("activity");
+    assert_eq!(
+        activity.session,
+        crate::activity::Session::Live {
+            join: expected_join
+        }
+    );
+    assert!(!activity.session.is_booting());
+    assert_eq!(activity.boot(SystemTime::now()), None);
+    assert_eq!(activity.state, State::Idle);
+}

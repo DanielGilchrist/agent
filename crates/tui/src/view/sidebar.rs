@@ -398,6 +398,7 @@ struct Deck<'m> {
     needs_you: Vec<SessionName>,
     /// Who changed each file, by repo, for overlaps.
     changed_by: HashMap<(&'m RepoKey, &'m Path), Vec<&'m Entry>>,
+    harness_mix: crate::model::HarnessMix,
 }
 
 impl<'m> Deck<'m> {
@@ -423,6 +424,7 @@ impl<'m> Deck<'m> {
             content: inner.saturating_sub(2),
             needs_you,
             changed_by,
+            harness_mix: m.harness_mix(),
         }
     }
 
@@ -521,6 +523,12 @@ impl<'m> Deck<'m> {
             }
         }
         let mut time = time_in_state(status, m.clock.wall());
+        let mut harness = match (self.harness_mix, entry.harness()) {
+            (crate::model::HarnessMix::Mixed, Some(id)) => Some(m.harness_label_of(id).to_owned()),
+            (crate::model::HarnessMix::Mixed, None) | (crate::model::HarnessMix::Uniform, _) => {
+                None
+            }
+        };
         let mut markers = Vec::new();
         if shows_pin {
             markers.push(Span::styled(PINNED, dim()));
@@ -529,11 +537,17 @@ impl<'m> Deck<'m> {
         if m.mark(entry.name()) == crate::marks::Mark::Marked {
             markers.push(Span::styled(MARKED, accent().add_modifier(Modifier::BOLD)));
         }
-        let right = |repo: &Option<String>, time: &[Span<'static>]| {
+        let right = |repo: &Option<String>, harness: &Option<String>, time: &[Span<'static>]| {
             let mut right: Vec<Span<'static>> = repo
                 .iter()
                 .map(|r| Span::styled(r.clone(), dim()))
                 .collect();
+            if let Some(label) = harness {
+                if !right.is_empty() {
+                    right.push(Span::raw(" "));
+                }
+                right.push(Span::styled(label.clone(), dim()));
+            }
             if !right.is_empty() && !time.is_empty() {
                 right.push(Span::raw("  "));
             }
@@ -549,13 +563,16 @@ impl<'m> Deck<'m> {
         let squeezed = |right: &[Span<'static>]| {
             self.content.saturating_sub(fixed + line_width(right) + 1) < NAME_MIN
         };
-        if squeezed(&right(&repo, &time)) {
+        if squeezed(&right(&repo, &harness, &time)) {
             repo = None;
         }
-        if squeezed(&right(&repo, &time)) && matches!(status, AgentStatus::Done { .. }) {
+        if squeezed(&right(&repo, &harness, &time)) && matches!(status, AgentStatus::Done { .. }) {
             time.clear();
         }
-        let right = right(&repo, &time);
+        if squeezed(&right(&repo, &harness, &time)) {
+            harness = None;
+        }
+        let right = right(&repo, &harness, &time);
         let beside = line_width(&running) + line_width(&right) + usize::from(!right.is_empty());
         let room = self.content.saturating_sub(fixed + beside);
         let mut named = match entry.called() {
@@ -4732,7 +4749,11 @@ mod tests {
             Overlay::None => (Says::Title, Overlay::Talk(Recipient::Agent(name(UNSAID)))),
             Overlay::Talk(Recipient::Agent(_)) => (Says::Nothing, Overlay::Talk(Recipient::NoRepo)),
             Overlay::Talk(Recipient::NoRepo) => (Says::Title, Overlay::Actions(name(UNSAID))),
-            Overlay::Actions(_) => {
+            Overlay::Actions(_) => (
+                Says::Nothing,
+                Overlay::HarnessPicker(crate::model::HarnessPicker::default()),
+            ),
+            Overlay::HarnessPicker(_) => {
                 let draft = CommentDraft {
                     to: name(UNSAID),
                     lines: vec![crate::fixtures::line_info("a.rs", "let a = 1;", 1)],
@@ -7369,6 +7390,7 @@ mod tests {
         Errand::Editing {
             text: text.into(),
             failed: Some(Cause::message(NOT_INSTALLED.into())),
+            harness: None,
         }
     }
 
@@ -7403,6 +7425,7 @@ mod tests {
             let starting = Errand::Starting {
                 text: "pull stats".into(),
                 ticket: m.ticket(),
+                harness: None,
             };
             let starting = errand_box(&mut m, starting, size).join("\n");
             assert!(starting.contains("Starting one-off…"), "{starting}");

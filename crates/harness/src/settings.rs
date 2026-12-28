@@ -70,22 +70,24 @@ struct Raw {
     quick_model: Option<Word>,
 }
 
+pub(crate) fn expand_dirs(dirs: Vec<String>, home: &Path) -> Result<Vec<PathBuf>, String> {
+    dirs.into_iter()
+        .map(|dir| {
+            if !dir.starts_with(['/', '~']) {
+                return Err(dir);
+            }
+            match typed_path(&dir, home, Some(home)) {
+                Some(Typed::Path(path)) => Ok(path),
+                Some(Typed::Unsupported | Typed::NoHome) | None => Err(dir),
+            }
+        })
+        .collect()
+}
+
 impl ClaudeSettings {
     pub fn parse(table: toml::Table, home: &Path) -> Result<Self, SettingsError> {
         let raw: Raw = table.try_into()?;
-        let add_dirs = raw
-            .add_dirs
-            .into_iter()
-            .map(|dir| {
-                if !dir.starts_with(['/', '~']) {
-                    return Err(SettingsError::Dir(dir));
-                }
-                match typed_path(&dir, home, Some(home)) {
-                    Some(Typed::Path(path)) => Ok(path),
-                    Some(Typed::Unsupported | Typed::NoHome) | None => Err(SettingsError::Dir(dir)),
-                }
-            })
-            .collect::<Result<_, _>>()?;
+        let add_dirs = expand_dirs(raw.add_dirs, home).map_err(SettingsError::Dir)?;
         Ok(Self {
             permission_mode: raw.permission_mode,
             add_dirs,

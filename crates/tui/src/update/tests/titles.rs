@@ -24,7 +24,7 @@ fn is_in(m: &mut Model, agent: &str, file: &str) {
 fn read(bytes: u64) -> TitleRead {
     TitleRead {
         newest: None,
-        to: ReadTo {
+        to: ReadTo::Offset {
             file: "/t/a.jsonl".into(),
             bytes,
         },
@@ -38,7 +38,10 @@ fn asked(effects: &[Effect]) -> Vec<(String, TranscriptRef, Option<u64>)> {
             Effect::ReadTitle { name, at, from } => Some((
                 name.to_string(),
                 at.clone(),
-                from.as_ref().map(|from| from.bytes),
+                from.as_ref().and_then(|from| match from {
+                    ReadTo::Offset { bytes, .. } => Some(*bytes),
+                    ReadTo::Database { .. } => None,
+                }),
             )),
             _ => None,
         })

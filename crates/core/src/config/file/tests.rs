@@ -208,3 +208,45 @@ fn a_folder_that_went_since_it_was_looked_at_is_refused() {
     assert!(matches!(err, AddError::Gone(_)), "{err}");
     assert_eq!(home.text(), "# mine\n");
 }
+
+#[test]
+fn setting_default_harness_splices_every_table_shape_and_preserves_other_bytes() {
+    let id = |s: &str| s.parse::<crate::ports::HarnessId>().expect("id");
+    for (before, target, expected) in [
+        ("", "agy", "[harness]\ndefault = \"agy\"\n"),
+        (
+            "[theme]\naccent = \"red\"\n",
+            "agy",
+            "[theme]\naccent = \"red\"\n\n[harness]\ndefault = \"agy\"\n",
+        ),
+        (
+            "[harness]\ndefault = \"claude\"\n",
+            "agy",
+            "[harness]\ndefault = \"agy\"\n",
+        ),
+        (
+            "[harness.claude]\npermission_mode = \"auto\"\n",
+            "agy",
+            "[harness]\ndefault = \"agy\"\n\n[harness.claude]\npermission_mode = \"auto\"\n",
+        ),
+        (
+            "[repos]\ndirs = [\"~/repos\"]\n\n[harness.claude]\npermission_mode = \"auto\"\n",
+            "agy",
+            "[repos]\ndirs = [\"~/repos\"]\n\n[harness]\ndefault = \"agy\"\n\n[harness.claude]\npermission_mode = \"auto\"\n",
+        ),
+        ("[harness]\n", "agy", "[harness]\ndefault = \"agy\"\n"),
+        (
+            "harness.claude.permission_mode = \"auto\"\n",
+            "agy",
+            "harness.default = \"agy\"\nharness.claude.permission_mode = \"auto\"\n",
+        ),
+    ] {
+        let out = with_default_harness(before, &format!("\"{target}\"")).expect("splices");
+        assert_eq!(out, expected, "before={before:?}");
+        let parsed = Config::parse(&out, Some(Path::new("/home/u"))).expect("parses");
+        assert_eq!(parsed.harnesses.default_harness(), Some(&id(target)));
+    }
+    let inline = with_default_harness("harness = { claude = {} }\n", "\"agy\"").expect("inline");
+    let parsed = Config::parse(&inline, None).expect("parses");
+    assert_eq!(parsed.harnesses.default_harness(), Some(&id("agy")));
+}

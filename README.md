@@ -3,11 +3,11 @@
 
 Allows you to run and orchestrate coding agents within a TUI and CLI. Each one gets its own git worktree with persisted sessions.
 
-Only [Claude Code](https://code.claude.com) is supported at the moment.
+Supports [Claude Code](https://code.claude.com) and [Antigravity CLI (`agy`)](https://antigravity.google).
 
 ## Installation
 
-You will need `git` and `claude`. [`gh`](https://cli.github.com/) is optional and is used for pull requests.
+You will need `git` and `claude` or `agy`. [`gh`](https://cli.github.com/) is optional and is used for pull requests.
 
 Download the [latest release](https://github.com/DanielGilchrist/agent/releases/latest) to somewhere on your `PATH`
 ```sh
@@ -153,6 +153,7 @@ Environment variables start with that name in capitals, with any `-` changed to 
 | `AGENT_WORKTREES` | `INTERN_WORKTREES` | Where to keep worktrees |
 | `AGENT_RUNTIME_DIR` | `INTERN_RUNTIME_DIR` | Where to keep sockets. Has to be a short path |
 | `AGENT_CLAUDE` | `INTERN_CLAUDE` | The `claude` to run, if it isn't the one on your `PATH` |
+| `AGENT_AGY` | `INTERN_AGY` | The `agy` to run, if it isn't the one on your `PATH` |
 | `AGENT_SESSION` | `INTERN_SESSION` | Set inside each agent to its name |
 
 Set the first two before you start any agents, since agents are only found where they were made.
@@ -187,19 +188,35 @@ The TUI lists repos you have used. `p` adds a repo, or a folder of them, by its 
 dirs = ["~/repos", "~/.config"]
 ```
 
-### Claude Code
+### Harnesses
 ```toml
+[harness]
+default = "claude"
+
 [harness.claude]
 permission_mode = "auto"
 add_dirs = ["~/notes"]
 quick_model = "haiku"
+
+[harness.agy]
+mode = "auto"
+model = "gemini-helium-high"
+effort = "high"
+quick_model = "gemini-helium-low"
+add_dirs = ["~/notes"]
+sandbox = false
 ```
 
 | | |
 |---|---|
+| `default` | Default harness for new agents (`claude` or `agy`). Switch per agent in the TUI form or with `--harness` |
 | `permission_mode` | Passed to `claude --permission-mode`. Claude Code's own setting by default |
+| `mode` | Passed to `agy --mode` (`accept-edits`, `auto` or `plan`) |
+| `model` | Passed to `agy --model` |
+| `effort` | Passed to `agy --effort` (`none`, `low`, `medium`, `high`, `xhigh` or `max`) |
 | `add_dirs` | Directories agents can use besides their worktree |
-| `quick_model` | The model for small jobs like naming an agent. `haiku` by default |
+| `quick_model` | The model for small jobs like naming an agent (`haiku` for Claude, `gemini-helium-low` for `agy`) |
+| `sandbox` | Passed to `agy --sandbox` |
 
 ### Colours
 ```toml

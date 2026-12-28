@@ -945,6 +945,36 @@ pub fn harness_for<'a>(svc: Services<'a>, name: &SessionName) -> Result<&'a dyn 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessAvailability {
+    Installed,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedHarness {
+    pub id: HarnessId,
+    pub availability: HarnessAvailability,
+}
+
+/// Checks which registered harnesses can currently be executed. Advisory for
+/// UI pickers; [`Installed::find`] remains the authoritative launch check.
+pub fn detect_harnesses(harnesses: &dyn Harnesses) -> Vec<DetectedHarness> {
+    let path = std::env::var_os("PATH");
+    harnesses
+        .all()
+        .into_iter()
+        .map(|h| DetectedHarness {
+            id: h.id().clone(),
+            availability: if can_run(h.program(), path.as_deref()) {
+                HarnessAvailability::Installed
+            } else {
+                HarnessAvailability::Missing
+            },
+        })
+        .collect()
+}
+
 /// A harness whose program was found. A launch takes one, so what comes before
 /// it (a new worktree, stopping the old session) isn't done for an agent that
 /// can't start.
@@ -1164,7 +1194,8 @@ fn resurrect_in(svc: Services<'_>, session: &SessionName, cwd: Option<PathBuf>) 
     }
     if let Some(landed) = moving::landed(svc, session) {
         let at = landed.finish(svc)?;
-        return start_settled(svc, &at, svc.harnesses.default_harness(), None);
+        let harness = harness_for(svc, &at.at().name())?;
+        return start_settled(svc, &at, harness, None);
     }
     let mark = mark_resurrection(svc, session)?;
     let word = svc.host.start_detached(session).map_err(Error::from);

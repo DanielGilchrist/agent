@@ -9,7 +9,16 @@ use crate::worker::Making;
 /// `⏎` in the box `N` opens, which stays until the agent is made.
 pub(super) fn start(m: &mut Model) -> Vec<Effect> {
     m.overlay = Overlay::Talk(Recipient::NoRepo);
-    let Errand::Editing { text, .. } = &mut m.errand else {
+    let Some(harness) = m.errand_harness().cloned() else {
+        m.error("no installed harness found on PATH");
+        return Vec::new();
+    };
+    let Errand::Editing {
+        text,
+        harness: picked,
+        ..
+    } = &mut m.errand
+    else {
         return Vec::new();
     };
     let task = match text.as_str().parse::<Prompt>() {
@@ -20,11 +29,16 @@ pub(super) fn start(m: &mut Model) -> Vec<Effect> {
         }
     };
     let text = std::mem::take(text);
+    let picked = picked.clone();
     let ticket = m.ticket();
-    m.errand = Errand::Starting { text, ticket };
+    m.errand = Errand::Starting {
+        text,
+        ticket,
+        harness: picked,
+    };
     vec![Effect::Make(Making {
         task,
-        harness: m.harness.clone(),
+        harness,
         ticket,
     })]
 }
@@ -34,8 +48,12 @@ pub(super) fn on_made(
     ticket: Ticket,
     result: Result<Startable, Cause>,
 ) -> Vec<Effect> {
-    let text = match &mut m.errand {
-        Errand::Starting { text, ticket: t } if *t == ticket => std::mem::take(text),
+    let (text, harness) = match &mut m.errand {
+        Errand::Starting {
+            text,
+            ticket: t,
+            harness,
+        } if *t == ticket => (std::mem::take(text), harness.clone()),
         Errand::Starting { .. } | Errand::Editing { .. } => return Vec::new(),
     };
     let backgrounded = m
@@ -67,6 +85,7 @@ pub(super) fn on_made(
             m.errand = Errand::Editing {
                 text,
                 failed: Some(why),
+                harness,
             };
             Vec::new()
         }

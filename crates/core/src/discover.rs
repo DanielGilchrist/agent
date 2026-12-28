@@ -18,7 +18,9 @@ use crate::paths::{
     AgentWorktree, Layout, OwnFolder, RepoRoot, Unlink, WorktreeState, is_hidden, normalise,
     resolved,
 };
-use crate::ports::{AgentRecord, HostError, RepoWorktrees, SessionHost, SessionInfo, Store, Vcs};
+use crate::ports::{
+    AgentRecord, HarnessId, HostError, RepoWorktrees, SessionHost, SessionInfo, Store, Vcs,
+};
 use crate::process::{CommandError, parallel_map};
 use crate::tenancy::{self, Occupant, SessionListing, Site, Stray, Tenancy};
 
@@ -182,6 +184,25 @@ impl SeenFolder {
     }
 }
 
+/// What the record kept under a site's name says about its harness and home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeenRecord {
+    Own(HarnessId),
+    Unplaced(HarnessId),
+}
+
+impl SeenRecord {
+    pub fn harness(&self) -> &HarnessId {
+        match self {
+            Self::Own(id) | Self::Unplaced(id) => id,
+        }
+    }
+
+    fn is_own(&self) -> bool {
+        matches!(self, Self::Own(_))
+    }
+}
+
 /// Everything discovery saw, before it's joined into a [`Snapshot`].
 #[derive(Debug)]
 #[cfg_attr(any(test, feature = "testing"), derive(Default))]
@@ -191,8 +212,8 @@ pub struct Observation {
     pub folders: Vec<SeenFolder>,
     /// What the conversations of main checkouts are called.
     pub titles: HashMap<SessionName, GivenTitle>,
-    /// The checkouts and folders whose name's record says it is theirs.
-    pub recorded: HashSet<PathBuf>,
+    /// Records belonging to each checkout or folder path.
+    pub recorded: HashMap<PathBuf, SeenRecord>,
     pub warnings: Vec<Warning>,
 }
 
@@ -280,7 +301,7 @@ pub fn observe(
             .into_iter()
             .map(|folder| SeenFolder::look(store, layout, folder))
             .collect(),
-        recorded: HashSet::new(),
+        recorded: HashMap::new(),
         warnings,
     };
     let in_repos = seen.in_repos(layout, limit, &mut Vec::new());
@@ -289,8 +310,10 @@ pub fn observe(
     let sites: Vec<Site> = sites.chain(folders.map(Site::NoRepo)).collect();
     seen.recorded = sites
         .into_iter()
-        .filter(|site| tenancy::has_record(store, layout, site))
-        .map(|site| site.path().to_path_buf())
+        .filter_map(|site| {
+            let seen = tenancy::seen_record(store, layout, &site)?;
+            Some((site.path().to_path_buf(), seen))
+        })
         .collect();
     Ok(seen)
 }
@@ -775,7 +798,8 @@ pub fn assemble(
         let site = found.site();
         let occupant: Occupant = match obs.sessions.tenancy(&site) {
             Tenancy::Ours(session) => {
-                claims.claim(found, &session.into());
+                let seen = obs.recorded.get(site.path());
+                claims.claim(found, &session.into(), seen);
                 continue;
             }
             Tenancy::Theirs { at } => {
@@ -785,14 +809,19 @@ pub fn assemble(
             Tenancy::Unplaced(session) => session.into(),
             Tenancy::Vacant(vacancy) => vacancy.into(),
         };
-        if obs.recorded.contains(site.path()) {
-            claims.claim(found, &occupant);
+        if obs
+            .recorded
+            .get(site.path())
+            .is_some_and(SeenRecord::is_own)
+        {
+            claims.claim(found, &occupant, obs.recorded.get(site.path()));
         } else {
             unproven.push((found, occupant));
         }
     }
     for (found, occupant) in unproven {
-        claims.claim(found, &occupant);
+        let seen = obs.recorded.get(found.site().path());
+        claims.claim(found, &occupant, seen);
     }
 
     let checkouts: Vec<(&RepoRoot, &Worktree, Checkout)> = obs
@@ -1030,7 +1059,7 @@ struct Claims<'a> {
 
 impl Claims<'_> {
     /// Shows the site under its name, or hides it if the name is taken.
-    fn claim(&mut self, found: Found<'_>, occupant: &Occupant) {
+    fn claim(&mut self, found: Found<'_>, occupant: &Occupant, record: Option<&SeenRecord>) {
         let site = found.site();
         let name = site.name();
         match self.holders.entry(name.clone()) {
@@ -1041,7 +1070,11 @@ impl Claims<'_> {
             hash_map::Entry::Vacant(free) => {
                 free.insert(site.path().to_path_buf());
                 let (key, kind) = found.shown(self.limit, self.titles, occupant.session());
-                self.add(key, Entry::new(name, kind));
+                let mut entry = Entry::new(name, kind);
+                if let Some(record) = record {
+                    entry.set_harness(record.harness().clone());
+                }
+                self.add(key, entry);
             }
         }
     }

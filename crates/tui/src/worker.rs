@@ -65,6 +65,14 @@ pub enum Msg {
     Paste(String),
     Resize,
     Snapshot(Result<(Snapshot, Vec<String>), Cause>),
+    HarnessesDetected {
+        ticket: Ticket,
+        installed: Vec<HarnessId>,
+    },
+    DefaultHarnessSet {
+        ticket: Ticket,
+        result: Result<(HarnessId, agent_core::config::SavedHarness), Cause>,
+    },
     Launched {
         ticket: Ticket,
         result: Result<Arrived, Cause>,
@@ -374,6 +382,16 @@ pub enum Job {
         root: PathBuf,
         ticket: Ticket,
     },
+    /// Probe which registered harnesses are currently installed.
+    DetectHarnesses {
+        ticket: Ticket,
+    },
+    /// Save `[harness] default` to the config file.
+    SetDefaultHarness {
+        id: HarnessId,
+        home: Option<PathBuf>,
+        ticket: Ticket,
+    },
     Kill(Kill),
     PlanRemoval {
         target: Removable,
@@ -452,7 +470,9 @@ impl Job {
             | Self::OpenGroup(_)
             | Self::Reply { .. }
             | Self::PasteImage { .. }
-            | Self::Run { .. } => false,
+            | Self::Run { .. }
+            | Self::DetectHarnesses { .. }
+            | Self::SetDefaultHarness { .. } => false,
         }
     }
 }
@@ -1763,6 +1783,29 @@ fn send_error(result: ops::Result<()>) -> Result<(), SendError> {
     })
 }
 
+fn detect_harnesses_msg(svc: agent_core::ops::Services<'_>, ticket: Ticket) -> Msg {
+    Msg::HarnessesDetected {
+        ticket,
+        installed: ops::detect_harnesses(svc.harnesses)
+            .into_iter()
+            .filter(|h| h.availability == ops::HarnessAvailability::Installed)
+            .map(|h| h.id)
+            .collect(),
+    }
+}
+
+fn set_default_harness_msg(
+    backend: &Arc<Backend>,
+    id: HarnessId,
+    home: Option<&Path>,
+    ticket: Ticket,
+) -> Msg {
+    let result = agent_core::config::set_default_harness(backend.config.as_ref(), home, &id)
+        .map(|saved| (id, saved))
+        .map_err(|e| Cause::message(e.to_string()));
+    Msg::DefaultHarnessSet { ticket, result }
+}
+
 /// Runs `job`, returning its reply. An action replies later from its own
 /// thread instead.
 fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
@@ -1812,6 +1855,10 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
             result: svc.host.observe(&name).map_err(|e| Cause::of(&e)),
         },
         Job::ReadScrollback { name, root, ticket } => read_scrollback(svc, name, root, ticket),
+        Job::DetectHarnesses { ticket } => detect_harnesses_msg(svc, ticket),
+        Job::SetDefaultHarness { id, home, ticket } => {
+            set_default_harness_msg(backend, id, home.as_deref(), ticket)
+        }
         Job::Kill(kill) => Msg::Done(stop(svc, &kill).map_err(err)),
         Job::PlanRemoval { target, ticket } => Msg::RemovalPlanned {
             ticket,

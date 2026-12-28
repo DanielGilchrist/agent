@@ -1727,7 +1727,7 @@ impl Harness for FakeHarness {
         _: Option<&ReadTo>,
     ) -> Result<Option<TitleRead>, HarnessError> {
         let newest = self.title.lock().expect("lock").clone();
-        let to = ReadTo {
+        let to = ReadTo::Offset {
             file: at.path().into(),
             bytes: 10,
         };

@@ -438,6 +438,7 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
         Overlay::Move(open) => moving::draw(frame, m, open),
         Overlay::Help(help) => drawn.overlay_offset = Some(draw_help(frame, m, help)),
         Overlay::Actions(target) => draw_actions(frame, m, target),
+        Overlay::HarnessPicker(picker) => draw_harness_picker(frame, m, picker),
         Overlay::Talk(Recipient::Agent(to)) => draw_talk(frame, m, to),
         Overlay::Talk(Recipient::NoRepo) => draw_errand(frame, m),
         Overlay::Comment(draft) => {
@@ -644,6 +645,14 @@ fn pane_title(m: &Model, width: usize) -> (Vec<Span<'static>>, Vec<Span<'static>
         }
         (None, _) => title.push(Span::styled(repo_heading(repo).into_owned(), identifier)),
     }
+    if m.harness_mix() == crate::model::HarnessMix::Mixed
+        && let Some(id) = entry.and_then(Entry::harness)
+    {
+        title.push(Span::styled(
+            format!(" · {}", m.harness_label_of(id)),
+            dim(),
+        ));
+    }
     let pull = entry
         .and_then(Entry::head)
         .and_then(Head::branch)
@@ -819,7 +828,7 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
             Reach::Other {
                 enter: Enter::Start(_),
                 ..
-            } => action("⏎", format!("start {} here", m.harness_label)),
+            } => action("⏎", format!("start {} here", m.harness_label())),
             Reach::Other {
                 enter: Enter::Refused(why),
                 ..
@@ -1644,11 +1653,17 @@ fn draw_new(frame: &mut Frame<'_>, m: &Model, form: &NewAgent) {
     let fit = usize::from(frame.area().height.saturating_sub(MARGIN_ROWS + 2));
     let mut lines = Vec::new();
 
+    let active_harness = form
+        .harness
+        .chosen()
+        .or_else(|| m.active_default_harness())
+        .unwrap_or(&m.harness);
+    let harness_label = m.harness_label_of(active_harness);
     let task_rows = TASK_ROWS.min(usize::from(frame.area().height.saturating_sub(14)).max(1));
     lines.extend(task_lines(
         form,
         &fields,
-        &m.harness_label,
+        harness_label,
         field_width,
         task_rows,
     ));
@@ -1693,11 +1708,140 @@ fn draw_new(frame: &mut Frame<'_>, m: &Model, form: &NewAgent) {
         (repo.name().into_owned(), Some(path))
     });
     lines.extend(rows.into_iter().map(indented));
-    if fields.focus == Some(Field::Repo) {
+    lines.extend(harness_section_lines(
+        m,
+        form,
+        &fields,
+        inner,
+        fit.saturating_sub(lines.len()),
+    ));
+    if matches!(fields.focus, Some(Field::Repo | Field::Harness)) {
         // The highlighted row is among the last ones.
         lines.drain(..lines.len().saturating_sub(fit));
     }
     finish_form(frame, m, form, &derived, lines, width);
+}
+
+fn harness_section_lines(
+    m: &Model,
+    form: &NewAgent,
+    fields: &Fields,
+    inner: usize,
+    room: usize,
+) -> Vec<Line<'static>> {
+    if !m.has_harness_picker() {
+        return if matches!(m.detected_harnesses, crate::model::DetectedHarnesses::None) {
+            vec![
+                Line::raw(""),
+                Line::from(vec![
+                    form_indent(),
+                    Span::styled("no installed harness found on PATH", error()),
+                ]),
+            ]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut lines = vec![Line::raw(""), harness_line(m, form, fields, inner)];
+    if fields.focus == Some(Field::Harness) {
+        let rows = m.harness_rows(&form.harness);
+        let can_default = rows.highlighted().is_some_and(|id| id != &m.harness);
+        let reserve = usize::from(can_default);
+        let most = folders::MOST_ROWS.min(room.saturating_sub(lines.len() + reserve));
+        let listed = folders::choices(
+            &rows.rows,
+            rows.at,
+            inner.saturating_sub(8),
+            most,
+            |(id, label)| {
+                let detail = (id == &m.harness).then(|| "default".to_owned());
+                (label.clone(), detail)
+            },
+        );
+        if listed.is_empty() {
+            lines.push(indented(Line::styled("no harness matches", error())));
+        } else {
+            lines.extend(listed.into_iter().map(indented));
+        }
+        if can_default {
+            let prefix = "⌃D sets default in ";
+            let left = inner.saturating_sub(8 + prefix.width());
+            let path = truncate_start(&display_path(&m.config_path, m.home.as_deref()), left);
+            lines.push(indented(Line::styled(format!("{prefix}{path}"), dim())));
+        }
+    }
+    lines
+}
+
+fn harness_line(m: &Model, form: &NewAgent, fields: &Fields, inner: usize) -> Line<'static> {
+    let mut left = vec![fields.label(Field::Harness, "harness")];
+    let typing = fields.focus == Some(Field::Harness);
+    let right = if typing {
+        vec![Span::styled("type to filter", dim())]
+    } else {
+        Vec::new()
+    };
+    if typing {
+        left.push(Span::raw(form.harness.text().to_owned()));
+        left.push(fields.cursor(Field::Harness));
+        if form.harness.text().is_empty()
+            && let Some(id) = form.harness.chosen().or_else(|| m.active_default_harness())
+        {
+            left.push(Span::styled(format!(" {}", m.harness_label_of(id)), dim()));
+        }
+    } else if let Some(id) = form.harness.chosen().or_else(|| m.active_default_harness()) {
+        left.push(Span::raw(m.harness_label_of(id).to_owned()));
+        if m.default_harness_status() == crate::model::DefaultHarness::Missing
+            && form.harness.chosen().is_none()
+        {
+            left.push(Span::styled(
+                format!("  ({} not installed)", m.harness_label()),
+                warning(),
+            ));
+        }
+    }
+    justify(left, right, inner)
+}
+
+fn draw_harness_picker(frame: &mut Frame<'_>, m: &Model, picker: &crate::model::HarnessPicker) {
+    let rows = m.harness_rows(&picker.field);
+    let width = 52.min(frame.area().width.saturating_sub(4));
+    let inner = usize::from(width).saturating_sub(4);
+    let max_rows = usize::from(frame.area().height.saturating_sub(7)).clamp(1, folders::MOST_ROWS);
+    let mut lines = vec![Line::from(vec![
+        Span::styled("filter  ", accent().add_modifier(Modifier::BOLD)),
+        Span::raw(picker.field.text().to_owned()),
+        Span::styled("█", dim()),
+    ])];
+    let listed = folders::choices(&rows.rows, rows.at, inner, max_rows, |(id, label)| {
+        let detail = (id == &m.harness).then(|| "default".to_owned());
+        (label.clone(), detail)
+    });
+    if listed.is_empty() {
+        lines.push(Line::styled("no harness matches", error()));
+    } else {
+        lines.extend(listed);
+    }
+    let can_default = rows.highlighted().is_some_and(|id| id != &m.harness);
+    if can_default {
+        let prefix = "⌃D sets default in ";
+        let left = inner.saturating_sub(prefix.width());
+        let path = truncate_start(&display_path(&m.config_path, m.home.as_deref()), left);
+        lines.push(Line::styled(format!("{prefix}{path}"), dim()));
+    }
+    let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+    let area = centred(frame, width, height);
+    clear_around(frame, area);
+    let mut keys = vec![("⏎", "choose"), ("↑↓", "move")];
+    if can_default {
+        keys.push(("⌃D", "default"));
+    }
+    keys.push(("Esc", "back"));
+    let block = overlay_block("Choose harness", hints(&keys), accent());
+    let inside = block.inner(area);
+    let inside = inside.inner(ratatui::layout::Margin::new(1, 0));
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(lines), inside);
 }
 
 fn indented(mut line: Line<'static>) -> Line<'static> {
@@ -1759,7 +1903,9 @@ fn name_line(
                     NameSource::Task => "from its task".to_string(),
                     NameSource::Made => "already made".to_string(),
                     NameSource::Branch => "from the branch".to_string(),
-                    NameSource::Model => format!("named by {}", m.harness_label),
+                    NameSource::Model => {
+                        format!("named by {}", m.harness_label_of(m.form_harness(form)))
+                    }
                 };
                 source.push(Span::styled(from, dim()));
             }
@@ -1774,7 +1920,11 @@ fn name_line(
         }
         if let NamingState::Asking = form.naming.state {
             source = vec![Span::styled(
-                format!("{} asking {}", spinner(m.clock.wall()), m.harness_label),
+                format!(
+                    "{} asking {}",
+                    spinner(m.clock.wall()),
+                    m.harness_label_of(m.form_harness(form))
+                ),
                 dim(),
             )];
         }
@@ -2122,6 +2272,39 @@ fn repo_line(
     justify(repo, right, inner)
 }
 
+fn harness_form_keys<'a>(m: &Model, form: &'a NewAgent, derived: &Derived) -> Vec<Hint<'a>> {
+    let rows = m.harness_rows(&form.harness);
+    let can_complete = !form.harness.text().is_empty() && rows.at.is_some();
+    let no_harness = matches!(m.detected_harnesses, crate::model::DetectedHarnesses::None);
+    let enter = match &derived.submission {
+        _ if no_harness => None,
+        Submission::Ready(launch) => Some(launch.verb()),
+        Submission::Blocked(Blocked::NoRepo) => Some("choose repo"),
+        Submission::Blocked(Blocked::NoName) => Some("choose name"),
+        Submission::Blocked(_) => None,
+    };
+    let mut keys: Vec<Hint<'_>> = enter.into_iter().map(|d| ranked("⏎", d, 10)).collect();
+    keys.push(if can_complete {
+        ranked("Tab", "complete", 8)
+    } else {
+        ranked("Tab", "next", 4)
+    });
+    keys.extend(folders::choose(rows.rows.len(), rows.at).map(|(k, d)| ranked(k, d, 8)));
+    if rows.highlighted().is_some_and(|id| id != &m.harness) {
+        keys.push(ranked("⌃D", "default", 6));
+    }
+    keys.push(ranked(
+        "Esc",
+        if form.harness.text().is_empty() {
+            "cancel"
+        } else {
+            "clear"
+        },
+        9,
+    ));
+    keys
+}
+
 /// The form's bottom-border hints, dropped least important first to fit
 /// `room` columns.
 fn form_keys<'a>(m: &Model, form: &'a NewAgent, derived: &Derived, room: usize) -> Vec<Span<'a>> {
@@ -2144,35 +2327,46 @@ fn form_keys<'a>(m: &Model, form: &'a NewAgent, derived: &Derived, room: usize) 
     if let Some(open) = form.repo.folders().open() {
         return self::hints(&folders::keys(open, form.repo.text()));
     }
-    let enter = match &derived.submission {
-        Submission::Ready(launch) => Some(launch.verb()),
-        Submission::Blocked(Blocked::NoRepo) if form.focus != Field::Repo => Some("choose repo"),
-        Submission::Blocked(Blocked::NoName) if form.focus != Field::Name => Some("choose name"),
-        Submission::Blocked(_) => None,
-    };
-    let mut hints: Vec<Hint<'_>> = Vec::new();
-    hints.extend(enter.map(|enter| ranked("⏎", enter, 9)));
-    let path = form.focus == Field::Repo && form.repo.completable(m).is_some();
-    hints.push(if path {
-        ranked("Tab", "complete", 8)
+    let mut hints: Vec<Hint<'_>> = if form.focus == Field::Harness {
+        harness_form_keys(m, form, derived)
     } else {
-        let next = if form.enter_goes_on(&derived.submission) {
-            "⏎/Tab"
-        } else {
-            "Tab"
+        let no_harness = matches!(m.detected_harnesses, crate::model::DetectedHarnesses::None);
+        let enter = match &derived.submission {
+            _ if no_harness => None,
+            Submission::Ready(launch) => Some(launch.verb()),
+            Submission::Blocked(Blocked::NoRepo) if form.focus != Field::Repo => {
+                Some("choose repo")
+            }
+            Submission::Blocked(Blocked::NoName) if form.focus != Field::Name => {
+                Some("choose name")
+            }
+            Submission::Blocked(_) => None,
         };
-        ranked(next, "next", 4)
-    });
-    let choose = folders::choose(derived.repos.rows.len(), derived.repos.at);
-    hints.extend(choose.map(|(keys, does)| ranked(keys, does, 8)));
-    hints.extend(path.then(|| ranked("⇧Tab", "back", 7)));
-    if form.kind.first_field() == FirstField::Prompt {
-        if form.focus == Field::Task {
-            hints.push(ranked("⌃J", "newline", 5));
+        let mut keys: Vec<Hint<'_>> = Vec::new();
+        keys.extend(enter.map(|enter| ranked("⏎", enter, 9)));
+        let path = form.focus == Field::Repo && form.repo.completable(m).is_some();
+        keys.push(if path {
+            ranked("Tab", "complete", 8)
+        } else {
+            let next = if form.enter_goes_on(&derived.submission) {
+                "⏎/Tab"
+            } else {
+                "Tab"
+            };
+            ranked(next, "next", 4)
+        });
+        let choose = folders::choose(derived.repos.rows.len(), derived.repos.at);
+        keys.extend(choose.map(|(k, d)| ranked(k, d, 8)));
+        keys.extend(path.then(|| ranked("⇧Tab", "back", 7)));
+        if form.kind.first_field() == FirstField::Prompt {
+            if form.focus == Field::Task {
+                keys.push(ranked("⌃J", "newline", 5));
+            }
+            keys.push(ranked("⌃E", "open in $EDITOR", 3));
         }
-        hints.push(ranked("⌃E", "open in $EDITOR", 3));
-    }
-    hints.push(ranked("Esc", "cancel", 9));
+        keys.push(ranked("Esc", "cancel", 9));
+        keys
+    };
     let used = |hints: &[Hint<'_>]| hints.iter().map(|h| line_width(&h.spans)).sum::<usize>();
     while hints.len() > 2 && used(&hints) > room {
         let lowest = hints
@@ -3413,7 +3607,7 @@ impl<'a> Typed<'a> {
 
 fn draw_errand(frame: &mut Frame<'_>, m: &Model) {
     let (text, failed, sending) = match &m.errand {
-        Errand::Editing { text, failed } => (text, failed.as_ref(), false),
+        Errand::Editing { text, failed, .. } => (text, failed.as_ref(), false),
         Errand::Starting { text, .. } => (text, None, true),
     };
     let typed = Typed::of(text, frame.area());
@@ -3431,9 +3625,21 @@ fn draw_errand(frame: &mut Frame<'_>, m: &Model) {
         (says("Starting one-off…"), hints(&[("Esc", "close")]))
     } else {
         let start = (!text.is_blank()).then_some(("⏎", "start"));
+        let switch = m.has_harness_picker().then_some(("Tab", "harness"));
         let rest = [("alt-⏎", "newline"), ("⌃E", "edit"), ("Esc", "close")];
-        let keys: Vec<_> = start.into_iter().chain(rest).collect();
-        (says("New one-off"), hints(&keys))
+        let keys: Vec<_> = start.into_iter().chain(switch).chain(rest).collect();
+        let title = if m.has_harness_picker()
+            && let Some(id) = m.errand_harness()
+        {
+            std::borrow::Cow::Owned(format!(
+                "{} · {}",
+                says("New one-off"),
+                m.harness_label_of(id)
+            ))
+        } else {
+            says("New one-off")
+        };
+        (title, hints(&keys))
     };
     let block = overlay_block(&title, keys, dim());
     let inside = block.inner(area);

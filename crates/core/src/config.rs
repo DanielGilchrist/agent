@@ -41,7 +41,10 @@ use crate::theme::{RawTheme, Theme, ThemeError};
 
 mod file;
 
-pub use file::{AddError, ReadError, Saved, SavedEntry, add_source, read};
+pub use file::{
+    AddError, ReadError, Saved, SavedEntry, SavedHarness, SetDefaultError, add_source, read,
+    set_default_harness,
+};
 
 /// A key of the `[keys]` table. A new field is added to `ALL`, to
 /// `Keys::binding`, `Keys::with`, `Display` and the parse in `RawKeys`, and
@@ -300,21 +303,61 @@ pub enum KeysTable {
     Present,
 }
 
-/// The `[harness.<id>]` tables, unread: what a harness can be told is its
-/// adapter's to say, which takes its own and parses it.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(transparent)]
-pub struct HarnessTables(HashMap<HarnessId, toml::Table>);
+/// The `[harness]` table: an optional `default` harness id and unread
+/// `[harness.<id>]` tables, which each adapter takes and parses.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HarnessTables {
+    default: Option<HarnessId>,
+    tables: HashMap<HarnessId, toml::Table>,
+}
+
+impl<'de> Deserialize<'de> for HarnessTables {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error;
+        let mut raw = toml::Table::deserialize(deserializer)?;
+        let default = match raw.remove("default") {
+            Some(toml::Value::String(id)) => {
+                Some(id.parse::<HarnessId>().map_err(D::Error::custom)?)
+            }
+            Some(_) => return Err(D::Error::custom("harness.default must be a string")),
+            None => None,
+        };
+        let mut tables = HashMap::with_capacity(raw.len());
+        for (key, value) in raw {
+            let id = key.parse::<HarnessId>().map_err(D::Error::custom)?;
+            let toml::Value::Table(table) = value else {
+                return Err(D::Error::custom(format!("harness.{id} must be a table")));
+            };
+            tables.insert(id, table);
+        }
+        Ok(Self { default, tables })
+    }
+}
 
 impl HarnessTables {
+    pub fn default_harness(&self) -> Option<&HarnessId> {
+        self.default.as_ref()
+    }
+
+    pub fn take_default(&mut self) -> Option<HarnessId> {
+        self.default.take()
+    }
+
+    pub fn set_default(&mut self, id: HarnessId) {
+        self.default = Some(id);
+    }
+
     /// The table of `id`, empty when the config has none.
     pub fn take(&mut self, id: &HarnessId) -> toml::Table {
-        self.0.remove(id).unwrap_or_default()
+        self.tables.remove(id).unwrap_or_default()
     }
 
     /// A harness still here, which nothing took the table of.
     pub fn unclaimed(&self) -> Option<&HarnessId> {
-        self.0.keys().min_by_key(ToString::to_string)
+        self.tables.keys().min_by_key(ToString::to_string)
     }
 }
 
@@ -924,6 +967,34 @@ mod tests {
             err("[repos]\nroots = []")
                 .to_string()
                 .contains("unknown field")
+        );
+    }
+
+    #[test]
+    fn harness_table_reads_an_optional_default_and_per_harness_tables() {
+        let config: Config =
+            "[harness]\ndefault = 'agy'\n[harness.claude]\npermission_mode = 'auto'"
+                .parse()
+                .expect("parses");
+        assert_eq!(
+            config.harnesses.default_harness().map(ToString::to_string),
+            Some("agy".into())
+        );
+        let err = |toml: &str| toml.parse::<Config>().expect_err("fails");
+        assert!(
+            err("[harness]\ndefault = 1")
+                .to_string()
+                .contains("must be a string")
+        );
+        assert!(
+            err("[harness]\ndefault = 'BAD ID'")
+                .to_string()
+                .contains("not a harness id")
+        );
+        assert!(
+            err("[harness]\nclaude = 'auto'")
+                .to_string()
+                .contains("must be a table")
         );
     }
 }

@@ -12,8 +12,8 @@ use super::restart::{Seen, Stops, would_stop};
 use super::stop::{StoppedAgent, Stopping, reserve};
 use super::taken::is_taken;
 use super::{
-    Error, Home, Installed, Launch, Own, Patience, Planned, Result, Services, harness_of, io_error,
-    listable, repo_for, snapshot, start, start_settled,
+    Error, Home, Installed, Launch, Own, Patience, Planned, Result, Services, harness_for,
+    harness_of, io_error, listable, repo_for, snapshot, start, start_settled,
 };
 use crate::brand::says;
 use crate::contents::Inode;
@@ -574,11 +574,14 @@ pub(super) fn move_within(
         Stage::Rest(landed) => {
             let repo = landed.to.root().clone();
             let arrived = landed.finish(svc)?;
+            let name = arrived.at().name();
+            let launch =
+                harness_for(svc, &name).and_then(|h| start_settled(svc, &arrived, h, None));
             Ok(Moved {
                 repo,
                 background: BackgroundFate::NoneFound,
-                new_repo_notice: new_repo_notice(svc, &arrived.at().name()),
-                launch: start_settled(svc, &arrived, svc.harnesses.default_harness(), None),
+                new_repo_notice: new_repo_notice(svc, &name),
+                launch,
             })
         }
     }
@@ -642,7 +645,7 @@ impl<'a> Begun<'a> {
         let put_back = self.take_back().map_err(Error::from).and_then(|back| {
             match (back, was, self.check_folder()) {
                 (Replaced::Done, Presence::Live, Ok(())) => {
-                    let harness = self.svc.harnesses.default_harness();
+                    let harness = harness_for(self.svc, &self.at.name())?;
                     start(self.svc, &self.at, harness, None).map(drop)
                 }
                 (Replaced::Done | Replaced::Changed, _, _) => Ok(()),
@@ -775,11 +778,13 @@ impl Whole {
             }
         };
         let arrived = left.landed.finish_with(svc, Ok(left.leaving))?;
+        let name = arrived.at().name();
+        let launch = harness_for(svc, &name).and_then(|h| start_settled(svc, &arrived, h, None));
         Ok(Moved {
             repo,
             background: left.background,
-            new_repo_notice: new_repo_notice(svc, &arrived.at().name()),
-            launch: start_settled(svc, &arrived, svc.harnesses.default_harness(), None),
+            new_repo_notice: new_repo_notice(svc, &name),
+            launch,
         })
     }
 

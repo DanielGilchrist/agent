@@ -352,6 +352,9 @@ pub enum MainEvent {
     Launched(Launched),
     /// A session began (fresh, resumed or cleared).
     Started,
+    /// A session began and is ready for input, with no startup dialog to wait
+    /// out.
+    Ready,
     /// The context was compacted.
     Compacted,
     Prompted(Input),
@@ -365,6 +368,8 @@ pub enum MainEvent {
     },
     /// The activity ended in an error (rate limited, overloaded…).
     Failed(String),
+    /// The user canceled the active turn.
+    Interrupted,
     /// The session ended.
     Ended,
     Common(Common),
@@ -445,7 +450,7 @@ impl Event {
     fn shows_the_user(&self) -> bool {
         matches!(
             self,
-            Self::Main(MainEvent::Started | MainEvent::Prompted(Input::User(_)))
+            Self::Main(MainEvent::Started | MainEvent::Ready | MainEvent::Prompted(Input::User(_)))
         )
     }
 
@@ -470,7 +475,9 @@ impl Event {
             Self::Subagent(id, SubagentEvent::Common(common)) => {
                 by_subagent(id) && common.answers(&ask.answered_by)
             }
-            Self::Main(MainEvent::Prompted(_) | MainEvent::Failed(_)) => ask.asker == Origin::Main,
+            Self::Main(MainEvent::Prompted(_) | MainEvent::Failed(_) | MainEvent::Interrupted) => {
+                ask.asker == Origin::Main
+            }
             Self::Subagent(id, SubagentEvent::Stopped) => by_subagent(id),
             Self::Subagent(_, SubagentEvent::Launched { tool, .. }) => {
                 ask.answered_by.is_end_of(tool)
@@ -478,6 +485,7 @@ impl Event {
             Self::Main(
                 MainEvent::Launched(_)
                 | MainEvent::Started
+                | MainEvent::Ready
                 | MainEvent::Compacted
                 | MainEvent::Finished { .. }
                 | MainEvent::Ended,
@@ -1105,7 +1113,7 @@ impl Session {
             (Event::Main(MainEvent::Started), session) => Self::Booting {
                 join: session.join(),
             },
-            (Event::Main(MainEvent::Ended), session) => Self::Live {
+            (Event::Main(MainEvent::Ready | MainEvent::Ended), session) => Self::Live {
                 join: session.join(),
             },
             (_, Self::Launched { join, at }) => Self::LaunchReported { join, at },
@@ -1537,7 +1545,7 @@ impl Activity {
         now: SystemTime,
     ) -> State {
         match event {
-            MainEvent::Launched(_) | MainEvent::Started => {
+            MainEvent::Launched(_) | MainEvent::Started | MainEvent::Ready => {
                 self.forget_subagents();
                 self.commands = None;
                 State::Idle
@@ -1577,6 +1585,7 @@ impl Activity {
                 }
             }
             MainEvent::Failed(reason) => State::Failed { reason },
+            MainEvent::Interrupted => State::Interrupted,
             MainEvent::Common(Common::ToolStarted { id, tool, target }) => {
                 let mut tools = running(state);
                 tools.retain(|t| t.id != id);
@@ -5172,5 +5181,16 @@ mod tests {
         }));
         let loaded: Activity = serde_json::from_value(json).expect("loads");
         assert_eq!(running_at_least(&loaded), [("c1", Duration::ZERO)]);
+    }
+
+    #[test]
+    fn ready_clears_booting_immediately_without_waiting_out_boot_quiet() {
+        let launched = run(vec![(20, main(fresh(7)))]);
+        assert!(launched.session.is_booting());
+        assert!(launched.boot(at(21)).is_some());
+        let ready = Activity::next(Some(launched), main(MainEvent::Ready), at(21));
+        assert!(!ready.session.is_booting());
+        assert_eq!(ready.boot(at(21)), None);
+        assert_eq!(ready.state, State::Idle);
     }
 }

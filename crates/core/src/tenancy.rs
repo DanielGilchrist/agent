@@ -162,6 +162,25 @@ pub(crate) fn shown_record(store: &dyn Store, layout: &Layout, site: &Site) -> O
     (home == LaunchDir::Unknown || home.is(site.path())).then_some(record)
 }
 
+/// The harness recorded for `site`, with whether the record explicitly claims
+/// `site` or is unplaced, in a single store read.
+pub(crate) fn seen_record(
+    store: &dyn Store,
+    layout: &Layout,
+    site: &Site,
+) -> Option<crate::discover::SeenRecord> {
+    let (record, home) = record_and_home(store, layout, site)?;
+    if home.is(site.path()) {
+        Some(crate::discover::SeenRecord::Own(record.harness().clone()))
+    } else if home == LaunchDir::Unknown {
+        Some(crate::discover::SeenRecord::Unplaced(
+            record.harness().clone(),
+        ))
+    } else {
+        None
+    }
+}
+
 /// The record kept under an agent's name, as that agent may use it.
 #[derive(Debug)]
 pub(crate) enum OwnRecord {

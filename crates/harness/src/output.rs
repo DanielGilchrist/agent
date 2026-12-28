@@ -159,15 +159,26 @@ impl OutputFile {
 
     /// The last `window` bytes. Only a file with no bytes is no output: one
     /// whose window holds no whole line shows the window.
-    pub(crate) fn tail(mut self, window: u64) -> io::Result<CommandOutput> {
-        let meta = self.file.metadata()?;
-        let Window { bytes, start } = read_window(&mut self.file, meta.len(), window)?;
-        let output = decode(&bytes, start);
-        Ok(match meta.modified() {
-            Ok(modified) => output.changed_at(modified),
-            Err(_) => output,
-        })
+    pub(crate) fn tail(self, window: u64) -> io::Result<CommandOutput> {
+        tail_file(self.file, window)
     }
+}
+
+/// Opens `path` as a regular file without following symlinks and reads its
+/// last [`OUTPUT_BYTES`] bytes on a UTF-8/line boundary.
+pub(crate) fn tail_regular(path: &Path) -> Result<CommandOutput, Refusal> {
+    let file = open_regular(path)?;
+    tail_file(file, OUTPUT_BYTES).map_err(|e| Refusal::Unreadable(e.kind()))
+}
+
+fn tail_file(mut file: File, window: u64) -> io::Result<CommandOutput> {
+    let meta = file.metadata()?;
+    let Window { bytes, start } = read_window(&mut file, meta.len(), window)?;
+    let output = decode(&bytes, start);
+    Ok(match meta.modified() {
+        Ok(modified) => output.changed_at(modified),
+        Err(_) => output,
+    })
 }
 
 /// `path` opened for reading without following a link or waiting on a pipe,

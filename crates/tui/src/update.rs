@@ -360,21 +360,17 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::Activities(activities) => on_activities(m, activities),
-        Msg::Catalogue { searched, warnings } => {
-            on_catalogue(m, searched, warnings);
-            Vec::new()
-        }
+        Msg::Catalogue { searched, warnings } => on_catalogue(m, searched, warnings),
         Msg::ClosedElsewhere { name, closed } => on_closed_elsewhere(m, &name, closed),
         Msg::DirChecked { path, found } => on_dir_checked(m, path, found),
         Msg::FoldersRead { text, found } => on_folders_read(m, text, found),
         Msg::LookedAt { path, kind } => on_looked_at(m, &path, kind),
         Msg::SourceAdded(added) => on_source_added(m, added),
+        Msg::HarnessesDetected { ticket, installed } => on_harnesses_detected(m, ticket, installed),
+        Msg::DefaultHarnessSet { ticket, result } => on_default_harness_set(m, ticket, result),
         Msg::NameSuggested { edit, name } => in_form(m, |form| form.model_named(edit, name)),
         Msg::PullRequestBranch { ticket, result } => on_pull_request_branch(m, ticket, result),
-        Msg::PullRequests { repo, result } => {
-            on_pull_requests(m, repo, result);
-            Vec::new()
-        }
+        Msg::PullRequests { repo, result } => on_pull_requests(m, repo, result),
         Msg::Elsewhere { ticket, found } => on_elsewhere(m, ticket, found),
         Msg::Focus(focus) => on_focus(m, focus),
         Msg::Inspected { name, read } => on_inspected(m, &name, read),
@@ -653,6 +649,13 @@ fn on_paste(m: &mut Model, text: &str) -> Vec<Effect> {
         }
         Overlay::Move(moving) => moving.paste(&pasted_text(text)),
         Overlay::Picker(picker) => picker.field.paste(&pasted_text(text)),
+        Overlay::HarnessPicker(picker) => {
+            picker.field.edit(|t| {
+                for c in sanitize_paste(text).chars().filter(|c| !c.is_control()) {
+                    t.push(c);
+                }
+            });
+        }
         Overlay::Confirm(_)
         | Overlay::Help(_)
         | Overlay::Actions(_)
@@ -697,7 +700,7 @@ fn write(
             Compose::Sending { .. } => return None,
         },
         Recipient::NoRepo => match &mut m.errand {
-            Errand::Editing { text, failed } => (text, Some(failed)),
+            Errand::Editing { text, failed, .. } => (text, Some(failed)),
             Errand::Starting { .. } => return None,
         },
     };
@@ -808,12 +811,13 @@ fn on_snapshot(m: &mut Model, snapshot: Snapshot, warnings: Vec<String>) {
     m.last_warnings = warnings;
 }
 
-fn on_catalogue(m: &mut Model, searched: Vec<Searched>, warnings: Vec<String>) {
+fn on_catalogue(m: &mut Model, searched: Vec<Searched>, warnings: Vec<String>) -> Vec<Effect> {
     m.catalogued = Some(searched);
     if !warnings.is_empty() && warnings != m.catalogue_warnings {
         m.error(first_warning(&warnings, ""));
     }
     m.catalogue_warnings = warnings;
+    Vec::new()
 }
 
 fn on_looked_at(m: &mut Model, path: &Path, kind: Result<SourceKind, Cause>) -> Vec<Effect> {
@@ -905,9 +909,12 @@ fn ask_for_name(m: &mut Model) -> Option<Effect> {
     let prompt = text.parse::<agent_core::names::Prompt>().ok()?;
     form.naming.state = NamingState::Asking;
     let edit = form.naming.edit;
+    let chosen = form.harness.chosen().cloned();
     Some(Effect::SuggestName {
         prompt,
-        harness: m.harness.clone(),
+        harness: chosen
+            .or_else(|| m.active_default_harness().cloned())
+            .unwrap_or_else(|| m.harness.clone()),
         edit,
     })
 }
@@ -4156,7 +4163,132 @@ fn on_overlay_key(m: &mut Model, key: KeyEvent) -> Vec<Effect> {
             Vec::new()
         }
         Overlay::Actions(target) => on_actions_key(m, target, &key),
+        Overlay::HarnessPicker(picker) => on_harness_picker_key(m, picker, &key),
     }
+}
+
+fn on_harnesses_detected(
+    m: &mut Model,
+    ticket: Ticket,
+    installed: Vec<agent_core::ports::HarnessId>,
+) -> Vec<Effect> {
+    if m.harnesses_ticket != Some(ticket) {
+        return Vec::new();
+    }
+    m.harnesses_ticket = None;
+    m.detected_harnesses = crate::model::DetectedHarnesses::from_installed(installed);
+    if !m.has_harness_picker() {
+        match &mut m.overlay {
+            Overlay::New(form) if form.focus == Field::Harness => form.focus = Field::Task,
+            Overlay::HarnessPicker(_) => m.overlay = Overlay::Talk(Recipient::NoRepo),
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+fn on_default_harness_set(
+    m: &mut Model,
+    ticket: Ticket,
+    result: Result<
+        (
+            agent_core::ports::HarnessId,
+            agent_core::config::SavedHarness,
+        ),
+        Cause,
+    >,
+) -> Vec<Effect> {
+    if m.default_harness_ticket != Some(ticket) {
+        return Vec::new();
+    }
+    m.default_harness_ticket = None;
+    match result {
+        Ok((id, saved)) => {
+            let label = m.harness_label_of(&id).to_owned();
+            let where_ = crate::view::display_path(&m.config_path, m.home.as_deref());
+            m.set_harness(id);
+            match saved {
+                agent_core::config::SavedHarness::Changed => {
+                    m.info(format!("default harness set to {label} in {where_}"));
+                }
+                agent_core::config::SavedHarness::AlreadyDefault => {
+                    m.info(format!("default harness is already {label}"));
+                }
+            }
+        }
+        Err(why) => m.error(why.says(m)),
+    }
+    Vec::new()
+}
+
+fn on_harness_picker_key(
+    m: &mut Model,
+    mut picker: crate::model::HarnessPicker,
+    key: &KeyEvent,
+) -> Vec<Effect> {
+    if let Some(by) = choosing(key) {
+        let rows = m.harness_rows(&picker.field);
+        if let Some(to) = stepped(rows.at, by, rows.rows.len()) {
+            picker.field.choose(rows.rows[to].0.clone());
+        }
+        m.overlay = Overlay::HarnessPicker(picker);
+        return Vec::new();
+    }
+    match key.code {
+        KeyCode::Esc => {
+            if picker.field.text().is_empty() {
+                m.overlay = Overlay::Talk(Recipient::NoRepo);
+            } else {
+                picker.field.clear_filter();
+                m.overlay = Overlay::HarnessPicker(picker);
+            }
+        }
+        KeyCode::Enter => {
+            if let Some(id) = m.highlighted_harness(&picker.field) {
+                m.errand.set_harness(id);
+                m.overlay = Overlay::Talk(Recipient::NoRepo);
+            } else {
+                m.info("no harness matches");
+                m.overlay = Overlay::HarnessPicker(picker);
+            }
+        }
+        _ if ctrl(key, 'd') => {
+            if let Some(id) = m
+                .highlighted_harness(&picker.field)
+                .filter(|id| id != &m.harness)
+            {
+                let ticket = m.ticket();
+                m.default_harness_ticket = Some(ticket);
+                m.overlay = Overlay::HarnessPicker(picker);
+                return vec![Effect::Job(Job::SetDefaultHarness {
+                    id,
+                    home: m.home.clone(),
+                    ticket,
+                })];
+            }
+            m.overlay = Overlay::HarnessPicker(picker);
+        }
+        _ if ctrl(key, 'u') => {
+            picker.field.clear_filter();
+            m.overlay = Overlay::HarnessPicker(picker);
+        }
+        _ if ctrl(key, 'w') => {
+            picker.field.edit(delete_word);
+            m.overlay = Overlay::HarnessPicker(picker);
+        }
+        KeyCode::Backspace => {
+            picker.field.edit(|t| {
+                t.pop();
+            });
+            m.overlay = Overlay::HarnessPicker(picker);
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => {
+            picker.field.edit(|t| t.push(c));
+            m.overlay = Overlay::HarnessPicker(picker);
+        }
+        _ => m.overlay = Overlay::HarnessPicker(picker),
+    }
+    Vec::new()
 }
 
 /// The editing keys the send box and the comment box share. Up and down
@@ -4238,6 +4370,14 @@ fn on_talk_key(m: &mut Model, to: Recipient, key: &KeyEvent) -> Vec<Effect> {
                 Recipient::Agent(name) => talk(m, name),
                 Recipient::NoRepo => no_repo::start(m),
             };
+        }
+        (KeyCode::Tab, Recipient::NoRepo) if m.has_harness_picker() => {
+            let mut picker = crate::model::HarnessPicker::default();
+            if let Some(id) = m.errand.harness().cloned() {
+                picker.field.choose(id);
+            }
+            m.overlay = Overlay::HarnessPicker(picker);
+            return Vec::new();
         }
         (_, Recipient::Agent(name)) if ctrl(key, 'v') => {
             let name = name.clone();
@@ -4417,7 +4557,7 @@ fn on_pull_requests(
     m: &mut Model,
     repo: RepoRoot,
     result: Result<Vec<agent_core::ports::BranchPullRequest>, Unavailable>,
-) {
+) -> Vec<Effect> {
     let name = repo.name().into_owned();
     if let Some(failed) = m.pulls.answered(repo, m.clock.mono(), result)
         && failed.kind != Unlisted::NotHosted
@@ -4427,6 +4567,7 @@ fn on_pull_requests(
             failed.cause.first_line(m)
         ));
     }
+    Vec::new()
 }
 
 /// GitHub answered the lookup `ticket` asked, for the switcher or the form,
@@ -4545,7 +4686,8 @@ fn type_into(form: &mut NewAgent, c: char) {
         Field::Name if c.is_whitespace() => form.name.push('-'),
         Field::Name if !c.is_control() => form.name.push(c),
         Field::Repo if !c.is_control() => form.repo.edit(|text| text.push(c)),
-        Field::Task | Field::Name | Field::Repo => {}
+        Field::Harness if !c.is_control() => form.harness.edit(|text| text.push(c)),
+        Field::Task | Field::Name | Field::Repo | Field::Harness => {}
     }
 }
 
@@ -4618,6 +4760,37 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
         }
         return Vec::new();
     }
+    if let Some(by) = choosing(key).filter(|_| form.focus == Field::Harness) {
+        let rows = m.harness_rows(&form.harness);
+        if let Some(to) = stepped(rows.at, by, rows.rows.len()) {
+            let id = rows.rows[to].0.clone();
+            edit_form(m, |form| form.harness.choose(id));
+        }
+        return Vec::new();
+    }
+    let harness_fields = m.harness_fields();
+    if form.focus == Field::Harness && ctrl(key, 'd') {
+        if let Some(id) = m
+            .highlighted_harness(&form.harness)
+            .filter(|id| id != &m.harness)
+        {
+            let ticket = m.ticket();
+            m.default_harness_ticket = Some(ticket);
+            return vec![Effect::Job(Job::SetDefaultHarness {
+                id,
+                home: m.home.clone(),
+                ticket,
+            })];
+        }
+        return Vec::new();
+    }
+    if form.focus == Field::Harness && key.code == KeyCode::Esc && !form.harness.text().is_empty() {
+        edit_form(m, |form| form.harness.clear_filter());
+        return Vec::new();
+    }
+    let tab_complete = (form.focus == Field::Harness && !form.harness.text().is_empty())
+        .then(|| m.highlighted_harness(&form.harness))
+        .flatten();
     match key.code {
         KeyCode::Esc => m.overlay = Overlay::None,
         KeyCode::Enter if !alt => return submit(m),
@@ -4626,49 +4799,70 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
             edit_form(m, |form| form.focus = Field::Task);
             return vec![Effect::EditTask(task)];
         }
-        _ => edit_form(m, |form| match key.code {
-            KeyCode::Enter
-                if form.focus == Field::Task && form.kind.first_field() == FirstField::Prompt =>
-            {
-                form.task.push('\n');
+        KeyCode::Tab => {
+            if let Some(id) = tab_complete {
+                edit_form(m, |form| form.harness.choose(id));
+            } else {
+                edit_form(m, |form| {
+                    if form.focus == Field::Harness && !form.harness.text().is_empty() {
+                        form.harness.clear_filter();
+                    }
+                    form.focus = form.focus.next_for(harness_fields);
+                });
             }
-            _ if ctrl(key, 'j')
-                && form.focus == Field::Task
-                && form.kind.first_field() == FirstField::Prompt =>
-            {
-                form.task.push('\n');
-            }
-            _ if ctrl(key, 'r') => form.name.clear(),
-            _ if ctrl(key, 'u') => match form.focus {
-                Field::Task => form.task.clear(),
-                Field::Name => form.name.clear(),
-                Field::Repo => form.repo = PathField::default(),
-            },
-            _ if ctrl(key, 'w') => match form.focus {
-                Field::Task => delete_word(&mut form.task),
-                Field::Name => delete_word(&mut form.name),
-                Field::Repo => form.repo.edit(delete_word),
-            },
-            KeyCode::Tab => form.focus = form.focus.next(),
-            KeyCode::BackTab => form.focus = form.focus.previous(),
-            KeyCode::Backspace => match form.focus {
-                Field::Task => {
-                    form.task.pop();
-                }
-                Field::Name => {
-                    form.name.pop();
-                }
-                Field::Repo => form.repo.edit(|text| {
-                    text.pop();
-                }),
-            },
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                type_into(form, c);
-            }
-            _ => {}
-        }),
+        }
+        _ => edit_form(m, |form| edit_new_key(form, key, harness_fields)),
     }
     Vec::new()
+}
+
+fn edit_new_key(form: &mut NewAgent, key: &KeyEvent, harness_fields: crate::model::HarnessFields) {
+    match key.code {
+        KeyCode::Enter
+            if form.focus == Field::Task && form.kind.first_field() == FirstField::Prompt =>
+        {
+            form.task.push('\n');
+        }
+        _ if ctrl(key, 'j')
+            && form.focus == Field::Task
+            && form.kind.first_field() == FirstField::Prompt =>
+        {
+            form.task.push('\n');
+        }
+        _ if ctrl(key, 'r') => form.name.clear(),
+        _ if ctrl(key, 'u') => match form.focus {
+            Field::Task => form.task.clear(),
+            Field::Name => form.name.clear(),
+            Field::Repo => form.repo = PathField::default(),
+            Field::Harness => form.harness.clear_filter(),
+        },
+        _ if ctrl(key, 'w') => match form.focus {
+            Field::Task => delete_word(&mut form.task),
+            Field::Name => delete_word(&mut form.name),
+            Field::Repo => form.repo.edit(delete_word),
+            Field::Harness => form.harness.edit(delete_word),
+        },
+        KeyCode::Tab => form.focus = form.focus.next_for(harness_fields),
+        KeyCode::BackTab => form.focus = form.focus.previous_for(harness_fields),
+        KeyCode::Backspace => match form.focus {
+            Field::Task => {
+                form.task.pop();
+            }
+            Field::Name => {
+                form.name.pop();
+            }
+            Field::Repo => form.repo.edit(|text| {
+                text.pop();
+            }),
+            Field::Harness => form.harness.edit(|text| {
+                text.pop();
+            }),
+        },
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            type_into(form, c);
+        }
+        _ => {}
+    }
 }
 
 /// Does what the form's check says ⏎ does: create the agent, start its
@@ -4681,9 +4875,32 @@ fn submit(m: &mut Model) -> Vec<Effect> {
     };
     let derived = m.derive(form);
     if form.enter_goes_on(&derived.submission) {
-        edit_form(m, |form| form.focus = form.focus.next());
+        let harness_fields = m.harness_fields();
+        edit_form(m, |form| form.focus = form.focus.next_for(harness_fields));
         return Vec::new();
     }
+    if matches!(m.detected_harnesses, crate::model::DetectedHarnesses::None) {
+        if let Overlay::New(form) = &mut m.overlay {
+            form.error = Some(Cause::message(
+                "no installed harness found on PATH".to_owned(),
+            ));
+        }
+        return Vec::new();
+    }
+    let chosen_harness = if let Some(id) = form.harness.chosen() {
+        Some(id.clone())
+    } else if !form.harness.text().is_empty() {
+        m.highlighted_harness(&form.harness)
+    } else {
+        m.active_default_harness().cloned()
+    };
+    let Some(chosen_harness) = chosen_harness else {
+        if let Overlay::New(form) = &mut m.overlay {
+            form.focus = Field::Harness;
+            form.error = Some(Cause::message("no harness matches".to_owned()));
+        }
+        return Vec::new();
+    };
     let Overlay::New(form) = &mut m.overlay else {
         return Vec::new();
     };
@@ -4727,7 +4944,7 @@ fn submit(m: &mut Model) -> Vec<Effect> {
     });
     vec![Effect::Job(Job::Launch {
         launch,
-        harness: m.harness.clone(),
+        harness: chosen_harness,
         ticket,
     })]
 }
