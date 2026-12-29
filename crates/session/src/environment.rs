@@ -171,6 +171,8 @@ impl ChildEnvironment {
         let kept = self.inherited.into_iter().filter(|(name, _)| {
             name.to_str().is_none_or(|name| {
                 name != AUTH_SOCK
+                    && name != agent_core::command::variable("FOREGROUND")
+                    && name != agent_core::command::variable("BACKGROUND")
                     && !DENIED.iter().any(|denied| denied.matches(name))
                     && !own.contains(&name)
             })

@@ -40,7 +40,7 @@ use crate::peer::PeerPolicy;
 use crate::record::{HostCommand, HostLock, HostRecord, LockError, Presence, RecordError};
 use crate::screen::{ScrollbackCap, Vt100Screen};
 
-use self::core::Core;
+use self::core::{Core, CoreParts};
 use self::leftovers::Sweeper;
 use self::listener::{BindError, Listener};
 use self::log::Log;
@@ -149,6 +149,10 @@ pub struct HostConfig {
     /// Whether the owner's terminal is sent the program's clipboard writes.
     /// The starter passes it, since the host never reads the user's config.
     pub osc52: Osc52,
+    /// The terminal colours the starter already knows, so a program that
+    /// asks before any client attaches is answered at once. `None` when
+    /// the starter had no terminal to ask.
+    pub colours: Option<agent_host::Colours>,
     /// The environment the host was started with, which becomes the
     /// program's after [`ChildEnvironment`] has been applied.
     pub inherited: Vec<(OsString, OsString)>,
@@ -288,6 +292,7 @@ fn run(config: HostConfig, ready: &mut Option<File>) -> Result<ExitStatus, HostE
         size,
         scrollback,
         osc52,
+        colours,
         inherited,
         judge,
         timing,
@@ -347,13 +352,16 @@ fn run(config: HostConfig, ready: &mut Option<File>) -> Result<ExitStatus, HostE
     }
 
     let status = Core::new(
-        messages,
         Box::new(Vt100Screen::new(size, scrollback)),
-        Policy { clipboard: osc52 },
         program,
-        sweeper,
-        size,
-        Arc::clone(&shared),
+        CoreParts {
+            inbox: messages,
+            policy: Policy { clipboard: osc52 },
+            sweeper,
+            size,
+            colours,
+            shared: Arc::clone(&shared),
+        },
     )
     .run();
 

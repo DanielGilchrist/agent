@@ -217,6 +217,7 @@ fn host(args: HostArgs) -> Result<()> {
         size,
         scrollback: ScrollbackCap::DEFAULT,
         osc52: args.osc52,
+        colours: agent_session::colours_from_env(),
         inherited: std::env::vars_os().collect(),
         judge: fate,
         timing: Timing::default(),

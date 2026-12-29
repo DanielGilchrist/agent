@@ -2,6 +2,7 @@
 
 mod answer;
 mod client;
+mod colours;
 mod control;
 mod daemon;
 mod egress;
@@ -20,6 +21,7 @@ pub use agent_places::{Fate, Judge};
 pub use client::{
     ClientError, Console, DetachKey, Ended, External, Options, Outer, Seat, Wiring, attach, run,
 };
+pub use colours::{from_env as colours_from_env, hex as colour_hex};
 pub use control::{ANSWER_WITHIN, Control, ControlError};
 pub use daemon::{DaemonError, detach_from_terminal};
 pub use environment::{own_session, session_variable};

@@ -140,6 +140,7 @@ impl Sandbox {
             size: size(24, 80),
             scrollback: ScrollbackCap::DEFAULT,
             osc52: Osc52::Off,
+            colours: None,
             inherited: vec![(
                 OsString::from("PATH"),
                 std::env::var_os("PATH").unwrap_or_default(),

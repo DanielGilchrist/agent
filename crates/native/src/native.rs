@@ -57,6 +57,7 @@ pub struct Native {
     osc52: Osc52,
     detach: Detach,
     is_tui: fn(&[String]) -> bool,
+    colours: Option<agent_host::Colours>,
 }
 
 impl Native {
@@ -79,7 +80,15 @@ impl Native {
             osc52,
             detach,
             is_tui,
+            colours: None,
         }
+    }
+
+    /// Colours the host answers with before a client has said its own.
+    #[must_use]
+    pub fn with_colours(mut self, colours: Option<agent_host::Colours>) -> Self {
+        self.colours = colours;
+        self
     }
 
     fn socket(&self, name: &SessionName) -> Result<agent_session::SocketPath, HostError> {
@@ -223,6 +232,16 @@ impl Native {
             .stderr(Stdio::piped());
         if let Some(base) = self.state.parent() {
             command.env("XDG_STATE_HOME", base);
+        }
+        if let Some(colours) = self.colours {
+            command.env(
+                agent_core::command::variable("FOREGROUND"),
+                agent_session::colour_hex(colours.foreground),
+            );
+            command.env(
+                agent_core::command::variable("BACKGROUND"),
+                agent_session::colour_hex(colours.background),
+            );
         }
         command
     }

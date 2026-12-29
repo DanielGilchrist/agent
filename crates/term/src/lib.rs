@@ -1,4 +1,5 @@
 mod clipboard;
+mod colours;
 mod commands;
 mod compat;
 mod escapes;
@@ -10,6 +11,7 @@ mod pty;
 mod vt;
 
 pub use clipboard::{CLIPBOARD_LIMIT, CLIPBOARD_SELECTIONS, ClipboardWrite, Selections};
+pub use colours::reported as reported_colours;
 pub use commands::{
     CommandsShown, Remainder, ShownCommand, ShownName, command_lines, move_stops, printable_id,
     skipped_because, stops_for, truncate_end,

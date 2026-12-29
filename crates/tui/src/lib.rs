@@ -83,6 +83,8 @@ pub struct Options {
     /// Read once at startup. An unusable `$EDITOR` is reported when an
     /// edit asks for it, not at startup.
     pub editor: Result<Editor, EditorError>,
+    /// The terminal's colours, asked before the TUI takes the tty.
+    pub colours: Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -328,6 +330,8 @@ struct Runtime {
     input: Sender<InputCtl>,
     keys: Keyboard,
     editor: Result<Editor, EditorError>,
+    /// The real terminal's colours, for the attach client in this TUI's pty.
+    colours: Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
 }
 
 impl Runtime {
@@ -340,6 +344,7 @@ impl Runtime {
         sources: Sources,
         home: Option<PathBuf>,
         keys: Keyboard,
+        colours: Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
     ) -> (Self, Receiver<Msg>) {
         let (msgs, inbox) = mpsc::channel();
         let (input, input_ctl) = mpsc::channel();
@@ -353,6 +358,7 @@ impl Runtime {
             input,
             keys,
             editor,
+            colours,
         };
         (rt, inbox)
     }
@@ -408,7 +414,24 @@ impl Runtime {
         spec: LaunchSpec,
         size: TermSize,
     ) -> std::io::Result<Terminal<Box<dyn Emulator>>> {
-        let spec = spec.env_remove(self.backend.host.nesting_env());
+        let mut spec = spec.env_remove(self.backend.host.nesting_env());
+        if let Some((foreground, background)) = self.colours {
+            spec = spec
+                .env(
+                    agent_core::command::variable("FOREGROUND"),
+                    format!(
+                        "{:02x}{:02x}{:02x}",
+                        foreground.r, foreground.g, foreground.b
+                    ),
+                )
+                .env(
+                    agent_core::command::variable("BACKGROUND"),
+                    format!(
+                        "{:02x}{:02x}{:02x}",
+                        background.r, background.g, background.b
+                    ),
+                );
+        }
         Terminal::spawn(&spec, size, (self.emulator)(size))
     }
 
@@ -766,10 +789,11 @@ pub fn run(options: Options) -> Result<()> {
     let colours = Colours::from_env();
     let backdrop = palette::backdrop(&options.config.theme, colours);
     let palette = Palette::resolve(&options.config.theme, backdrop, colours);
+    let reported = options.colours;
     let guard = ScreenGuard::enter()?;
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
-    event_loop(&mut terminal, options, label, palette, guard.keys)
+    event_loop(&mut terminal, options, label, palette, guard.keys, reported)
 }
 
 fn type_into(m: &mut Model, to: &SessionName, bytes: Vec<u8>) {
@@ -835,6 +859,7 @@ fn event_loop(
     label: String,
     palette: Palette,
     keys: Keyboard,
+    colours: Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
 ) -> Result<()> {
     let (rt, inbox) = Runtime::start(
         options.backend,
@@ -843,6 +868,7 @@ fn event_loop(
         options.config.sources.clone(),
         options.home.clone(),
         keys,
+        colours,
     );
 
     let mut m = Model::new(

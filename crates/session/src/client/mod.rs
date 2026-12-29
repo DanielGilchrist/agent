@@ -105,17 +105,14 @@ pub enum Seat {
 }
 
 impl Seat {
-    fn role(self, size: TermSize) -> Role {
+    fn role(self, size: TermSize, colours: Option<agent_host::Colours>) -> Role {
         match self {
             Self::Window(take) => Role::Window {
                 take,
                 size,
-                colours: None,
+                colours,
             },
-            Self::Preview => Role::Preview {
-                size,
-                colours: None,
-            },
+            Self::Preview => Role::Preview { size, colours },
             Self::Watch(purpose) => Role::Watch { purpose },
         }
     }

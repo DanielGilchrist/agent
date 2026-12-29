@@ -208,6 +208,53 @@ fn colour_queries_are_answered_from_the_owners_colours_and_not_at_all_without_th
 }
 
 #[test]
+fn colour_queries_asked_before_an_owner_are_answered_at_once_from_the_hosts_colours() {
+    let sandbox = Sandbox::new();
+    let gate = sandbox.gate("early");
+    let program = asking_colours(
+        &sandbox,
+        &gate,
+        b"\x1b]11;rgb:0000/1010/2020\x07",
+        b"\x1b]10;rgb:e0e0/0101/ffff\x1b\\",
+    );
+    let mut config = sandbox.config(&session("earlycolours"), &program.script);
+    config.colours = Some(colours());
+    let host = sandbox.start(config);
+    gate.open();
+    program.wait_for_replies();
+    program.assert_answered();
+    let mut owner = Conn::open(&host.socket, window(Some(colours()))).expect("owner");
+    assert!(owner.wait_screen(WAIT, |text| text.contains("DONE")));
+}
+
+#[test]
+fn a_colour_query_left_unanswered_is_not_answered_when_an_owner_later_gives_colours() {
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(&sandbox.state).expect("state dir");
+    let gate = sandbox.gate("late");
+    let reply = sandbox.state.join("late-reply");
+    let colour = b"\x1b]11;rgb:0000/1010/2020\x07";
+    let script = format!(
+        "stty raw -echo; {}; printf '\\033]11;?\\007\\033[5n'; dd bs=1 count=4 of={} 2>/dev/null; echo ASKED; dd bs=1 count={} of={} 2>/dev/null; echo DONE; cat",
+        gate.wait(),
+        reply.display(),
+        colour.len(),
+        reply.display(),
+    );
+    let host = sandbox.host("latecolours", &script);
+    gate.open();
+    eventually(WAIT, || read_file(&reply) == b"\x1b[0n");
+    let mut owner = Conn::open(&host.socket, window(Some(colours()))).expect("owner");
+    assert!(owner.wait_screen(WAIT, |text| text.contains("ASKED")));
+    assert!(
+        !eventually(Duration::from_millis(400), || {
+            contains(&read_file(&reply), colour)
+        }),
+        "a colour query was answered after the program had moved on"
+    );
+}
+
+#[test]
 fn colour_queries_get_no_reply_from_an_owner_that_gave_no_colours_or_from_no_owner() {
     for with_owner in [true, false] {
         let sandbox = Sandbox::new();

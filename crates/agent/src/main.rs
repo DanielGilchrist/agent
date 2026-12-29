@@ -28,6 +28,7 @@ use agent_core::several::Several;
 use agent_core::tenancy::{SCRATCH_MAY_BE_IN_USE, ScratchFate, SessionFate};
 use agent_git::{Git, GitHub};
 use agent_harness::Registry;
+use agent_host::Colours;
 use agent_native::Native;
 use agent_session::RuntimeDir;
 use agent_store::{FsConfigFile, FsStore};
@@ -50,7 +51,7 @@ mod update;
     about = "Coding agents in git worktrees, each in a session that outlives its terminal"
 )]
 struct Cli {
-    /// Harness for new agents (e.g. claude, agy, opencode)
+    /// Harness for new agents (e.g. claude, agy, opencode, grok)
     #[arg(long, global = true)]
     harness: Option<HarnessId>,
 
@@ -492,7 +493,33 @@ impl Seed {
     }
 }
 
-fn backend(attachment: Attachment) -> Result<Backend> {
+/// Colours for a command that may start a session. Asked before the TUI
+/// takes the terminal, and not at all for a command that only lists.
+fn starter_colours(command: &Cmd) -> Option<Colours> {
+    let starts = matches!(
+        command,
+        Cmd::Tui
+            | Cmd::Repo { .. }
+            | Cmd::Attach { .. }
+            | Cmd::New { .. }
+            | Cmd::Checkout { .. }
+            | Cmd::Restart { .. }
+            | Cmd::Move { .. }
+    );
+    if !starts {
+        return None;
+    }
+    if let Some(colours) = agent_session::colours_from_env() {
+        return Some(colours);
+    }
+    let (foreground, background) = agent_term::reported_colours()?;
+    Some(Colours {
+        foreground,
+        background,
+    })
+}
+
+fn backend(attachment: Attachment, colours: Option<Colours>) -> Result<Backend> {
     let layout = Layout::from_env()?;
     let store = FsStore::from_env()?;
     let exe = std::env::current_exe().context("locating this program")?;
@@ -505,7 +532,8 @@ fn backend(attachment: Attachment) -> Result<Backend> {
         config.host.osc52,
         config.detach,
         runs_tui,
-    );
+    )
+    .with_colours(colours);
     let own = host.own_session(&|name| std::env::var(name).ok());
     Ok(Backend {
         vcs: Box::new(Git),
@@ -1101,7 +1129,7 @@ fn update_command(wanted: &update::Wanted) -> Result<()> {
         Updated::Already => return Ok(()),
         Updated::Installed { program } => program,
     };
-    let running = backend(Attachment::Window)
+    let running = backend(Attachment::Window, None)
         .and_then(|backend| Ok(ops::snapshot(backend.services())?.0))
         .map(|snapshot| {
             snapshot
@@ -1389,7 +1417,7 @@ fn in_one_line(error: &anyhow::Error) -> String {
 }
 
 fn exec_harness(name: &SessionName, started: &mut agent_session::Started) -> Result<Infallible> {
-    let backend = backend(Attachment::Window)?;
+    let backend = backend(Attachment::Window, None)?;
     ops::exec(backend.services(), name, &cwd()?, |spec| {
         let mut harness = spec.command();
         harness.env_remove(agent_session::handover_variable());
@@ -1407,7 +1435,7 @@ fn hook_event(name: Option<&std::ffi::OsString>) -> ! {
     let name = name
         .and_then(|n| n.to_str())
         .and_then(|n| n.parse::<SessionName>().ok());
-    if let (Some(name), Ok(backend)) = (name, backend(Attachment::Window)) {
+    if let (Some(name), Ok(backend)) = (name, backend(Attachment::Window, None)) {
         event(backend.services(), &name);
     }
     std::process::exit(0)
@@ -1633,7 +1661,8 @@ fn main() -> Result<()> {
 fn run(command: Cmd, requested_harness: Option<&HarnessId>) -> Result<()> {
     let editor = Editor::from_env();
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let backend = backend(attachment_for(&argv))?;
+    let colours = starter_colours(&command);
+    let backend = backend(attachment_for(&argv), colours)?;
     let svc = backend.services();
     let harness = chosen_harness(svc, requested_harness)?;
     match command {
@@ -1645,6 +1674,7 @@ fn run(command: Cmd, requested_harness: Option<&HarnessId>) -> Result<()> {
             emulator: agent_term::vt100,
             editor,
             backend: Arc::new(backend),
+            colours: colours.map(|colours| (colours.foreground, colours.background)),
         }),
         Cmd::Keys { explain } => keys(explain.as_deref()),
         Cmd::Repo { repo, headless } => {
