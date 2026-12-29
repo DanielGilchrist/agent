@@ -107,16 +107,29 @@ pub fn reply(query: Query, facts: &Facts<'_>) -> Option<Vec<u8>> {
             terminator,
         } => {
             let colours = facts.colours?;
-            let (number, rgb) = match palette {
-                Palette::Foreground => (10, colours.foreground),
-                Palette::Background => (11, colours.background),
-            };
-            let mut reply = format!(
-                "\x1b]{number};rgb:{}/{}/{}",
-                colour_component(rgb.r),
-                colour_component(rgb.g),
-                colour_component(rgb.b)
-            )
+            let mut reply = match palette {
+                Palette::Foreground => format!(
+                    "\x1b]10;rgb:{}/{}/{}",
+                    colour_component(colours.foreground.r),
+                    colour_component(colours.foreground.g),
+                    colour_component(colours.foreground.b),
+                ),
+                Palette::Background => format!(
+                    "\x1b]11;rgb:{}/{}/{}",
+                    colour_component(colours.background.r),
+                    colour_component(colours.background.g),
+                    colour_component(colours.background.b),
+                ),
+                Palette::Indexed(index) => {
+                    let rgb = colours.palette?.get(usize::from(index)).copied()?;
+                    format!(
+                        "\x1b]4;{index};rgb:{}/{}/{}",
+                        colour_component(rgb.r),
+                        colour_component(rgb.g),
+                        colour_component(rgb.b),
+                    )
+                }
+            }
             .into_bytes();
             reply.extend_from_slice(terminator.bytes());
             reply

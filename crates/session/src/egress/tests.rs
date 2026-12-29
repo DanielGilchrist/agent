@@ -186,7 +186,7 @@ fn refused_osc_cases() -> Vec<Case> {
         dropped(UNLISTED, b"\x1b]133;D;0\x07"),
         dropped(UNLISTED, b"\x1b]7;file:///tmp\x07"),
         dropped(UNLISTED, b"\x1b]4;1;rgb:ff/00/00\x07"),
-        dropped(UNLISTED, b"\x1b]4;1;?\x07"),
+        dropped(UNLISTED, b"\x1b]4;16;?\x07"),
         dropped(UNLISTED, b"\x1b]104\x07"),
         dropped(UNLISTED, b"\x1b]12;red\x07"),
         dropped(UNLISTED, b"\x1b]10;red\x07"),

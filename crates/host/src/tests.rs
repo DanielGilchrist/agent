@@ -136,6 +136,7 @@ fn colours() -> Colours {
             g: 251,
             b: 252,
         },
+        palette: None,
     }
 }
 

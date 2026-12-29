@@ -22,42 +22,24 @@ pub enum Console {
     Piped(TermSize),
 }
 
-fn attach_colours(console: Console) -> Option<agent_host::Colours> {
-    if let Some(colours) = colours_from_env() {
+fn attach_colours(console: Console, seat: Seat) -> Option<agent_host::Colours> {
+    if let Some(colours) = crate::colours::from_env() {
         return Some(colours);
+    }
+    if matches!(seat, Seat::Preview) {
+        return None;
     }
     match console {
         Console::Tty { .. } => {
-            let (foreground, background) = agent_term::reported_colours()?;
+            let (foreground, background, palette) = agent_term::reported_colours()?;
             Some(agent_host::Colours {
                 foreground,
                 background,
+                palette,
             })
         }
         Console::Piped(_) => None,
     }
-}
-
-fn colours_from_env() -> Option<agent_host::Colours> {
-    let foreground = env_colour("FOREGROUND")?;
-    let background = env_colour("BACKGROUND")?;
-    Some(agent_host::Colours {
-        foreground,
-        background,
-    })
-}
-
-fn env_colour(setting: &str) -> Option<agent_core::theme::Rgb> {
-    let raw = std::env::var(agent_core::command::variable(setting)).ok()?;
-    let raw = raw.strip_prefix('#').unwrap_or(&raw);
-    if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(agent_core::theme::Rgb {
-        r: u8::from_str_radix(&raw[0..2], 16).ok()?,
-        g: u8::from_str_radix(&raw[2..4], 16).ok()?,
-        b: u8::from_str_radix(&raw[4..6], 16).ok()?,
-    })
 }
 
 fn terminal_size() -> io::Result<TermSize> {
@@ -129,7 +111,7 @@ pub fn run(
 ) -> Result<Ended, ClientError> {
     let outer = Arc::new(Outer::new(io::stdout()));
     let (outside, external) = mpsc::channel();
-    let colours = attach_colours(console);
+    let colours = attach_colours(console, seat);
     let (size, raw, signals) = match console {
         Console::Tty { fallback } => {
             let size = terminal_size().unwrap_or(fallback);

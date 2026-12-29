@@ -776,6 +776,12 @@ mod tests {
     fn colour_queries_are_answered_from_the_owner_with_the_terminator_they_used_and_not_without() {
         let mut terminal = Terminal::new(6, 20);
         assert_eq!(terminal.print(b"\x1b]11;?\x07\x1b]10;?\x1b\\"), "");
+        let mut palette = [Rgb { r: 0, g: 0, b: 0 }; 16];
+        palette[5] = Rgb {
+            r: 0xc0,
+            g: 0x99,
+            b: 0xff,
+        };
         terminal.colours = Some(Colours {
             foreground: Rgb {
                 r: 0xe0,
@@ -787,10 +793,11 @@ mod tests {
                 g: 0x10,
                 b: 0x20,
             },
+            palette: Some(palette),
         });
         assert_eq!(
-            terminal.print(b"\x1b]11;?\x07\x1b]10;?\x1b\\"),
-            "\x1b]11;rgb:0000/1010/2020\x07\x1b]10;rgb:e0e0/0101/ffff\x1b\\"
+            terminal.print(b"\x1b]11;?\x07\x1b]10;?\x1b\\\x1b]4;5;?\x07"),
+            "\x1b]11;rgb:0000/1010/2020\x07\x1b]10;rgb:e0e0/0101/ffff\x1b\\\x1b]4;5;rgb:c0c0/9999/ffff\x07"
         );
     }
 

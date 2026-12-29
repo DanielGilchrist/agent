@@ -160,11 +160,12 @@ impl ClientList {
     }
 }
 
-/// The owner's terminal colours, for answering the app's OSC 10 and 11.
+/// The owner's terminal colours, for answering the app's OSC 4, 10 and 11.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Colours {
     pub foreground: Rgb,
     pub background: Rgb,
+    pub palette: Option<[Rgb; 16]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

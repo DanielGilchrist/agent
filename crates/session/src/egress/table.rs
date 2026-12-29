@@ -147,6 +147,7 @@ impl Terminator {
 pub enum Palette {
     Foreground,
     Background,
+    Indexed(u8),
 }
 
 /// The mode a status request asks about, which is not always one of the

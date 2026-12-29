@@ -493,30 +493,27 @@ impl Seed {
     }
 }
 
-/// Colours for a command that may start a session. Asked before the TUI
-/// takes the terminal, and not at all for a command that only lists.
-fn starter_colours(command: &Cmd) -> Option<Colours> {
-    let starts = matches!(
-        command,
-        Cmd::Tui
-            | Cmd::Repo { .. }
-            | Cmd::Attach { .. }
-            | Cmd::New { .. }
-            | Cmd::Checkout { .. }
-            | Cmd::Restart { .. }
-            | Cmd::Move { .. }
-    );
-    if !starts {
-        return None;
+/// Terminal capabilities probed once before the TUI takes the tty. Non-TUI
+/// commands read inherited colour env vars without writing probe sequences to
+/// stdout before the command runs.
+fn startup_probe(command: &Cmd) -> agent_term::TerminalProbe {
+    let env_colours = agent_session::colours_from_env();
+    let colours = env_colours.map(|c| (c.foreground, c.background));
+    let palette = env_colours.and_then(|c| c.palette);
+    if !matches!(command, Cmd::Tui) {
+        return agent_term::TerminalProbe {
+            colours,
+            palette,
+            graphics: agent_term::Graphics::None,
+        };
     }
-    if let Some(colours) = agent_session::colours_from_env() {
-        return Some(colours);
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let probe = agent_term::probe_terminal(no_color);
+    agent_term::TerminalProbe {
+        colours: colours.or(probe.colours),
+        palette: palette.or(probe.palette),
+        graphics: probe.graphics,
     }
-    let (foreground, background) = agent_term::reported_colours()?;
-    Some(Colours {
-        foreground,
-        background,
-    })
 }
 
 fn backend(attachment: Attachment, colours: Option<Colours>) -> Result<Backend> {
@@ -1658,24 +1655,43 @@ fn main() -> Result<()> {
     run(command, cli.harness.as_ref())
 }
 
+fn run_tui(
+    backend: Backend,
+    harness: HarnessId,
+    editor: Result<Editor, EditorError>,
+    probe: agent_term::TerminalProbe,
+) -> Result<()> {
+    agent_tui::run(agent_tui::Options {
+        config: config()?,
+        home: paths::home().ok(),
+        start_dir: cwd()?,
+        harness,
+        emulator: agent_term::vt100,
+        editor,
+        backend: Arc::new(backend),
+        colours: probe.colours,
+        palette: probe.palette,
+        graphics: probe.graphics,
+    })
+}
+
 fn run(command: Cmd, requested_harness: Option<&HarnessId>) -> Result<()> {
     let editor = Editor::from_env();
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let colours = starter_colours(&command);
+    let probe = startup_probe(&command);
+    let colours = probe.colours.map(|(foreground, background)| Colours {
+        foreground,
+        background,
+        palette: probe.palette,
+    });
     let backend = backend(attachment_for(&argv), colours)?;
     let svc = backend.services();
     let harness = chosen_harness(svc, requested_harness)?;
     match command {
-        Cmd::Tui => agent_tui::run(agent_tui::Options {
-            config: config()?,
-            home: paths::home().ok(),
-            start_dir: cwd()?,
-            harness: harness.id().clone(),
-            emulator: agent_term::vt100,
-            editor,
-            backend: Arc::new(backend),
-            colours: colours.map(|colours| (colours.foreground, colours.background)),
-        }),
+        Cmd::Tui => {
+            let harness = harness.id().clone();
+            run_tui(backend, harness, editor, probe)
+        }
         Cmd::Keys { explain } => keys(explain.as_deref()),
         Cmd::Repo { repo, headless } => {
             let switch =

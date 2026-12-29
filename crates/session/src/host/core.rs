@@ -322,11 +322,10 @@ impl Core {
             asked,
             refused,
         } = self.egress.feed(bytes);
-        let colours = self
-            .seating
-            .owner_attached()
-            .and_then(|owner| owner.colours)
-            .or(self.colours);
+        let colours = match self.seating.owner_attached() {
+            Some(owner) => owner.colours,
+            None => self.colours,
+        };
         let replies = self.screen.feed(&owner, &asked, colours);
         if !replies.is_empty() {
             self.reply_to_program(replies);
@@ -447,7 +446,9 @@ impl Core {
         };
         let arrival = self.seating.join(client, peer.pid, role, attached);
         self.apply(arrival.change);
-        if let Some(colours) = role.colours() {
+        if arrival.standing == agent_host::Standing::Owner
+            && let Some(colours) = role.colours()
+        {
             self.colours = Some(colours);
         }
         let welcome = Welcome {

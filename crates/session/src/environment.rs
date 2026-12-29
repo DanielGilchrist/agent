@@ -173,6 +173,7 @@ impl ChildEnvironment {
                 name != AUTH_SOCK
                     && name != agent_core::command::variable("FOREGROUND")
                     && name != agent_core::command::variable("BACKGROUND")
+                    && name != agent_core::command::variable("PALETTE")
                     && !DENIED.iter().any(|denied| denied.matches(name))
                     && !own.contains(&name)
             })

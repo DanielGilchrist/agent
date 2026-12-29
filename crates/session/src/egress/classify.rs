@@ -322,7 +322,7 @@ fn osc_limit(number: u32) -> Option<usize> {
     match number {
         0..=2 => Some(TITLE_LIMIT),
         8 => Some(HYPERLINK_LIMIT),
-        10 | 11 => Some(COLOUR_LIMIT),
+        4 | 10 | 11 => Some(COLOUR_LIMIT),
         52 => Some(CLIPBOARD_LIMIT),
         _ => None,
     }
@@ -360,12 +360,29 @@ pub(super) fn osc(held: &[u8], terminator: Terminator) -> Class {
         Ok(0..=2) => Class::Title,
         Ok(8) => hyperlink(rest),
         Ok(52) => clipboard(rest),
+        Ok(4) => osc4_query(rest, terminator),
         Ok(10) if rest == "?" => Class::Answered(Query::Colour {
             palette: Palette::Foreground,
             terminator,
         }),
         Ok(11) if rest == "?" => Class::Answered(Query::Colour {
             palette: Palette::Background,
+            terminator,
+        }),
+        _ => refused(Refusal::UnlistedOsc),
+    }
+}
+
+fn osc4_query(rest: &str, terminator: Terminator) -> Class {
+    let Some((index, query)) = rest.split_once(';') else {
+        return refused(Refusal::UnlistedOsc);
+    };
+    if query != "?" {
+        return refused(Refusal::UnlistedOsc);
+    }
+    match index.parse::<u8>() {
+        Ok(idx @ 0..=15) => Class::Answered(Query::Colour {
+            palette: Palette::Indexed(idx),
             terminator,
         }),
         _ => refused(Refusal::UnlistedOsc),

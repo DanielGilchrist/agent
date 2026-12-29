@@ -3,34 +3,117 @@ use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use agent_core::theme::Rgb;
+use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 const PROBE_WAIT: Duration = Duration::from_secs(1);
-const REPLY_MAX: usize = 1024;
+const REPLY_MAX: usize = 4096;
 
-/// The terminal's default foreground and background, from `OSC 10` and
-/// `OSC 11`. `None` when either answer is missing.
-pub fn reported() -> Option<(Rgb, Rgb)> {
-    let stdin = std::io::stdin();
-    if !stdin.is_terminal() || !std::io::stdout().is_terminal() {
-        return None;
-    }
-    if crossterm::terminal::enable_raw_mode().is_err() {
-        return None;
-    }
-    let found = probe();
-    let _ = crossterm::terminal::disable_raw_mode();
-    found
+/// Which inline graphics protocol the outer terminal supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Graphics {
+    #[default]
+    None,
+    Kitty,
+    ITerm2,
 }
 
-fn probe() -> Option<(Rgb, Rgb)> {
+impl Graphics {
+    pub fn supported(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// What the outer terminal reported to one startup probe: its default
+/// foreground/background colours (`OSC 10`/`11`), 16-colour ANSI palette
+/// (`OSC 4`), and inline graphics support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerminalProbe {
+    pub colours: Option<(Rgb, Rgb)>,
+    pub palette: Option<[Rgb; 16]>,
+    pub graphics: Graphics,
+}
+
+/// Probes the controlling terminal once for default colours, ANSI palette, and
+/// inline graphics support. When `no_color` is set, touches nothing and
+/// returns empty capabilities.
+pub fn probe_terminal(no_color: bool) -> TerminalProbe {
+    if no_color {
+        return TerminalProbe::default();
+    }
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() || !std::io::stdout().is_terminal() {
+        return TerminalProbe {
+            colours: None,
+            palette: None,
+            graphics: env_graphics(),
+        };
+    }
+    if crossterm::terminal::enable_raw_mode().is_err() {
+        return TerminalProbe {
+            colours: None,
+            palette: None,
+            graphics: env_graphics(),
+        };
+    }
+    let reply = probe_raw();
+    let _ = crossterm::terminal::disable_raw_mode();
+    let colours = match (answer(&reply, b"10"), answer(&reply, b"11")) {
+        (Some(foreground), Some(background)) => Some((foreground, background)),
+        _ => None,
+    };
+    let palette = parse_palette(&reply);
+    let graphics = parse_graphics(&reply).unwrap_or_else(env_graphics);
+    TerminalProbe {
+        colours,
+        palette,
+        graphics,
+    }
+}
+
+/// The terminal's default foreground, background, and 16-colour ANSI palette.
+pub fn reported() -> Option<(Rgb, Rgb, Option<[Rgb; 16]>)> {
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    let probe = probe_terminal(no_color);
+    let (foreground, background) = probe.colours?;
+    Some((foreground, background, probe.palette))
+}
+
+fn env_graphics() -> Graphics {
+    if std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
+        return Graphics::None;
+    }
+    match std::env::var("TERM_PROGRAM").ok().as_deref() {
+        Some("WezTerm" | "iTerm.app") => Graphics::ITerm2,
+        _ => Graphics::None,
+    }
+}
+
+fn parse_graphics(reply: &[u8]) -> Option<Graphics> {
+    reply
+        .windows(b"\x1b_Gi=31;OK\x1b\\".len())
+        .any(|w| w == b"\x1b_Gi=31;OK\x1b\\")
+        .then_some(Graphics::Kitty)
+}
+
+fn parse_palette(reply: &[u8]) -> Option<[Rgb; 16]> {
+    let mut palette = [Rgb { r: 0, g: 0, b: 0 }; 16];
+    for (idx, slot) in palette.iter_mut().enumerate() {
+        let code = format!("4;{idx}");
+        *slot = answer(reply, code.as_bytes())?;
+    }
+    Some(palette)
+}
+
+fn probe_raw() -> Vec<u8> {
     let mut out = std::io::stdout();
-    if out
-        .write_all(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c")
-        .and_then(|()| out.flush())
-        .is_err()
-    {
-        return None;
+    let mut query = Vec::from(&b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\"[..]);
+    for idx in 0..16u8 {
+        let _ = write!(query, "\x1b]4;{idx};?\x1b\\");
+    }
+    query.extend_from_slice(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+    if out.write_all(&query).and_then(|()| out.flush()).is_err() {
+        return Vec::new();
     }
     let deadline = Instant::now() + PROBE_WAIT;
     let mut reply = Vec::new();
@@ -44,17 +127,16 @@ fn probe() -> Option<(Rgb, Rgb)> {
         let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
         match poll(&mut fds, wait) {
             Ok(n) if n > 0 => {}
+            Err(Errno::EINTR) => continue,
             _ => break,
         }
         match nix::unistd::read(stdin.as_fd(), &mut byte) {
             Ok(1) => reply.push(byte[0]),
+            Err(Errno::EINTR) => {}
             _ => break,
         }
     }
-    match (answer(&reply, b"10"), answer(&reply, b"11")) {
-        (Some(foreground), Some(background)) => Some((foreground, background)),
-        _ => None,
-    }
+    reply
 }
 
 fn ends_with_attributes(reply: &[u8]) -> bool {
@@ -121,5 +203,49 @@ mod tests {
                 None
             )
         );
+    }
+
+    #[test]
+    fn osc4_palette_answers_are_parsed_for_all_sixteen_slots() {
+        let mut reply = Vec::new();
+        for idx in 0..16u8 {
+            let _ = write!(reply, "\x1b]4;{idx};rgb:{idx:02x}{idx:02x}/1010/2020\x1b\\");
+        }
+        let palette = parse_palette(&reply).expect("palette");
+        assert_eq!(
+            palette[0],
+            Rgb {
+                r: 0,
+                g: 0x10,
+                b: 0x20
+            }
+        );
+        assert_eq!(
+            palette[5],
+            Rgb {
+                r: 5,
+                g: 0x10,
+                b: 0x20
+            }
+        );
+        assert_eq!(
+            palette[15],
+            Rgb {
+                r: 15,
+                g: 0x10,
+                b: 0x20
+            }
+        );
+        assert_eq!(parse_palette(b"\x1b]4;0;rgb:00/00/00\x1b\\"), None);
+    }
+
+    #[test]
+    fn kitty_graphics_reply_is_detected_and_no_color_skips_probing() {
+        assert_eq!(
+            parse_graphics(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c"),
+            Some(Graphics::Kitty)
+        );
+        assert_eq!(parse_graphics(b"\x1b[?62;22c"), None);
+        assert_eq!(probe_terminal(true), TerminalProbe::default());
     }
 }

@@ -86,6 +86,10 @@ pub struct Options {
     pub editor: Result<Editor, EditorError>,
     /// The terminal's colours, asked before the TUI takes the tty.
     pub colours: Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
+    /// The terminal's 16-colour ANSI palette (`OSC 4`), if reported.
+    pub palette: Option<[agent_core::theme::Rgb; 16]>,
+    /// Inline graphics protocol reported by the outer terminal.
+    pub graphics: agent_term::Graphics,
 }
 
 pub(crate) fn base64(bytes: &[u8]) -> String {
@@ -333,6 +337,7 @@ struct Runtime {
     editor: Result<Editor, EditorError>,
     /// The real terminal's colours, for the attach client in this TUI's pty.
     colours: Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
+    palette: Option<[agent_core::theme::Rgb; 16]>,
 }
 
 impl Runtime {
@@ -345,13 +350,17 @@ impl Runtime {
         sources: Sources,
         home: Option<PathBuf>,
         keys: Keyboard,
-        colours: Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
+        terminal_colours: (
+            Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
+            Option<[agent_core::theme::Rgb; 16]>,
+        ),
     ) -> (Self, Receiver<Msg>) {
         let (msgs, inbox) = mpsc::channel();
         let (input, input_ctl) = mpsc::channel();
         spawn_input(msgs.clone(), input_ctl);
         let workers = worker::spawn(Arc::clone(&backend), sources, home, msgs);
         let _ = workers.refresh.send(());
+        let (colours, palette) = terminal_colours;
         let rt = Self {
             backend,
             emulator,
@@ -360,6 +369,7 @@ impl Runtime {
             keys,
             editor,
             colours,
+            palette,
         };
         (rt, inbox)
     }
@@ -433,6 +443,14 @@ impl Runtime {
                         background.r, background.g, background.b
                     ),
                 );
+            if let Some(palette) = &self.palette {
+                let mut hex = String::with_capacity(16 * 6);
+                for c in palette {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex, "{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+                }
+                spec = spec.env(agent_core::command::variable("PALETTE"), hex);
+            }
         }
         Terminal::spawn(&spec, size, (self.emulator)(size))
     }
@@ -789,9 +807,13 @@ pub fn run(options: Options) -> Result<()> {
         .label()
         .to_string();
     let colours = Colours::from_env();
-    let (backdrop, graphics) = palette::probe_terminal(colours);
+    let backdrop = palette::Backdrop::from_reported(options.colours);
     let palette = Palette::resolve(&options.config.theme, backdrop, colours);
-    let reported = options.colours;
+    let graphics = if colours == Colours::Off {
+        icons::Graphics::None
+    } else {
+        options.graphics
+    };
     let guard = ScreenGuard::enter()?;
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
@@ -800,10 +822,8 @@ pub fn run(options: Options) -> Result<()> {
         options,
         label,
         palette,
-        graphics,
-        backdrop.tone(),
+        (graphics, backdrop.tone()),
         guard.keys,
-        reported,
     )
 }
 
@@ -899,10 +919,8 @@ fn event_loop(
     options: Options,
     label: String,
     palette: Palette,
-    graphics: icons::Graphics,
-    tone: icons::Tone,
+    (graphics, tone): (icons::Graphics, icons::Tone),
     keys: Keyboard,
-    colours: Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
 ) -> Result<()> {
     let mut icon_renderer = make_icon_renderer(&options.backend, graphics, tone);
     let (rt, inbox) = Runtime::start(
@@ -912,7 +930,7 @@ fn event_loop(
         options.config.sources.clone(),
         options.home.clone(),
         keys,
-        colours,
+        (options.colours, options.palette),
     );
 
     let mut m = Model::new(

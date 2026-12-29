@@ -242,6 +242,12 @@ impl Native {
                 agent_core::command::variable("BACKGROUND"),
                 agent_session::colour_hex(colours.background),
             );
+            if let Some(palette) = &colours.palette {
+                command.env(
+                    agent_core::command::variable("PALETTE"),
+                    agent_session::palette_hex(palette),
+                );
+            }
         }
         command
     }

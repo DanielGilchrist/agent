@@ -292,7 +292,21 @@ impl<'a> Reader<'a> {
             1 => Ok(Some(Colours {
                 foreground: self.rgb()?,
                 background: self.rgb()?,
+                palette: None,
             })),
+            2 => {
+                let foreground = self.rgb()?;
+                let background = self.rgb()?;
+                let mut palette = [Rgb { r: 0, g: 0, b: 0 }; 16];
+                for slot in &mut palette {
+                    *slot = self.rgb()?;
+                }
+                Ok(Some(Colours {
+                    foreground,
+                    background,
+                    palette: Some(palette),
+                }))
+            }
             other => Err(unknown("colours", other)),
         }
     }
@@ -379,9 +393,22 @@ fn put_colours(out: &mut Vec<u8>, colours: Option<Colours>) {
         out.push(0);
         return;
     };
-    out.push(1);
-    for rgb in [colours.foreground, colours.background] {
-        out.extend_from_slice(&[rgb.r, rgb.g, rgb.b]);
+    match colours.palette {
+        None => {
+            out.push(1);
+            for rgb in [colours.foreground, colours.background] {
+                out.extend_from_slice(&[rgb.r, rgb.g, rgb.b]);
+            }
+        }
+        Some(palette) => {
+            out.push(2);
+            for rgb in [colours.foreground, colours.background] {
+                out.extend_from_slice(&[rgb.r, rgb.g, rgb.b]);
+            }
+            for rgb in palette {
+                out.extend_from_slice(&[rgb.r, rgb.g, rgb.b]);
+            }
+        }
     }
 }
 

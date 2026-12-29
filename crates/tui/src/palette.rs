@@ -1,25 +1,12 @@
 //! The configured theme resolved against what the terminal reports.
 
-use std::io::{IsTerminal, Write};
-use std::os::fd::AsFd;
-use std::time::Duration;
-
-use crate::model::Moment;
-
 use agent_core::theme::{Ansi, Colour, Dim, Rgb, Share, Theme};
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use ratatui::style::{Color, Modifier, Style};
 
-/// How long to wait for the terminal's colours. A terminal answers the
-/// device attributes query sent after them, so one that ignores the colour
-/// queries still ends the wait early, and locally that takes milliseconds.
-/// The wait is long so a slow link's replies aren't read later as keys.
-const PROBE_WAIT: Duration = Duration::from_secs(1);
 /// Dim text gets the least of the foreground that reaches this contrast
 /// with the background, starting from half. Halfway is plenty on most dark
 /// themes but barely readable on light ones and Solarized.
 const DIM_CONTRAST: f32 = 3.0;
-const REPLY_MAX: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
@@ -113,6 +100,13 @@ pub enum Backdrop {
 }
 
 impl Backdrop {
+    pub fn from_reported(colours: Option<(Rgb, Rgb)>) -> Self {
+        match colours {
+            Some((fg, bg)) => Self::Reported { fg, bg },
+            None => Self::Unknown,
+        }
+    }
+
     pub fn tone(self) -> crate::icons::Tone {
         match self {
             Self::Reported { bg, .. } if luminance(bg) > 0.5 => crate::icons::Tone::Light,
@@ -171,124 +165,6 @@ fn color(colour: Colour) -> Color {
     }
 }
 
-/// What the terminal reports about its colours and inline graphics support.
-/// Runs once before the screen is set up, so no mouse or focus reports mix
-/// with the replies, and before anything else reads the tty.
-pub fn probe_terminal(colours: Colours) -> (Backdrop, crate::icons::Graphics) {
-    if colours == Colours::Off {
-        return (Backdrop::Unknown, crate::icons::Graphics::None);
-    }
-    if crossterm::terminal::enable_raw_mode().is_err() {
-        return (Backdrop::Unknown, env_graphics());
-    }
-    let reply = probe_raw();
-    let _ = crossterm::terminal::disable_raw_mode();
-    let backdrop = parse_backdrop(&reply);
-    let graphics = parse_graphics(&reply).unwrap_or_else(env_graphics);
-    (backdrop, graphics)
-}
-
-fn env_graphics() -> crate::icons::Graphics {
-    if std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
-        return crate::icons::Graphics::None;
-    }
-    match std::env::var("TERM_PROGRAM").ok().as_deref() {
-        Some("WezTerm" | "iTerm.app") => crate::icons::Graphics::ITerm2,
-        _ => crate::icons::Graphics::None,
-    }
-}
-
-fn parse_graphics(reply: &[u8]) -> Option<crate::icons::Graphics> {
-    reply
-        .windows(b"\x1b_Gi=31;OK\x1b\\".len())
-        .any(|w| w == b"\x1b_Gi=31;OK\x1b\\")
-        .then_some(crate::icons::Graphics::Kitty)
-}
-
-fn probe_raw() -> Vec<u8> {
-    let stdin = std::io::stdin();
-    if !stdin.is_terminal() || !std::io::stdout().is_terminal() {
-        return Vec::new();
-    }
-    let mut out = std::io::stdout();
-    if out
-        .write_all(
-            b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c",
-        )
-        .and_then(|()| out.flush())
-        .is_err()
-    {
-        return Vec::new();
-    }
-    let deadline = Moment::now().mono() + PROBE_WAIT;
-    let mut reply = Vec::new();
-    let mut byte = [0u8; 1];
-    while reply.len() < REPLY_MAX && !ends_with_attributes(&reply) {
-        let left = deadline.saturating_duration_since(Moment::now().mono());
-        let Ok(wait) = PollTimeout::try_from(left) else {
-            break;
-        };
-        let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
-        match poll(&mut fds, wait) {
-            Ok(n) if n > 0 => {}
-            _ => break,
-        }
-        // One byte at a time, so nothing typed after the replies is lost.
-        match nix::unistd::read(stdin.as_fd(), &mut byte) {
-            Ok(1) => reply.push(byte[0]),
-            _ => break,
-        }
-    }
-    reply
-}
-
-/// Whether `reply` ends with the answer to `CSI c`: `CSI ? … c`.
-fn ends_with_attributes(reply: &[u8]) -> bool {
-    let Some(start) = reply.windows(3).rposition(|w| w == b"\x1b[?") else {
-        return false;
-    };
-    match reply[start + 3..].split_last() {
-        Some((b'c', params)) => params.iter().all(|b| b.is_ascii_digit() || *b == b';'),
-        _ => false,
-    }
-}
-
-fn parse_backdrop(reply: &[u8]) -> Backdrop {
-    match (answer(reply, b"10"), answer(reply, b"11")) {
-        (Some(fg), Some(bg)) => Backdrop::Reported { fg, bg },
-        _ => Backdrop::Unknown,
-    }
-}
-
-/// The colour in `OSC <code> ; rgb:R/G/B`, ended by BEL or ST.
-fn answer(reply: &[u8], code: &[u8]) -> Option<Rgb> {
-    let prefix = [b"\x1b]".as_slice(), code, b";rgb:"].concat();
-    let start = reply.windows(prefix.len()).position(|w| w == prefix)? + prefix.len();
-    let rest = &reply[start..];
-    let end = rest.iter().position(|b| matches!(b, b'\x07' | b'\x1b'))?;
-    let spec = std::str::from_utf8(&rest[..end]).ok()?;
-    let mut channels = spec.split('/').map(channel);
-    match (
-        channels.next(),
-        channels.next(),
-        channels.next(),
-        channels.next(),
-    ) {
-        (Some(Some(r)), Some(Some(g)), Some(Some(b)), None) => Some(Rgb { r, g, b }),
-        _ => None,
-    }
-}
-
-/// One to four hex digits, scaled to a byte (`ffff` and `ff` are both 255).
-fn channel(hex: &str) -> Option<u8> {
-    if !(1..=4).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let value = u32::from_str_radix(hex, 16).ok()?;
-    let max = (1u32 << (4 * hex.len())) - 1;
-    u8::try_from((value * 255 + max / 2) / max).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,55 +179,6 @@ mod tests {
         g: 0x25,
         b: 0x28,
     };
-
-    #[test]
-    fn replies_terminated_by_st_or_bel_are_read() {
-        let st = b"\x1b]10;rgb:f8f8/f9f9/e8e8\x1b\\\x1b]11;rgb:1e1e/2525/2828\x1b\\\x1b[?62;22c";
-        assert_eq!(parse_backdrop(st), Backdrop::Reported { fg: FG, bg: BG });
-        let bel = b"\x1b]11;rgb:1e/25/28\x07\x1b]10;rgb:f8/f9/e8\x07\x1b[?1;2c";
-        assert_eq!(parse_backdrop(bel), Backdrop::Reported { fg: FG, bg: BG });
-    }
-
-    #[test]
-    fn a_terminal_that_ignores_the_colour_queries_is_unknown() {
-        assert_eq!(parse_backdrop(b"\x1b[?1;2c"), Backdrop::Unknown);
-        assert_eq!(
-            parse_backdrop(b"\x1b]11;rgb:1e1e/2525/2828\x1b\\\x1b[?1;2c"),
-            Backdrop::Unknown
-        );
-        assert_eq!(
-            parse_backdrop(b"\x1b]10;rgb:zz/00/00\x07\x1b]11;rgb:00/00/00\x07"),
-            Backdrop::Unknown
-        );
-        assert_eq!(
-            parse_backdrop(b"\x1b]10;rgb:ff/ff/ff/ff\x07\x1b]11;rgb:00/00/00\x07"),
-            Backdrop::Unknown
-        );
-    }
-
-    #[test]
-    fn channels_scale_from_any_width() {
-        assert_eq!(channel("f"), Some(255));
-        assert_eq!(channel("8"), Some(136));
-        assert_eq!(channel("80"), Some(128));
-        assert_eq!(channel("ffff"), Some(255));
-        assert_eq!(channel("0000"), Some(0));
-        assert_eq!(channel("1e1e"), Some(30));
-        assert_eq!(channel(""), None);
-        assert_eq!(channel("fffff"), None);
-        assert_eq!(channel("+f"), None);
-    }
-
-    #[test]
-    fn the_wait_ends_on_the_attributes_reply() {
-        assert!(!ends_with_attributes(b""));
-        assert!(!ends_with_attributes(b"\x1b]10;rgb:f8/f9/e8\x07"));
-        assert!(!ends_with_attributes(b"\x1b[?62;2"));
-        assert!(ends_with_attributes(
-            b"\x1b]10;rgb:f8/f9/e8\x07\x1b[?62;22c"
-        ));
-        assert!(ends_with_attributes(b"\x1b[?6c"));
-    }
 
     #[test]
     fn dim_blends_the_reported_colours_unless_configured() {
