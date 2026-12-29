@@ -12,8 +12,8 @@ use agent_core::activity::{
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, Prompt};
 use agent_core::ports::{
-    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, LaunchCtx, Launching, Log,
-    Maker, PendingPrompt, ReadTo, Seen, TitleRead, UsersWords,
+    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessIcon, HarnessId, LaunchCtx,
+    Launching, Log, Maker, PendingPrompt, ReadTo, Seen, TitleRead, UsersWords,
 };
 use agent_core::process::{LaunchSpec, output_within, quiet};
 use serde::Deserialize;
@@ -28,7 +28,6 @@ mod transcript;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 const HOOK_DIR_NAME: &str = ".grok-hooks";
-const DEFAULT_QUICK_MODEL: &str = "gemini-helium";
 const HOOK_EVENTS: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
@@ -114,29 +113,15 @@ pub enum AutoApprove {
     On,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GrokSettings {
     pub permission_mode: Option<GrokMode>,
     pub model: Option<Word>,
     pub effort: Option<GrokEffort>,
-    pub quick_model: Word,
+    pub quick_model: Option<Word>,
     pub add_dirs: Vec<PathBuf>,
     pub sandbox: Sandbox,
     pub auto: AutoApprove,
-}
-
-impl Default for GrokSettings {
-    fn default() -> Self {
-        Self {
-            permission_mode: None,
-            model: None,
-            effort: None,
-            quick_model: Word::try_from(DEFAULT_QUICK_MODEL.to_owned()).expect("valid model"),
-            add_dirs: Vec::new(),
-            sandbox: Sandbox::Off,
-            auto: AutoApprove::Off,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -170,9 +155,7 @@ impl GrokSettings {
             permission_mode: raw.permission_mode,
             model: raw.model,
             effort: raw.effort,
-            quick_model: raw
-                .quick_model
-                .unwrap_or_else(|| Self::default().quick_model),
+            quick_model: raw.quick_model,
             add_dirs,
             sandbox: if raw.sandbox {
                 Sandbox::On
@@ -282,7 +265,8 @@ impl Grok {
     fn write_hooks_dir(scratch: &Path, report: &Path, session: &str) -> io::Result<PathBuf> {
         let dir = scratch.join(HOOK_DIR_NAME);
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("agent.json"), hooks_json(report, session))?;
+        let filename = format!("{}.json", agent_core::command::installed());
+        write_atomic(&dir.join(filename), hooks_json(report, session).as_bytes())?;
         Ok(dir)
     }
 
@@ -336,7 +320,12 @@ impl Grok {
             changed = true;
         }
         if changed {
-            fs::write(path, toml::to_string(&table).map_err(io::Error::other)?)?;
+            write_atomic(
+                &path,
+                toml::to_string(&table)
+                    .map_err(io::Error::other)?
+                    .as_bytes(),
+            )?;
         }
         Ok(())
     }
@@ -369,7 +358,7 @@ impl Grok {
         if !next.is_empty() {
             next.push('\n');
         }
-        fs::write(path, next)
+        write_atomic(&path, next.as_bytes())
     }
 
     fn apply_settings(&self, spec: LaunchSpec, add_dirs: &[PathBuf]) -> LaunchSpec {
@@ -431,6 +420,15 @@ fn session_id_of(path: &Path) -> Option<SafeId> {
         return None;
     }
     SafeId::parse(id)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".{}.tmp", Uuid::new_v4()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 fn new_session_id() -> SafeId {
@@ -556,11 +554,11 @@ fn belongs_to_known(event: &RawEvent, known: &BTreeSet<String>) -> bool {
     {
         return true;
     }
-    event.transcript_path.as_deref().is_some_and(|path| {
-        known
-            .iter()
-            .any(|id| path.contains(&format!("/{id}/")) || path.contains(&format!("/{id}.")))
-    })
+    event
+        .transcript_path
+        .as_deref()
+        .and_then(|path| session_id_of(Path::new(path)))
+        .is_some_and(|id| known.contains(id.as_str()))
 }
 
 fn subagent_of(event: &RawEvent) -> Option<AgentId> {
@@ -572,7 +570,7 @@ fn subagent_of(event: &RawEvent) -> Option<AgentId> {
         .map(|id| AgentId::new(id.to_owned()))
 }
 
-fn grok_event(payload: &str, known: &[&TranscriptRef]) -> Option<Reported> {
+fn grok_event(payload: &str, known: &[&TranscriptRef]) -> Option<(SafeId, Reported)> {
     let event = RawEvent::parse(payload)?;
     let known = known_ids(known);
     if !belongs_to_known(&event, &known) {
@@ -583,43 +581,14 @@ fn grok_event(payload: &str, known: &[&TranscriptRef]) -> Option<Reported> {
         .as_deref()
         .and_then(SafeId::parse)
         .or_else(|| {
-            event.transcript_path.as_deref().and_then(|path| {
-                Path::new(path)
-                    .components()
-                    .rev()
-                    .nth(1)
-                    .and_then(|c| c.as_os_str().to_str())
-                    .and_then(SafeId::parse)
-            })
+            event
+                .transcript_path
+                .as_deref()
+                .and_then(|path| session_id_of(Path::new(path)))
         })?;
-    let transcript = TranscriptRef::new(format!(
-        "agent-host/sessions/{}/session.sqlite",
-        session.as_str()
-    ));
     let subagent = subagent_of(&event);
     let reported = convert_event(&event, subagent)?;
-    Some(reported.at_transcript(Some(absolute_transcript(
-        event.transcript_path.as_deref(),
-        transcript,
-    ))))
-}
-
-fn absolute_transcript(path: Option<&str>, fallback: TranscriptRef) -> TranscriptRef {
-    path.filter(|p| !p.is_empty())
-        .and_then(|p| {
-            Path::new(p)
-                .components()
-                .rev()
-                .nth(1)
-                .and_then(|c| c.as_os_str().to_str())
-                .and_then(SafeId::parse)
-        })
-        .map_or(fallback, |id| {
-            TranscriptRef::new(format!(
-                "agent-host/sessions/{}/session.sqlite",
-                id.as_str()
-            ))
-        })
+    Some((session, reported))
 }
 
 fn convert_event(event: &RawEvent, subagent: Option<AgentId>) -> Option<Reported> {
@@ -913,7 +882,16 @@ impl Harness for Grok {
     }
 
     fn label(&self) -> &'static str {
-        "grok"
+        "Grok"
+    }
+
+    fn icon(&self) -> Option<HarnessIcon> {
+        Some(HarnessIcon {
+            dark_active: include_bytes!("../icons/grok.png"),
+            dark_dim: include_bytes!("../icons/grok_dim.png"),
+            light_active: include_bytes!("../icons/grok_light.png"),
+            light_dim: include_bytes!("../icons/grok_light_dim.png"),
+        })
     }
 
     fn maker(&self, inside: &Path) -> Maker {
@@ -1009,20 +987,8 @@ impl Harness for Grok {
     }
 
     fn event(&self, payload: &str, known: &[&TranscriptRef]) -> Option<Reported> {
-        let mut reported = grok_event(payload, known)?;
-        if let Some(said) = &mut reported.conversation
-            && let Some(id) = session_id_of(said.at.path()).or_else(|| {
-                said.at
-                    .as_str()
-                    .split('/')
-                    .rev()
-                    .nth(1)
-                    .and_then(SafeId::parse)
-            })
-        {
-            said.at = self.transcript_ref(&id);
-        }
-        Some(reported)
+        let (session, reported) = grok_event(payload, known)?;
+        Some(reported.at_transcript(Some(self.transcript_ref(&session))))
     }
 
     fn acknowledged(
@@ -1043,25 +1009,31 @@ impl Harness for Grok {
         else {
             return Ok(None);
         };
-        let words = UsersWords::from(pending.prompt.as_str());
-        let same_prompt = text.contains(&String::from(words.clone()))
-            || String::from(words).contains(text.trim());
+        let trimmed = text.trim();
+        let words = String::from(UsersWords::from(pending.prompt.as_str()));
+        let same_prompt = !trimmed.is_empty()
+            && !words.is_empty()
+            && (text.contains(&words) || words.contains(trimmed));
         match at {
             Some(stamp) if stamp >= pending.since => Ok(Some(Seen::at(stamp))),
-            Some(_) | None if same_prompt => Ok(Some(Seen::at(pending.since))),
+            Some(stamp)
+                if same_prompt
+                    && stamp.checked_add(Duration::from_secs(60)) >= Some(pending.since) =>
+            {
+                Ok(Some(Seen::at(pending.since)))
+            }
+            None if same_prompt => Ok(Some(Seen::at(pending.since))),
             Some(_) | None => Ok(None),
         }
     }
 
     fn ask(&self, question: &Prompt) -> Result<Option<String>, HarnessError> {
         let mut cmd = quiet(&self.program);
-        cmd.args([
-            "-p",
-            "--model",
-            self.settings.quick_model.as_str(),
-            "--always-approve",
-        ])
-        .arg(question.as_str());
+        cmd.arg("-p");
+        if let Some(model) = &self.settings.quick_model {
+            cmd.args(["--model", model.as_str()]);
+        }
+        cmd.arg("--always-approve").arg(question.as_str());
         let out = output_within(&mut cmd, ASK_TIMEOUT).map_err(|e| HarnessError {
             context: "asking grok".into(),
             source: io::Error::other(e),
@@ -1256,7 +1228,10 @@ mod tests {
         assert_eq!(full.permission_mode, Some(GrokMode::Auto));
         assert_eq!(full.model.as_ref().map(Word::as_str), Some("grok-4.7"));
         assert_eq!(full.effort, Some(GrokEffort::High));
-        assert_eq!(full.quick_model.as_str(), "gemini-helium");
+        assert_eq!(
+            full.quick_model.as_ref().map(Word::as_str),
+            Some("gemini-helium")
+        );
         assert_eq!(
             full.add_dirs,
             [PathBuf::from("/h/notes"), PathBuf::from("/tmp")]

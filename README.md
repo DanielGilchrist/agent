@@ -234,7 +234,7 @@ auto = false
 | `effort` | Passed to `agy --effort` (`none`, `low`, `medium`, `high`, `xhigh` or `max`), or to `grok --reasoning-effort` (those, plus `minimal`) |
 | `agent` | Default agent for `opencode` |
 | `add_dirs` | Directories agents can use besides their worktree |
-| `quick_model` | The model for small jobs like naming an agent (`haiku` for Claude, `gemini-helium-low` for `agy`, OpenCode's default if unset, `gemini-helium` for `grok`) |
+| `quick_model` | The model for small jobs like naming an agent (`haiku` for Claude, `gemini-helium-low` for `agy`, OpenCode's or Grok's default if unset) |
 | `sandbox` | Passed to `agy --sandbox`, or to `grok --sandbox workspace` |
 | `auto` | Passed to `opencode --auto`, or to `grok --always-approve` |
 

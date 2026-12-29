@@ -88,11 +88,10 @@ pub(super) fn command_text(
     let records = load_records(sqlite, jsonl)?;
     Ok(records.into_iter().rev().find_map(|record| match record {
         Record::Tool { id, output, .. } if id == task => Some(output),
-        Record::Assistant { calls, .. } => calls
-            .into_iter()
-            .find(|call| call.id == task)
-            .map(|call| call.output),
-        Record::User { .. } | Record::Tool { .. } | Record::Error { .. } => None,
+        Record::User { .. }
+        | Record::Assistant { .. }
+        | Record::Tool { .. }
+        | Record::Error { .. } => None,
     }))
 }
 
@@ -142,7 +141,7 @@ fn read_sqlite(db: &Path) -> io::Result<Vec<Record>> {
         return Ok(Vec::new());
     }
     let sql = "SELECT CAST(value AS TEXT) AS doc FROM cursorDiskKV \
-               WHERE substr(CAST(value AS TEXT), 1, 8) = '{\"role\":' \
+               WHERE CAST(value AS TEXT) LIKE '{%' \
                ORDER BY rowid;";
     let Some(rows) = sqlite_query_json::<BlobRow>(db, sql)? else {
         return Ok(Vec::new());
@@ -182,7 +181,6 @@ struct CallBits {
     id: String,
     name: String,
     input: String,
-    output: String,
 }
 
 impl Record {
@@ -274,12 +272,7 @@ fn call_of(part: &Value) -> Option<CallBits> {
         .or_else(|| part.get("args"))
         .map(value_text)
         .unwrap_or_default();
-    Some(CallBits {
-        id,
-        name,
-        input,
-        output: String::new(),
-    })
+    Some(CallBits { id, name, input })
 }
 
 fn tool_records(value: &Value) -> Vec<Record> {
@@ -352,8 +345,8 @@ fn error_record(value: &Value) -> Option<Record> {
 
 struct Walk {
     prompt: Option<String>,
+    turns: usize,
     entries: Vec<LogEntry>,
-    calls: Vec<Call>,
     started: Option<SystemTime>,
     last_heard: Option<SystemTime>,
     last_said: Option<String>,
@@ -364,8 +357,8 @@ struct Walk {
 fn walk(records: &[Record]) -> Walk {
     let mut state = Walk {
         prompt: None,
+        turns: 0,
         entries: Vec::new(),
-        calls: Vec::new(),
         started: None,
         last_heard: None,
         last_said: None,
@@ -381,6 +374,7 @@ fn walk(records: &[Record]) -> Walk {
 fn apply_record(state: &mut Walk, record: &Record) {
     match record {
         Record::User { text, at } => {
+            state.turns += 1;
             if state.prompt.is_none() {
                 state.prompt = Some(text.clone());
             }
@@ -403,7 +397,9 @@ fn apply_record(state: &mut Walk, record: &Record) {
                 });
             }
             for call in made {
-                state.calls.push(open_call(call));
+                state
+                    .entries
+                    .push(LogEntry::Called(Box::new(open_call(call))));
             }
         }
         Record::Tool {
@@ -430,11 +426,11 @@ fn apply_record(state: &mut Walk, record: &Record) {
 }
 
 fn apply_tool(state: &mut Walk, id: &str, name: &str, output: &str, failed: bool) {
-    if let Some(call) = state
-        .calls
+    if let Some(LogEntry::Called(call)) = state
+        .entries
         .iter_mut()
         .rev()
-        .find(|call| call.id.as_str() == id)
+        .find(|entry| matches!(entry, LogEntry::Called(call) if call.id.as_str() == id))
     {
         finish_call(call, output, failed);
         return;
@@ -443,35 +439,33 @@ fn apply_tool(state: &mut Walk, id: &str, name: &str, output: &str, failed: bool
         id: id.to_owned(),
         name: name.to_owned(),
         input: String::new(),
-        output: String::new(),
     });
     finish_call(&mut call, output, failed);
-    state.calls.push(call);
+    state.entries.push(LogEntry::Called(Box::new(call)));
 }
 
 fn detail_of(records: &[Record], transcript: &TranscriptRef) -> ActivityDetail {
     let mut walked = walk(records);
     let mut asked = None;
-    for call in &walked.calls {
-        if call.kind == CallKind::Ask && matches!(call.state, CallState::Running) {
-            asked = Some(agent_core::ports::Asked {
-                call: call.id.clone(),
-                questions: Vec::new(),
-            });
+    let mut running = false;
+    for entry in &walked.entries {
+        if let LogEntry::Called(call) = entry
+            && matches!(call.state, CallState::Running)
+        {
+            running = true;
+            if call.kind == CallKind::Ask {
+                asked = Some(agent_core::ports::Asked {
+                    call: call.id.clone(),
+                    questions: Vec::new(),
+                });
+            }
         }
-        walked
-            .entries
-            .push(LogEntry::Called(Box::new(call.clone())));
     }
 
     let truncated = walked.entries.len() > LOG_ENTRIES;
     if truncated {
         walked.entries = walked.entries.split_off(walked.entries.len() - LOG_ENTRIES);
     }
-    let running = walked
-        .calls
-        .iter()
-        .any(|call| matches!(call.state, CallState::Running));
     let outcome = if walked.interrupted {
         Outcome::Stopped {
             reason: "interrupted".into(),
@@ -492,7 +486,10 @@ fn detail_of(records: &[Record], transcript: &TranscriptRef) -> ActivityDetail {
     } else {
         Progress::Finished { took: None }
     };
-    let mark = walked.prompt.as_ref().map(|_| ActivityMark::new("turn"));
+    let mark = walked
+        .prompt
+        .as_ref()
+        .map(|_| ActivityMark::new(format!("turn-{}", walked.turns)));
     ActivityDetail {
         log: Log {
             prompt: walked.prompt,
@@ -544,7 +541,7 @@ fn kind_of(name: &str) -> CallKind {
         | "web_search" => CallKind::Explore,
         "Write" | "Edit" | "StrReplace" | "write_file" | "search_replace" => CallKind::Edit,
         "Task" | "Agent" | "spawn_subagent" => CallKind::Delegate { spawned: None },
-        "AskUserQuestion" | "ask_question" => CallKind::Ask,
+        "AskUserQuestion" | "ask_question" | "ask_user_question" => CallKind::Ask,
         _ => CallKind::Other,
     }
 }
