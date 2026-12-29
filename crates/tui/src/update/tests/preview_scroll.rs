@@ -91,3 +91,94 @@ fn main_screen_agent_without_mouse_reporting_scrolls_terminal_scrollback_and_res
     assert_eq!(sent(&effects), vec!["a"]);
     assert_eq!(m.pane.connection_mut().expect("c").term.scroll(0), 0);
 }
+
+#[test]
+fn dragging_in_a_terminal_without_mouse_reporting_copies_selected_text() {
+    let mut m = shown_with(connect);
+    m.size = ratatui::layout::Rect::new(0, 0, 120, 30);
+    let area = crate::view::geometry(m.size, m.screen).terminal;
+    m.areas.terminal = area;
+    let conn = m.pane.connection_mut().expect("connected");
+    conn.mode = Mode::Agent;
+    conn.term.send(b"hello world\r\n".to_vec()).expect("sends");
+    agent_term::wait_until(
+        &mut conn.term,
+        "output arrives",
+        std::time::Duration::from_secs(5),
+        |term| term,
+        |term| {
+            let _ = term.pump();
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            term.render(area, &mut buf, false);
+            let row0: String = (0..11)
+                .map(|x| buf[(area.x + x, area.y)].symbol())
+                .collect();
+            row0 == "hello world"
+        },
+    );
+
+    let mouse = |kind, column, row| {
+        Msg::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let left = crossterm::event::MouseButton::Left;
+    assert!(update(&mut m, mouse(MouseEventKind::Down(left), area.x, area.y)).is_empty());
+    assert!(
+        update(
+            &mut m,
+            mouse(MouseEventKind::Drag(left), area.x + 4, area.y)
+        )
+        .is_empty()
+    );
+    let effects = update(&mut m, mouse(MouseEventKind::Up(left), area.x + 4, area.y));
+    let copied: Vec<&str> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Copy(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(copied, vec!["hello"]);
+
+    // A plain click without dragging copies nothing.
+    assert!(update(&mut m, mouse(MouseEventKind::Down(left), area.x, area.y)).is_empty());
+    assert!(update(&mut m, mouse(MouseEventKind::Up(left), area.x, area.y)).is_empty());
+}
+
+#[test]
+fn dragging_in_a_mouse_reporting_terminal_still_forwards_mouse_events() {
+    let mut m = shown_with(connect_mouse);
+    m.size = ratatui::layout::Rect::new(0, 0, 120, 30);
+    let area = crate::view::geometry(m.size, m.screen).terminal;
+    m.areas.terminal = area;
+    m.pane.connection_mut().expect("connected").mode = Mode::Agent;
+
+    let mouse = |kind, column, row| {
+        Msg::Mouse(crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let left = crossterm::event::MouseButton::Left;
+    let down = sent(&update(
+        &mut m,
+        mouse(MouseEventKind::Down(left), area.x, area.y),
+    ));
+    let drag = sent(&update(
+        &mut m,
+        mouse(MouseEventKind::Drag(left), area.x + 4, area.y),
+    ));
+    let up = sent(&update(
+        &mut m,
+        mouse(MouseEventKind::Up(left), area.x + 4, area.y),
+    ));
+    assert_eq!(down, vec!["\x1b[<0;1;1M"]);
+    assert_eq!(drag, vec!["\x1b[<32;5;1M"]);
+    assert_eq!(up, vec!["\x1b[<0;5;1m"]);
+}

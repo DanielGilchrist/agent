@@ -39,7 +39,7 @@ fn an_agent_is_not_started_without_its_harness_and_nothing_is_left_behind() {
     assert!(!refused.status.success());
     assert_eq!(
         String::from_utf8_lossy(&refused.stderr).trim(),
-        "Error: claude isn't installed: there is no `no-such-harness` on your PATH"
+        "Error: Claude Code isn't installed: there is no `no-such-harness` on your PATH"
     );
     assert!(!home.path().join("wt/work/fix").exists());
     let listed = agent(&["ls"]);

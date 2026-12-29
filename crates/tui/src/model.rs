@@ -985,6 +985,36 @@ pub enum CheckHealth {
     Failing,
 }
 
+/// An in-progress mouse drag inside a terminal pane that doesn't report mouse
+/// events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drag {
+    Pressed(agent_term::CellPos),
+    Selecting {
+        anchor: agent_term::CellPos,
+        focus: agent_term::CellPos,
+    },
+}
+
+impl Drag {
+    pub fn selection(self) -> Option<agent_term::Selection> {
+        match self {
+            Self::Pressed(_) => None,
+            Self::Selecting { anchor, focus } => Some(agent_term::Selection::new(anchor, focus)),
+        }
+    }
+
+    pub fn move_to(self, cell: agent_term::CellPos) -> Self {
+        match self {
+            Self::Pressed(anchor) if cell == anchor => Self::Pressed(anchor),
+            Self::Pressed(anchor) | Self::Selecting { anchor, .. } => Self::Selecting {
+                anchor,
+                focus: cell,
+            },
+        }
+    }
+}
+
 /// A client of a session, sized to the pane, that keys can go to.
 pub struct Connection {
     pub name: SessionName,
@@ -994,6 +1024,7 @@ pub struct Connection {
     /// The client as other windows' lookups know it, so it is never counted
     /// as one of them.
     pub id: ClientId,
+    pub drag: Option<Drag>,
 }
 
 /// The peek float. It shows whatever the pane is on, or a watcher of its
@@ -2337,6 +2368,8 @@ pub struct Drawn {
     pub overlay_offset: Option<usize>,
     /// The document's rows, when they were built for this frame.
     pub rows: Option<crate::document::Laid>,
+    /// Inline harness icon placements for this frame.
+    pub icons: Vec<crate::icons::IconPlacement>,
 }
 
 /// Where the sidebar list was scrolled to, and where the selection sat on
@@ -2526,6 +2559,8 @@ pub struct Model {
     pub harness: HarnessId,
     /// Registered harnesses (used to label existing agents and detect a mix).
     pub harnesses: Vec<(HarnessId, String)>,
+    /// Harnesses that have inline graphics icons available on this terminal.
+    pub harness_icons: HashSet<HarnessId>,
     /// Advisory detection result used by pickers.
     pub detected_harnesses: DetectedHarnesses,
     pub harnesses_ticket: Option<Ticket>,
@@ -2639,6 +2674,7 @@ impl Model {
             start_dir,
             own_session,
             harnesses: vec![(harness.clone(), harness_label)],
+            harness_icons: HashSet::new(),
             detected_harnesses: DetectedHarnesses::Pending,
             harnesses_ticket: None,
             default_harness_ticket: None,
@@ -2718,6 +2754,14 @@ impl Model {
             .iter()
             .find(|(h, _)| h == id)
             .map_or_else(|| id.as_str(), |(_, label)| label.as_str())
+    }
+
+    pub fn has_icon(&self, id: &HarnessId) -> bool {
+        self.harness_icons.contains(id)
+    }
+
+    pub fn uses_harness_icons(&self) -> bool {
+        !self.harness_icons.is_empty()
     }
 
     pub fn default_harness_status(&self) -> DefaultHarness {
@@ -4865,10 +4909,15 @@ impl Model {
                 let here = self
                     .snapshot()
                     .and_then(|s| s.containing(&self.start_dir))
+                    .filter(|(_, e)| self.active(e))
                     .map(|(_, e)| e.name().clone());
                 let cursor = match here {
                     Some(here) => self.entry_cursor(&here),
-                    None => self.entry_cursor(&name),
+                    None => self
+                        .snapshot()
+                        .and_then(|s| s.entry(&name))
+                        .filter(|(_, e)| self.active(e))
+                        .map(|_| Cursor::Entry(name)),
                 };
                 if let Some(cursor) = cursor {
                     self.set_cursor(cursor);
@@ -5036,6 +5085,9 @@ impl Model {
                 .or_else(|| {
                     snapshot
                         .containing(start_dir)
+                        .filter(|(_, e)| visibility.lists(e))
+                        .or_else(|| snapshot.entries().find(|(_, e)| visibility.lists(e)))
+                        .or_else(|| snapshot.containing(start_dir))
                         .or_else(|| snapshot.entries().next())
                         .and_then(|(_, e)| entry_of(e))
                 }),

@@ -2,6 +2,7 @@ mod cause;
 mod document;
 mod folders;
 mod hint;
+mod icons;
 mod keymap;
 mod keyspec;
 mod log;
@@ -87,7 +88,7 @@ pub struct Options {
     pub colours: Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = chunk
@@ -384,6 +385,7 @@ impl Runtime {
             term,
             mode: Mode::Nav,
             opened: m.clock.mono(),
+            drag: None,
         }));
         m.touch_mru(name);
         for work in update::connected(m, arrival) {
@@ -787,13 +789,22 @@ pub fn run(options: Options) -> Result<()> {
         .label()
         .to_string();
     let colours = Colours::from_env();
-    let backdrop = palette::backdrop(&options.config.theme, colours);
+    let (backdrop, graphics) = palette::probe_terminal(colours);
     let palette = Palette::resolve(&options.config.theme, backdrop, colours);
     let reported = options.colours;
     let guard = ScreenGuard::enter()?;
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
-    event_loop(&mut terminal, options, label, palette, guard.keys, reported)
+    event_loop(
+        &mut terminal,
+        options,
+        label,
+        palette,
+        graphics,
+        backdrop.tone(),
+        guard.keys,
+        reported,
+    )
 }
 
 fn type_into(m: &mut Model, to: &SessionName, bytes: Vec<u8>) {
@@ -829,6 +840,7 @@ fn init_model(
     m: &mut Model,
     config: Config,
     palette: Palette,
+    graphics: icons::Graphics,
     keys: Keyboard,
 ) -> Result<()> {
     m.harnesses = rt
@@ -838,6 +850,15 @@ fn init_model(
         .into_iter()
         .map(|h| (h.id().clone(), h.label().to_owned()))
         .collect();
+    if graphics.supported() {
+        m.harness_icons = rt
+            .backend
+            .harnesses
+            .all()
+            .into_iter()
+            .filter_map(|h| h.icon().map(|_| h.id().clone()))
+            .collect();
+    }
     m.follow = rt
         .backend
         .store
@@ -853,14 +874,37 @@ fn init_model(
     Ok(())
 }
 
+fn make_icon_renderer(
+    backend: &Backend,
+    graphics: icons::Graphics,
+    tone: icons::Tone,
+) -> icons::IconRenderer {
+    let icon_map = backend
+        .harnesses
+        .all()
+        .into_iter()
+        .filter_map(|h| h.icon().map(|icon| (h.id().clone(), icon)))
+        .collect();
+    icons::IconRenderer::new(graphics, tone, icon_map)
+}
+
+fn leaves_screen(effects: &[Effect]) -> bool {
+    effects
+        .iter()
+        .any(|e| matches!(e, Effect::Edit(_) | Effect::Interactive { .. }))
+}
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     options: Options,
     label: String,
     palette: Palette,
+    graphics: icons::Graphics,
+    tone: icons::Tone,
     keys: Keyboard,
     colours: Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
 ) -> Result<()> {
+    let mut icon_renderer = make_icon_renderer(&options.backend, graphics, tone);
     let (rt, inbox) = Runtime::start(
         options.backend,
         options.emulator,
@@ -880,7 +924,7 @@ fn event_loop(
         options.home,
         Moment::now(),
     );
-    init_model(&rt, &mut m, options.config, palette, keys)?;
+    init_model(&rt, &mut m, options.config, palette, graphics, keys)?;
     let detect_ticket = m.ticket();
     m.harnesses_ticket = Some(detect_ticket);
     rt.apply(
@@ -914,7 +958,8 @@ fn event_loop(
         {
             m.error(format!("resizing the pane: {e}"));
         }
-        view::paint(terminal, &mut m)?;
+        let placements = view::paint(terminal, &mut m)?;
+        let _ = icon_renderer.sync(terminal.backend_mut(), &placements);
         let title = m.attention().title();
         if title != last_title {
             set_title(terminal, &title);
@@ -933,10 +978,14 @@ fn event_loop(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        if leaves_screen(&effects) {
+            let _ = icon_renderer.clear(terminal.backend_mut());
+        }
         if let Flow::Quit = rt.apply(&mut m, terminal, effects)? {
+            let _ = icon_renderer.clear(terminal.backend_mut());
             if let Some(finishing) = m.finishing() {
                 m.info(finishing);
-                view::paint(terminal, &mut m)?;
+                let _ = view::paint(terminal, &mut m)?;
             }
             break;
         }

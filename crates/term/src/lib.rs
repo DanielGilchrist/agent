@@ -20,7 +20,7 @@ pub use compat::VtParser;
 pub use escapes::{Lines, output_lines, printable, strip_escapes};
 pub use handoff::{Ended, hand_over};
 pub use hosted::{Hosted, HostedChild, HostedCommand, HostedExit, HostedPty, spawn_hosted};
-pub use input::{CellPos, encode_key, encode_mouse};
+pub use input::{CellPos, Selection, encode_key, encode_mouse};
 pub use kitty::KittyFlags;
 #[cfg(any(test, feature = "testing"))]
 pub use pty::wait_until;
@@ -84,6 +84,7 @@ pub trait Emulator {
     /// resulting offset.
     fn scroll(&mut self, delta: isize) -> usize;
     fn reset_scrollback(&mut self);
+    fn selected_text(&self, selection: Selection) -> String;
 }
 
 impl<E: Emulator + ?Sized> Emulator for Box<E> {
@@ -109,6 +110,10 @@ impl<E: Emulator + ?Sized> Emulator for Box<E> {
 
     fn reset_scrollback(&mut self) {
         (**self).reset_scrollback();
+    }
+
+    fn selected_text(&self, selection: Selection) -> String {
+        (**self).selected_text(selection)
     }
 }
 

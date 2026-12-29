@@ -442,9 +442,21 @@ impl<'m> Deck<'m> {
         }
     }
 
+    fn shows_left_icons(&self) -> bool {
+        self.harness_mix == crate::model::HarnessMix::Mixed
+            && self.m.uses_harness_icons()
+            && self.content >= SHORT_BELOW
+    }
+
     /// An agent's lines in the list (line 1 always, line 2 when the tier
-    /// gives it one), and how much of its gist line 2 shows.
-    fn card(&self, entry: &Entry, title: Title, selected: bool) -> (Vec<Line<'static>>, Shown) {
+    /// gives it one), how much of its gist line 2 shows, and any inline icon
+    /// placed on line 1.
+    fn card(
+        &self,
+        entry: &Entry,
+        title: Title,
+        selected: bool,
+    ) -> (Vec<Line<'static>>, Shown, Option<RowIcon>) {
         let m = self.m;
         let status = m.status(entry);
         let heard = m.activity(entry.name()).map_or(m.clock.wall(), |a| a.heard);
@@ -460,17 +472,54 @@ impl<'m> Deck<'m> {
             _ => commands.as_ref().map(Commands::count),
         };
         let indent = title.indent();
-        let line1 = self.line1(entry, &status, title, (subagents, commands), selected);
+        let (line1, icon) = self.line1(entry, &status, title, (subagents, commands), selected);
         match gist {
             Some(gist) => {
-                let room = self.content.saturating_sub(indent.width() + 2);
+                let extra_indent = if self.shows_left_icons() {
+                    crate::icons::ICON_WIDTH + 1
+                } else {
+                    0
+                };
+                let room = self
+                    .content
+                    .saturating_sub(indent.width() + 2 + extra_indent);
                 let (text, shown) = gist.line(self.form, room);
-                let mut line2 = vec![Span::raw(format!("{indent}  "))];
+                let mut line2 = vec![Span::raw(format!("{indent}  {}", " ".repeat(extra_indent)))];
                 line2.extend(text);
-                (vec![line1, Line::from(line2)], shown)
+                (vec![line1, Line::from(line2)], shown, icon)
             }
-            None => (vec![line1], Shown::Hidden),
+            None => (vec![line1], Shown::Hidden, icon),
         }
+    }
+
+    fn row_harness(
+        &self,
+        entry: &Entry,
+        status: &AgentStatus,
+        left: &mut Vec<Span<'static>>,
+    ) -> (Option<RowIcon>, Option<String>) {
+        if self.shows_left_icons() {
+            let icon_col = u16::try_from(line_width(left)).unwrap_or(0);
+            left.push(Span::raw(" ".repeat(crate::icons::ICON_WIDTH + 1)));
+            if let Some(id) = entry.harness() {
+                if self.m.has_icon(id) {
+                    return (
+                        Some(RowIcon {
+                            col_offset: icon_col,
+                            harness: id.clone(),
+                            exited: matches!(status, AgentStatus::Exited | AgentStatus::NoSession),
+                        }),
+                        None,
+                    );
+                }
+                return (None, Some(id.as_str().to_owned()));
+            }
+            return (None, None);
+        }
+        let tag = (self.harness_mix == crate::model::HarnessMix::Mixed)
+            .then(|| entry.harness().map(|id| id.as_str().to_owned()))
+            .flatten();
+        (None, tag)
     }
 
     /// Glyph and name, then `↳n` while subagents run and `⌁n` while commands
@@ -487,7 +536,7 @@ impl<'m> Deck<'m> {
         title: Title,
         (subagents, commands): (Option<NonZeroUsize>, Option<NonZeroUsize>),
         selected: bool,
-    ) -> Line<'static> {
+    ) -> (Line<'static>, Option<RowIcon>) {
         let m = self.m;
         let style = name_style(status, selected);
         let mut left = vec![
@@ -495,6 +544,7 @@ impl<'m> Deck<'m> {
             glyph(status, m.clock.wall()),
             Span::raw(" "),
         ];
+        let (icon, mut harness_tag) = self.row_harness(entry, status, &mut left);
         let fixed = line_width(&left);
         let running: Vec<Span<'static>> = subagents
             .map(|n| Span::styled(format!(" ↳{n}"), dim()))
@@ -523,12 +573,7 @@ impl<'m> Deck<'m> {
             }
         }
         let mut time = time_in_state(status, m.clock.wall());
-        let mut harness = match (self.harness_mix, entry.harness()) {
-            (crate::model::HarnessMix::Mixed, Some(id)) => Some(m.harness_label_of(id).to_owned()),
-            (crate::model::HarnessMix::Mixed, None) | (crate::model::HarnessMix::Uniform, _) => {
-                None
-            }
-        };
+        let exited = matches!(status, AgentStatus::Exited);
         let mut markers = Vec::new();
         if shows_pin {
             markers.push(Span::styled(PINNED, dim()));
@@ -542,16 +587,21 @@ impl<'m> Deck<'m> {
                 .iter()
                 .map(|r| Span::styled(r.clone(), dim()))
                 .collect();
-            if let Some(label) = harness {
-                if !right.is_empty() {
-                    right.push(Span::raw(" "));
-                }
-                right.push(Span::styled(label.clone(), dim()));
-            }
             if !right.is_empty() && !time.is_empty() {
                 right.push(Span::raw("  "));
             }
             right.extend(time.iter().cloned());
+            if let Some(tag) = harness {
+                if !right.is_empty() {
+                    right.push(Span::raw("  "));
+                }
+                right.push(Span::styled("[", dim()));
+                right.push(Span::styled(
+                    tag.clone(),
+                    if exited { dim() } else { Style::new() },
+                ));
+                right.push(Span::styled("]", dim()));
+            }
             for marker in &markers {
                 if !right.is_empty() {
                     right.push(Span::raw(" "));
@@ -563,16 +613,18 @@ impl<'m> Deck<'m> {
         let squeezed = |right: &[Span<'static>]| {
             self.content.saturating_sub(fixed + line_width(right) + 1) < NAME_MIN
         };
-        if squeezed(&right(&repo, &harness, &time)) {
+        if squeezed(&right(&repo, &harness_tag, &time)) {
             repo = None;
         }
-        if squeezed(&right(&repo, &harness, &time)) && matches!(status, AgentStatus::Done { .. }) {
+        if squeezed(&right(&repo, &harness_tag, &time))
+            && matches!(status, AgentStatus::Done { .. })
+        {
             time.clear();
         }
-        if squeezed(&right(&repo, &harness, &time)) {
-            harness = None;
+        if squeezed(&right(&repo, &harness_tag, &time)) {
+            harness_tag = None;
         }
-        let right = right(&repo, &harness, &time);
+        let right = right(&repo, &harness_tag, &time);
         let beside = line_width(&running) + line_width(&right) + usize::from(!right.is_empty());
         let room = self.content.saturating_sub(fixed + beside);
         let mut named = match entry.called() {
@@ -584,7 +636,7 @@ impl<'m> Deck<'m> {
         }
         left.extend(named);
         left.extend(running);
-        justify(left, right, self.content)
+        (justify(left, right, self.content), icon)
     }
 
     fn repo_line(&self, repo: &Repo, fold: Fold, selected: bool) -> Line<'static> {
@@ -1246,10 +1298,17 @@ struct Counted {
     shared: usize,
 }
 
+/// An inline harness icon to place on a row's first line.
+struct RowIcon {
+    col_offset: u16,
+    harness: agent_core::ports::HarnessId,
+    exited: bool,
+}
+
 /// The list's lines with the row each belongs to, the selected card's
 /// lines, and how much of its agent's gist that card shows.
 struct List {
-    lines: Vec<(Line<'static>, Cursor)>,
+    lines: Vec<(Line<'static>, Cursor, Option<RowIcon>)>,
     selected: Option<Range<usize>>,
     card: Shown,
 }
@@ -1264,9 +1323,9 @@ fn list(deck: &Deck<'_>, snapshot: &Snapshot, rows: &[Row], cursor: Option<&Curs
     for row in rows {
         let row_cursor = row.cursor();
         let selected = Some(&row_cursor) == cursor;
-        let lines = match row {
+        let (lines, mut icon) = match row {
             Row::Repo { key, fold } => match snapshot.repo(key) {
-                Some(repo) => vec![deck.repo_line(repo, *fold, selected)],
+                Some(repo) => (vec![deck.repo_line(repo, *fold, selected)], None),
                 None => continue,
             },
             Row::Entry { name, place } => {
@@ -1287,18 +1346,24 @@ fn list(deck: &Deck<'_>, snapshot: &Snapshot, rows: &[Row], cursor: Option<&Curs
                         _,
                     ) => Title::Label,
                 };
-                let (lines, shown) = deck.card(entry, title, selected);
+                let (lines, shown, mut icon) = deck.card(entry, title, selected);
                 if selected {
                     list.card = shown;
                 }
-                match place {
-                    Placement::Inbox if deck.m.status(entry).urgency().is_none() => faded(lines),
+                let lines = match place {
+                    Placement::Inbox if deck.m.status(entry).urgency().is_none() => {
+                        if let Some(icon) = &mut icon {
+                            icon.exited = true;
+                        }
+                        faded(lines)
+                    }
                     Placement::Inbox
                     | Placement::Solo
                     | Placement::Pinned
                     | Placement::Nested
                     | Placement::Alone => lines,
-                }
+                };
+                (lines, icon)
             }
         };
         let start = list.lines.len();
@@ -1309,7 +1374,7 @@ fn list(deck: &Deck<'_>, snapshot: &Snapshot, rows: &[Row], cursor: Option<&Curs
         };
         for mut line in lines {
             line.spans.insert(0, gutter.clone());
-            list.lines.push((line, row_cursor.clone()));
+            list.lines.push((line, row_cursor.clone(), icon.take()));
         }
         if selected {
             list.selected = Some(start..list.lines.len());
@@ -1358,6 +1423,7 @@ struct Panel {
 struct Laid {
     list: Panel,
     hits: Vec<(u16, Cursor)>,
+    icons: Vec<crate::icons::IconPlacement>,
     scroll: ListScroll,
     /// [2], while an agent with an activity is selected.
     agent: Option<Panel>,
@@ -1410,7 +1476,8 @@ fn lay_out(m: &Model, area: Rect, room: usize) -> Option<Laid> {
 
     let mut hits = Vec::new();
     let mut lines = Vec::new();
-    for (i, (line, row)) in list
+    let mut icons = Vec::new();
+    for (i, (line, row, icon)) in list
         .lines
         .into_iter()
         .enumerate()
@@ -1418,6 +1485,14 @@ fn lay_out(m: &Model, area: Rect, room: usize) -> Option<Laid> {
         .take(visible)
     {
         let y = area.y + 1 + u16::try_from(i - offset).unwrap_or(0);
+        if let Some(icon) = icon {
+            icons.push(crate::icons::IconPlacement {
+                col: area.x + 2 + icon.col_offset,
+                row: y,
+                harness: icon.harness,
+                exited: icon.exited,
+            });
+        }
         hits.push((y, row));
         lines.push(line);
     }
@@ -1461,6 +1536,7 @@ fn lay_out(m: &Model, area: Rect, room: usize) -> Option<Laid> {
             lines,
         },
         hits,
+        icons,
         scroll: ListScroll { offset, anchor },
         agent,
         agent_rows,
@@ -2107,6 +2183,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, area: Rect, border: Style, 
     out.work_room = Some(laid.room);
     out.scroll = Some(laid.scroll);
     out.areas.rows = laid.hits;
+    out.icons.extend(laid.icons);
     out.areas.agent_rows = laid.agent_rows;
     out.areas.agent_first = laid.agent_first;
     out.areas.change_rows = laid.change_rows;
@@ -2267,7 +2344,7 @@ mod tests {
         );
         let list = list(&deck, snapshot, &m.rows(), m.cursor());
         let mut heights = HashMap::new();
-        for (_, cursor) in list.lines {
+        for (_, cursor, _) in list.lines {
             *heights.entry(format!("{cursor:?}")).or_default() += 1;
         }
         heights

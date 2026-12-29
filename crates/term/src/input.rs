@@ -22,6 +22,52 @@ impl CellPos {
             row: NonZeroU16::new(at.y - area.y + 1)?,
         })
     }
+
+    pub fn clamped_within(area: Rect, at: Position) -> Option<Self> {
+        if area.is_empty() {
+            return None;
+        }
+        let x = at.x.clamp(area.left(), area.right() - 1);
+        let y = at.y.clamp(area.top(), area.bottom() - 1);
+        Some(Self {
+            col: NonZeroU16::new(x - area.x + 1)?,
+            row: NonZeroU16::new(y - area.y + 1)?,
+        })
+    }
+
+    fn order_key(self) -> (u16, u16) {
+        (self.row.get(), self.col.get())
+    }
+}
+
+/// An inclusive reading-order cell range on the visible terminal screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    start: CellPos,
+    end: CellPos,
+}
+
+impl Selection {
+    pub fn new(a: CellPos, b: CellPos) -> Self {
+        if a.order_key() <= b.order_key() {
+            Self { start: a, end: b }
+        } else {
+            Self { start: b, end: a }
+        }
+    }
+
+    pub fn start(self) -> CellPos {
+        self.start
+    }
+
+    pub fn end(self) -> CellPos {
+        self.end
+    }
+
+    pub fn contains(self, cell: CellPos) -> bool {
+        let key = cell.order_key();
+        self.start.order_key() <= key && key <= self.end.order_key()
+    }
 }
 
 fn modifier_param(mods: KeyModifiers) -> u8 {

@@ -17,7 +17,7 @@ use ratatui::layout::Rect;
 use crate::clipboard::{ClipboardScanner, ClipboardWrite};
 use crate::escapes::{Sequence, consume};
 use crate::hosted::{pty_size, to_io};
-use crate::{Emulator, Modes, Screen, TermSize};
+use crate::{Emulator, Modes, Screen, Selection, TermSize};
 
 /// Output chunks buffered before the reader waits for the UI to catch up.
 const OUTPUT_BACKLOG: usize = 64;
@@ -289,6 +289,10 @@ impl<E: Emulator> Terminal<E> {
 
     pub fn reset_scrollback(&mut self) {
         self.emulator.reset_scrollback();
+    }
+
+    pub fn selected_text(&self, selection: Selection) -> String {
+        self.emulator.selected_text(selection)
     }
 }
 

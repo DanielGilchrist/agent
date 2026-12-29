@@ -23,7 +23,9 @@ use agent_core::ports::{
 use agent_core::several::Several;
 use agent_core::tenancy::SessionFate;
 use agent_term::{CellPos, encode_key, encode_mouse};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Position;
 
 use crate::cause::Cause;
@@ -1011,6 +1013,7 @@ pub fn drawn(m: &mut Model, drawn: Drawn) {
         scroll,
         overlay_offset,
         rows,
+        icons: _,
     } = drawn;
     m.areas = areas;
     if let Some(room) = work_room {
@@ -2400,9 +2403,11 @@ fn on_key(m: &mut Model, key: KeyEvent) -> Vec<Effect> {
     }
     if let Some(c) = m.pane.connection_mut().filter(|c| c.mode == Mode::Agent) {
         if m.keys.leaves_agent(&key) {
+            c.drag = None;
             let name = c.name.clone();
             back_to_nav(m, name);
         } else {
+            c.drag = None;
             c.term.reset_scrollback();
             return vec![Effect::Pty {
                 to: c.name.clone(),
@@ -5195,11 +5200,84 @@ fn on_lower_panel(
     }
 }
 
+fn on_terminal_drag(m: &mut Model, mouse: MouseEvent, at: Position) -> Option<Vec<Effect>> {
+    if m.shows_document() {
+        return None;
+    }
+    let c = m.pane.connection_mut()?;
+    let drag = c.drag?;
+    match mouse.kind {
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if let Some(cell) = CellPos::clamped_within(m.areas.terminal, at) {
+                c.drag = Some(drag.move_to(cell));
+            }
+            Some(Vec::new())
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            c.drag = None;
+            if let Some(selection) = drag.selection() {
+                let text = c.term.selected_text(selection);
+                return Some(copy(m, text));
+            }
+            Some(Vec::new())
+        }
+        _ => None,
+    }
+}
+
+fn on_terminal_mouse(
+    m: &mut Model,
+    mouse: MouseEvent,
+    cell: CellPos,
+    clicked: bool,
+    scrolling: bool,
+) -> Vec<Effect> {
+    if clicked && m.shows_document() {
+        m.focus_document();
+        return Vec::new();
+    }
+    if scrolling && m.shows_document() {
+        let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+        m.docs.scroll_by(if up { -SCROLL } else { SCROLL });
+        return Vec::new();
+    }
+    if let Some(c) = m.pane.connection_mut() {
+        let modes = c.term.modes();
+        let forwards = c.mode == Mode::Agent || (c.mode == Mode::Nav && scrolling);
+        if forwards && let Some(bytes) = encode_mouse(mouse.kind, cell, modes) {
+            return vec![Effect::Pty {
+                to: c.name.clone(),
+                bytes,
+            }];
+        }
+        if modes.mouse != agent_term::MouseReporting::Sgr {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                c.drag = Some(crate::model::Drag::Pressed(cell));
+            } else if scrolling && modes.screen == agent_term::Screen::Main {
+                c.drag = None;
+                let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
+                    SCROLL
+                } else {
+                    -SCROLL
+                };
+                c.term.scroll(delta);
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn on_mouse(m: &mut Model, mouse: MouseEvent) -> Vec<Effect> {
     let at = Position::new(mouse.column, mouse.row);
     let clicked = matches!(mouse.kind, MouseEventKind::Down(_));
     if let Focus::Overlay(_) = m.focus() {
+        if let Some(c) = m.pane.connection_mut() {
+            c.drag = None;
+        }
         return Vec::new();
+    }
+    if let Some(effects) = on_terminal_drag(m, mouse, at) {
+        return effects;
     }
     if m.peeking() || m.areas.status.contains(at) {
         return Vec::new();
@@ -5212,38 +5290,10 @@ fn on_mouse(m: &mut Model, mouse: MouseEvent) -> Vec<Effect> {
         stop_waiting(m);
     }
     if let Some(cell) = CellPos::within(m.areas.terminal, at) {
-        if clicked && m.shows_document() {
-            m.focus_document();
-            return Vec::new();
-        }
-        if scrolling && m.shows_document() {
-            let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
-            m.docs.scroll_by(if up { -SCROLL } else { SCROLL });
-            return Vec::new();
-        }
-        let forward = match m.pane.connection_mut() {
-            Some(c) if c.mode == Mode::Agent => Some(c),
-            Some(c) if c.mode == Mode::Nav && scrolling => Some(c),
-            _ => None,
-        };
-        if let Some(c) = forward {
-            let modes = c.term.modes();
-            if let Some(bytes) = encode_mouse(mouse.kind, cell, modes) {
-                return vec![Effect::Pty {
-                    to: c.name.clone(),
-                    bytes,
-                }];
-            }
-            if scrolling && modes.screen == agent_term::Screen::Main {
-                let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
-                    SCROLL
-                } else {
-                    -SCROLL
-                };
-                c.term.scroll(delta);
-            }
-        }
-        return Vec::new();
+        return on_terminal_mouse(m, mouse, cell, clicked, scrolling);
+    }
+    if clicked && let Some(c) = m.pane.connection_mut() {
+        c.drag = None;
     }
     let scrolling = matches!(
         mouse.kind,
@@ -8277,6 +8327,59 @@ mod tests {
             Msg::Snapshot(Ok((snapshot(sessions, &[]), Vec::new()))),
         );
         assert_eq!(selected(&m).as_deref(), Some("fix"));
+    }
+
+    #[test]
+    fn opening_under_active_filter_skips_hidden_exited_entries_for_first_live_agent() {
+        let sessions = vec![
+            SessionInfo {
+                name: name("api"),
+                status: SessionStatus::Exited {
+                    cwd: Some("/src/api".into()),
+                },
+                identity: Identity::Unidentified,
+            },
+            SessionInfo {
+                name: name("web"),
+                status: SessionStatus::Live {
+                    cwd: Some("/src/web".into()),
+                },
+                identity: Identity::Unidentified,
+            },
+        ];
+        let mut m = crate::fixtures::model("/elsewhere");
+        m.visibility = Visibility::Active;
+        m.follow = Some(Follow::Restored(name("api")));
+        update(
+            &mut m,
+            Msg::Snapshot(Ok((snapshot(sessions, &[]), Vec::new()))),
+        );
+        assert_eq!(selected(&m).as_deref(), Some("web"));
+
+        // Starting inside an exited repo also skips it when an active agent exists.
+        let sessions = vec![
+            SessionInfo {
+                name: name("api"),
+                status: SessionStatus::Exited {
+                    cwd: Some("/src/api".into()),
+                },
+                identity: Identity::Unidentified,
+            },
+            SessionInfo {
+                name: name("web"),
+                status: SessionStatus::Live {
+                    cwd: Some("/src/web".into()),
+                },
+                identity: Identity::Unidentified,
+            },
+        ];
+        let mut inside = crate::fixtures::model("/src/api");
+        inside.visibility = Visibility::Active;
+        update(
+            &mut inside,
+            Msg::Snapshot(Ok((snapshot(sessions, &[]), Vec::new()))),
+        );
+        assert_eq!(selected(&inside).as_deref(), Some("web"));
     }
 
     fn two_live() -> Model {

@@ -11,8 +11,8 @@ use agent_core::activity::{
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, Prompt};
 use agent_core::ports::{
-    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, LaunchCtx, Launching, Log,
-    Maker, PendingPrompt, ReadTo, Seen, TitleRead, UsersWords,
+    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessIcon, HarnessId, LaunchCtx,
+    Launching, Log, Maker, PendingPrompt, ReadTo, Seen, TitleRead, UsersWords,
 };
 use agent_core::process::{LaunchSpec, output_within, quiet};
 use serde::Deserialize;
@@ -779,7 +779,16 @@ impl Harness for OpenCode {
     }
 
     fn label(&self) -> &'static str {
-        "opencode"
+        "OpenCode"
+    }
+
+    fn icon(&self) -> Option<HarnessIcon> {
+        Some(HarnessIcon {
+            dark_active: include_bytes!("../icons/opencode.png"),
+            dark_dim: include_bytes!("../icons/opencode_dim.png"),
+            light_active: include_bytes!("../icons/opencode_light.png"),
+            light_dim: include_bytes!("../icons/opencode_light_dim.png"),
+        })
     }
 
     fn maker(&self, inside: &Path) -> Maker {

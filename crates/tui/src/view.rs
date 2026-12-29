@@ -74,6 +74,7 @@ thread_local! {
     /// in helpers that only see what they draw, and tests draw on their own
     /// threads.
     static PALETTE: Cell<Palette> = const { Cell::new(Palette::DEFAULT) };
+    static COVERED: std::cell::RefCell<Vec<Rect>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn palette() -> Palette {
@@ -362,14 +363,20 @@ pub fn geometry(area: Rect, screen: Screen) -> Geometry {
     }
 }
 
-/// Draws one frame from the model and hands back what the draw laid out.
-pub fn paint<B: Backend>(terminal: &mut Terminal<B>, m: &mut Model) -> Result<(), B::Error> {
+/// Draws one frame from the model and hands back any inline icon placements
+/// laid out for it.
+pub fn paint<B: Backend>(
+    terminal: &mut Terminal<B>,
+    m: &mut Model,
+) -> Result<Vec<crate::icons::IconPlacement>, B::Error> {
     let mut laid = None;
     terminal.draw(|frame| laid = Some(draw(frame, m)))?;
-    if let Some(drawn) = laid {
+    if let Some(mut drawn) = laid {
+        let icons = std::mem::take(&mut drawn.icons);
         crate::update::drawn(m, drawn);
+        return Ok(icons);
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 /// lazygit-style: two titled, rounded panels (the agents, and the selected
@@ -381,6 +388,7 @@ pub fn paint<B: Backend>(terminal: &mut Terminal<B>, m: &mut Model) -> Result<()
 /// applies.
 pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
     PALETTE.set(m.palette);
+    COVERED.with(|c| c.borrow_mut().clear());
     let Geometry {
         footer,
         left,
@@ -427,10 +435,13 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
 
     draw_peek(frame, m, terminal);
 
+    let mut overlay_icons = Vec::new();
     match &m.overlay {
         Overlay::None => {}
         Overlay::New(form) => draw_new(frame, m, form),
-        Overlay::Switcher(switcher) => drawn.overlay_offset = draw_switcher(frame, m, switcher),
+        Overlay::Switcher(switcher) => {
+            drawn.overlay_offset = draw_switcher(frame, m, switcher, &mut overlay_icons);
+        }
         Overlay::Picker(picker) => {
             drawn.overlay_offset = Some(draw_picker(frame, m, picker));
         }
@@ -438,7 +449,9 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
         Overlay::Move(open) => moving::draw(frame, m, open),
         Overlay::Help(help) => drawn.overlay_offset = Some(draw_help(frame, m, help)),
         Overlay::Actions(target) => draw_actions(frame, m, target),
-        Overlay::HarnessPicker(picker) => draw_harness_picker(frame, m, picker),
+        Overlay::HarnessPicker(picker) => {
+            draw_harness_picker(frame, m, picker, &mut overlay_icons);
+        }
         Overlay::Talk(Recipient::Agent(to)) => draw_talk(frame, m, to),
         Overlay::Talk(Recipient::NoRepo) => draw_errand(frame, m),
         Overlay::Comment(draft) => {
@@ -462,6 +475,8 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
         }
         Overlay::Broadcast(to) => draw_broadcast(frame, m, to),
     }
+    drop_covered_icons(&mut drawn.icons);
+    drawn.icons.extend(overlay_icons);
     drawn
 }
 
@@ -773,7 +788,19 @@ fn said_repos(m: &Model) -> String {
 fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
     if let Pane::Connected(c) = &m.pane {
         let show_cursor = matches!(m.focus(), Focus::Agent(_)) && c.term.modes().cursor_visible;
-        c.term.render(area, frame.buffer_mut(), show_cursor);
+        let buf = frame.buffer_mut();
+        c.term.render(area, buf, show_cursor);
+        if let Some(selection) = c.drag.and_then(crate::model::Drag::selection) {
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    if agent_term::CellPos::within(area, ratatui::layout::Position::new(x, y))
+                        .is_some_and(|cell| selection.contains(cell))
+                    {
+                        buf[(x, y)].set_style(Style::new().add_modifier(Modifier::REVERSED));
+                    }
+                }
+            }
+        }
         return;
     }
     // An overlay clears only its own area, so a centred line would show
@@ -1145,12 +1172,32 @@ fn centred(frame: &Frame<'_>, width: u16, height: u16) -> Rect {
     area
 }
 
+fn drop_covered_icons(icons: &mut Vec<crate::icons::IconPlacement>) {
+    let width = u16::try_from(crate::icons::ICON_WIDTH).unwrap_or(2);
+    COVERED.with(|covered| {
+        let covered = covered.borrow();
+        if !covered.is_empty() {
+            icons.retain(|icon| {
+                let end = icon.col + width;
+                !covered.iter().any(|rect| {
+                    icon.row >= rect.top()
+                        && icon.row < rect.bottom()
+                        && icon.col < rect.right()
+                        && end > rect.left()
+                })
+            });
+        }
+    });
+}
+
 /// Clears one extra column each side so underlying text doesn't touch the border.
 fn clear_around(frame: &mut Frame<'_>, area: Rect) {
     let bounds = frame.area();
     let x = area.x.saturating_sub(1);
     let right = (area.x + area.width + 1).min(bounds.x + bounds.width);
-    frame.render_widget(Clear, Rect::new(x, area.y, right - x, area.height));
+    let cleared = Rect::new(x, area.y, right - x, area.height);
+    COVERED.with(|c| c.borrow_mut().push(cleared));
+    frame.render_widget(Clear, cleared);
 }
 
 fn overlay_block<'a>(title: &str, mut hints: Vec<Span<'a>>, border: Style) -> Block<'a> {
@@ -1212,7 +1259,7 @@ fn draw_query_list(
     chosen: Option<(usize, &str)>,
     around: Around,
     rows: Vec<ListRow<'_>>,
-) -> usize {
+) -> (usize, Rect) {
     let len = rows.len();
     let mut under = u16::try_from(around.under.len()).unwrap_or(u16::MAX);
     let mut after = u16::try_from(around.after.len()).unwrap_or(u16::MAX);
@@ -1285,7 +1332,7 @@ fn draw_query_list(
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), list);
-    offset
+    (offset, list)
 }
 
 /// An agent's row: its name or title, then its branch and pull request number DIM
@@ -1295,36 +1342,71 @@ fn draw_query_list(
 /// marked: the matched characters of the name, title or branch, or the number for a
 /// match on the pull request. A match on the name of an agent shown by its
 /// title, or on what was typed to start it, adds that, DIM.
-fn draw_switcher(frame: &mut Frame<'_>, m: &Model, switcher: &Switcher) -> Option<usize> {
+fn draw_switcher(
+    frame: &mut Frame<'_>,
+    m: &Model,
+    switcher: &Switcher,
+    icons: &mut Vec<crate::icons::IconPlacement>,
+) -> Option<usize> {
     let snapshot = m.snapshot()?;
     let query = &switcher.query;
     let width = usize::from(centred(frame, 60, 5).width).saturating_sub(QUERY_ROW_INSET);
+    let show_icons = m.harness_mix() == crate::model::HarnessMix::Mixed && m.uses_harness_icons();
     let rows = switcher::rows(m, switcher);
     let verb = query.pick(&rows).and_then(|row| row.verb(m));
     let chosen = verb.map(|verb| (query.index(rows.len()), verb));
-    let mut items: Vec<ListRow<'_>> = rows
-        .iter()
-        .filter_map(|row| match row {
+    let mut items: Vec<ListRow<'_>> = Vec::new();
+    let mut row_icons = Vec::new();
+    for row in &rows {
+        match row {
             SwitchRow::Agent { name, field } => {
-                let (repo, entry) = snapshot.entry(name)?;
-                Some(switcher_row(m, repo, entry, *field, &query.text, width))
+                let Some((repo, entry)) = snapshot.entry(name) else {
+                    continue;
+                };
+                let status = m.status(entry);
+                let icon = show_icons
+                    .then(|| {
+                        entry.harness().filter(|id| m.has_icon(id)).map(|id| {
+                            (
+                                id.clone(),
+                                matches!(status, AgentStatus::Exited | AgentStatus::NoSession),
+                            )
+                        })
+                    })
+                    .flatten();
+                items.push(ListRow::Item(switcher_row(
+                    m,
+                    repo,
+                    entry,
+                    *field,
+                    &query.text,
+                    width,
+                    show_icons,
+                )));
+                row_icons.push(icon);
             }
-            SwitchRow::Finding(pr) => Some((
-                vec![Span::styled(
-                    format!("finding the branch of #{}", pr.number),
-                    dim(),
-                )],
-                Vec::new(),
-            )),
-            SwitchRow::Checkout(pr) => Some((
-                vec![Span::raw(format!("check out #{}", pr.number))],
-                vec![Span::styled(says("no agent on it"), dim())],
-            )),
-        })
-        .map(ListRow::Item)
-        .collect();
+            SwitchRow::Finding(pr) => {
+                items.push(ListRow::Item((
+                    vec![Span::styled(
+                        format!("finding the branch of #{}", pr.number),
+                        dim(),
+                    )],
+                    Vec::new(),
+                )));
+                row_icons.push(None);
+            }
+            SwitchRow::Checkout(pr) => {
+                items.push(ListRow::Item((
+                    vec![Span::raw(format!("check out #{}", pr.number))],
+                    vec![Span::styled(says("no agent on it"), dim())],
+                )));
+                row_icons.push(None);
+            }
+        }
+    }
     if m.switcher_items().is_empty() && items.is_empty() {
         items.push(ListRow::Note(Line::styled(says("no agents yet"), dim())));
+        row_icons.push(None);
     }
     let around = Around {
         placeholder: "",
@@ -1333,9 +1415,23 @@ fn draw_switcher(frame: &mut Frame<'_>, m: &Model, switcher: &Switcher) -> Optio
         keys: vec![("Esc", "close")],
     };
     let (text, offset) = (&query.text, query.offset);
-    Some(draw_query_list(
-        frame, "Switch", text, offset, chosen, around, items,
-    ))
+    let (offset, list) = draw_query_list(frame, "Switch", text, offset, chosen, around, items);
+    for (idx, icon) in row_icons
+        .into_iter()
+        .skip(offset)
+        .take(usize::from(list.height))
+        .enumerate()
+    {
+        if let Some((harness, exited)) = icon {
+            icons.push(crate::icons::IconPlacement {
+                col: list.x + 3,
+                row: list.y + u16::try_from(idx).unwrap_or(0),
+                harness,
+                exited,
+            });
+        }
+    }
+    Some(offset)
 }
 
 fn switcher_row<'a>(
@@ -1345,11 +1441,15 @@ fn switcher_row<'a>(
     field: SearchField,
     query: &str,
     width: usize,
+    reserve_icon: bool,
 ) -> Item<'a> {
     let found = Searchable::of(m, repo, entry);
     let status = m.status(entry);
     let name_style = name_style(&status, false);
     let mut left = vec![glyph(&status, m.clock.wall()), Span::raw(" ")];
+    if reserve_icon {
+        left.push(Span::raw(" ".repeat(crate::icons::ICON_WIDTH + 1)));
+    }
     let number: Vec<Span<'a>> = found.pull.map_or_else(Vec::new, |p| {
         let style = match field {
             SearchField::Number | SearchField::PullTitle | SearchField::Url => {
@@ -1467,7 +1567,7 @@ fn draw_picker(frame: &mut Frame<'_>, m: &Model, picker: &RepoPicker) -> usize {
         keys,
     };
     let offset = picker.offset;
-    draw_query_list(frame, "Repos", text, offset, chosen, around, rows)
+    draw_query_list(frame, "Repos", text, offset, chosen, around, rows).0
 }
 
 /// The rows, and what is said after them.
@@ -1755,7 +1855,7 @@ fn harness_section_lines(
             most,
             |(id, label)| {
                 let detail = (id == &m.harness).then(|| "default".to_owned());
-                (label.clone(), detail)
+                (format!("{label} ({id})"), detail)
             },
         );
         if listed.is_empty() {
@@ -1803,7 +1903,12 @@ fn harness_line(m: &Model, form: &NewAgent, fields: &Fields, inner: usize) -> Li
     justify(left, right, inner)
 }
 
-fn draw_harness_picker(frame: &mut Frame<'_>, m: &Model, picker: &crate::model::HarnessPicker) {
+fn draw_harness_picker(
+    frame: &mut Frame<'_>,
+    m: &Model,
+    picker: &crate::model::HarnessPicker,
+    icons: &mut Vec<crate::icons::IconPlacement>,
+) {
     let rows = m.harness_rows(&picker.field);
     let width = 52.min(frame.area().width.saturating_sub(4));
     let inner = usize::from(width).saturating_sub(4);
@@ -1813,6 +1918,7 @@ fn draw_harness_picker(frame: &mut Frame<'_>, m: &Model, picker: &crate::model::
         Span::raw(picker.field.text().to_owned()),
         Span::styled("█", dim()),
     ])];
+    let has_icons = m.uses_harness_icons();
     let listed = folders::choices(&rows.rows, rows.at, inner, max_rows, |(id, label)| {
         let detail = match &picker.target {
             crate::model::HarnessTarget::NewNoRepo => {
@@ -1826,7 +1932,12 @@ fn draw_harness_picker(frame: &mut Frame<'_>, m: &Model, picker: &crate::model::
                 }
             }
         };
-        (label.clone(), detail)
+        let name = if has_icons {
+            format!("   {label} ({id})")
+        } else {
+            format!("{label} ({id})")
+        };
+        (name, detail)
     });
     if listed.is_empty() {
         lines.push(Line::styled("no harness matches", error()));
@@ -1855,6 +1966,22 @@ fn draw_harness_picker(frame: &mut Frame<'_>, m: &Model, picker: &crate::model::
     let block = overlay_block(title, hints(&keys), accent());
     let inside = block.inner(area);
     let inside = inside.inner(ratatui::layout::Margin::new(1, 0));
+    if has_icons && !rows.rows.is_empty() {
+        let fit = (folders::MOST_ROWS - 1)
+            .min(max_rows.saturating_sub(1))
+            .max(1);
+        let skipped = rows.at.map_or(0, |at| (at + 1).saturating_sub(fit));
+        for (idx, (id, _)) in rows.rows.iter().skip(skipped).take(fit).enumerate() {
+            if m.has_icon(id) {
+                icons.push(crate::icons::IconPlacement {
+                    col: inside.x + 1,
+                    row: inside.y + 1 + u16::try_from(idx).unwrap_or(0),
+                    harness: id.clone(),
+                    exited: false,
+                });
+            }
+        }
+    }
     frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(lines), inside);
 }

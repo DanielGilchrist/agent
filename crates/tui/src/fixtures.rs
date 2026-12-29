@@ -109,6 +109,7 @@ fn connect_with(
         mode,
         opened: m.clock.mono(),
         id: agent_core::ports::ClientId::new(1),
+        drag: None,
     });
 }
 

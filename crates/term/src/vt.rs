@@ -4,7 +4,7 @@ use ratatui::widgets::Widget;
 use tui_term::widget::{Cursor, PseudoTerminal};
 
 use crate::compat::VtParser;
-use crate::{Emulator, KittyFlags, Modes, MouseReporting, Screen, TermSize};
+use crate::{Emulator, KittyFlags, Modes, MouseReporting, Screen, Selection, TermSize};
 
 const SCROLLBACK: usize = 10_000;
 
@@ -72,6 +72,48 @@ impl Emulator for Vt100 {
     fn reset_scrollback(&mut self) {
         self.0.screen_mut().set_scrollback(0);
     }
+
+    fn selected_text(&self, selection: Selection) -> String {
+        let screen = self.0.screen();
+        let (rows, cols) = screen.size();
+        if rows == 0 || cols == 0 {
+            return String::new();
+        }
+        let start_row = (selection.start().row.get() - 1).min(rows - 1);
+        let end_row = (selection.end().row.get() - 1).min(rows - 1);
+        let start_col = (selection.start().col.get() - 1).min(cols - 1);
+        let end_col = (selection.end().col.get() - 1).min(cols - 1);
+        let mut out = String::new();
+        for row in start_row..=end_row {
+            let c0 = if row == start_row { start_col } else { 0 };
+            let c1 = if row == end_row { end_col } else { cols - 1 };
+            let mut line = String::new();
+            for col in c0..=c1 {
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let text = cell.contents();
+                if text.is_empty() {
+                    line.push(' ');
+                } else {
+                    line.push_str(text);
+                }
+            }
+            let continues = row < end_row && screen.row_wrapped(row);
+            if continues {
+                out.push_str(&line);
+            } else {
+                out.push_str(line.trim_end_matches(' '));
+                if row < end_row {
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -101,6 +143,38 @@ mod tests {
         assert_eq!(
             vt.0.screen().rows(0, 110).nth(2).as_deref().map(str::trim),
             Some("")
+        );
+    }
+
+    fn cell(col: u16, row: u16) -> crate::CellPos {
+        crate::CellPos {
+            col: NonZeroU16::new(col).expect("non-zero"),
+            row: NonZeroU16::new(row).expect("non-zero"),
+        }
+    }
+
+    #[test]
+    fn selected_text_reads_single_reversed_multiline_and_wrapped_ranges() {
+        let mut vt = Vt100::new(size(5, 10));
+        vt.feed(b"hello\r\nworld\r\nabcdefghijkl");
+        // Single line forward and reversed give the same text.
+        assert_eq!(
+            vt.selected_text(Selection::new(cell(1, 1), cell(5, 1))),
+            "hello"
+        );
+        assert_eq!(
+            vt.selected_text(Selection::new(cell(5, 1), cell(1, 1))),
+            "hello"
+        );
+        // Multi-line across hard newline trims trailing spaces and inserts '\n'.
+        assert_eq!(
+            vt.selected_text(Selection::new(cell(3, 1), cell(3, 2))),
+            "llo\nwor"
+        );
+        // Soft-wrapped line joins without inserting '\n'.
+        assert_eq!(
+            vt.selected_text(Selection::new(cell(1, 3), cell(2, 4))),
+            "abcdefghijkl"
         );
     }
 }

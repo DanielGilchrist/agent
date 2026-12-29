@@ -1405,12 +1405,26 @@ pub enum Maker {
     Agent,
 }
 
+/// PNG icon variants for a harness, chosen by terminal backdrop and agent
+/// liveness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessIcon {
+    pub dark_active: &'static [u8],
+    pub dark_dim: &'static [u8],
+    pub light_active: &'static [u8],
+    pub light_dim: &'static [u8],
+}
+
 /// A coding agent (Claude Code, …): how to start or resume it in a worktree
 /// and how to type into it.
 pub trait Harness: Send + Sync {
     fn id(&self) -> &HarnessId;
-    /// A short human name, e.g. "claude".
+    /// A human name, e.g. "Claude Code" or "Antigravity".
     fn label(&self) -> &'static str;
+    /// Optional PNG icon variants for terminals that support inline graphics.
+    fn icon(&self) -> Option<HarnessIcon> {
+        None
+    }
     /// What the user is told to expect when an agent is first started in a new
     /// repo.
     fn new_repo_notice(&self) -> Option<&'static str> {

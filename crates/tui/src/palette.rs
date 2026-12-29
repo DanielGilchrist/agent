@@ -112,6 +112,15 @@ pub enum Backdrop {
     Unknown,
 }
 
+impl Backdrop {
+    pub fn tone(self) -> crate::icons::Tone {
+        match self {
+            Self::Reported { bg, .. } if luminance(bg) > 0.5 => crate::icons::Tone::Light,
+            Self::Reported { .. } | Self::Unknown => crate::icons::Tone::Dark,
+        }
+    }
+}
+
 fn dim_over(fg: Rgb, bg: Rgb) -> Rgb {
     (0u8..=10)
         .map(|step| fg.mix(bg, Share::percent(50 + step * 5)))
@@ -162,36 +171,54 @@ fn color(colour: Colour) -> Color {
     }
 }
 
-/// What the terminal says its colours are, asked only when the theme
-/// would use them. Runs before the screen is set up, so no mouse or focus
-/// reports mix with the replies, and before anything else reads the tty,
-/// or the replies would arrive as keys.
-pub fn backdrop(theme: &Theme, colours: Colours) -> Backdrop {
-    match (theme.dim, colours) {
-        (Dim::Auto, Colours::TrueColour) => {
-            if crossterm::terminal::enable_raw_mode().is_err() {
-                return Backdrop::Unknown;
-            }
-            let backdrop = probe();
-            let _ = crossterm::terminal::disable_raw_mode();
-            backdrop
-        }
-        _ => Backdrop::Unknown,
+/// What the terminal reports about its colours and inline graphics support.
+/// Runs once before the screen is set up, so no mouse or focus reports mix
+/// with the replies, and before anything else reads the tty.
+pub fn probe_terminal(colours: Colours) -> (Backdrop, crate::icons::Graphics) {
+    if colours == Colours::Off {
+        return (Backdrop::Unknown, crate::icons::Graphics::None);
+    }
+    if crossterm::terminal::enable_raw_mode().is_err() {
+        return (Backdrop::Unknown, env_graphics());
+    }
+    let reply = probe_raw();
+    let _ = crossterm::terminal::disable_raw_mode();
+    let backdrop = parse_backdrop(&reply);
+    let graphics = parse_graphics(&reply).unwrap_or_else(env_graphics);
+    (backdrop, graphics)
+}
+
+fn env_graphics() -> crate::icons::Graphics {
+    if std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
+        return crate::icons::Graphics::None;
+    }
+    match std::env::var("TERM_PROGRAM").ok().as_deref() {
+        Some("WezTerm" | "iTerm.app") => crate::icons::Graphics::ITerm2,
+        _ => crate::icons::Graphics::None,
     }
 }
 
-fn probe() -> Backdrop {
+fn parse_graphics(reply: &[u8]) -> Option<crate::icons::Graphics> {
+    reply
+        .windows(b"\x1b_Gi=31;OK\x1b\\".len())
+        .any(|w| w == b"\x1b_Gi=31;OK\x1b\\")
+        .then_some(crate::icons::Graphics::Kitty)
+}
+
+fn probe_raw() -> Vec<u8> {
     let stdin = std::io::stdin();
     if !stdin.is_terminal() || !std::io::stdout().is_terminal() {
-        return Backdrop::Unknown;
+        return Vec::new();
     }
     let mut out = std::io::stdout();
     if out
-        .write_all(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c")
+        .write_all(
+            b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c",
+        )
         .and_then(|()| out.flush())
         .is_err()
     {
-        return Backdrop::Unknown;
+        return Vec::new();
     }
     let deadline = Moment::now().mono() + PROBE_WAIT;
     let mut reply = Vec::new();
@@ -212,7 +239,7 @@ fn probe() -> Backdrop {
             _ => break,
         }
     }
-    parse_backdrop(&reply)
+    reply
 }
 
 /// Whether `reply` ends with the answer to `CSI c`: `CSI ? … c`.

@@ -11,8 +11,8 @@ use agent_core::activity::{
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, Prompt};
 use agent_core::ports::{
-    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, LaunchCtx, Launching, Log,
-    Maker, PendingPrompt, ReadTo, Seen, TitleRead, UsersWords,
+    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessIcon, HarnessId, LaunchCtx,
+    Launching, Log, Maker, PendingPrompt, ReadTo, Seen, TitleRead, UsersWords,
 };
 use agent_core::process::{LaunchSpec, output_within, quiet};
 use serde::Deserialize;
@@ -455,7 +455,18 @@ impl Harness for Agy {
     }
 
     fn label(&self) -> &'static str {
-        "agy"
+        "Antigravity"
+    }
+
+    fn icon(&self) -> Option<HarnessIcon> {
+        const ACTIVE: &[u8] = include_bytes!("../icons/agy.png");
+        const DIM: &[u8] = include_bytes!("../icons/agy_dim.png");
+        Some(HarnessIcon {
+            dark_active: ACTIVE,
+            dark_dim: DIM,
+            light_active: ACTIVE,
+            light_dim: DIM,
+        })
     }
 
     fn maker(&self, inside: &Path) -> Maker {

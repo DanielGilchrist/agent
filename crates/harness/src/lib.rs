@@ -15,9 +15,9 @@ use agent_core::config::HarnessTables;
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, Prompt};
 use agent_core::ports::{
-    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessId, Harnesses, LaunchCtx,
-    Launching, Log, Lookup, Maker, Outcome, PendingPrompt, Probe, ReadTo, Seen, TitleRead,
-    TranscriptStamp, UsersWords, ends_with_report,
+    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessIcon, HarnessId, Harnesses,
+    LaunchCtx, Launching, Log, Lookup, Maker, Outcome, PendingPrompt, Probe, ReadTo, Seen,
+    TitleRead, TranscriptStamp, UsersWords, ends_with_report,
 };
 use agent_core::process::{LaunchSpec, quiet};
 use serde::Deserialize;
@@ -716,7 +716,18 @@ impl Harness for Claude {
     }
 
     fn label(&self) -> &'static str {
-        "claude"
+        "Claude Code"
+    }
+
+    fn icon(&self) -> Option<HarnessIcon> {
+        const ACTIVE: &[u8] = include_bytes!("../icons/claude.png");
+        const DIM: &[u8] = include_bytes!("../icons/claude_dim.png");
+        Some(HarnessIcon {
+            dark_active: ACTIVE,
+            dark_dim: DIM,
+            light_active: ACTIVE,
+            light_dim: DIM,
+        })
     }
 
     fn new_repo_notice(&self) -> Option<&'static str> {
