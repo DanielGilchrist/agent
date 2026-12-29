@@ -988,8 +988,8 @@ fn event_loop(
         {
             m.error(format!("resizing the pane: {e}"));
         }
-        let placements = view::paint(terminal, &mut m)?;
-        let _ = icon_renderer.sync(terminal.backend_mut(), &placements);
+        let icon_frame = view::paint(terminal, &mut m, icon_renderer.last())?;
+        let _ = icon_renderer.sync(terminal.backend_mut(), &icon_frame);
         let title = m.attention().title();
         if title != last_title {
             set_title(terminal, &title);
@@ -1015,7 +1015,7 @@ fn event_loop(
             let _ = icon_renderer.clear(terminal.backend_mut());
             if let Some(finishing) = m.finishing() {
                 m.info(finishing);
-                let _ = view::paint(terminal, &mut m)?;
+                let _ = view::paint(terminal, &mut m, &[])?;
             }
             break;
         }

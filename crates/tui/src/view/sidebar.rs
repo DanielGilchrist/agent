@@ -2376,7 +2376,7 @@ mod tests {
     fn render(m: &mut Model, (width, height): (u16, u16)) -> Terminal<TestBackend> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("a backend");
         crate::update::resized(m, Rect::new(0, 0, width, height));
-        super::super::paint(&mut terminal, m).expect("draws");
+        super::super::paint(&mut terminal, m, &[]).expect("draws");
         terminal
     }
 

@@ -6,9 +6,12 @@ use std::io::{self, Write};
 
 use agent_core::ports::{HarnessIcon, HarnessId};
 pub use agent_term::Graphics;
+use ratatui::buffer::Buffer;
+use ratatui::style::Color;
 
 /// Columns reserved for a square harness icon (`2×1` cells).
 pub const ICON_WIDTH: usize = 2;
+const ICON_WIDTH_U16: u16 = 2;
 
 const SYNC_ON: &[u8] = b"\x1b[?2026h";
 const SYNC_OFF: &[u8] = b"\x1b[?2026l";
@@ -39,6 +42,43 @@ pub struct IconPlacement {
     pub row: u16,
     pub harness: HarnessId,
     pub tone: IconTone,
+}
+
+/// One painted frame's inline icon placements together with the stale cells
+/// from the previous frame that remain blank in ratatui's buffer and must be
+/// cleared explicitly on iTerm2.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IconFrame {
+    placements: Vec<IconPlacement>,
+    stale_blank: Vec<(u16, u16)>,
+}
+
+impl IconFrame {
+    pub fn new(previous: &[IconPlacement], placements: Vec<IconPlacement>, buf: &Buffer) -> Self {
+        let mut stale_blank = Vec::new();
+        for old in previous {
+            for dx in 0..ICON_WIDTH_U16 {
+                let col = old.col.saturating_add(dx);
+                let row = old.row;
+                let covered = placements.iter().any(|p| {
+                    p.row == row && col >= p.col && col < p.col.saturating_add(ICON_WIDTH_U16)
+                });
+                if covered {
+                    continue;
+                }
+                let is_blank = buf
+                    .cell((col, row))
+                    .is_some_and(|cell| cell.symbol() == " " && cell.bg == Color::Reset);
+                if is_blank && !stale_blank.contains(&(col, row)) {
+                    stale_blank.push((col, row));
+                }
+            }
+        }
+        Self {
+            placements,
+            stale_blank,
+        }
+    }
 }
 
 struct Prepared {
@@ -89,11 +129,15 @@ impl IconRenderer {
         }
     }
 
-    pub fn sync(&mut self, out: &mut impl Write, placements: &[IconPlacement]) -> io::Result<()> {
+    pub fn last(&self) -> &[IconPlacement] {
+        &self.last
+    }
+
+    pub fn sync(&mut self, out: &mut impl Write, frame: &IconFrame) -> io::Result<()> {
         match self.graphics {
             Graphics::None => Ok(()),
-            Graphics::Kitty => self.sync_kitty(out, placements),
-            Graphics::ITerm2 => self.sync_iterm2(out, placements),
+            Graphics::Kitty => self.sync_kitty(out, &frame.placements),
+            Graphics::ITerm2 => self.sync_iterm2(out, frame),
         }
     }
 
@@ -180,25 +224,16 @@ impl IconRenderer {
         Ok(())
     }
 
-    fn sync_iterm2(
-        &mut self,
-        out: &mut impl Write,
-        placements: &[IconPlacement],
-    ) -> io::Result<()> {
-        if placements == self.last.as_slice() {
+    fn sync_iterm2(&mut self, out: &mut impl Write, frame: &IconFrame) -> io::Result<()> {
+        if frame.placements == self.last.as_slice() {
             return Ok(());
         }
         out.write_all(SYNC_ON)?;
         out.write_all(SAVE_CURSOR)?;
-        for old in &self.last {
-            let still_same_spot = placements
-                .iter()
-                .any(|p| p.col == old.col && p.row == old.row);
-            if !still_same_spot {
-                write!(out, "\x1b[{};{}H  ", old.row + 1, old.col + 1)?;
-            }
+        for &(col, row) in &frame.stale_blank {
+            write!(out, "\x1b[{};{}H ", row + 1, col + 1)?;
         }
-        for place in placements {
+        for place in &frame.placements {
             let Some(item) = self.prepared.get(&(place.harness.clone(), place.tone)) else {
                 continue;
             };
@@ -214,7 +249,7 @@ impl IconRenderer {
         out.write_all(SYNC_OFF)?;
         out.flush()?;
         self.last.clear();
-        self.last.extend_from_slice(placements);
+        self.last.extend_from_slice(&frame.placements);
         Ok(())
     }
 }
@@ -222,6 +257,8 @@ impl IconRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::layout::Rect;
+    use ratatui::style::Style;
 
     fn sample_icon() -> HarnessIcon {
         HarnessIcon {
@@ -230,6 +267,10 @@ mod tests {
             light_active: b"LA",
             light_dim: b"LD",
         }
+    }
+
+    fn blank_buffer() -> Buffer {
+        Buffer::empty(Rect::new(0, 0, 20, 10))
     }
 
     #[test]
@@ -241,17 +282,17 @@ mod tests {
             HashMap::from([(id.clone(), sample_icon())]),
         );
         let mut out = Vec::new();
-        renderer
-            .sync(
-                &mut out,
-                &[IconPlacement {
-                    col: 4,
-                    row: 2,
-                    harness: id,
-                    tone: IconTone::Active,
-                }],
-            )
-            .expect("sync");
+        let frame = IconFrame::new(
+            renderer.last(),
+            vec![IconPlacement {
+                col: 4,
+                row: 2,
+                harness: id,
+                tone: IconTone::Active,
+            }],
+            &blank_buffer(),
+        );
+        renderer.sync(&mut out, &frame).expect("sync");
         assert_eq!(out, b"");
     }
 
@@ -269,8 +310,10 @@ mod tests {
             harness: id,
             tone: IconTone::Active,
         }];
+        let buf = blank_buffer();
         let mut first = Vec::new();
-        renderer.sync(&mut first, &placements).expect("first");
+        let frame = IconFrame::new(renderer.last(), placements.clone(), &buf);
+        renderer.sync(&mut first, &frame).expect("first");
         let text = String::from_utf8(first).expect("utf8");
         assert!(text.contains("a=t,f=100,t=d,i=1,q=2,m=0;TEE="), "{text}");
         assert!(
@@ -279,7 +322,8 @@ mod tests {
         );
 
         let mut second = Vec::new();
-        renderer.sync(&mut second, &placements).expect("second");
+        let frame = IconFrame::new(renderer.last(), placements.clone(), &buf);
+        renderer.sync(&mut second, &frame).expect("second");
         assert_eq!(second, b"");
 
         let mut cleared = Vec::new();
@@ -287,8 +331,9 @@ mod tests {
         assert_eq!(cleared, KITTY_CLEAR);
 
         let mut after_clear = Vec::new();
+        let frame = IconFrame::new(renderer.last(), placements, &buf);
         renderer
-            .sync(&mut after_clear, &placements)
+            .sync(&mut after_clear, &frame)
             .expect("after clear");
         let text = String::from_utf8(after_clear).expect("utf8");
         assert!(
@@ -311,8 +356,10 @@ mod tests {
             harness: id,
             tone: IconTone::Dim,
         }];
+        let buf = blank_buffer();
         let mut out = Vec::new();
-        renderer.sync(&mut out, &first).expect("sync");
+        let frame = IconFrame::new(renderer.last(), first.clone(), &buf);
+        renderer.sync(&mut out, &frame).expect("sync");
         let text = String::from_utf8(out).expect("utf8");
         assert!(
             text.contains(
@@ -322,12 +369,61 @@ mod tests {
         );
 
         let mut unchanged = Vec::new();
-        renderer.sync(&mut unchanged, &first).expect("unchanged");
+        let frame = IconFrame::new(renderer.last(), first, &buf);
+        renderer.sync(&mut unchanged, &frame).expect("unchanged");
         assert_eq!(unchanged, b"");
 
         let mut erased = Vec::new();
-        renderer.sync(&mut erased, &[]).expect("empty");
+        let frame = IconFrame::new(renderer.last(), Vec::new(), &buf);
+        renderer.sync(&mut erased, &frame).expect("empty");
         let text = String::from_utf8(erased).expect("utf8");
-        assert!(text.contains("\x1b[1;2H  "), "{text}");
+        assert!(text.contains("\x1b[1;2H "), "{text}");
+        assert!(text.contains("\x1b[1;3H "), "{text}");
+    }
+
+    #[test]
+    fn iterm2_does_not_overwrite_text_drawn_over_a_stale_icon_position() {
+        let id: HarnessId = "agy".parse().expect("id");
+        let mut renderer = IconRenderer::new(
+            Graphics::ITerm2,
+            Tone::Dark,
+            HashMap::from([(id.clone(), sample_icon())]),
+        );
+        let frame1 = IconFrame::new(
+            renderer.last(),
+            vec![IconPlacement {
+                col: 4,
+                row: 2,
+                harness: id.clone(),
+                tone: IconTone::Active,
+            }],
+            &blank_buffer(),
+        );
+        let mut out = Vec::new();
+        renderer.sync(&mut out, &frame1).expect("frame1");
+
+        let mut buf2 = blank_buffer();
+        buf2.set_string(1, 2, "1 one-off", Style::default());
+        let frame2 = IconFrame::new(
+            renderer.last(),
+            vec![IconPlacement {
+                col: 4,
+                row: 3,
+                harness: id,
+                tone: IconTone::Active,
+            }],
+            &buf2,
+        );
+        let mut out2 = Vec::new();
+        renderer.sync(&mut out2, &frame2).expect("frame2");
+        let text = String::from_utf8(out2).expect("utf8");
+        assert!(
+            !text.contains("\x1b[3;5H "),
+            "must not overwrite text ratatui drew at stale icon cell: {text}"
+        );
+        assert!(
+            !text.contains("\x1b[3;6H "),
+            "must not overwrite text ratatui drew at stale icon cell: {text}"
+        );
     }
 }

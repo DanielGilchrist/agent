@@ -363,20 +363,24 @@ pub fn geometry(area: Rect, screen: Screen) -> Geometry {
     }
 }
 
-/// Draws one frame from the model and hands back any inline icon placements
-/// laid out for it.
+/// Draws one frame from the model and hands back its inline icon frame.
 pub fn paint<B: Backend>(
     terminal: &mut Terminal<B>,
     m: &mut Model,
-) -> Result<Vec<crate::icons::IconPlacement>, B::Error> {
+    previous_icons: &[crate::icons::IconPlacement],
+) -> Result<crate::icons::IconFrame, B::Error> {
     let mut laid = None;
-    terminal.draw(|frame| laid = Some(draw(frame, m)))?;
-    if let Some(mut drawn) = laid {
-        let icons = std::mem::take(&mut drawn.icons);
+    let mut icon_frame = crate::icons::IconFrame::default();
+    terminal.draw(|frame| {
+        let mut drawn = draw(frame, m);
+        let placements = std::mem::take(&mut drawn.icons);
+        icon_frame = crate::icons::IconFrame::new(previous_icons, placements, frame.buffer_mut());
+        laid = Some(drawn);
+    })?;
+    if let Some(drawn) = laid {
         crate::update::drawn(m, drawn);
-        return Ok(icons);
     }
-    Ok(Vec::new())
+    Ok(icon_frame)
 }
 
 /// lazygit-style: two titled, rounded panels (the agents, and the selected

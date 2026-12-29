@@ -218,7 +218,7 @@ fn a_click_picks_a_closed_heading_and_opens_nothing() {
     sized(&mut m, 40);
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).expect("a backend");
-    crate::view::paint(&mut terminal, &mut m).expect("draws");
+    crate::view::paint(&mut terminal, &mut m, &[]).expect("draws");
     let row_of = |cursor: &Cursor| {
         let rows = m.areas.rows.iter();
         rows.clone().find(|(_, on)| on == cursor).map(|(y, _)| *y)
