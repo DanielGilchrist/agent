@@ -782,6 +782,10 @@ impl Harness for OpenCode {
         "OpenCode"
     }
 
+    fn tag(&self) -> agent_core::ports::HarnessTag {
+        agent_core::ports::HarnessTag::new(*b"opc")
+    }
+
     fn icon(&self) -> Option<HarnessIcon> {
         Some(HarnessIcon {
             dark_active: include_bytes!("../icons/opencode.png"),

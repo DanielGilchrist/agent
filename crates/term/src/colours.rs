@@ -63,7 +63,7 @@ pub fn probe_terminal(no_color: bool) -> TerminalProbe {
         _ => None,
     };
     let palette = parse_palette(&reply);
-    let graphics = parse_graphics(&reply).unwrap_or_else(env_graphics);
+    let graphics = resolve_graphics(&reply, env_graphics());
     TerminalProbe {
         colours,
         palette,
@@ -86,6 +86,13 @@ fn env_graphics() -> Graphics {
     match std::env::var("TERM_PROGRAM").ok().as_deref() {
         Some("WezTerm" | "iTerm.app") => Graphics::ITerm2,
         _ => Graphics::None,
+    }
+}
+
+fn resolve_graphics(reply: &[u8], env: Graphics) -> Graphics {
+    match env {
+        Graphics::ITerm2 => Graphics::ITerm2,
+        _ => parse_graphics(reply).unwrap_or(Graphics::None),
     }
 }
 
@@ -246,6 +253,18 @@ mod tests {
             Some(Graphics::Kitty)
         );
         assert_eq!(parse_graphics(b"\x1b[?62;22c"), None);
+        assert_eq!(
+            resolve_graphics(b"\x1b_Gi=31;OK\x1b\\", Graphics::ITerm2),
+            Graphics::ITerm2
+        );
+        assert_eq!(
+            resolve_graphics(b"\x1b_Gi=31;OK\x1b\\", Graphics::None),
+            Graphics::Kitty
+        );
+        assert_eq!(
+            resolve_graphics(b"\x1b[?62;22c", Graphics::None),
+            Graphics::None
+        );
         assert_eq!(probe_terminal(true), TerminalProbe::default());
     }
 }

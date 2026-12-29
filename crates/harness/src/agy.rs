@@ -458,6 +458,10 @@ impl Harness for Agy {
         "Antigravity"
     }
 
+    fn tag(&self) -> agent_core::ports::HarnessTag {
+        agent_core::ports::HarnessTag::new(*b"agy")
+    }
+
     fn icon(&self) -> Option<HarnessIcon> {
         const ACTIVE: &[u8] = include_bytes!("../icons/agy.png");
         const DIM: &[u8] = include_bytes!("../icons/agy_dim.png");

@@ -448,6 +448,12 @@ impl<'m> Deck<'m> {
             && self.content >= SHORT_BELOW
     }
 
+    fn shows_left_tags(&self) -> bool {
+        self.harness_mix == crate::model::HarnessMix::Mixed
+            && !self.m.uses_harness_icons()
+            && self.content >= SHORT_BELOW
+    }
+
     /// An agent's lines in the list (line 1 always, line 2 when the tier
     /// gives it one), how much of its gist line 2 shows, and any inline icon
     /// placed on line 1.
@@ -477,6 +483,8 @@ impl<'m> Deck<'m> {
             Some(gist) => {
                 let extra_indent = if self.shows_left_icons() {
                     crate::icons::ICON_WIDTH + 1
+                } else if self.shows_left_tags() {
+                    TAG_WIDTH + 1
                 } else {
                     0
                 };
@@ -507,25 +515,36 @@ impl<'m> Deck<'m> {
                     harness: id.clone(),
                     tone: super::icon_tone(status),
                 }),
-                Some(id) => RowHarness::Tag(id.clone()),
+                Some(id) => RowHarness::Tag(self.m.harness_tag(id)),
                 None => RowHarness::None,
             };
+        }
+        if self.shows_left_tags() {
+            let muted = super::icon_tone(status) == crate::icons::IconTone::Dim;
+            match entry.harness() {
+                Some(id) => {
+                    left.extend(tag_spans(self.m.harness_tag(id), muted));
+                    left.push(Span::raw(" "));
+                }
+                None => left.push(Span::raw(" ".repeat(TAG_WIDTH + 1))),
+            }
+            return RowHarness::None;
         }
         if self.harness_mix == crate::model::HarnessMix::Mixed
             && let Some(id) = entry.harness()
         {
-            return RowHarness::Tag(id.clone());
+            return RowHarness::Tag(self.m.harness_tag(id));
         }
         RowHarness::None
     }
 
     /// Glyph and name, then `↳n` while subagents run and `⌁n` while commands
     /// do, each unless line 2 says so. On the right: the repo in the Needs
-    /// you and Pinned tabs, the time in state, the pin
-    /// and a shared marker. A title is cut before the counts after it, where a
-    /// long name is cut with them. When the name would get fewer than
+    /// you and Pinned tabs, the time in state, the `[tag]` fallback,
+    /// the pin and a shared marker. A title is cut before the counts after it,
+    /// where a long name is cut with them. When the name would get fewer than
     /// [`NAME_MIN`] columns, the repo goes first, then a finished agent's
-    /// time.
+    /// time, then the harness tag.
     fn line1(
         &self,
         entry: &Entry,
@@ -543,7 +562,7 @@ impl<'m> Deck<'m> {
         ];
         let (icon, mut harness_tag) = match self.row_harness(entry, status, &mut left) {
             RowHarness::Icon(icon) => (Some(icon), None),
-            RowHarness::Tag(id) => (None, Some(id)),
+            RowHarness::Tag(tag) => (None, Some(tag)),
             RowHarness::None => (None, None),
         };
         let fixed = line_width(&left);
@@ -576,46 +595,38 @@ impl<'m> Deck<'m> {
         let mut time = time_in_state(status, m.clock.wall());
         let muted = super::icon_tone(status) == crate::icons::IconTone::Dim;
         let markers = row_markers(m, entry, shows_pin);
-        let right = |repo: &Option<String>,
-                     harness: &Option<agent_core::ports::HarnessId>,
-                     time: &[Span<'static>]| {
-            let mut right: Vec<Span<'static>> = repo
-                .iter()
-                .map(|r| Span::styled(r.clone(), dim()))
-                .collect();
-            if !right.is_empty() && !time.is_empty() {
-                right.push(Span::raw("  "));
-            }
-            right.extend(time.iter().cloned());
-            if let Some(tag) = harness {
-                if !right.is_empty() {
-                    right.push(Span::raw("  "));
-                }
-                right.extend(tag_spans(tag, muted));
-            }
-            for marker in &markers {
-                if !right.is_empty() {
-                    right.push(Span::raw(" "));
-                }
-                right.push(marker.clone());
-            }
-            right
-        };
         let squeezed = |right: &[Span<'static>]| {
             self.content.saturating_sub(fixed + line_width(right) + 1) < NAME_MIN
         };
-        if squeezed(&right(&repo, &harness_tag, &time)) {
+        if squeezed(&row_right(
+            repo.as_deref(),
+            harness_tag,
+            &time,
+            &markers,
+            muted,
+        )) {
             repo = None;
         }
-        if squeezed(&right(&repo, &harness_tag, &time))
-            && matches!(status, AgentStatus::Done { .. })
+        if squeezed(&row_right(
+            repo.as_deref(),
+            harness_tag,
+            &time,
+            &markers,
+            muted,
+        )) && matches!(status, AgentStatus::Done { .. })
         {
             time.clear();
         }
-        if squeezed(&right(&repo, &harness_tag, &time)) {
+        if squeezed(&row_right(
+            repo.as_deref(),
+            harness_tag,
+            &time,
+            &markers,
+            muted,
+        )) {
             harness_tag = None;
         }
-        let right = right(&repo, &harness_tag, &time);
+        let right = row_right(repo.as_deref(), harness_tag, &time, &markers, muted);
         let beside = line_width(&running) + line_width(&right) + usize::from(!right.is_empty());
         let room = self.content.saturating_sub(fixed + beside);
         let mut named = match entry.called() {
@@ -1301,7 +1312,40 @@ fn row_markers(m: &Model, entry: &Entry, shows_pin: bool) -> Vec<Span<'static>> 
     markers
 }
 
-fn tag_spans(tag: &agent_core::ports::HarnessId, muted: bool) -> [Span<'static>; 3] {
+fn row_right(
+    repo: Option<&str>,
+    harness_tag: Option<agent_core::ports::HarnessTag>,
+    time: &[Span<'static>],
+    markers: &[Span<'static>],
+    muted: bool,
+) -> Vec<Span<'static>> {
+    let mut right: Vec<Span<'static>> = repo
+        .into_iter()
+        .map(|r| Span::styled(r.to_owned(), dim()))
+        .collect();
+    if !right.is_empty() && !time.is_empty() {
+        right.push(Span::raw("  "));
+    }
+    right.extend(time.iter().cloned());
+    if let Some(tag) = harness_tag {
+        if !right.is_empty() {
+            right.push(Span::raw("  "));
+        }
+        right.extend(tag_spans(tag, muted));
+    }
+    for marker in markers {
+        if !right.is_empty() {
+            right.push(Span::raw(" "));
+        }
+        right.push(marker.clone());
+    }
+    right
+}
+
+/// Columns a 3-letter `[tag]` takes.
+const TAG_WIDTH: usize = 5;
+
+fn tag_spans(tag: agent_core::ports::HarnessTag, muted: bool) -> [Span<'static>; 3] {
     [
         Span::styled("[", dim()),
         Span::styled(
@@ -1312,11 +1356,11 @@ fn tag_spans(tag: &agent_core::ports::HarnessId, muted: bool) -> [Span<'static>;
     ]
 }
 
-/// How a row shows its harness: a left-side inline icon, a right-side `[id]`
-/// tag, or nothing.
+/// How a row shows its harness: a left-side inline icon, a right-side 3-letter
+/// `[tag]`, or nothing.
 enum RowHarness {
     Icon(RowIcon),
-    Tag(agent_core::ports::HarnessId),
+    Tag(agent_core::ports::HarnessTag),
     None,
 }
 
@@ -11580,6 +11624,79 @@ mod tests {
 
             let (cursor, entries, _) = cursor_after(&mut m, &who, &[KeyCode::Char('k')]);
             assert_eq!(cursor.as_ref(), entries.get(entries.len() - 2));
+        }
+
+        #[test]
+        fn mixed_harnesses_render_left_aligned_short_tags_or_icons() {
+            use agent_core::ports::{AgentRecord, HarnessId, HarnessTag};
+            use agent_core::testing::{Doing, World};
+
+            let world = World::new();
+            world.agent("alpha", Doing::Idle);
+            world.agent("beta", Doing::Idle);
+            let claude: HarnessId = "claude".parse().expect("id");
+            let opencode: HarnessId = "opencode".parse().expect("id");
+            {
+                let mut records = world.store.records.lock().expect("lock");
+                records.insert(
+                    "alpha".parse().expect("name"),
+                    AgentRecord::new(claude.clone(), None),
+                );
+                records.insert(
+                    "beta".parse().expect("name"),
+                    AgentRecord::new(opencode.clone(), None),
+                );
+            }
+            let snapshot =
+                agent_core::ops::refresh(world.svc(), &agent_core::discover::Catalogue::default())
+                    .expect("refreshes")
+                    .snapshot;
+            let mut m = crate::fixtures::model("/r");
+            m.harness_tags
+                .insert(claude.clone(), HarnessTag::new(*b"cld"));
+            m.harness_tags
+                .insert(opencode.clone(), HarnessTag::new(*b"opc"));
+            crate::update::update(
+                &mut m,
+                crate::worker::Msg::Snapshot(Ok((snapshot, Vec::new()))),
+            );
+
+            let view = laid(&mut m, (160, 30));
+            let rows = texts(&view.list.lines);
+            let alpha_line = rows.iter().find(|l| l.contains("alpha")).expect("alpha");
+            let beta_line = rows.iter().find(|l| l.contains("beta")).expect("beta");
+            let cld_col =
+                alpha_line[..alpha_line.find("[cld]").expect("short tag for claude")].width();
+            let opc_col =
+                beta_line[..beta_line.find("[opc]").expect("short tag for opencode")].width();
+            assert_eq!(
+                cld_col, opc_col,
+                "short tags align vertically:\n{alpha_line}\n{beta_line}"
+            );
+            assert!(
+                cld_col < 10,
+                "short tags sit on the left side when wide, got col {cld_col}:\n{alpha_line}"
+            );
+
+            m.harness_icons.insert(claude);
+            m.harness_icons.insert(opencode);
+            let view = laid(&mut m, (160, 30));
+            let rows = texts(&view.list.lines);
+            let alpha_line = rows.iter().find(|l| l.contains("alpha")).expect("alpha");
+            assert!(
+                !alpha_line.contains("[cld]"),
+                "icons replace text tags:\n{alpha_line}"
+            );
+            assert_eq!(view.icons.len(), 2, "one icon per mixed row");
+            assert_eq!(
+                view.icons[0].col, view.icons[1].col,
+                "left-side icons share one column"
+            );
+            assert!(
+                view.icons[0].col < 10,
+                "icons sit on the left side, got col {}",
+                view.icons[0].col
+            );
         }
     }
 }

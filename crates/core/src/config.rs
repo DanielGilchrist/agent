@@ -22,6 +22,9 @@
 //! [host]
 //! osc52 = "off"
 //!
+//! [tui]
+//! graphics = "auto"
+//!
 //! [harness.claude]
 //! permission_mode = "auto"
 //! ```
@@ -294,6 +297,61 @@ struct RawHost {
     osc52: Osc52,
 }
 
+/// Which inline graphics protocol the TUI uses for icons, `[tui] graphics`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum GraphicsMode {
+    #[default]
+    Auto,
+    ITerm2,
+    Kitty,
+    None,
+}
+
+impl GraphicsMode {
+    /// The word the config spells it with.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::ITerm2 => "iterm2",
+            Self::Kitty => "kitty",
+            Self::None => "none",
+        }
+    }
+}
+
+impl TryFrom<String> for GraphicsMode {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        text.parse()
+    }
+}
+
+impl std::str::FromStr for GraphicsMode {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        [Self::Auto, Self::ITerm2, Self::Kitty, Self::None]
+            .into_iter()
+            .find(|mode| mode.word() == text)
+            .ok_or_else(|| format!("{text:?} isn't auto, iterm2, kitty or none"))
+    }
+}
+
+/// The `[tui]` table: display settings for the TUI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TuiSettings {
+    pub graphics: GraphicsMode,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawTui {
+    #[serde(default)]
+    graphics: GraphicsMode,
+}
+
 /// Whether the config file has a `[keys]` table, so the first-run hint can
 /// tell a user who never chose keys from one who did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -370,6 +428,7 @@ pub struct Config {
     pub theme: Theme,
     pub brand: Brand,
     pub host: HostSettings,
+    pub tui: TuiSettings,
     pub detach: Detach,
     pub harnesses: HarnessTables,
 }
@@ -434,6 +493,8 @@ struct RawConfig {
     brand: RawBrand,
     #[serde(default)]
     host: RawHost,
+    #[serde(default)]
+    tui: RawTui,
     #[serde(default)]
     harness: HarnessTables,
 }
@@ -585,12 +646,33 @@ impl Config {
             host: HostSettings {
                 osc52: raw.host.osc52,
             },
+            tui: TuiSettings {
+                graphics: raw.tui.graphics,
+            },
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tui_graphics_defaults_to_auto_and_accepts_each_protocol() {
+        let config: Config = "".parse().expect("parses");
+        assert_eq!(config.tui.graphics, GraphicsMode::Auto);
+        for (word, expected) in [
+            ("auto", GraphicsMode::Auto),
+            ("iterm2", GraphicsMode::ITerm2),
+            ("kitty", GraphicsMode::Kitty),
+            ("none", GraphicsMode::None),
+        ] {
+            let config: Config = format!("[tui]\ngraphics = '{word}'")
+                .parse()
+                .expect("parses");
+            assert_eq!(config.tui.graphics, expected);
+        }
+        assert!("[tui]\ngraphics = 'sixel'".parse::<Config>().is_err());
+    }
+
     #[test]
     fn the_detach_key_defaults_to_ctrl_backslash_and_can_be_off_or_chosen() {
         let config: Config = "".parse().expect("parses");

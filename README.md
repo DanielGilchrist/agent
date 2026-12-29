@@ -257,6 +257,13 @@ osc52 = "off"
 ```
 This applies to agents started or restarted afterwards.
 
+### Graphics
+When agents use more than one harness, the TUI draws harness icons using your terminal's inline graphics protocol (`auto` prefers iTerm2 `OSC 1337` in WezTerm and iTerm2, Kitty graphics in Kitty and Ghostty, and falls back to 3-letter `[tag]` text elsewhere). To force a protocol or turn icons off
+```toml
+[tui]
+graphics = "iterm2"  # "auto", "iterm2", "kitty" or "none"
+```
+
 ### Actions
 Actions are your own commands for the selected agent. Press `x`, then the action's key. For example, to open an agent's pull request in the browser or its worktree in lazygit
 ```toml

@@ -885,6 +885,10 @@ impl Harness for Grok {
         "Grok"
     }
 
+    fn tag(&self) -> agent_core::ports::HarnessTag {
+        agent_core::ports::HarnessTag::new(*b"grk")
+    }
+
     fn icon(&self) -> Option<HarnessIcon> {
         Some(HarnessIcon {
             dark_active: include_bytes!("../icons/grok.png"),

@@ -83,7 +83,7 @@ These sit beside a state and never replace it:
 | `+` | Marked for a bulk action |
 
 - A glyph is one cell wide and needs no Nerd Font.
-- When agents use more than one harness, terminals that support inline graphics show a 2-cell harness icon beside the state glyph (dimmed when exited or unstarted), and pickers show each harness as `Name (id)` (with icons in the standalone harness picker and switcher). Other terminals, narrow sidebars and `NO_COLOR` fall back to `[id]` on the right with dim brackets.
+- When agents use more than one harness, terminals that support inline graphics show a 2-cell harness icon beside the state glyph (dimmed when exited or unstarted), and pickers show each harness as `Name (id)` (with icons in the standalone harness picker and switcher). Other terminals and `NO_COLOR` fall back to a 3-letter `[tag]` beside the state glyph with dim brackets (or on the right when the sidebar is narrow).
 - Never use `✗` or `×` for exited. They read as a close button.
 - A background command is often a server that never ends, so it never makes an agent look busy.
 - `[brand]` can replace the state glyphs and the word for an agent. All text the program writes has to go through it, except commands, config keys and paths.

@@ -1415,12 +1415,46 @@ pub struct HarnessIcon {
     pub light_dim: &'static [u8],
 }
 
+/// Fixed 3-character ASCII tag shown in `[tag]` when inline icons aren't used,
+/// so every row's harness column is the same width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HarnessTag([u8; 3]);
+
+impl HarnessTag {
+    pub const fn new(bytes: [u8; 3]) -> Self {
+        assert!(
+            bytes[0].is_ascii_graphic()
+                && bytes[1].is_ascii_graphic()
+                && bytes[2].is_ascii_graphic()
+        );
+        Self(bytes)
+    }
+
+    pub fn from_id(id: &HarnessId) -> Self {
+        let mut out = [b' '; 3];
+        for (slot, byte) in out.iter_mut().zip(id.as_str().bytes()) {
+            if byte.is_ascii_graphic() {
+                *slot = byte;
+            }
+        }
+        Self(out)
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("ascii tag")
+    }
+}
+
 /// A coding agent (Claude Code, …): how to start or resume it in a worktree
 /// and how to type into it.
 pub trait Harness: Send + Sync {
     fn id(&self) -> &HarnessId;
     /// A human name, e.g. "Claude Code" or "Antigravity".
     fn label(&self) -> &'static str;
+    /// Fixed 3-character tag for text-only harness indicators.
+    fn tag(&self) -> HarnessTag {
+        HarnessTag::from_id(self.id())
+    }
     /// Optional PNG icon variants for terminals that support inline graphics.
     fn icon(&self) -> Option<HarnessIcon> {
         None

@@ -2559,6 +2559,8 @@ pub struct Model {
     pub harness: HarnessId,
     /// Registered harnesses (used to label existing agents and detect a mix).
     pub harnesses: Vec<(HarnessId, String)>,
+    /// Fixed 3-character fallback tags per harness.
+    pub harness_tags: HashMap<HarnessId, agent_core::ports::HarnessTag>,
     /// Harnesses that have inline graphics icons available on this terminal.
     pub harness_icons: HashSet<HarnessId>,
     /// Advisory detection result used by pickers.
@@ -2674,6 +2676,7 @@ impl Model {
             start_dir,
             own_session,
             harnesses: vec![(harness.clone(), harness_label)],
+            harness_tags: HashMap::new(),
             harness_icons: HashSet::new(),
             detected_harnesses: DetectedHarnesses::Pending,
             harnesses_ticket: None,
@@ -2754,6 +2757,13 @@ impl Model {
             .iter()
             .find(|(h, _)| h == id)
             .map_or_else(|| id.as_str(), |(_, label)| label.as_str())
+    }
+
+    pub fn harness_tag(&self, id: &HarnessId) -> agent_core::ports::HarnessTag {
+        self.harness_tags
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| agent_core::ports::HarnessTag::from_id(id))
     }
 
     pub fn has_icon(&self, id: &HarnessId) -> bool {

@@ -719,6 +719,10 @@ impl Harness for Claude {
         "Claude Code"
     }
 
+    fn tag(&self) -> agent_core::ports::HarnessTag {
+        agent_core::ports::HarnessTag::new(*b"cld")
+    }
+
     fn icon(&self) -> Option<HarnessIcon> {
         const ACTIVE: &[u8] = include_bytes!("../icons/claude.png");
         const DIM: &[u8] = include_bytes!("../icons/claude_dim.png");

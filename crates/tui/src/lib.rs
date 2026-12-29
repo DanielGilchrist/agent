@@ -34,7 +34,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryR
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use agent_core::config::{Config, Sources};
+use agent_core::config::{Config, GraphicsMode, Sources};
 use agent_core::editor::{Editor, EditorError, Target};
 use agent_core::names::{CarriageReturn, SessionName, clean};
 use agent_core::ops::Backend;
@@ -812,7 +812,12 @@ pub fn run(options: Options) -> Result<()> {
     let graphics = if colours == Colours::Off {
         icons::Graphics::None
     } else {
-        options.graphics
+        match options.config.tui.graphics {
+            GraphicsMode::Auto => options.graphics,
+            GraphicsMode::ITerm2 => icons::Graphics::ITerm2,
+            GraphicsMode::Kitty => icons::Graphics::Kitty,
+            GraphicsMode::None => icons::Graphics::None,
+        }
     };
     let guard = ScreenGuard::enter()?;
     let mut terminal =
@@ -869,6 +874,13 @@ fn init_model(
         .all()
         .into_iter()
         .map(|h| (h.id().clone(), h.label().to_owned()))
+        .collect();
+    m.harness_tags = rt
+        .backend
+        .harnesses
+        .all()
+        .into_iter()
+        .map(|h| (h.id().clone(), h.tag()))
         .collect();
     if graphics.supported() {
         m.harness_icons = rt
