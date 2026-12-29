@@ -1000,6 +1000,9 @@ fn fit_command_output(m: &mut Model) {
 /// The terminal is `size` big now.
 pub fn resized(m: &mut Model, size: ratatui::layout::Rect) {
     m.size = size;
+    if let Some(c) = m.pane.connection_mut() {
+        c.drag = None;
+    }
     settle(m);
 }
 
@@ -2401,13 +2404,14 @@ fn on_key(m: &mut Model, key: KeyEvent) -> Vec<Effect> {
     {
         return chord;
     }
+    if let Some(c) = m.pane.connection_mut() {
+        c.drag = None;
+    }
     if let Some(c) = m.pane.connection_mut().filter(|c| c.mode == Mode::Agent) {
         if m.keys.leaves_agent(&key) {
-            c.drag = None;
             let name = c.name.clone();
             back_to_nav(m, name);
         } else {
-            c.drag = None;
             c.term.reset_scrollback();
             return vec![Effect::Pty {
                 to: c.name.clone(),
@@ -5201,11 +5205,18 @@ fn on_lower_panel(
 }
 
 fn on_terminal_drag(m: &mut Model, mouse: MouseEvent, at: Position) -> Option<Vec<Effect>> {
-    if m.shows_document() {
+    if m.shows_document() || m.peeking() {
+        if let Some(c) = m.pane.connection_mut() {
+            c.drag = None;
+        }
         return None;
     }
     let c = m.pane.connection_mut()?;
     let drag = c.drag?;
+    if c.term.modes().mouse == agent_term::MouseReporting::Sgr {
+        c.drag = None;
+        return None;
+    }
     match mouse.kind {
         MouseEventKind::Drag(MouseButton::Left) => {
             if let Some(cell) = CellPos::clamped_within(m.areas.terminal, at) {
@@ -5215,13 +5226,18 @@ fn on_terminal_drag(m: &mut Model, mouse: MouseEvent, at: Position) -> Option<Ve
         }
         MouseEventKind::Up(MouseButton::Left) => {
             c.drag = None;
+            let drag = CellPos::clamped_within(m.areas.terminal, at)
+                .map_or(drag, |cell| drag.move_to(cell));
             if let Some(selection) = drag.selection() {
                 let text = c.term.selected_text(selection);
                 return Some(copy(m, text));
             }
             Some(Vec::new())
         }
-        _ => None,
+        _ => {
+            c.drag = None;
+            None
+        }
     }
 }
 
@@ -5295,10 +5311,6 @@ fn on_mouse(m: &mut Model, mouse: MouseEvent) -> Vec<Effect> {
     if clicked && let Some(c) = m.pane.connection_mut() {
         c.drag = None;
     }
-    let scrolling = matches!(
-        mouse.kind,
-        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-    );
     if (clicked || scrolling)
         && let Some(effects) = on_lower_panel(m, mouse, at, clicked)
     {

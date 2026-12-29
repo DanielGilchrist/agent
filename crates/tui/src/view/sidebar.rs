@@ -497,29 +497,26 @@ impl<'m> Deck<'m> {
         entry: &Entry,
         status: &AgentStatus,
         left: &mut Vec<Span<'static>>,
-    ) -> (Option<RowIcon>, Option<String>) {
+    ) -> RowHarness {
         if self.shows_left_icons() {
             let icon_col = u16::try_from(line_width(left)).unwrap_or(0);
             left.push(Span::raw(" ".repeat(crate::icons::ICON_WIDTH + 1)));
-            if let Some(id) = entry.harness() {
-                if self.m.has_icon(id) {
-                    return (
-                        Some(RowIcon {
-                            col_offset: icon_col,
-                            harness: id.clone(),
-                            exited: matches!(status, AgentStatus::Exited | AgentStatus::NoSession),
-                        }),
-                        None,
-                    );
-                }
-                return (None, Some(id.as_str().to_owned()));
-            }
-            return (None, None);
+            return match entry.harness() {
+                Some(id) if self.m.has_icon(id) => RowHarness::Icon(RowIcon {
+                    col_offset: icon_col,
+                    harness: id.clone(),
+                    tone: super::icon_tone(status),
+                }),
+                Some(id) => RowHarness::Tag(id.clone()),
+                None => RowHarness::None,
+            };
         }
-        let tag = (self.harness_mix == crate::model::HarnessMix::Mixed)
-            .then(|| entry.harness().map(|id| id.as_str().to_owned()))
-            .flatten();
-        (None, tag)
+        if self.harness_mix == crate::model::HarnessMix::Mixed
+            && let Some(id) = entry.harness()
+        {
+            return RowHarness::Tag(id.clone());
+        }
+        RowHarness::None
     }
 
     /// Glyph and name, then `↳n` while subagents run and `⌁n` while commands
@@ -544,7 +541,11 @@ impl<'m> Deck<'m> {
             glyph(status, m.clock.wall()),
             Span::raw(" "),
         ];
-        let (icon, mut harness_tag) = self.row_harness(entry, status, &mut left);
+        let (icon, mut harness_tag) = match self.row_harness(entry, status, &mut left) {
+            RowHarness::Icon(icon) => (Some(icon), None),
+            RowHarness::Tag(id) => (None, Some(id)),
+            RowHarness::None => (None, None),
+        };
         let fixed = line_width(&left);
         let running: Vec<Span<'static>> = subagents
             .map(|n| Span::styled(format!(" ↳{n}"), dim()))
@@ -573,16 +574,11 @@ impl<'m> Deck<'m> {
             }
         }
         let mut time = time_in_state(status, m.clock.wall());
-        let exited = matches!(status, AgentStatus::Exited);
-        let mut markers = Vec::new();
-        if shows_pin {
-            markers.push(Span::styled(PINNED, dim()));
-        }
-        markers.extend(elsewhere_marker(m, entry.name()));
-        if m.mark(entry.name()) == crate::marks::Mark::Marked {
-            markers.push(Span::styled(MARKED, accent().add_modifier(Modifier::BOLD)));
-        }
-        let right = |repo: &Option<String>, harness: &Option<String>, time: &[Span<'static>]| {
+        let muted = super::icon_tone(status) == crate::icons::IconTone::Dim;
+        let markers = row_markers(m, entry, shows_pin);
+        let right = |repo: &Option<String>,
+                     harness: &Option<agent_core::ports::HarnessId>,
+                     time: &[Span<'static>]| {
             let mut right: Vec<Span<'static>> = repo
                 .iter()
                 .map(|r| Span::styled(r.clone(), dim()))
@@ -595,12 +591,7 @@ impl<'m> Deck<'m> {
                 if !right.is_empty() {
                     right.push(Span::raw("  "));
                 }
-                right.push(Span::styled("[", dim()));
-                right.push(Span::styled(
-                    tag.clone(),
-                    if exited { dim() } else { Style::new() },
-                ));
-                right.push(Span::styled("]", dim()));
+                right.extend(tag_spans(tag, muted));
             }
             for marker in &markers {
                 if !right.is_empty() {
@@ -1298,11 +1289,42 @@ struct Counted {
     shared: usize,
 }
 
+fn row_markers(m: &Model, entry: &Entry, shows_pin: bool) -> Vec<Span<'static>> {
+    let mut markers = Vec::new();
+    if shows_pin {
+        markers.push(Span::styled(PINNED, dim()));
+    }
+    markers.extend(elsewhere_marker(m, entry.name()));
+    if m.mark(entry.name()) == crate::marks::Mark::Marked {
+        markers.push(Span::styled(MARKED, accent().add_modifier(Modifier::BOLD)));
+    }
+    markers
+}
+
+fn tag_spans(tag: &agent_core::ports::HarnessId, muted: bool) -> [Span<'static>; 3] {
+    [
+        Span::styled("[", dim()),
+        Span::styled(
+            tag.as_str().to_owned(),
+            if muted { dim() } else { Style::new() },
+        ),
+        Span::styled("]", dim()),
+    ]
+}
+
+/// How a row shows its harness: a left-side inline icon, a right-side `[id]`
+/// tag, or nothing.
+enum RowHarness {
+    Icon(RowIcon),
+    Tag(agent_core::ports::HarnessId),
+    None,
+}
+
 /// An inline harness icon to place on a row's first line.
 struct RowIcon {
     col_offset: u16,
     harness: agent_core::ports::HarnessId,
-    exited: bool,
+    tone: crate::icons::IconTone,
 }
 
 /// The list's lines with the row each belongs to, the selected card's
@@ -1353,7 +1375,7 @@ fn list(deck: &Deck<'_>, snapshot: &Snapshot, rows: &[Row], cursor: Option<&Curs
                 let lines = match place {
                     Placement::Inbox if deck.m.status(entry).urgency().is_none() => {
                         if let Some(icon) = &mut icon {
-                            icon.exited = true;
+                            icon.tone = crate::icons::IconTone::Dim;
                         }
                         faded(lines)
                     }
@@ -1490,7 +1512,7 @@ fn lay_out(m: &Model, area: Rect, room: usize) -> Option<Laid> {
                 col: area.x + 2 + icon.col_offset,
                 row: y,
                 harness: icon.harness,
-                exited: icon.exited,
+                tone: icon.tone,
             });
         }
         hits.push((y, row));

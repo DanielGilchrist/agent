@@ -5,29 +5,17 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 
 use agent_core::ports::{HarnessIcon, HarnessId};
+pub use agent_term::Graphics;
 
 /// Columns reserved for a square harness icon (`2×1` cells).
 pub const ICON_WIDTH: usize = 2;
 
 const SYNC_ON: &[u8] = b"\x1b[?2026h";
 const SYNC_OFF: &[u8] = b"\x1b[?2026l";
+const SAVE_CURSOR: &[u8] = b"\x1b7";
+const RESTORE_CURSOR: &[u8] = b"\x1b8";
 const KITTY_CLEAR: &[u8] = b"\x1b_Ga=d,d=a,q=2\x1b\\";
 const KITTY_CHUNK: usize = 4096;
-
-/// Which inline graphics protocol the terminal supports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Graphics {
-    #[default]
-    None,
-    Kitty,
-    ITerm2,
-}
-
-impl Graphics {
-    pub fn supported(self) -> bool {
-        !matches!(self, Self::None)
-    }
-}
 
 /// Light or dark terminal background, used to pick monochrome icon variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,13 +25,20 @@ pub enum Tone {
     Light,
 }
 
+/// Brightness of one rendered harness icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IconTone {
+    Active,
+    Dim,
+}
+
 /// Where to draw one harness icon in 0-based terminal coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IconPlacement {
     pub col: u16,
     pub row: u16,
     pub harness: HarnessId,
-    pub exited: bool,
+    pub tone: IconTone,
 }
 
 struct Prepared {
@@ -55,7 +50,7 @@ struct Prepared {
 /// placements after each ratatui frame flush.
 pub struct IconRenderer {
     graphics: Graphics,
-    prepared: HashMap<(HarnessId, bool), Prepared>,
+    prepared: HashMap<(HarnessId, IconTone), Prepared>,
     uploaded: bool,
     last: Vec<IconPlacement>,
 }
@@ -68,15 +63,15 @@ impl IconRenderer {
             let mut entries: Vec<_> = icons.into_iter().collect();
             entries.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
             for (id, icon) in entries {
-                for exited in [false, true] {
-                    let bytes = match (tone, exited) {
-                        (Tone::Dark, false) => icon.dark_active,
-                        (Tone::Dark, true) => icon.dark_dim,
-                        (Tone::Light, false) => icon.light_active,
-                        (Tone::Light, true) => icon.light_dim,
+                for icon_tone in [IconTone::Active, IconTone::Dim] {
+                    let bytes = match (tone, icon_tone) {
+                        (Tone::Dark, IconTone::Active) => icon.dark_active,
+                        (Tone::Dark, IconTone::Dim) => icon.dark_dim,
+                        (Tone::Light, IconTone::Active) => icon.light_active,
+                        (Tone::Light, IconTone::Dim) => icon.light_dim,
                     };
                     prepared.insert(
-                        (id.clone(), exited),
+                        (id.clone(), icon_tone),
                         Prepared {
                             kitty_id: next_id,
                             b64: crate::base64(bytes),
@@ -103,9 +98,27 @@ impl IconRenderer {
     }
 
     pub fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
-        if self.graphics == Graphics::Kitty && !self.last.is_empty() {
-            out.write_all(KITTY_CLEAR)?;
-            out.flush()?;
+        match self.graphics {
+            Graphics::None => {}
+            Graphics::Kitty => {
+                if !self.last.is_empty() || self.uploaded {
+                    out.write_all(KITTY_CLEAR)?;
+                    out.flush()?;
+                }
+                self.uploaded = false;
+            }
+            Graphics::ITerm2 => {
+                if !self.last.is_empty() {
+                    out.write_all(SYNC_ON)?;
+                    out.write_all(SAVE_CURSOR)?;
+                    for old in &self.last {
+                        write!(out, "\x1b[{};{}H  ", old.row + 1, old.col + 1)?;
+                    }
+                    out.write_all(RESTORE_CURSOR)?;
+                    out.write_all(SYNC_OFF)?;
+                    out.flush()?;
+                }
+            }
         }
         self.last.clear();
         Ok(())
@@ -143,10 +156,11 @@ impl IconRenderer {
             return Ok(());
         }
         out.write_all(SYNC_ON)?;
+        out.write_all(SAVE_CURSOR)?;
         self.upload_kitty(out)?;
         out.write_all(KITTY_CLEAR)?;
         for (idx, place) in placements.iter().enumerate() {
-            let Some(item) = self.prepared.get(&(place.harness.clone(), place.exited)) else {
+            let Some(item) = self.prepared.get(&(place.harness.clone(), place.tone)) else {
                 continue;
             };
             let pid = idx + 1;
@@ -158,6 +172,7 @@ impl IconRenderer {
                 item.kitty_id,
             )?;
         }
+        out.write_all(RESTORE_CURSOR)?;
         out.write_all(SYNC_OFF)?;
         out.flush()?;
         self.last.clear();
@@ -170,13 +185,21 @@ impl IconRenderer {
         out: &mut impl Write,
         placements: &[IconPlacement],
     ) -> io::Result<()> {
-        if placements.is_empty() {
-            self.last.clear();
+        if placements == self.last.as_slice() {
             return Ok(());
         }
         out.write_all(SYNC_ON)?;
+        out.write_all(SAVE_CURSOR)?;
+        for old in &self.last {
+            let still_same_spot = placements
+                .iter()
+                .any(|p| p.col == old.col && p.row == old.row);
+            if !still_same_spot {
+                write!(out, "\x1b[{};{}H  ", old.row + 1, old.col + 1)?;
+            }
+        }
         for place in placements {
-            let Some(item) = self.prepared.get(&(place.harness.clone(), place.exited)) else {
+            let Some(item) = self.prepared.get(&(place.harness.clone(), place.tone)) else {
                 continue;
             };
             write!(
@@ -187,6 +210,7 @@ impl IconRenderer {
                 item.b64,
             )?;
         }
+        out.write_all(RESTORE_CURSOR)?;
         out.write_all(SYNC_OFF)?;
         out.flush()?;
         self.last.clear();
@@ -224,7 +248,7 @@ mod tests {
                     col: 4,
                     row: 2,
                     harness: id,
-                    exited: false,
+                    tone: IconTone::Active,
                 }],
             )
             .expect("sync");
@@ -232,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn kitty_uploads_once_and_skips_unchanged_frames() {
+    fn kitty_uploads_once_skips_unchanged_and_reuploads_after_clear() {
         let id: HarnessId = "agy".parse().expect("id");
         let mut renderer = IconRenderer::new(
             Graphics::Kitty,
@@ -243,7 +267,7 @@ mod tests {
             col: 4,
             row: 2,
             harness: id,
-            exited: false,
+            tone: IconTone::Active,
         }];
         let mut first = Vec::new();
         renderer.sync(&mut first, &placements).expect("first");
@@ -261,28 +285,34 @@ mod tests {
         let mut cleared = Vec::new();
         renderer.clear(&mut cleared).expect("clear");
         assert_eq!(cleared, KITTY_CLEAR);
+
+        let mut after_clear = Vec::new();
+        renderer
+            .sync(&mut after_clear, &placements)
+            .expect("after clear");
+        let text = String::from_utf8(after_clear).expect("utf8");
+        assert!(
+            text.contains("a=t,f=100,t=d,i=1,q=2,m=0;TEE="),
+            "re-uploads after clear: {text}"
+        );
     }
 
     #[test]
-    fn iterm2_writes_osc_1337_inline_image() {
+    fn iterm2_skips_unchanged_and_erases_stale_positions() {
         let id: HarnessId = "agy".parse().expect("id");
         let mut renderer = IconRenderer::new(
             Graphics::ITerm2,
             Tone::Dark,
             HashMap::from([(id.clone(), sample_icon())]),
         );
+        let first = vec![IconPlacement {
+            col: 1,
+            row: 0,
+            harness: id,
+            tone: IconTone::Dim,
+        }];
         let mut out = Vec::new();
-        renderer
-            .sync(
-                &mut out,
-                &[IconPlacement {
-                    col: 1,
-                    row: 0,
-                    harness: id,
-                    exited: true,
-                }],
-            )
-            .expect("sync");
+        renderer.sync(&mut out, &first).expect("sync");
         let text = String::from_utf8(out).expect("utf8");
         assert!(
             text.contains(
@@ -290,5 +320,14 @@ mod tests {
             ),
             "{text}"
         );
+
+        let mut unchanged = Vec::new();
+        renderer.sync(&mut unchanged, &first).expect("unchanged");
+        assert_eq!(unchanged, b"");
+
+        let mut erased = Vec::new();
+        renderer.sync(&mut erased, &[]).expect("empty");
+        let text = String::from_utf8(erased).expect("utf8");
+        assert!(text.contains("\x1b[1;2H  "), "{text}");
     }
 }

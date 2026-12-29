@@ -85,8 +85,15 @@ impl Emulator for Vt100 {
         let end_col = (selection.end().col.get() - 1).min(cols - 1);
         let mut out = String::new();
         for row in start_row..=end_row {
-            let c0 = if row == start_row { start_col } else { 0 };
+            let mut c0 = if row == start_row { start_col } else { 0 };
             let c1 = if row == end_row { end_col } else { cols - 1 };
+            if c0 > 0
+                && screen
+                    .cell(row, c0)
+                    .is_some_and(vt100::Cell::is_wide_continuation)
+            {
+                c0 -= 1;
+            }
             let mut line = String::new();
             for col in c0..=c1 {
                 let Some(cell) = screen.cell(row, col) else {

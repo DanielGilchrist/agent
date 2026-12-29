@@ -4906,17 +4906,20 @@ impl Model {
             Some(Follow::Started { name, ticket }) => self.follow_started(name, ticket),
             Some(Follow::Moved { name, ticket }) => self.follow_moved(name, ticket),
             Some(Follow::Restored(name)) if first => {
+                let any_active = self
+                    .snapshot()
+                    .is_some_and(|s| s.entries().any(|(_, e)| self.active(e)));
                 let here = self
                     .snapshot()
                     .and_then(|s| s.containing(&self.start_dir))
-                    .filter(|(_, e)| self.active(e))
+                    .filter(|(_, e)| !any_active || self.active(e))
                     .map(|(_, e)| e.name().clone());
                 let cursor = match here {
                     Some(here) => self.entry_cursor(&here),
                     None => self
                         .snapshot()
                         .and_then(|s| s.entry(&name))
-                        .filter(|(_, e)| self.active(e))
+                        .filter(|(_, e)| !any_active || self.active(e))
                         .map(|_| Cursor::Entry(name)),
                 };
                 if let Some(cursor) = cursor {

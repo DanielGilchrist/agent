@@ -1126,7 +1126,7 @@ fn draw_status_above(frame: &mut Frame<'_>, text: &str, style: Style, footer: Re
     }
     let height = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(footer.y);
     let area = Rect::new(footer.x, footer.y - height, footer.width, height);
-    frame.render_widget(Clear, area);
+    clear_rect(frame, area);
     frame.render_widget(Paragraph::new(lines).block(block), area);
     area
 }
@@ -1190,14 +1190,24 @@ fn drop_covered_icons(icons: &mut Vec<crate::icons::IconPlacement>) {
     });
 }
 
+pub(super) fn icon_tone(status: &AgentStatus) -> crate::icons::IconTone {
+    match status {
+        AgentStatus::Exited | AgentStatus::NoSession => crate::icons::IconTone::Dim,
+        _ => crate::icons::IconTone::Active,
+    }
+}
+
+fn clear_rect(frame: &mut Frame<'_>, area: Rect) {
+    COVERED.with(|c| c.borrow_mut().push(area));
+    frame.render_widget(Clear, area);
+}
+
 /// Clears one extra column each side so underlying text doesn't touch the border.
 fn clear_around(frame: &mut Frame<'_>, area: Rect) {
     let bounds = frame.area();
     let x = area.x.saturating_sub(1);
     let right = (area.x + area.width + 1).min(bounds.x + bounds.width);
-    let cleared = Rect::new(x, area.y, right - x, area.height);
-    COVERED.with(|c| c.borrow_mut().push(cleared));
-    frame.render_widget(Clear, cleared);
+    clear_rect(frame, Rect::new(x, area.y, right - x, area.height));
 }
 
 fn overlay_block<'a>(title: &str, mut hints: Vec<Span<'a>>, border: Style) -> Block<'a> {
@@ -1366,12 +1376,10 @@ fn draw_switcher(
                 let status = m.status(entry);
                 let icon = show_icons
                     .then(|| {
-                        entry.harness().filter(|id| m.has_icon(id)).map(|id| {
-                            (
-                                id.clone(),
-                                matches!(status, AgentStatus::Exited | AgentStatus::NoSession),
-                            )
-                        })
+                        entry
+                            .harness()
+                            .filter(|id| m.has_icon(id))
+                            .map(|id| (id.clone(), icon_tone(&status)))
                     })
                     .flatten();
                 items.push(ListRow::Item(switcher_row(
@@ -1422,12 +1430,12 @@ fn draw_switcher(
         .take(usize::from(list.height))
         .enumerate()
     {
-        if let Some((harness, exited)) = icon {
+        if let Some((harness, tone)) = icon {
             icons.push(crate::icons::IconPlacement {
                 col: list.x + 3,
                 row: list.y + u16::try_from(idx).unwrap_or(0),
                 harness,
-                exited,
+                tone,
             });
         }
     }
@@ -1972,12 +1980,16 @@ fn draw_harness_picker(
             .max(1);
         let skipped = rows.at.map_or(0, |at| (at + 1).saturating_sub(fit));
         for (idx, (id, _)) in rows.rows.iter().skip(skipped).take(fit).enumerate() {
+            let row = inside.y + 1 + u16::try_from(idx).unwrap_or(0);
+            if row >= inside.bottom() {
+                break;
+            }
             if m.has_icon(id) {
                 icons.push(crate::icons::IconPlacement {
                     col: inside.x + 1,
-                    row: inside.y + 1 + u16::try_from(idx).unwrap_or(0),
+                    row,
                     harness: id.clone(),
-                    exited: false,
+                    tone: crate::icons::IconTone::Active,
                 });
             }
         }
@@ -4046,7 +4058,7 @@ fn draw_peek(frame: &mut Frame<'_>, m: &Model, terminal: Rect) {
         (s.cols.get(), s.rows.get())
     });
     let PeekFrame { area, screen_crops } = PeekFrame::over(screen, (cols, rows));
-    frame.render_widget(Clear, area);
+    clear_rect(frame, area);
     let title = m.snapshot().and_then(|s| s.entry(name)).map_or_else(
         || vec![Span::raw(name.to_string())],
         |(_, entry)| sidebar::status_line(m, entry, 0),

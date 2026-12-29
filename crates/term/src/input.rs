@@ -27,8 +27,10 @@ impl CellPos {
         if area.is_empty() {
             return None;
         }
-        let x = at.x.clamp(area.left(), area.right() - 1);
-        let y = at.y.clamp(area.top(), area.bottom() - 1);
+        let max_x = area.right().saturating_sub(1).max(area.left());
+        let max_y = area.bottom().saturating_sub(1).max(area.top());
+        let x = at.x.clamp(area.left(), max_x);
+        let y = at.y.clamp(area.top(), max_y);
         Some(Self {
             col: NonZeroU16::new(x - area.x + 1)?,
             row: NonZeroU16::new(y - area.y + 1)?,
