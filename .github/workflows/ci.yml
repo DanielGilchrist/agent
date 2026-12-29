@@ -13,23 +13,14 @@ permissions:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Install the shells the completion tests run
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update && sudo apt-get install -y fish zsh
-          else
-            brew install fish
-          fi
+        run: sudo apt-get update && sudo apt-get install -y fish zsh
       - run: cargo test --workspace --locked --no-fail-fast
         env:
           AGENT_TEST_SHELLS: 1

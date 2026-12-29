@@ -37,6 +37,7 @@ git -C "$fresh/agent" checkout --quiet --detach "$commit"
 (
   cd "$fresh/agent"
   rustup target add "$target"
+  env -u CARGO_TARGET_DIR cargo test --workspace --locked --no-fail-fast
   env -u CARGO_TARGET_DIR .github/scripts/build.sh stable "$target" "$name"
 )
 
