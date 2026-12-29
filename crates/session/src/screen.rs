@@ -2,6 +2,7 @@ use std::num::{NonZeroU16, NonZeroU64};
 
 use agent_core::size::TermSize;
 use agent_host::{Colours, Scrollback, Style};
+use agent_term::VtParser;
 
 use crate::answer::{Facts, ReportedCursor, reply};
 use crate::egress::{Asked, Mode};
@@ -95,7 +96,7 @@ impl SavedCursors {
 /// main screen as it was when the program switched to the alternate one,
 /// since `vt100` can't give the screen it isn't showing.
 pub(crate) struct Vt100Screen {
-    parser: vt100::Parser,
+    parser: VtParser,
     ledger: Ledger,
     saved: SavedCursors,
     main: Option<Vec<u8>>,
@@ -133,11 +134,7 @@ fn cursor_to((row, col): Position) -> Vec<u8> {
 impl Vt100Screen {
     pub fn new(size: TermSize, scrollback: ScrollbackCap) -> Self {
         Self {
-            parser: vt100::Parser::new(
-                size.rows.get(),
-                size.cols.get(),
-                scrollback.rows(size.cols),
-            ),
+            parser: VtParser::new(size.rows.get(), size.cols.get(), scrollback.rows(size.cols)),
             ledger: Ledger::new(),
             saved: SavedCursors::default(),
             main: None,
@@ -1069,7 +1066,7 @@ mod tests {
             }
             let mut egress = Egress::new(POLICY);
             let mut host = screen(rows, cols);
-            let mut live = vt100::Parser::new(rows, cols, 0);
+            let mut live = VtParser::new(rows, cols, 0);
             let mut left = stream.as_slice();
             while !left.is_empty() {
                 let take = (1 + random.below(40)).min(left.len());
@@ -1079,9 +1076,9 @@ mod tests {
                 host.feed(&filtered.owner, &filtered.asked, None);
                 live.process(&filtered.owner);
             }
-            let mut late = vt100::Parser::new(rows, cols, 0);
+            let mut late = VtParser::new(rows, cols, 0);
             late.process(&screen_of(&egress, &host.replay()));
-            let mut reference = vt100::Parser::new(rows, cols, 0);
+            let mut reference = VtParser::new(rows, cols, 0);
             reference.process(&Egress::new(POLICY).feed(&stream).owner);
             let shown: String = format!("{stream:?}").chars().take(300).collect();
             let context = format!("round {round}: {shown}");

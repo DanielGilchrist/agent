@@ -1,5 +1,6 @@
 mod clipboard;
 mod commands;
+mod compat;
 mod escapes;
 mod handoff;
 mod hosted;
@@ -13,6 +14,7 @@ pub use commands::{
     CommandsShown, Remainder, ShownCommand, ShownName, command_lines, move_stops, printable_id,
     skipped_because, stops_for, truncate_end,
 };
+pub use compat::VtParser;
 pub use escapes::{Lines, output_lines, printable, strip_escapes};
 pub use handoff::{Ended, hand_over};
 pub use hosted::{Hosted, HostedChild, HostedCommand, HostedExit, HostedPty, spawn_hosted};
