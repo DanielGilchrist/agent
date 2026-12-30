@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime};
 
 use agent_core::activity::{ToolId, TranscriptRef};
 use agent_core::ports::{
-    ActivityDetail, ActivityMark, Asked, Call, CallKind, CallState, Choice, Log, LogEntry, Outcome,
-    Progress, Question, Target,
+    ActivityDetail, ActivityMark, Asked, Call, CallKind, CallState, Choice, ConversationHistory,
+    Log, LogEntry, Outcome, Progress, Question, Target, TranscriptSpeaker, TranscriptTurn,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -254,6 +254,66 @@ pub(super) fn read_subagent(
     }
     let (log, _, _, _) = build_log(session_ref, &messages, &parts);
     Ok(Some(log))
+}
+
+pub(super) fn read_conversation(
+    db: &Path,
+    session_id: &SafeId,
+) -> io::Result<Option<ConversationHistory>> {
+    let Some((messages, parts)) = load_session(db, session_id)? else {
+        return Ok(None);
+    };
+    if messages.is_empty() {
+        return Ok(None);
+    }
+    let mut turns = Vec::new();
+    for msg in &messages {
+        match msg.kind {
+            MessageKind::User => {
+                let data: Value = serde_json::from_str(&msg.data).unwrap_or(Value::Null);
+                let text = data
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let Some(text) = text {
+                    turns.push(TranscriptTurn {
+                        speaker: TranscriptSpeaker::User,
+                        text,
+                    });
+                }
+            }
+            MessageKind::Assistant => {
+                let mut combined = String::new();
+                for part in parts
+                    .iter()
+                    .filter(|p| p.message_id == msg.id && p.kind == PartKind::Text)
+                {
+                    let data: Value = serde_json::from_str(&part.data).unwrap_or(Value::Null);
+                    let chunk = data
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim();
+                    if !chunk.is_empty() {
+                        if !combined.is_empty() {
+                            combined.push('\n');
+                        }
+                        combined.push_str(chunk);
+                    }
+                }
+                if !combined.is_empty() {
+                    turns.push(TranscriptTurn {
+                        speaker: TranscriptSpeaker::Assistant,
+                        text: combined,
+                    });
+                }
+            }
+            MessageKind::Idle | MessageKind::Other => {}
+        }
+    }
+    Ok(ConversationHistory::new(turns, false))
 }
 
 fn load_session(

@@ -369,6 +369,10 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         Msg::LookedAt { path, kind } => on_looked_at(m, &path, kind),
         Msg::SourceAdded(added) => on_source_added(m, added),
         Msg::HarnessesDetected { ticket, installed } => on_harnesses_detected(m, ticket, installed),
+        Msg::HandoffEstimated { ticket, preview } => {
+            on_handoff_estimated(m, ticket, preview);
+            Vec::new()
+        }
         Msg::DefaultHarnessSet { ticket, result } => on_default_harness_set(m, ticket, result),
         Msg::NameSuggested { edit, name } => in_form(m, |form| form.model_named(edit, name)),
         Msg::PullRequestBranch { ticket, result } => on_pull_request_branch(m, ticket, result),
@@ -4208,7 +4212,7 @@ fn on_harnesses_detected(
             Overlay::HarnessPicker(picker) => {
                 m.overlay = match picker.target {
                     crate::model::HarnessTarget::NewNoRepo => Overlay::Talk(Recipient::NoRepo),
-                    crate::model::HarnessTarget::SwitchRepo { .. } => Overlay::None,
+                    crate::model::HarnessTarget::SwitchAgent { .. } => Overlay::None,
                 };
             }
             _ => {}
@@ -4251,17 +4255,50 @@ fn on_default_harness_set(
     Vec::new()
 }
 
+fn on_handoff_estimated(
+    m: &mut Model,
+    ticket: Ticket,
+    preview: Option<agent_core::handoff::HandoffPreview>,
+) {
+    let Overlay::HarnessPicker(picker) = &mut m.overlay else {
+        return;
+    };
+    let crate::model::HarnessTarget::SwitchAgent { estimate, mode, .. } = &mut picker.target else {
+        return;
+    };
+    if *estimate != crate::model::HandoffEstimate::Checking(ticket) {
+        return;
+    }
+    if let Some(preview) = preview {
+        *estimate = crate::model::HandoffEstimate::Available(preview);
+    } else {
+        *estimate = crate::model::HandoffEstimate::None;
+        *mode = agent_core::handoff::SwitchMode::Fresh;
+    }
+}
+
+fn toggle_switch_mode(target: &mut crate::model::HarnessTarget) {
+    if let crate::model::HarnessTarget::SwitchAgent { estimate, mode, .. } = target
+        && matches!(estimate, crate::model::HandoffEstimate::Available(_))
+    {
+        *mode = match *mode {
+            agent_core::handoff::SwitchMode::Transfer => agent_core::handoff::SwitchMode::Fresh,
+            agent_core::handoff::SwitchMode::Fresh => agent_core::handoff::SwitchMode::Transfer,
+        };
+    }
+}
+
 fn open_switch_harness(m: &mut Model) -> Vec<Effect> {
     if m.marks().is_some() || !m.has_harness_picker() {
         return Vec::new();
     }
-    let Some((repo, Some(entry))) = m.selected() else {
+    let Some((_, Some(entry))) = m.selected() else {
         return Vec::new();
     };
-    if !entry.is_main() || !matches!(m.reach(entry), Reach::Other { .. }) {
+    if !matches!(m.reach(entry), Reach::Other { .. }) {
         return Vec::new();
     }
-    let Some(root) = repo.key().root().cloned() else {
+    let Ok(at) = entry.startable() else {
         return Vec::new();
     };
     let name = entry.name().clone();
@@ -4292,15 +4329,161 @@ fn open_switch_harness(m: &mut Model) -> Vec<Effect> {
     if let Some(id) = current.clone() {
         field.choose(id);
     }
+    let estimate_ticket = m.ticket();
     m.overlay = Overlay::HarnessPicker(crate::model::HarnessPicker {
-        target: crate::model::HarnessTarget::SwitchRepo {
+        target: crate::model::HarnessTarget::SwitchAgent {
             name,
-            repo: root,
+            at: Box::new(at.clone()),
             current,
+            estimate: crate::model::HandoffEstimate::Checking(estimate_ticket),
+            mode: agent_core::handoff::SwitchMode::Transfer,
+            step: crate::model::SwitchStep::ChooseHarness,
         },
         field,
     });
+    vec![Effect::Job(Job::EstimateHandoff {
+        at,
+        ticket: estimate_ticket,
+    })]
+}
+
+fn on_choose_model_key(
+    m: &mut Model,
+    mut picker: crate::model::HarnessPicker,
+    key: &KeyEvent,
+) -> Vec<Effect> {
+    if key.code == KeyCode::Enter {
+        let crate::model::HarnessTarget::SwitchAgent {
+            ref name,
+            ref at,
+            mode,
+            step:
+                crate::model::SwitchStep::ChooseModel {
+                    ref target,
+                    ref model,
+                },
+            ..
+        } = picker.target
+        else {
+            m.overlay = Overlay::HarnessPicker(picker);
+            return Vec::new();
+        };
+        let chosen = match model.parsed() {
+            Ok(chosen) => chosen,
+            Err(why) => {
+                m.error(why.to_string());
+                m.overlay = Overlay::HarnessPicker(picker);
+                return Vec::new();
+            }
+        };
+        let name = name.clone();
+        let at = (**at).clone();
+        let target = target.clone();
+        m.overlay = Overlay::None;
+        let label = m.harness_label_of(&target).to_owned();
+        let ticket = m.ticket();
+        start_reached(m, &name, Starting::Asked(ticket));
+        await_client(m, &name, ticket, Landing::Preview);
+        m.follow = Some(Follow::Started {
+            name: Some(name.clone()),
+            ticket,
+        });
+        m.launching.push((ticket, name.clone()));
+        m.info(format!("switching {} to {label}…", m.called(&name)));
+        return vec![Effect::Job(Job::SwitchHarness(
+            crate::worker::SwitchRequest {
+                at,
+                harness: target,
+                model: chosen,
+                mode,
+                ticket,
+            },
+        ))];
+    }
+
+    if let crate::model::HarnessTarget::SwitchAgent {
+        estimate,
+        mode,
+        step,
+        ..
+    } = &mut picker.target
+        && let crate::model::SwitchStep::ChooseModel { model, .. } = step
+    {
+        match key.code {
+            KeyCode::Tab => {
+                if matches!(estimate, crate::model::HandoffEstimate::Available(_)) {
+                    *mode = match *mode {
+                        agent_core::handoff::SwitchMode::Transfer => {
+                            agent_core::handoff::SwitchMode::Fresh
+                        }
+                        agent_core::handoff::SwitchMode::Fresh => {
+                            agent_core::handoff::SwitchMode::Transfer
+                        }
+                    };
+                }
+            }
+            KeyCode::Esc if model.text().is_empty() => {
+                *step = crate::model::SwitchStep::ChooseHarness;
+            }
+            KeyCode::Esc => model.clear(),
+            _ if ctrl(key, 'u') => model.clear(),
+            _ if ctrl(key, 'w') => model.edit(delete_word),
+            KeyCode::Backspace => model.edit(|t| {
+                t.pop();
+            }),
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
+            {
+                model.edit(|t| t.push(c));
+            }
+            _ => {}
+        }
+    }
+    m.overlay = Overlay::HarnessPicker(picker);
     Vec::new()
+}
+
+fn confirm_harness_picker(m: &mut Model, mut picker: crate::model::HarnessPicker) -> Vec<Effect> {
+    let Some(id) = m.highlighted_harness(&picker.field) else {
+        m.info("no harness matches");
+        m.overlay = Overlay::HarnessPicker(picker);
+        return Vec::new();
+    };
+    match picker.target {
+        crate::model::HarnessTarget::NewNoRepo => {
+            m.errand.set_harness(id);
+            m.overlay = Overlay::Talk(Recipient::NoRepo);
+            Vec::new()
+        }
+        crate::model::HarnessTarget::SwitchAgent {
+            name,
+            at,
+            current,
+            estimate,
+            mode,
+            ..
+        } => {
+            let label = m.harness_label_of(&id).to_owned();
+            if current.as_ref() == Some(&id) {
+                m.overlay = Overlay::None;
+                m.info(format!("{} already uses {label}", m.called(&name)));
+                return Vec::new();
+            }
+            picker.target = crate::model::HarnessTarget::SwitchAgent {
+                name,
+                at,
+                current,
+                estimate,
+                mode,
+                step: crate::model::SwitchStep::ChooseModel {
+                    target: id,
+                    model: crate::model::ModelField::default(),
+                },
+            };
+            m.overlay = Overlay::HarnessPicker(picker);
+            Vec::new()
+        }
+    }
 }
 
 fn on_harness_picker_key(
@@ -4308,6 +4491,15 @@ fn on_harness_picker_key(
     mut picker: crate::model::HarnessPicker,
     key: &KeyEvent,
 ) -> Vec<Effect> {
+    if matches!(
+        picker.target,
+        crate::model::HarnessTarget::SwitchAgent {
+            step: crate::model::SwitchStep::ChooseModel { .. },
+            ..
+        }
+    ) {
+        return on_choose_model_key(m, picker, key);
+    }
     if let Some(by) = choosing(key) {
         let rows = m.harness_rows(&picker.field);
         if let Some(to) = stepped(rows.at, by, rows.rows.len()) {
@@ -4329,45 +4521,11 @@ fn on_harness_picker_key(
                 m.overlay = Overlay::HarnessPicker(picker);
             }
         }
-        KeyCode::Enter => {
-            if let Some(id) = m.highlighted_harness(&picker.field) {
-                match picker.target {
-                    crate::model::HarnessTarget::NewNoRepo => {
-                        m.errand.set_harness(id);
-                        m.overlay = Overlay::Talk(Recipient::NoRepo);
-                    }
-                    crate::model::HarnessTarget::SwitchRepo {
-                        name,
-                        repo,
-                        current,
-                    } => {
-                        m.overlay = Overlay::None;
-                        let label = m.harness_label_of(&id).to_owned();
-                        if current.as_ref() == Some(&id) {
-                            m.info(format!("{} already uses {label}", m.called(&name)));
-                            return Vec::new();
-                        }
-                        let ticket = m.ticket();
-                        start_reached(m, &name, Starting::Asked(ticket));
-                        await_client(m, &name, ticket, Landing::Preview);
-                        m.follow = Some(Follow::Started {
-                            name: Some(name.clone()),
-                            ticket,
-                        });
-                        m.launching.push((ticket, name.clone()));
-                        m.info(format!("switching {} to {label}…", m.called(&name)));
-                        return vec![Effect::Job(Job::SwitchRepo {
-                            repo,
-                            harness: id,
-                            ticket,
-                        })];
-                    }
-                }
-            } else {
-                m.info("no harness matches");
-                m.overlay = Overlay::HarnessPicker(picker);
-            }
+        KeyCode::Tab => {
+            toggle_switch_mode(&mut picker.target);
+            m.overlay = Overlay::HarnessPicker(picker);
         }
+        KeyCode::Enter => return confirm_harness_picker(m, picker),
         _ if ctrl(key, 'd') => {
             if let Some(id) = m
                 .highlighted_harness(&picker.field)

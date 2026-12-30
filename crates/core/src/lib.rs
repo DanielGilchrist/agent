@@ -8,6 +8,7 @@ pub mod contents;
 pub mod conversation;
 pub mod discover;
 pub mod editor;
+pub mod handoff;
 pub mod keyspec;
 pub mod model;
 pub mod names;

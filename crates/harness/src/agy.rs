@@ -515,8 +515,12 @@ impl Harness for Agy {
         if let Some(mode) = self.settings.mode {
             spec = spec.args(["--mode", mode.as_str()]);
         }
-        if let Some(model) = &self.settings.model {
-            spec = spec.args(["--model", model.as_str()]);
+        if let Some(model) = ctx
+            .model
+            .map(agent_core::names::ModelName::as_str)
+            .or_else(|| self.settings.model.as_ref().map(Word::as_str))
+        {
+            spec = spec.args(["--model", model]);
         }
         if let Some(effort) = self.settings.effort {
             spec = spec.args(["--effort", effort.as_str()]);
@@ -656,6 +660,24 @@ impl Harness for Agy {
         }
         transcript::read_activity(path).map_err(|source| HarnessError {
             context: format!("reading agy transcript {}", path.display()),
+            source,
+        })
+    }
+
+    fn conversation(
+        &self,
+        _workdir: &Path,
+        own: &OwnConversation,
+    ) -> Result<Option<agent_core::ports::ConversationHistory>, HarnessError> {
+        let OwnConversation::Last { current, .. } = own else {
+            return Ok(None);
+        };
+        let path = current.current.at.path();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        transcript::read_conversation(path).map_err(|source| HarnessError {
+            context: format!("reading agy conversation {}", path.display()),
             source,
         })
     }
@@ -808,6 +830,7 @@ mod tests {
                 bootstrap: Some(&prompt),
                 report: Path::new("/usr/local/bin/agent"),
                 scratch: Some(&scratch),
+                model: None,
             })
             .expect("launch");
 
@@ -1213,6 +1236,7 @@ mod tests {
                 bootstrap: None,
                 report: Path::new("/bin/agent"),
                 scratch: None,
+                model: None,
             })
             .expect("idle launch");
         assert_eq!(idle.startup(), agent_core::ports::Startup::Silent);
@@ -1225,6 +1249,7 @@ mod tests {
                 bootstrap: Some(&prompt),
                 report: Path::new("/bin/agent"),
                 scratch: None,
+                model: None,
             })
             .expect("prompted launch");
         assert_eq!(prompted.startup(), agent_core::ports::Startup::Reports);

@@ -69,6 +69,10 @@ pub enum Msg {
         ticket: Ticket,
         installed: Vec<HarnessId>,
     },
+    HandoffEstimated {
+        ticket: Ticket,
+        preview: Option<agent_core::handoff::HandoffPreview>,
+    },
     DefaultHarnessSet {
         ticket: Ticket,
         result: Result<(HarnessId, agent_core::config::SavedHarness), Cause>,
@@ -340,6 +344,16 @@ pub enum ImageError {
     Failed(Cause),
 }
 
+/// Everything needed to switch an agent's harness off the UI thread.
+#[derive(Debug)]
+pub struct SwitchRequest {
+    pub at: Startable,
+    pub harness: HarnessId,
+    pub model: Option<agent_core::names::ModelName>,
+    pub mode: agent_core::handoff::SwitchMode,
+    pub ticket: Ticket,
+}
+
 pub enum Job {
     /// Type a message into an agent and submit it, if the store still says
     /// nothing holds it.
@@ -382,12 +396,14 @@ pub enum Job {
         root: PathBuf,
         ticket: Ticket,
     },
-    /// Switch a repo main checkout session to a different harness.
-    SwitchRepo {
-        repo: RepoRoot,
-        harness: HarnessId,
+    /// Estimate how many tokens switching `at` to another harness transfers.
+    EstimateHandoff {
+        at: Startable,
         ticket: Ticket,
     },
+    /// Switch a repo main checkout, worktree, or no-repo folder to a different
+    /// harness.
+    SwitchHarness(SwitchRequest),
     /// Probe which registered harnesses are currently installed.
     DetectHarnesses {
         ticket: Ticket,
@@ -456,7 +472,7 @@ impl Job {
             Self::Start { .. }
             | Self::Resurrect { .. }
             | Self::Launch { .. }
-            | Self::SwitchRepo { .. }
+            | Self::SwitchHarness { .. }
             | Self::Kill(_)
             | Self::Remove(_)
             | Self::Pin(_)
@@ -471,6 +487,7 @@ impl Job {
             | Self::CheckDir(_)
             | Self::CloseElsewhere { .. }
             | Self::Observe { .. }
+            | Self::EstimateHandoff { .. }
             | Self::ReadScrollback { .. }
             | Self::Acknowledge(_)
             | Self::CloseGroup(_)
@@ -1827,18 +1844,23 @@ fn run_start(
     launched(ticket, result, msgs)
 }
 
-fn run_switch_repo(
+fn run_estimate_handoff(svc: agent_core::ops::Services<'_>, at: &Startable, ticket: Ticket) -> Msg {
+    Msg::HandoffEstimated {
+        ticket,
+        preview: ops::handoff_preview(svc, at),
+    }
+}
+
+fn run_switch_harness(
     svc: agent_core::ops::Services<'_>,
-    repo: &RepoRoot,
-    harness: &HarnessId,
-    ticket: Ticket,
+    req: &SwitchRequest,
     msgs: &Sender<Msg>,
 ) -> Option<Msg> {
     let result = svc
-        .harness(harness)
-        .and_then(|h| ops::open_repo_with(svc, repo, h, ops::RepoSwitch::Switch))
+        .harness(&req.harness)
+        .and_then(|h| ops::switch_harness(svc, &req.at, h, req.model.as_ref(), req.mode))
         .map_err(|e| Cause::of(&e));
-    launched(ticket, result, msgs)
+    launched(req.ticket, result, msgs)
 }
 
 /// Runs `job`, returning its reply. An action replies later from its own
@@ -1864,11 +1886,8 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
             let result = ops::resurrect(svc, &name).map_err(err);
             return launched(ticket, result, msgs);
         }
-        Job::SwitchRepo {
-            repo,
-            harness,
-            ticket,
-        } => return run_switch_repo(svc, &repo, &harness, ticket, msgs),
+        Job::EstimateHandoff { at, ticket } => run_estimate_handoff(svc, &at, ticket),
+        Job::SwitchHarness(req) => return run_switch_harness(svc, &req, msgs),
         Job::Launch {
             launch,
             harness,

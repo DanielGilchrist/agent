@@ -1915,12 +1915,95 @@ fn harness_line(m: &Model, form: &NewAgent, fields: &Fields, inner: usize) -> Li
     justify(left, right, inner)
 }
 
+fn handoff_context_line(target: &crate::model::HarnessTarget) -> (Option<Line<'static>>, bool) {
+    let crate::model::HarnessTarget::SwitchAgent { estimate, mode, .. } = target else {
+        return (None, false);
+    };
+    match estimate {
+        crate::model::HandoffEstimate::Checking(_) => {
+            (Some(Line::styled("checking context size…", dim())), false)
+        }
+        crate::model::HandoffEstimate::None => (
+            Some(Line::styled("no conversation to transfer", dim())),
+            false,
+        ),
+        crate::model::HandoffEstimate::Available(preview) => {
+            let tokens = agent_core::handoff::format_tokens(preview.approx_tokens);
+            let partial = if preview.truncated { " partial" } else { "" };
+            let line = match mode {
+                agent_core::handoff::SwitchMode::Transfer => Line::from(vec![
+                    Span::styled("transfer ", accent()),
+                    Span::raw(format!(
+                        "{tokens} ({} turns{partial}) from {}",
+                        preview.turns, preview.from_label
+                    )),
+                ]),
+                agent_core::handoff::SwitchMode::Fresh => {
+                    Line::styled(format!("fresh session (skipping {tokens})"), dim())
+                }
+            };
+            (Some(line), true)
+        }
+    }
+}
+
+fn draw_choose_model(
+    frame: &mut Frame<'_>,
+    m: &Model,
+    target: &agent_core::ports::HarnessId,
+    model_text: &str,
+    whole: &crate::model::HarnessTarget,
+) {
+    let width = 52.min(frame.area().width.saturating_sub(4));
+    let mut lines = Vec::new();
+    let input = if model_text.is_empty() {
+        Line::from(vec![
+            Span::styled("model   ", accent().add_modifier(Modifier::BOLD)),
+            Span::styled("█", dim()),
+            Span::styled("  (harness default)", dim()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("model   ", accent().add_modifier(Modifier::BOLD)),
+            Span::raw(model_text.to_owned()),
+            Span::styled("█", dim()),
+        ])
+    };
+    lines.push(input);
+    let (context_line, can_toggle_mode) = handoff_context_line(whole);
+    if let Some(line) = context_line {
+        lines.push(line);
+    }
+    let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+    let area = centred(frame, width, height);
+    clear_around(frame, area);
+    let title = format!("Switch to {}", m.harness_label_of(target));
+    let mut keys = vec![("⏎", "switch")];
+    if can_toggle_mode {
+        keys.push(("Tab", "mode"));
+    }
+    keys.push(("Esc", "back"));
+    let block = overlay_block(&title, hints(&keys), accent());
+    let inside = block.inner(area);
+    let inside = inside.inner(ratatui::layout::Margin::new(1, 0));
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(lines), inside);
+}
+
 fn draw_harness_picker(
     frame: &mut Frame<'_>,
     m: &Model,
     picker: &crate::model::HarnessPicker,
     icons: &mut Vec<crate::icons::IconPlacement>,
 ) {
+    if let crate::model::HarnessTarget::SwitchAgent {
+        step: crate::model::SwitchStep::ChooseModel { target, model },
+        ..
+    } = &picker.target
+    {
+        draw_choose_model(frame, m, target, model.text(), &picker.target);
+        return;
+    }
     let rows = m.harness_rows(&picker.field);
     let width = 52.min(frame.area().width.saturating_sub(4));
     let inner = usize::from(width).saturating_sub(4);
@@ -1936,7 +2019,7 @@ fn draw_harness_picker(
             crate::model::HarnessTarget::NewNoRepo => {
                 (id == &m.harness).then(|| "default".to_owned())
             }
-            crate::model::HarnessTarget::SwitchRepo { current, .. } => {
+            crate::model::HarnessTarget::SwitchAgent { current, .. } => {
                 if current.as_ref() == Some(id) {
                     Some("current".to_owned())
                 } else {
@@ -1956,6 +2039,10 @@ fn draw_harness_picker(
     } else {
         lines.extend(listed);
     }
+    let (context_line, can_toggle_mode) = handoff_context_line(&picker.target);
+    if let Some(line) = context_line {
+        lines.push(line);
+    }
     let can_default = rows.highlighted().is_some_and(|id| id != &m.harness);
     if can_default {
         let prefix = "⌃D sets default in ";
@@ -1968,9 +2055,12 @@ fn draw_harness_picker(
     clear_around(frame, area);
     let (title, enter_label, esc_label) = match &picker.target {
         crate::model::HarnessTarget::NewNoRepo => ("Choose harness", "choose", "back"),
-        crate::model::HarnessTarget::SwitchRepo { .. } => ("Switch harness", "switch", "close"),
+        crate::model::HarnessTarget::SwitchAgent { .. } => ("Switch harness", "switch", "close"),
     };
     let mut keys = vec![("⏎", enter_label), ("↑↓", "move")];
+    if can_toggle_mode {
+        keys.push(("Tab", "mode"));
+    }
     if can_default {
         keys.push(("⌃D", "default"));
     }

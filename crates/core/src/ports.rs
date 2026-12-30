@@ -1220,6 +1220,8 @@ pub struct LaunchCtx<'a> {
     /// harness keeps its own temporary files there too where it can be told
     /// to, so they go when the agent is removed.
     pub scratch: Option<&'a Path>,
+    /// Optional model override chosen for this agent.
+    pub model: Option<&'a crate::names::ModelName>,
 }
 
 /// Whether a harness reports its own startup event once ready for input.
@@ -1544,6 +1546,17 @@ pub trait Harness: Send + Sync {
         let _ = (workdir, own);
         Ok(None)
     }
+    /// Recent user and assistant turns from the agent's conversation, for
+    /// handing context to another harness on switch. Reads files: call it off
+    /// the UI thread.
+    fn conversation(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+    ) -> Result<Option<ConversationHistory>, HarnessError> {
+        let _ = (workdir, own);
+        Ok(None)
+    }
     /// The end of what the background command `task` of the agent working in
     /// `workdir` has printed. `scratch` is the agent's scratch directory, as
     /// [`LaunchCtx::scratch`] gave it. The default says the harness doesn't
@@ -1689,6 +1702,73 @@ impl ActivityMark {
 }
 
 /// An agent's current activity: its log, and what only the agent itself has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptSpeaker {
+    User,
+    Assistant,
+}
+
+impl TranscriptSpeaker {
+    pub fn heading(self) -> &'static str {
+        match self {
+            Self::User => "User",
+            Self::Assistant => "Assistant",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptTurn {
+    pub speaker: TranscriptSpeaker,
+    pub text: String,
+}
+
+/// Non-empty sequence of recent conversation turns from a harness transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationHistory {
+    turns: Vec<TranscriptTurn>,
+    truncated: bool,
+}
+
+impl ConversationHistory {
+    pub fn new(turns: Vec<TranscriptTurn>, truncated: bool) -> Option<Self> {
+        let turns: Vec<_> = turns
+            .into_iter()
+            .filter_map(|mut turn| {
+                let trimmed = turn.text.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                if trimmed.len() != turn.text.len() {
+                    turn.text = trimmed.to_owned();
+                }
+                Some(turn)
+            })
+            .collect();
+        (!turns.is_empty()).then_some(Self { turns, truncated })
+    }
+
+    pub fn turns(&self) -> &[TranscriptTurn] {
+        &self.turns
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn approx_tokens(&self) -> usize {
+        let chars: usize = self.turns.iter().map(|t| t.text.chars().count()).sum();
+        chars.div_ceil(4)
+    }
+
+    pub fn first_user(&self) -> Option<&str> {
+        self.turns
+            .iter()
+            .find(|t| t.speaker == TranscriptSpeaker::User)
+            .map(|t| t.text.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityDetail {
     pub log: Log,
@@ -2266,6 +2346,9 @@ pub struct AgentRecord {
     /// it rewrote, and for a path that isn't UTF-8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home: Option<PathBuf>,
+    /// Optional model override passed to the harness on launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<crate::names::ModelName>,
 }
 
 impl AgentRecord {
@@ -2277,6 +2360,7 @@ impl AgentRecord {
             task: None,
             moved: None,
             home: None,
+            model: None,
         }
     }
 
@@ -2357,6 +2441,7 @@ impl AgentRecord {
             task: None,
             moved: Some(Side::Arrived(by.clone())),
             home: None,
+            model: None,
         }
         .at_home(by.to.path())
     }
@@ -2419,6 +2504,20 @@ impl AgentRecord {
     /// the directory on first launch, dropping the previous harness's activity.
     pub(crate) fn resume_latest(mut self) -> Self {
         self.launches = Launches::ResumeLatest;
+        self
+    }
+
+    pub(crate) fn with_task(mut self, task: Option<Prompt>) -> Self {
+        self.task = task;
+        self
+    }
+
+    pub fn model(&self) -> Option<&crate::names::ModelName> {
+        self.model.as_ref()
+    }
+
+    pub(crate) fn with_model(mut self, model: Option<crate::names::ModelName>) -> Self {
+        self.model = model;
         self
     }
 

@@ -1483,6 +1483,10 @@ pub struct FakeHarness {
     /// What a probe of a transcript finds, unless it asks about any of the
     /// calls in `calls`.
     pub probe: Mutex<Probe>,
+    /// Conversation history returned for handoff when switching harnesses.
+    pub conversation: Mutex<Option<crate::ports::ConversationHistory>>,
+    /// Reading the conversation fails.
+    pub conversation_fails: AtomicBool,
     /// The title every conversation is given.
     pub title: Mutex<Option<GivenTitle>>,
     /// The calls its transcript shows, and how far they got.
@@ -1526,6 +1530,8 @@ impl FakeHarness {
             id: "fake".parse().expect("parses"),
             active: AtomicBool::new(false),
             probe: Mutex::new(Probe::NoTranscript),
+            conversation: Mutex::new(None),
+            conversation_fails: AtomicBool::new(false),
             title: Mutex::default(),
             calls: Mutex::default(),
             survivors: Lurkers::default(),
@@ -1665,6 +1671,20 @@ impl Harness for FakeHarness {
             .expect("lock")
             .push(scratch.map(Path::to_path_buf));
         Ok(CommandOutput::Unlocated)
+    }
+
+    fn conversation(
+        &self,
+        _workdir: &Path,
+        _own: &OwnConversation,
+    ) -> Result<Option<crate::ports::ConversationHistory>, HarnessError> {
+        if self.conversation_fails.load(Ordering::SeqCst) {
+            return Err(HarnessError {
+                context: "reading the conversation".into(),
+                source: std::io::Error::other("unreadable"),
+            });
+        }
+        Ok(self.conversation.lock().expect("lock").clone())
     }
 
     fn survivor(

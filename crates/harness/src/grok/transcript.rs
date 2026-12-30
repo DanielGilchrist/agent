@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_core::activity::{ToolId, TranscriptRef};
 use agent_core::ports::{
-    ActivityDetail, ActivityMark, Call, CallKind, CallState, Log, LogEntry, Outcome, Progress,
-    Target,
+    ActivityDetail, ActivityMark, Call, CallKind, CallState, ConversationHistory, Log, LogEntry,
+    Outcome, Progress, Target, TranscriptSpeaker, TranscriptTurn,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -67,6 +67,37 @@ pub(super) fn read_log(
         return Ok(None);
     }
     Ok(Some(detail_of(&records, transcript).log))
+}
+
+pub(super) fn read_conversation(
+    sqlite: &Path,
+    jsonl: Option<&Path>,
+) -> io::Result<Option<ConversationHistory>> {
+    let records = load_records(sqlite, jsonl)?;
+    if records.is_empty() {
+        return Ok(None);
+    }
+    let turns: Vec<_> = records
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::User { text, .. } => {
+                let text = text.trim().to_owned();
+                (!text.is_empty()).then_some(TranscriptTurn {
+                    speaker: TranscriptSpeaker::User,
+                    text,
+                })
+            }
+            Record::Assistant { text, .. } => {
+                let text = text.trim().to_owned();
+                (!text.is_empty()).then_some(TranscriptTurn {
+                    speaker: TranscriptSpeaker::Assistant,
+                    text,
+                })
+            }
+            Record::Tool { .. } | Record::Error { .. } => None,
+        })
+        .collect();
+    Ok(ConversationHistory::new(turns, false))
 }
 
 pub(super) fn last_user_prompt(

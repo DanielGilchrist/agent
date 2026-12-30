@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime};
 
 use agent_core::activity::{ToolId, TranscriptRef};
 use agent_core::ports::{
-    ActivityDetail, ActivityMark, Asked, Call, CallKind, CallState, Choice, Log, LogEntry, Outcome,
-    Progress, Question, Target,
+    ActivityDetail, ActivityMark, Asked, Call, CallKind, CallState, Choice, ConversationHistory,
+    Log, LogEntry, Outcome, Progress, Question, Target, TranscriptSpeaker, TranscriptTurn,
 };
 use serde_json::Value;
 
@@ -160,6 +160,42 @@ pub(super) fn read_subagent(path: &Path) -> io::Result<Option<Log>> {
     }
     let (log, _, _, _) = build_log(path, &records);
     Ok(Some(log))
+}
+
+pub(super) fn read_conversation(path: &Path) -> io::Result<Option<ConversationHistory>> {
+    let text = std::fs::read_to_string(path)?;
+    let mut turns = Vec::new();
+    for line in text.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match record.get("type").and_then(Value::as_str) {
+            Some("USER_INPUT") => {
+                if let Some(content) = record.get("content").and_then(Value::as_str) {
+                    let text = strip_user_request(content);
+                    if !text.is_empty() {
+                        turns.push(TranscriptTurn {
+                            speaker: TranscriptSpeaker::User,
+                            text,
+                        });
+                    }
+                }
+            }
+            Some("PLANNER_RESPONSE") => {
+                if let Some(content) = record.get("content").and_then(Value::as_str) {
+                    let text = content.trim();
+                    if !text.is_empty() {
+                        turns.push(TranscriptTurn {
+                            speaker: TranscriptSpeaker::Assistant,
+                            text: text.to_owned(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(ConversationHistory::new(turns, false))
 }
 
 #[derive(Default)]

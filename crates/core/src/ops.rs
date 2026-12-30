@@ -1457,9 +1457,70 @@ pub enum RepoSwitch {
     /// exited one with its recorded harness.
     Keep,
     /// When the existing session runs a different harness, stop it if live,
-    /// replace its record with the requested harness, and resume its latest
-    /// conversation in that repo if one exists.
+    /// replace its record with the requested harness, and carry over the
+    /// previous harness's conversation context (or resume the new harness's
+    /// latest conversation if there is none to carry over).
     Switch,
+}
+
+/// Estimate the size of the conversation that switching `at` to another
+/// harness would transfer.
+pub fn handoff_preview(
+    svc: Services<'_>,
+    at: &Startable,
+) -> Option<crate::handoff::HandoffPreview> {
+    let record = OwnRecord::read(svc, at).ok()?;
+    let old_harness = record
+        .get()
+        .and_then(|record| svc.harnesses.get(record.harness()))?;
+    let own = OwnConversation::of(svc.store, &at.name()).ok()?;
+    let history = old_harness.conversation(at.cwd(), &own).ok().flatten()?;
+    Some(crate::handoff::HandoffPreview {
+        approx_tokens: history.approx_tokens(),
+        turns: history.turns().len(),
+        from_label: old_harness.label(),
+        truncated: history.truncated(),
+    })
+}
+
+/// Switch an existing repo main checkout, agent worktree, or no-repo folder to
+/// `harness`. Refused when the target harness is missing, when the session is
+/// the caller's own, or when the session was launched in another directory.
+pub fn switch_harness(
+    svc: Services<'_>,
+    at: &Startable,
+    harness: &dyn Harness,
+    model: Option<&crate::names::ModelName>,
+    mode: crate::handoff::SwitchMode,
+) -> Result<Launch> {
+    let settled = settle(svc, at.clone())?;
+    let name = settled.at().name();
+    let occupant: Occupant = match tenancy(svc, &settled.at().site())? {
+        Tenancy::Theirs { at } => return Err(Error::Taken { name, path: at }),
+        Tenancy::Ours(session) => session.into(),
+        Tenancy::Unplaced(session) => session.into(),
+        Tenancy::Vacant(vacancy) => vacancy.into(),
+    };
+    let before = OwnRecord::read(svc, settled.at())?;
+    let same = before
+        .get()
+        .is_some_and(|record| record.harness() == harness.id());
+    if same {
+        return if occupant.presence() == Some(Presence::Live) {
+            join_in(svc, &name, None, Some(settled.at().cwd().to_path_buf()))
+        } else {
+            start_settled(svc, &settled, harness, None)
+        };
+    }
+    switch_harness_in_place(
+        svc,
+        &settled,
+        &before,
+        occupant.session(),
+        harness,
+        model,
+        mode,
+    )
 }
 
 /// Attach to the session for `repo`'s main checkout, starting it if there
@@ -1508,7 +1569,15 @@ pub fn open_repo_with(
                     start_settled(svc, &at, harness, None)?
                 }
             } else {
-                switch_harness_in_place(svc, &at, &before, occupant.session(), harness)?
+                switch_harness_in_place(
+                    svc,
+                    &at,
+                    &before,
+                    occupant.session(),
+                    harness,
+                    None,
+                    crate::handoff::SwitchMode::Transfer,
+                )?
             }
         }
     };
@@ -1522,6 +1591,8 @@ fn switch_harness_in_place(
     before: &OwnRecord,
     session: Option<SessionInfo>,
     harness: &dyn Harness,
+    model: Option<&crate::names::ModelName>,
+    mode: crate::handoff::SwitchMode,
 ) -> Result<Launch> {
     let name = at.at().name();
     let installed = Installed::find(harness)?;
@@ -1543,6 +1614,9 @@ fn switch_harness_in_place(
     } else if is_live(svc, &name)? {
         return Err(Error::Lingers(name));
     }
+    let has_repo = at.at().has_repo();
+    let preserved_task = before.get().and_then(AgentRecord::task).cloned();
+    let mut handoff_prompt = None;
     if let Some(old_harness) = before
         .get()
         .and_then(|record| svc.harnesses.get(record.harness()))
@@ -1554,10 +1628,59 @@ fn switch_harness_in_place(
             || Ok(old_harness.survivor(Some(at.at().cwd()), &own)?),
             Patience::SETTLE,
         )?;
+        if mode == crate::handoff::SwitchMode::Transfer {
+            match old_harness.conversation(at.at().cwd(), &own) {
+                Ok(Some(history)) => {
+                    let saved_to = save_handoff(svc, &name, old_harness.label(), &history);
+                    handoff_prompt = crate::handoff::prompt(
+                        old_harness.label(),
+                        &history,
+                        saved_to.as_deref(),
+                        has_repo,
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    svc.store.note(&format!(
+                        "{name}: couldn't read {} conversation for handoff: {e}",
+                        old_harness.label()
+                    ));
+                }
+            }
+        }
     }
-    let fresh = AgentRecord::new(harness.id().clone(), None).resume_latest();
+    let fresh = match handoff_prompt {
+        Some(prompt) => AgentRecord::new(harness.id().clone(), Some(prompt)),
+        None => AgentRecord::new(harness.id().clone(), None).resume_latest(),
+    }
+    .with_task(preserved_task)
+    .with_model(model.cloned());
     recorded::replace(svc, at.at(), before, fresh)?;
     start_found(svc, at, installed, None)
+}
+
+fn save_handoff(
+    svc: Services<'_>,
+    name: &SessionName,
+    from_label: &str,
+    history: &crate::ports::ConversationHistory,
+) -> Option<PathBuf> {
+    let scratch = svc
+        .store
+        .scratch(name)
+        .inspect_err(|e| {
+            svc.store
+                .note(&format!("{name}: no scratch directory for handoff: {e}"));
+        })
+        .ok()?;
+    let path = scratch.join("handoff.md");
+    let content = crate::handoff::markdown(from_label, history);
+    if let Err(e) = std::fs::write(&path, content) {
+        svc.store
+            .note(&format!("{name}: couldn't write handoff transcript: {e}"));
+        return None;
+    }
+    Some(path)
 }
 
 /// Attach to the agent whose worktree is `worktree`, starting its session
@@ -1651,6 +1774,7 @@ fn launch_spec(
         bootstrap,
         report: svc.exe,
         scratch: scratch.as_deref(),
+        model: read.model(),
     })?;
     let run = match read.launches() {
         Launches::Never | Launches::ResumeLatest => Run::First {

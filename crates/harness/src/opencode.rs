@@ -850,6 +850,13 @@ impl Harness for OpenCode {
         if self.settings.auto == AutoApprove::On {
             spec = spec.arg("--auto");
         }
+        if let Some(model) = ctx
+            .model
+            .map(agent_core::names::ModelName::as_str)
+            .or_else(|| self.settings.model.as_ref().map(Word::as_str))
+        {
+            spec = spec.args(["--model", model]);
+        }
         spec = spec.args(["--session", session_id.as_str()]);
         if let Some(prompt) = ctx.bootstrap {
             spec = spec.args(["--prompt", prompt.as_str()]);
@@ -955,6 +962,20 @@ impl Harness for OpenCode {
                 context: "reading opencode activity detail".into(),
                 source,
             })
+    }
+
+    fn conversation(
+        &self,
+        _workdir: &Path,
+        own: &OwnConversation,
+    ) -> Result<Option<agent_core::ports::ConversationHistory>, HarnessError> {
+        let Some((session_id, _)) = Self::resumable(own) else {
+            return Ok(None);
+        };
+        transcript::read_conversation(&self.db_path(), &session_id).map_err(|source| HarnessError {
+            context: "reading opencode conversation".into(),
+            source,
+        })
     }
 
     fn command_output(
@@ -1140,6 +1161,7 @@ mod tests {
                 bootstrap: Some(&prompt),
                 report: Path::new("/usr/local/bin/agent"),
                 scratch: Some(&scratch),
+                model: None,
             })
             .expect("launch");
 

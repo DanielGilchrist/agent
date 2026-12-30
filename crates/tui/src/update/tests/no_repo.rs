@@ -565,29 +565,112 @@ fn switch_harness_key_opens_picker_for_main_checkout_and_emits_switch_repo_job()
     assert!(matches!(m.overlay, Overlay::None));
     m.own_session = None;
 
-    // Idle main checkout opens switch picker and Esc closes it.
+    // Idle main checkout opens switch picker, requests handoff estimate, and Esc closes it.
     m.activities.get_or_insert_default().insert(
         main_name.clone(),
         reported(agent_core::activity::State::Idle, 5),
     );
-    update(&mut m, key(KeyCode::Char('H')));
+    let effects = update(&mut m, key(KeyCode::Char('H')));
     assert!(matches!(
         m.overlay,
         Overlay::HarnessPicker(crate::model::HarnessPicker {
-            target: crate::model::HarnessTarget::SwitchRepo { .. },
+            target: crate::model::HarnessTarget::SwitchAgent {
+                mode: agent_core::handoff::SwitchMode::Transfer,
+                ..
+            },
             ..
         })
     ));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::Job(Job::EstimateHandoff { .. })))
+    );
     update(&mut m, key(KeyCode::Esc));
     assert!(matches!(m.overlay, Overlay::None));
+}
 
-    // Choosing a different harness emits Job::SwitchRepo.
-    update(&mut m, key(KeyCode::Char('H')));
+#[test]
+fn switch_harness_model_step_toggles_mode_and_passes_model_override() {
+    let mut m = fleet(8);
+    let claude: agent_core::ports::HarnessId = "claude".parse().expect("id");
+    let agy: agent_core::ports::HarnessId = "agy".parse().expect("id");
+    m.harness = claude.clone();
+    m.harnesses = vec![(claude, "Claude".into()), (agy.clone(), "agy".into())];
+    for _ in 0..20 {
+        if m.selected_entry()
+            .is_some_and(agent_core::model::Entry::is_main)
+        {
+            break;
+        }
+        update(&mut m, key(KeyCode::Char('j')));
+    }
+    let main_name = m
+        .selected_entry()
+        .filter(|e| e.is_main())
+        .expect("main entry selected")
+        .name()
+        .clone();
+    m.activities
+        .get_or_insert_default()
+        .insert(main_name, reported(agent_core::activity::State::Idle, 5));
+    let effects = update(&mut m, key(KeyCode::Char('H')));
+    let estimate_ticket = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Job(Job::EstimateHandoff { ticket, .. }) => Some(*ticket),
+            _ => None,
+        })
+        .expect("estimate ticket");
+    update(
+        &mut m,
+        Msg::HandoffEstimated {
+            ticket: estimate_ticket,
+            preview: Some(agent_core::handoff::HandoffPreview {
+                approx_tokens: 4_200,
+                turns: 8,
+                from_label: "Claude Code",
+                truncated: false,
+            }),
+        },
+    );
+    update(&mut m, key(KeyCode::Tab));
+    assert!(matches!(
+        m.overlay,
+        Overlay::HarnessPicker(crate::model::HarnessPicker {
+            target: crate::model::HarnessTarget::SwitchAgent {
+                mode: agent_core::handoff::SwitchMode::Fresh,
+                ..
+            },
+            ..
+        })
+    ));
+    update(&mut m, key(KeyCode::Tab));
     update(&mut m, key(KeyCode::Down));
+    // First Enter advances to the model step.
+    let effects = update(&mut m, key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    assert!(matches!(
+        m.overlay,
+        Overlay::HarnessPicker(crate::model::HarnessPicker {
+            target: crate::model::HarnessTarget::SwitchAgent {
+                step: crate::model::SwitchStep::ChooseModel { ref target, .. },
+                ..
+            },
+            ..
+        }) if *target == agy
+    ));
+    // Type a model override and confirm.
+    for c in "sonnet-4".chars() {
+        update(&mut m, key(KeyCode::Char(c)));
+    }
     let effects = update(&mut m, key(KeyCode::Enter));
     assert!(matches!(m.overlay, Overlay::None));
     assert!(effects.iter().any(|e| matches!(
         e,
-        Effect::Job(Job::SwitchRepo { harness, .. }) if *harness == agy
+        Effect::Job(Job::SwitchHarness(req))
+            if req.harness == agy
+                && req.model.as_ref().map(agent_core::names::ModelName::as_str) == Some("sonnet-4")
+                && req.mode == agent_core::handoff::SwitchMode::Transfer
     )));
 }

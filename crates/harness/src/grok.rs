@@ -361,7 +361,12 @@ impl Grok {
         write_atomic(&path, next.as_bytes())
     }
 
-    fn apply_settings(&self, spec: LaunchSpec, add_dirs: &[PathBuf]) -> LaunchSpec {
+    fn apply_settings(
+        &self,
+        spec: LaunchSpec,
+        add_dirs: &[PathBuf],
+        model_override: Option<&agent_core::names::ModelName>,
+    ) -> LaunchSpec {
         let mut spec = spec.arg("--trust");
         for dir in add_dirs {
             spec = spec.args(["--add-dir", &dir.to_string_lossy()]);
@@ -369,8 +374,11 @@ impl Grok {
         if let Some(mode) = self.settings.permission_mode {
             spec = spec.args(["--permission-mode", mode.as_str()]);
         }
-        if let Some(model) = &self.settings.model {
-            spec = spec.args(["--model", model.as_str()]);
+        if let Some(model) = model_override
+            .map(agent_core::names::ModelName::as_str)
+            .or_else(|| self.settings.model.as_ref().map(Word::as_str))
+        {
+            spec = spec.args(["--model", model]);
         }
         if let Some(effort) = self.settings.effort {
             spec = spec.args(["--reasoning-effort", effort.as_str()]);
@@ -965,6 +973,7 @@ impl Harness for Grok {
         let mut spec = self.apply_settings(
             LaunchSpec::new(self.program.as_os_str()).cwd(&workdir),
             launch_dirs,
+            ctx.model,
         );
         if let Some(at) = missing {
             spec = spec.noting(format!(
@@ -1089,6 +1098,22 @@ impl Harness for Grok {
             context: "reading grok activity detail".into(),
             source,
         })
+    }
+
+    fn conversation(
+        &self,
+        _workdir: &Path,
+        own: &OwnConversation,
+    ) -> Result<Option<agent_core::ports::ConversationHistory>, HarnessError> {
+        let Some(id) = Self::resumable(own) else {
+            return Ok(None);
+        };
+        transcript::read_conversation(&self.session_db(&id), self.jsonl_of(&id).as_deref()).map_err(
+            |source| HarnessError {
+                context: "reading grok conversation".into(),
+                source,
+            },
+        )
     }
 
     fn command_output(
@@ -1216,6 +1241,7 @@ mod tests {
             bootstrap,
             report: Path::new("/usr/local/bin/agent"),
             scratch,
+            model: None,
         })
         .expect("launch")
     }

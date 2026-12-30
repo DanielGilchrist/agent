@@ -7,7 +7,8 @@ use std::time::SystemTime;
 
 use agent_core::activity::TranscriptRef;
 use agent_core::ports::{
-    ActivityDetail, ActivityMark, Asked, Log, Outcome, Progress, UsersWords, ends_with_report,
+    ActivityDetail, ActivityMark, Asked, ConversationHistory, Log, Outcome, Progress,
+    TranscriptSpeaker, TranscriptTurn, UsersWords, ends_with_report,
 };
 use serde_json::Value;
 
@@ -227,6 +228,46 @@ pub(crate) fn read(path: &Path) -> io::Result<Option<ActivityDetail>> {
         mark: cut.id.filter(|id| !id.is_empty()).map(ActivityMark::new),
         progress,
     }))
+}
+
+fn assistant_text(record: &Value) -> Option<String> {
+    if record.get("type").and_then(Value::as_str) != Some("assistant")
+        || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let content = record.pointer("/message/content")?;
+    let text = text_of(content);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+pub(crate) fn read_conversation(path: &Path) -> io::Result<Option<ConversationHistory>> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path)?;
+    let reader = io::BufReader::new(file);
+    let mut turns = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(said) = said(&record) {
+            let text = match said {
+                Said::Typed(text) | Said::Command(text) => text,
+            };
+            turns.push(TranscriptTurn {
+                speaker: TranscriptSpeaker::User,
+                text,
+            });
+        } else if let Some(text) = assistant_text(&record) {
+            turns.push(TranscriptTurn {
+                speaker: TranscriptSpeaker::Assistant,
+                text,
+            });
+        }
+    }
+    Ok(ConversationHistory::new(turns, false))
 }
 
 #[cfg(test)]
@@ -617,6 +658,45 @@ mod tests {
         assert_eq!(
             found.opening.map(|o| String::from(o.text)).as_deref(),
             Some("/loop")
+        );
+    }
+
+    #[test]
+    fn read_conversation_collects_user_and_assistant_turns_skipping_meta_and_tools() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let lines = vec![
+            typed("p1", "2026-11-08T10:00:00.000Z", "add caching"),
+            user(
+                "p1",
+                "2026-11-08T10:00:00.100Z",
+                r#""internal note""#,
+                r#","isMeta":true"#,
+            ),
+            said("2026-11-08T10:00:01.000Z", "I will check store.rs."),
+            use_of(
+                "t1",
+                "Read",
+                r#"{"file_path":"store.rs"}"#,
+                "2026-11-08T10:00:02.000Z",
+            ),
+            said("2026-11-08T10:00:03.000Z", "Done adding caching."),
+        ];
+        let history = read_conversation(&write(dir.path(), &lines))
+            .expect("reads")
+            .expect("history");
+        assert!(!history.truncated());
+        let turns: Vec<_> = history
+            .turns()
+            .iter()
+            .map(|t| (t.speaker, t.text.as_str()))
+            .collect();
+        assert_eq!(
+            turns,
+            vec![
+                (TranscriptSpeaker::User, "add caching"),
+                (TranscriptSpeaker::Assistant, "I will check store.rs."),
+                (TranscriptSpeaker::Assistant, "Done adding caching."),
+            ]
         );
     }
 

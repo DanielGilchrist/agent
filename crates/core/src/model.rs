@@ -277,6 +277,18 @@ impl Startable {
             Start::NoRepo(folder) => folder.at().path(),
         }
     }
+
+    pub fn has_repo(&self) -> bool {
+        !matches!(self.0, Start::NoRepo(_))
+    }
+
+    pub(crate) fn site(&self) -> crate::tenancy::Site {
+        match &self.0 {
+            Start::Main(repo) => crate::tenancy::Site::Main(repo.clone()),
+            Start::Agent(worktree) => crate::tenancy::Site::Agent(worktree.at().clone()),
+            Start::NoRepo(folder) => crate::tenancy::Site::NoRepo(folder.at().clone()),
+        }
+    }
 }
 
 /// What removing an entry would act on, decided from the entry itself so a

@@ -319,6 +319,64 @@ impl FromStr for Prompt {
     }
 }
 
+/// A model identifier passed to a harness's `--model` flag: non-empty, no
+/// whitespace or control characters, and never starting with `-`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ModelName(String);
+string_newtype!(ModelName, InvalidModelName);
+
+impl FromStr for ModelName {
+    type Err = InvalidModelName;
+
+    fn from_str(s: &str) -> Result<Self, InvalidModelName> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(InvalidModelName::Empty);
+        }
+        if trimmed.starts_with('-') {
+            return Err(InvalidModelName::StartsWithDash);
+        }
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(InvalidModelName::InvalidChar);
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+}
+
+impl ModelName {
+    /// Parses an optional model name where a blank string means the harness
+    /// default (`Ok(None)`).
+    pub fn parse_optional(s: &str) -> Result<Option<Self>, InvalidModelName> {
+        if s.trim().is_empty() {
+            Ok(None)
+        } else {
+            s.parse().map(Some)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidModelName {
+    Empty,
+    StartsWithDash,
+    InvalidChar,
+}
+
+impl std::fmt::Display for InvalidModelName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("model name cannot be empty"),
+            Self::StartsWithDash => f.write_str("model name cannot start with '-'"),
+            Self::InvalidChar => {
+                f.write_str("model name cannot contain whitespace or control characters")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidModelName {}
+
 impl Prompt {
     /// `self`, then a blank line, then `other`.
     #[must_use]

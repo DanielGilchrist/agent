@@ -829,6 +829,9 @@ impl Harness for Claude {
         if let Some(mode) = &self.settings.permission_mode {
             spec = spec.args(["--permission-mode", mode.as_str()]);
         }
+        if let Some(model) = ctx.model {
+            spec = spec.args(["--model", model.as_str()]);
+        }
         let dirs: Vec<PathBuf> = self
             .settings
             .add_dirs
@@ -998,6 +1001,21 @@ impl Harness for Claude {
             return Ok(None);
         };
         activity::read(&file).map_err(context)
+    }
+
+    fn conversation(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+    ) -> Result<Option<agent_core::ports::ConversationHistory>, HarnessError> {
+        let context = |source| HarnessError {
+            context: "reading the conversation transcript".into(),
+            source,
+        };
+        let Some(file) = self.activity_file(workdir, own).map_err(context)? else {
+            return Ok(None);
+        };
+        activity::read_conversation(&file).map_err(context)
     }
 
     fn command_output(
@@ -2140,6 +2158,7 @@ mod tests {
                     bootstrap: None,
                     report: Path::new("/bin/agent"),
                     scratch: None,
+                    model: None,
                 })
                 .expect("succeeds")
                 .spec()
@@ -2168,6 +2187,7 @@ mod tests {
                 bootstrap: None,
                 report: Path::new("/bin/agent"),
                 scratch: Some(Path::new("/state/scratch/fix")),
+                model: None,
             })
             .expect("succeeds")
             .spec()
@@ -2243,6 +2263,7 @@ mod tests {
                     bootstrap: None,
                     report: Path::new("/bin/agent"),
                     scratch,
+                    model: None,
                 })
                 .expect("succeeds")
                 .spec()
@@ -2277,6 +2298,7 @@ mod tests {
             bootstrap,
             report: Path::new("/bin/agent"),
             scratch: None,
+            model: None,
         };
         let fresh = claude
             .launch(&ctx(Some(&go)))
@@ -2467,6 +2489,7 @@ mod tests {
                     bootstrap,
                     report: Path::new("/bin/agent"),
                     scratch: None,
+                    model: None,
                 })
             }
 

@@ -2074,17 +2074,65 @@ impl HarnessRows {
     }
 }
 
+/// Whether switching harnesses transfers the previous conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffEstimate {
+    Checking(Ticket),
+    Available(agent_core::handoff::HandoffPreview),
+    None,
+}
+
+/// Optional model override typed during the second step of switching harnesses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelField {
+    text: String,
+}
+
+impl ModelField {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn edit(&mut self, change: impl FnOnce(&mut String)) {
+        change(&mut self.text);
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+    }
+
+    pub fn parsed(
+        &self,
+    ) -> Result<Option<agent_core::names::ModelName>, agent_core::names::InvalidModelName> {
+        agent_core::names::ModelName::parse_optional(&self.text)
+    }
+}
+
+/// Which step of switching harnesses the picker is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitchStep {
+    ChooseHarness,
+    ChooseModel {
+        target: HarnessId,
+        model: ModelField,
+    },
+}
+
 /// What the harness picker popup is choosing a harness for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum HarnessTarget {
     /// Setting the harness for the `New one-off` composer.
     #[default]
     NewNoRepo,
-    /// Switching an existing repo main checkout session to a different harness.
-    SwitchRepo {
+    /// Switching an existing agent (main checkout, worktree, or no-repo folder)
+    /// to a different harness.
+    SwitchAgent {
         name: SessionName,
-        repo: RepoRoot,
+        at: Box<Startable>,
         current: Option<HarnessId>,
+        estimate: HandoffEstimate,
+        mode: agent_core::handoff::SwitchMode,
+        step: SwitchStep,
     },
 }
 

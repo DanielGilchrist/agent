@@ -65,8 +65,8 @@ enum Cmd {
     Tui,
     /// Attach to the session for the repo's main checkout, starting it if needed.
     ///
-    /// With `--harness`, switches an existing repo session to that harness and resumes its latest
-    /// conversation if one exists. Inside an agent worktree, attaches that agent instead, whatever --repo says.
+    /// With `--harness`, switches an existing repo session to that harness and carries over its
+    /// conversation context (or resumes its latest conversation if there is none). Inside an agent worktree, attaches that agent instead, whatever --repo says.
     /// It waits up to 30 seconds for a harness it starts, and says why if that can't run. With no
     /// terminal to attach, it then returns
     Repo {
