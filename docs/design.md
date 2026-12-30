@@ -21,12 +21,14 @@ Three panels are stacked on the left and one fills the right.
 | Panel | Shows |
 |---|---|
 | [1] | The agents, in four tabs: inbox, all agents by repo, one repo, pinned |
-| [2] | The selected agent's activity, subagents and background commands |
-| [3] | Its changes in git, in two tabs: uncommitted, and everything on the branch. An agent with no repo has none |
-| [0] | What the cursor in the focused panel is on: a terminal, an activity, a transcript or a diff |
+| [2] | The selected agent's activity, subagents and background commands, in two tabs: activity and commands |
+| [3] | Its git work, in three tabs: files (uncommitted working-tree files), branches (owned branches, stacks and pull requests) and commits (live git log). In branches or commits, `⏎` drills into that target's changed file tree (`[3] ← <target>`) and `Esc` or `Backspace` pops back; `0` focuses [0]. An agent with no repo has none |
+| [0] | What the cursor in the focused panel is on: a terminal, an activity, a transcript, a branch inspector, or a diff |
+
+`⏎` stays inside the TUI (never opening an external browser); `o` opens URLs explicitly.
 
 - The left panels are lists that pick what [0] shows. Anything long to read goes in [0].
-- Panel sizes depend on content and selection, never on focus, so nothing jumps when you change panel.
+- The left panels keep balanced default proportions when their items fit, so switching focus doesn't jump empty or short panels. When the focused panel's list overflows its default height, it expands only as much as needed (up to a cap), borrowing spare space from shorter unfocused panels first. Entering [0] keeps the panel it came from expanded. For an agent with no repo, [3] stays at one line so [1] and [2] take the room.
 - The panel that has the keys has the accent border. All are dim while an overlay is open.
 - A panel with nothing to list stays, with one line saying why.
 - A group in [1] that doesn't fit folds until the cursor enters it. One collapsed with `-` stays collapsed until `=` expands it, across restarts of the TUI, and only the row the cursor is on shows in it.
@@ -81,8 +83,10 @@ These sit beside a state and never replace it:
 | `∩` | Another agent changed this file too |
 | `⚲` | Pinned |
 | `+` | Marked for a bulk action |
+| `#N` | Pull request number with passive state suffix (`!` failing or changes requested, `~` pending, `✓` passing, `(#N)` draft, strikethrough merged or closed, `+K` stack) so it reads with `NO_COLOR` |
 
 - A glyph is one cell wide and needs no Nerd Font.
+- Pull request and CI status is passive: a failing or pending check never marks an agent as needing you or rings the bell, and missing or disabled forge integration stays silent rather than showing an error banner.
 - When agents use more than one harness, terminals that support inline graphics show a 2-cell harness icon beside the state glyph (dimmed when exited or unstarted), and pickers show each harness as `Name (id)` (with icons in the standalone harness picker and switcher). Other terminals and `NO_COLOR` fall back to a 3-letter `[tag]` beside the state glyph with dim brackets (or on the right when the sidebar is narrow).
 - Never use `✗` or `×` for exited. They read as a close button.
 - A background command is often a server that never ends, so it never makes an agent look busy.

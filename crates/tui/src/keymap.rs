@@ -15,13 +15,12 @@ use crate::document::Hover;
 use crate::keyspec::Sendable;
 use crate::marks::Mark;
 use crate::model::{
-    ChangesList, Focus, Fold, LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab, Underway,
-    Visibility,
+    ActivityTab, ChangesList, ChangesTab, Fold, LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab,
+    Underway, Visibility,
 };
-use crate::tree::{ChangesScope, ChangesView, Node};
+use crate::tree::{ChangesView, Node};
 use agent_core::config::KeyField;
 use agent_core::model::{Entry, EntryKind};
-use agent_core::ports::Compared;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityDoc {
@@ -37,7 +36,7 @@ pub enum Ctx {
     Agents,
     /// [2], the activity.
     Activity,
-    /// [3], Changes.
+    /// [3], Files · Branches · Commits.
     Changes,
     /// [0] with the keys.
     Main,
@@ -117,6 +116,14 @@ pub struct Situation {
     pub jump: Option<crate::log::Jump>,
     pub reply: Quoting,
     pub next_tab: &'static str,
+    /// What `]` names while [2] has the keys.
+    pub next_activity_tab: &'static str,
+    /// Which tab [3] is on.
+    pub changes_tab: ChangesTab,
+    /// True when [3] has drilled into a branch/stack/commit's changed files.
+    pub changes_drilled: bool,
+    /// True when [3]'s file list is on the checked-out HEAD.
+    pub changes_on_head: bool,
     /// What `]` names while [3] has the keys.
     pub next_changes_tab: &'static str,
     /// How many agents are marked, which `s`, `r`, `d` and `D` then act on
@@ -125,6 +132,15 @@ pub struct Situation {
     pub changes_list: ChangesList,
     /// The group in [1] the cursor's row is in, where there is one to close.
     pub group: Option<Fold>,
+    /// What branch is selected for the agent (or `None` when none).
+    pub branch_target: BranchTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchTarget {
+    None,
+    Stack,
+    Branch { is_head: bool, has_pr: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +248,10 @@ pub enum Lines {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchRow {
+    Link,
+    Restack,
+    Check { has_url: bool },
+    Thread { has_url: bool },
     Commit,
     Other,
 }
@@ -333,6 +353,41 @@ impl Situation {
 
     fn branch(&self) -> bool {
         matches!(self.reading, Reading::Branch(_))
+    }
+
+    fn branch_has_pr(&self) -> bool {
+        matches!(
+            self.branch_target,
+            BranchTarget::Branch { has_pr: true, .. }
+        )
+    }
+
+    fn changes_lists_files(&self) -> bool {
+        self.changes_drilled || self.changes_tab == ChangesTab::Files
+    }
+
+    fn open_url_label(&self) -> Option<&'static str> {
+        match self.ctx {
+            Ctx::Changes => (!self.changes_drilled
+                && self.changes_tab == ChangesTab::Branches
+                && self.branch_has_pr())
+            .then_some("open PR"),
+            Ctx::Main => match self.reading {
+                Reading::Branch(BranchRow::Link) => Some("open PR"),
+                Reading::Branch(BranchRow::Check { has_url: true }) => Some("open check"),
+                Reading::Branch(BranchRow::Thread { has_url: true }) => Some("open thread"),
+                Reading::Branch(_) => self.branch_has_pr().then_some("open PR"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn branch_is_head(&self) -> bool {
+        matches!(
+            self.branch_target,
+            BranchTarget::Branch { is_head: true, .. }
+        )
     }
 
     fn activity(&self) -> Option<ActivityDoc> {
@@ -439,19 +494,17 @@ impl Situation {
                 Some(_) => Quoting::Yes,
                 None => Quoting::No,
             },
-            next_changes_tab: match m.changes_scope.toggled() {
-                ChangesScope::Uncommitted => "tab: uncommitted",
-                ChangesScope::Since => {
-                    let trunk = entry
-                        .and_then(|e| m.facts(e.name()))
-                        .and_then(Result::ok)
-                        .is_some_and(|f| matches!(f.compared, Compared::Trunk { .. }));
-                    if trunk {
-                        "tab: unpushed"
-                    } else {
-                        "tab: branch"
-                    }
-                }
+            next_activity_tab: match m.activity_tab().toggled() {
+                ActivityTab::Activity => "tab: activity",
+                ActivityTab::Commands => "tab: commands",
+            },
+            changes_tab: m.changes_tab(),
+            changes_drilled: m.changes_drill().is_some(),
+            changes_on_head: m.changes_on_head(),
+            next_changes_tab: match m.changes_tab().next() {
+                ChangesTab::Files => "tab: files",
+                ChangesTab::Branches => "tab: branches",
+                ChangesTab::Commits => "tab: commits",
             },
             next_tab: match m.view.tab().next() {
                 Tab::NeedsYou => "tab: inbox",
@@ -460,30 +513,41 @@ impl Situation {
                 Tab::Pinned => "tab: pinned",
             },
             marked: m.marks().map(|marks| marks.count()),
+            branch_target: match m.selected_branch_row() {
+                None => BranchTarget::None,
+                Some(crate::branches::BranchRow::Stack { .. }) => BranchTarget::Stack,
+                Some(crate::branches::BranchRow::Branch(b)) => BranchTarget::Branch {
+                    is_head: b.is_head,
+                    has_pr: m.selected_branch_pr().is_some(),
+                },
+            },
         }
     }
 
     fn reading(m: &Model) -> Reading {
         match &m.hover() {
             None => Reading::Nothing,
-            Some(Hover::Diff(_) | Hover::Folder(_) | Hover::Commit(_)) => {
+            Some(Hover::Diff(_) | Hover::Folder(_) | Hover::Commit(_) | Hover::RangeDiff(_)) => {
                 Reading::Diff(if m.diff_view.anchor.is_some() {
                     Lines::Range
                 } else {
                     Lines::Cursor
                 })
             }
-            Some(Hover::Branch(_)) => {
-                let on_commit = m
-                    .docs
-                    .lines()
-                    .get(m.diff_view.cursor)
-                    .is_some_and(|l| l.kind == crate::review::LineKind::Commit);
-                Reading::Branch(if on_commit {
-                    BranchRow::Commit
-                } else {
-                    BranchRow::Other
-                })
+            Some(Hover::Branch(_) | Hover::RangeBranch(_)) => {
+                let row = match m.docs.lines().get(m.diff_view.cursor).map(|l| &l.kind) {
+                    Some(crate::review::LineKind::Link) => BranchRow::Link,
+                    Some(crate::review::LineKind::Restack { .. }) => BranchRow::Restack,
+                    Some(crate::review::LineKind::Check { url, .. }) => BranchRow::Check {
+                        has_url: url.is_some(),
+                    },
+                    Some(crate::review::LineKind::Thread { url, .. }) => BranchRow::Thread {
+                        has_url: url.is_some(),
+                    },
+                    Some(crate::review::LineKind::Commit) => BranchRow::Commit,
+                    _ => BranchRow::Other,
+                };
+                Reading::Branch(row)
             }
             Some(Hover::Activity(name)) if m.activity_has_log(name) => {
                 Reading::Activity(ActivityDoc::Log)
@@ -820,12 +884,17 @@ pub const BINDINGS: &[Binding] = &[
         &["⏎"],
         LISTS,
         RankBy(|s| s.hover().then_some(9)),
-        By(|s| match s.folder() {
-            Some(Fold::Open) if s.ctx == Ctx::Changes => Some("collapse"),
-            Some(Fold::Closed) if s.ctx == Ctx::Changes => Some("expand"),
-            _ => s.hover().then_some("open"),
+        By(|s| {
+            if s.ctx == Ctx::Changes && !s.changes_lists_files() {
+                return s.hover().then_some("files");
+            }
+            match s.folder() {
+                Some(Fold::Open) if s.ctx == Ctx::Changes => Some("collapse"),
+                Some(Fold::Closed) if s.ctx == Ctx::Changes => Some("expand"),
+                _ => s.hover().then_some("open"),
+            }
         }),
-        "Open the item under the cursor in [0] and move the keys there: the activity, a subagent's transcript, a diff or the branch. On a folder in [3] it collapses or expands the folder, and 0 opens its file list.",
+        "Open the item under the cursor in [0] and move the keys there: the activity, a subagent's transcript, or a diff. In [3] Branches or Commits, ⏎ drills into that target's changed files (Esc pops back) and 0 focuses [0]. On a folder in [3] it collapses or expands the folder, and 0 opens its file list.",
     )
     .with(&["0"]),
     Binding::new(
@@ -854,29 +923,64 @@ pub const BINDINGS: &[Binding] = &[
         "Scroll [0] two rows at a time without leaving the list.",
     ),
     Binding::new(
+        &["o"],
+        Ctxs::of(&[Ctx::Changes, Ctx::Main]),
+        RankBy(|s| s.open_url_label().map(|_| 6)),
+        By(Situation::open_url_label),
+        "Open the selected check, review thread, or branch pull request in your browser.",
+    ),
+    Binding::new(
         &["e"],
         Ctxs::of(&[Ctx::Changes]),
-        RankBy(|s| (s.file_row() || s.folder().is_some()).then_some(7)),
-        By(|s| match (s.file_row(), s.folder()) {
-            (true, _) => Some("edit file"),
-            (_, Some(_)) => Some(EDIT_FOLDER),
-            _ => None,
+        RankBy(|s| (s.changes_lists_files() && (s.file_row() || s.folder().is_some())).then_some(7)),
+        By(|s| {
+            if !s.changes_lists_files() {
+                return None;
+            }
+            match (s.file_row(), s.folder()) {
+                (true, _) => Some("edit file"),
+                (_, Some(_)) => Some(EDIT_FOLDER),
+                _ => None,
+            }
         }),
         "Open the file under the cursor in $EDITOR, or on a folder the editor with that folder as its directory.",
     ),
     Binding::new(
         &["`"],
         Ctxs::of(&[Ctx::Changes]),
-        RankBy(|s| s.lists_changes().then_some(3)),
-        By(|s| s.lists_changes().then_some(if s.changes_view == ChangesView::Tree { "flat" } else { "tree" })),
+        RankBy(|s| (s.lists_changes() && s.changes_lists_files()).then_some(3)),
+        By(|s| {
+            (s.lists_changes() && s.changes_lists_files()).then_some(
+                if s.changes_view == ChangesView::Tree {
+                    "flat"
+                } else {
+                    "tree"
+                },
+            )
+        }),
         "Switch [3] between the directory tree and the flat list of files. The choice lasts for the session.",
     ),
     Binding::new(
         &["-", "="],
         Ctxs::of(&[Ctx::Changes]),
         Hidden,
-        By(|s| (s.lists_changes() && s.changes_view == ChangesView::Tree).then_some("fold all / unfold all")),
+        By(|s| {
+            (s.lists_changes() && s.changes_lists_files() && s.changes_view == ChangesView::Tree)
+                .then_some("fold all / unfold all")
+        }),
         "Collapse every folder in [3], or expand them all.",
+    ),
+    Binding::new(
+        &["y"],
+        Ctxs::of(&[Ctx::Changes]),
+        RankBy(|s| {
+            (!s.changes_drilled && s.changes_tab == ChangesTab::Commits && s.diff()).then_some(5)
+        }),
+        By(|s| {
+            (!s.changes_drilled && s.changes_tab == ChangesTab::Commits && s.diff())
+                .then_some("copy sha")
+        }),
+        "Copy the selected commit's sha to the clipboard.",
     ),
     Binding::new(
         &["y"],
@@ -890,7 +994,20 @@ pub const BINDINGS: &[Binding] = &[
         }),
         By(|s| {
             if s.branch() {
-                Some(if s.reading == Reading::Branch(BranchRow::Commit) { "copy sha" } else { "copy path" })
+                Some(match s.reading {
+                    Reading::Branch(
+                        BranchRow::Link
+                        | BranchRow::Check { has_url: true }
+                        | BranchRow::Thread { has_url: true },
+                    ) => "copy url",
+                    Reading::Branch(
+                        BranchRow::Restack
+                        | BranchRow::Check { has_url: false }
+                        | BranchRow::Thread { has_url: false },
+                    ) => "copy note",
+                    Reading::Branch(BranchRow::Commit) => "copy sha",
+                    _ => "copy path",
+                })
             } else if s.diff() {
                 Some(if s.reading == Reading::Diff(Lines::Range) { "copy lines" } else { "copy path:line" })
             } else if s.reads_log() {
@@ -913,16 +1030,16 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["⏎"],
         Ctxs::of(&[Ctx::Main]),
-        RankBy(|s| s.branch().then_some(9)),
-        By(|s| s.branch().then_some("open")),
+        RankBy(|s| matches!(s.reading, Reading::Branch(BranchRow::Commit | BranchRow::Other)).then_some(9)),
+        By(|s| matches!(s.reading, Reading::Branch(BranchRow::Commit | BranchRow::Other)).then_some("open")),
         "Open the commit under the cursor: the files it changed with each diff against its parent. On an uncommitted file it opens that file's diff. Esc goes back to the branch.",
     ),
     Binding::new(
         &["e"],
         Ctxs::of(&[Ctx::Main]),
-        RankBy(|s| s.diff().then_some(7)),
-        By(|s| s.diff().then_some("edit line")),
-        "Open the file in $EDITOR at the line under the cursor. A removed line opens at the line that now follows it. Not available in a commit's diff.",
+        RankBy(|s| (s.diff() && s.changes_on_head).then_some(7)),
+        By(|s| (s.diff() && s.changes_on_head).then_some("edit line")),
+        "Open the file in $EDITOR at the line under the cursor. A removed line opens at the line that now follows it. Not available in a commit's or non-HEAD branch's diff.",
     ),
     Binding::new(
         &["e"],
@@ -951,7 +1068,7 @@ pub const BINDINGS: &[Binding] = &[
     ),
     Binding::new(
         &["e"],
-        Ctxs::of(&[Ctx::Agents, Ctx::Activity, Ctx::Changes, Ctx::Main]),
+        PANELS,
         RankBy(|s| match s.ctx {
             Ctx::Agents => Some(0),
             Ctx::Activity | Ctx::Changes => Some(7),
@@ -962,10 +1079,20 @@ pub const BINDINGS: &[Binding] = &[
             let anything = !matches!(s.selected, Selected::Nothing);
             let offered = match s.ctx {
                 Ctx::Agents => anything,
-                Ctx::Activity | Ctx::Changes => {
-                    place == Some(WorkPlace::OwnFolder) && !s.subagent_row()
+                Ctx::Activity => place == Some(WorkPlace::OwnFolder) && !s.subagent_row(),
+                Ctx::Changes => {
+                    (place == Some(WorkPlace::OwnFolder) && !s.subagent_row())
+                        || (!s.changes_drilled
+                            && s.changes_tab == ChangesTab::Branches
+                            && s.branch_is_head())
                 }
-                Ctx::Main => anything && !s.subagent_row() && !s.diff() && !s.reads_activity(),
+                Ctx::Main => {
+                    anything
+                        && !s.subagent_row()
+                        && !s.diff()
+                        && !s.reads_activity()
+                        && (!s.branch() || s.branch_is_head())
+                }
                 Ctx::Peek => false,
             };
             offered.then_some(match place {
@@ -977,7 +1104,7 @@ pub const BINDINGS: &[Binding] = &[
     ),
     Binding::new(
         &["E"],
-        Ctxs::of(&[Ctx::Agents, Ctx::Activity, Ctx::Changes, Ctx::Main]),
+        PANELS,
         Hidden,
         By(|s| (!matches!(s.selected, Selected::Nothing)).then_some("scrollback")),
         "Open what the selected agent's terminal shows and has scrolled off, as text in $EDITOR at the end.",
@@ -991,10 +1118,17 @@ pub const BINDINGS: &[Binding] = &[
     ),
     Binding::new(
         &["[", "]"],
+        Ctxs::of(&[Ctx::Activity]),
+        RankBy(|_| Some(4)),
+        By(|s| Some(s.next_activity_tab)),
+        "Cycle [2]'s tabs: Activity (prompt, subagents and background commands) and Commands (background commands only).",
+    ),
+    Binding::new(
+        &["[", "]"],
         Ctxs::of(&[Ctx::Changes]),
-        RankBy(|s| s.lists_changes().then_some(4)),
-        By(|s| s.lists_changes().then_some(s.next_changes_tab)),
-        "Cycle [3]'s tabs: Uncommitted, the files not yet committed, counted against the last commit, and the second tab: Branch, what this branch changes compared with where it left origin's default branch, like a PR plus your uncommitted work, or Unpushed on the trunk, the commits not yet on origin plus uncommitted work. The choice lasts for the session.",
+        RankBy(|s| (s.lists_changes() && !s.changes_drilled).then_some(4)),
+        By(|s| (s.lists_changes() && !s.changes_drilled).then_some(s.next_changes_tab)),
+        "Cycle [3]'s tabs: Files (uncommitted working-tree files), Branches (owned branches, stacks and PR status) and Commits (commits on the selected branch or stack).",
     ),
     Binding::new(
         &["[", "]"],
@@ -1025,8 +1159,9 @@ pub const BINDINGS: &[Binding] = &[
         Ctxs::of(&[Ctx::Activity, Ctx::Changes, Ctx::Main]),
         at(9),
         Say("back"),
-        "Go one level out: a focused document in [0] returns to its panel, or to the activity it was opened from. [2] and [3] return to [1].",
-    ),
+        "Go one level out: a focused document in [0] returns to its panel, or to the activity it was opened from. A drilled-in branch or commit in [3] pops back to Branches or Commits. [2] and [3] return to [1].",
+    )
+    .with(&["Backspace"]),
     Binding::new(
         &["i"],
         EVERYWHERE,
@@ -1092,7 +1227,7 @@ pub const BINDINGS: &[Binding] = &[
         PANELS,
         Hidden,
         Say("focus panel"),
-        "Focus [1] the fleet, [2] the activity or [3] Changes.",
+        "Focus [1] the fleet, [2] the activity or [3] Files · Branches · Commits.",
     ),
     Binding::new(
         &["j", "k"],
@@ -1176,7 +1311,7 @@ pub const BINDINGS: &[Binding] = &[
     ),
     Binding::new(
         &["c"],
-        Ctxs::of(&[Ctx::Agents, Ctx::Activity, Ctx::Changes]),
+        LEFT_PANELS,
         Hidden,
         Say("check out"),
         "Check out a branch or a GitHub PR link for review in its own worktree.",
@@ -1340,18 +1475,6 @@ pub fn keys_in(ctx: Ctx) -> Vec<&'static str> {
         .collect()
 }
 
-/// Whether `key` opens an agent's own folder now. Nothing in the table does
-/// anything while an agent's terminal or a box has the keys.
-pub fn opens_folder(m: &Model, key: &str) -> bool {
-    let s = Situation::of(m);
-    matches!(m.focus(), Focus::Nav(_))
-        && BINDINGS.iter().any(|b| {
-            b.contexts.has(s.ctx)
-                && b.keys.contains(&key)
-                && b.label_in(&s).is_some_and(|label| label == EDIT_FOLDER)
-        })
-}
-
 pub struct FooterHint {
     pub keys: String,
     pub label: Cow<'static, str>,
@@ -1471,8 +1594,16 @@ mod tests {
             jump: None,
             reply: Quoting::No,
             next_tab: "tab: agents",
-            next_changes_tab: "tab: branch",
+            next_activity_tab: "tab: commands",
+            changes_tab: ChangesTab::Files,
+            changes_drilled: false,
+            changes_on_head: true,
+            next_changes_tab: "tab: branches",
             marked: None,
+            branch_target: BranchTarget::Branch {
+                is_head: true,
+                has_pr: true,
+            },
         }
     }
 
@@ -1485,8 +1616,8 @@ mod tests {
                 .and_then(|b| b.label_in(&situation(ctx)))
         };
         assert_eq!(label(Ctx::Agents).as_deref(), Some("tab: agents"));
-        assert_eq!(label(Ctx::Changes).as_deref(), Some("tab: branch"));
-        assert_eq!(label(Ctx::Activity), None);
+        assert_eq!(label(Ctx::Activity).as_deref(), Some("tab: commands"));
+        assert_eq!(label(Ctx::Changes).as_deref(), Some("tab: branches"));
     }
 
     const CTXS: [Ctx; 5] = [
@@ -1781,7 +1912,7 @@ mod tests {
             let labels = BINDINGS.iter().filter_map(|b| b.label_in(&s));
             labels.map(Cow::into_owned).collect::<Vec<_>>()
         };
-        let kept = ["tab: branch", "flat", "fold all / unfold all"];
+        let kept = ["tab: branches", "flat", "fold all / unfold all"];
         let ordinary = offered(&mut m, "auth-refresh-2");
         for label in kept {
             assert!(ordinary.iter().any(|l| l == label), "{label}: {ordinary:?}");

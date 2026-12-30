@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use agent_core::activity::{AgentId, TaskId};
 use agent_core::model::RepoKey;
-use agent_core::names::SessionName;
+use agent_core::names::{PullRequest, SessionName};
+use agent_core::paths::RepoRoot;
 use agent_core::ports::{BranchLog, Change, Compared, DiffBase, FileDiff};
 use ratatui::text::Line;
 
@@ -130,6 +131,43 @@ pub struct CommitKey {
     pub subject: String,
 }
 
+/// A git ref range or single commit for which files or diffs are read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DiffRange {
+    Range { base: String, head: String },
+    Commit { sha: String },
+}
+
+impl DiffRange {
+    fn key_id(&self) -> String {
+        match self {
+            Self::Range { base, head } => format!("{base}..{head}"),
+            Self::Commit { sha } => sha.clone(),
+        }
+    }
+}
+
+/// A file diff in a git ref range (`base...head`) or a single commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeDiffKey {
+    pub agent: SessionName,
+    pub repo: RepoRoot,
+    pub range: DiffRange,
+    pub change: Change,
+    pub rev: String,
+}
+
+/// A branch log in a git ref range (`base..head`) for a non-HEAD branch or stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeBranchKey {
+    pub agent: SessionName,
+    pub repo: RepoRoot,
+    pub base: String,
+    pub head: String,
+    pub label: String,
+    pub pr: Option<PullRequest>,
+}
+
 /// A document read off the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Key {
@@ -137,6 +175,8 @@ pub enum Key {
     Diff(DiffKey),
     Branch(BranchKey),
     Folder(FolderKey),
+    RangeDiff(RangeDiffKey),
+    RangeBranch(RangeBranchKey),
 }
 
 /// What one read answers: an agent's file, or its branch. A newer read for
@@ -153,6 +193,18 @@ impl Key {
                 key.name.clone(),
                 Some(PathBuf::from(format!("commit:{}", key.sha))),
             ),
+            Self::RangeDiff(key) => (
+                key.agent.clone(),
+                Some(PathBuf::from(format!(
+                    "range:{}:{}",
+                    key.range.key_id(),
+                    key.change.path.display()
+                ))),
+            ),
+            Self::RangeBranch(key) => (
+                key.agent.clone(),
+                Some(PathBuf::from(format!("branch:{}..{}", key.base, key.head))),
+            ),
         }
     }
 
@@ -162,6 +214,8 @@ impl Key {
             Self::Branch(key) => &key.name,
             Self::Folder(key) => &key.name,
             Self::Commit(key) => &key.name,
+            Self::RangeDiff(key) => &key.agent,
+            Self::RangeBranch(key) => &key.agent,
         }
     }
 }
@@ -207,6 +261,10 @@ pub enum Hover {
     Folder(FolderKey),
     /// A commit opened from the branch view.
     Commit(CommitKey),
+    /// A file diff in a git ref range.
+    RangeDiff(RangeDiffKey),
+    /// A branch log in a git ref range.
+    RangeBranch(RangeBranchKey),
     /// [2]'s activity row.
     Activity(SessionName),
     /// A subagent row in [2].
@@ -224,6 +282,8 @@ enum Item {
     Branch(SessionName),
     Folder(SessionName, PathBuf),
     Commit(SessionName, String),
+    RangeFile(SessionName, String, PathBuf),
+    RangeBranch(SessionName, String),
     Activity(SessionName),
     Subagent(SessionName, AgentId),
     Command(SessionName, TaskId),
@@ -237,6 +297,14 @@ impl Hover {
             Self::Branch(key) => Item::Branch(key.name.clone()),
             Self::Folder(key) => Item::Folder(key.name.clone(), key.path.clone()),
             Self::Commit(key) => Item::Commit(key.name.clone(), key.sha.clone()),
+            Self::RangeDiff(key) => Item::RangeFile(
+                key.agent.clone(),
+                key.range.key_id(),
+                key.change.path.clone(),
+            ),
+            Self::RangeBranch(key) => {
+                Item::RangeBranch(key.agent.clone(), format!("{}..{}", key.base, key.head))
+            }
             Self::Activity(name) => Item::Activity(name.clone()),
             Self::Subagent(name, id) => Item::Subagent(name.clone(), id.clone()),
             Self::Command(name, id) => Item::Command(name.clone(), id.clone()),
@@ -251,6 +319,8 @@ impl Hover {
             Self::Branch(key) => Some(Key::Branch(key.clone())),
             Self::Folder(key) => Some(Key::Folder(key.clone())),
             Self::Commit(key) => Some(Key::Commit(key.clone())),
+            Self::RangeDiff(key) => Some(Key::RangeDiff(key.clone())),
+            Self::RangeBranch(key) => Some(Key::RangeBranch(key.clone())),
             Self::Activity(_) | Self::Subagent(..) | Self::Command(..) | Self::Repo(_) => None,
         }
     }
@@ -296,7 +366,7 @@ enum Tail {
 
 /// A document's rows at a width, with the diff lines behind them.
 pub struct Laid {
-    key: Key,
+    key: Box<Key>,
     width: usize,
     pub rows: Vec<Line<'static>>,
     pub lines: Vec<LineInfo>,
@@ -465,6 +535,21 @@ impl Documents {
             .collect()
     }
 
+    /// A cached document for `key`, if it has been loaded.
+    pub fn get(&self, key: &Key) -> Option<&Loaded> {
+        self.cache.iter().find(|e| e.key == *key).map(|e| &e.loaded)
+    }
+
+    /// Marks `key` as requested when it isn't cached or already in flight.
+    /// Returns `true` when the caller should dispatch a read for it.
+    pub fn request(&mut self, key: &Key) -> bool {
+        if self.cache.iter().any(|e| e.key == *key) || self.requested.contains(key) {
+            return false;
+        }
+        self.requested.push(key.clone());
+        true
+    }
+
     /// What [0] has for the hovered document.
     pub fn resolve(&self) -> Resolved<'_> {
         let (Some(wanted), Some((key, loaded))) = (&self.wanted, &self.shown) else {
@@ -507,7 +592,7 @@ impl Documents {
         }
         let (rows, lines) = build();
         Some(Laid {
-            key: key.clone(),
+            key: Box::new(key.clone()),
             width,
             rows,
             lines,
@@ -515,8 +600,12 @@ impl Documents {
     }
 
     pub fn keep(&mut self, laid: Laid) {
-        self.rows = Some((laid.key, laid.width, laid.rows));
+        self.rows = Some((*laid.key, laid.width, laid.rows));
         self.lines = laid.lines;
+    }
+
+    pub fn invalidate_layout(&mut self) {
+        self.rows = None;
     }
 
     /// Whether what's shown is for an earlier cursor position and the read

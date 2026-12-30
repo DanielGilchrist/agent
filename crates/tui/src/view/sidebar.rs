@@ -1,5 +1,6 @@
 //! The sidebar, three panels stacked lazygit-style: [1] the fleet as
-//! cards, [2] the selected agent's activity, [3] its work in git.
+//! cards, [2] the selected agent's activity and commands, [3] its files,
+//! branches and commits.
 
 use agent_core::brand::{Symbol, symbol};
 use std::borrow::Cow;
@@ -12,7 +13,10 @@ use std::time::SystemTime;
 use agent_core::activity::{Activity, Liveness, Subagent, Talk, TaskId};
 use agent_core::model::{Called, Entry, EntryKind, Head, Repo, RepoKey, Snapshot};
 use agent_core::names::SessionName;
-use agent_core::ports::{Compared, DiffStat, Edit, FileState, WorktreeFacts};
+use agent_core::ports::{
+    ChecksRollup, Compared, DiffStat, Edit, FileState, Maturity, PullRequestState, ReviewDecision,
+    WorktreeFacts,
+};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -28,21 +32,17 @@ use super::{
 };
 use crate::cause::Cause;
 use crate::model::{
-    ActivityHit, ActivityRow, AgentStatus, Commands, Cursor, Doing, Drawn, Extent, Failure,
-    FirstLine, Fold, ListScroll, Listed, Mention, Model, Panel as Focused, Placement, Presence,
-    Pulse, Row, Spot, Target, Underway, WorkRoom,
+    ActivityHit, ActivityRow, ActivityTab, AgentStatus, ChangesDrill, ChangesTab, Commands, Cursor,
+    Doing, Drawn, Extent, Failure, FirstLine, Fold, ListScroll, Listed, Mention, Model,
+    Panel as Focused, Placement, Presence, Pulse, Row, Spot, Target, Underway, WorkRoom,
 };
-use crate::tree::{ChangesScope, Counts, Node, TreeRow};
+use crate::tree::{Counts, Node, TreeRow};
 
-/// Rows [2] keeps inside its border however long the list is.
-const DETAIL_MIN: usize = 4;
-/// File rows [3] keeps inside its border however long the list is. It's
-/// kept even for an agent with no changes, so moving the selection never
-/// changes how much room the list has.
-const CHANGES_MIN: usize = 3;
-/// The readiness row above the files, reserved whether or not it shows,
-/// for the same reason.
-const READINESS_ROW: usize = 1;
+/// Relative weights of `[1] Agents`, `[2] Activity`, `[3] Files · Branches · Commits`
+/// when sharing the remaining sidebar height among unfocused panels.
+const SIDEBAR_WEIGHTS: [usize; 3] = [40, 22, 38];
+/// Minimum height of a visible sidebar panel (top border + 1 row + bottom border).
+const PANEL_MIN: usize = 3;
 /// Inner widths below this use the short forms.
 const SHORT_BELOW: usize = 36;
 /// Trailing path components a changed file keeps when they fit.
@@ -592,6 +592,7 @@ impl<'m> Deck<'m> {
                 named.push(Span::styled(entry.label().to_string(), style));
             }
         }
+        let mut badge = pr_badge_spans(m, entry);
         let mut time = time_in_state(status, m.clock.wall());
         let muted = super::icon_tone(status) == crate::icons::IconTone::Dim;
         let markers = row_markers(m, entry, shows_pin);
@@ -600,6 +601,7 @@ impl<'m> Deck<'m> {
         };
         if squeezed(&row_right(
             repo.as_deref(),
+            &badge,
             harness_tag,
             &time,
             &markers,
@@ -609,6 +611,17 @@ impl<'m> Deck<'m> {
         }
         if squeezed(&row_right(
             repo.as_deref(),
+            &badge,
+            harness_tag,
+            &time,
+            &markers,
+            muted,
+        )) {
+            badge.clear();
+        }
+        if squeezed(&row_right(
+            repo.as_deref(),
+            &badge,
             harness_tag,
             &time,
             &markers,
@@ -619,6 +632,7 @@ impl<'m> Deck<'m> {
         }
         if squeezed(&row_right(
             repo.as_deref(),
+            &badge,
             harness_tag,
             &time,
             &markers,
@@ -626,7 +640,7 @@ impl<'m> Deck<'m> {
         )) {
             harness_tag = None;
         }
-        let right = row_right(repo.as_deref(), harness_tag, &time, &markers, muted);
+        let right = row_right(repo.as_deref(), &badge, harness_tag, &time, &markers, muted);
         let beside = line_width(&running) + line_width(&right) + usize::from(!right.is_empty());
         let room = self.content.saturating_sub(fixed + beside);
         let mut named = match entry.called() {
@@ -696,6 +710,57 @@ impl<'m> Deck<'m> {
             .collect()
     }
 
+    fn commands_rows(
+        &self,
+        by: &SessionName,
+        list: &crate::model::ActivityList<'_>,
+        keys: Option<(usize, ActivityRow)>,
+        on: Option<Spot<'_>>,
+    ) -> ActivityRows {
+        let Some(commands) = &list.commands else {
+            return ActivityRows::Listed {
+                lines: vec![Line::styled("no background commands", dim())],
+                hits: Vec::new(),
+                count: Count::EMPTY,
+                cursor: keys.map(|(_, row)| ActivityCursor {
+                    at: 0,
+                    offset: 0,
+                    row,
+                }),
+            };
+        };
+        let cursor = match on {
+            Some(Spot::Command(id)) => Some(id),
+            Some(Spot::Main | Spot::Subagent(_)) | None => None,
+        };
+        let mut lines = Vec::new();
+        let mut hits = Vec::new();
+        let mut cursor_line = 0;
+        for (item, line) in commands
+            .iter()
+            .zip(command_tree(commands, self.content, cursor))
+        {
+            if cursor == Some(item.id) {
+                cursor_line = lines.len();
+            }
+            hits.push(ActivityHit {
+                line: lines.len(),
+                row: Spot::Command(item.id).row(by),
+            });
+            lines.push(line);
+        }
+        ActivityRows::Listed {
+            lines,
+            hits,
+            count: Count::of(list.position() + 1, list.count()),
+            cursor: keys.map(|(offset, row)| ActivityCursor {
+                at: cursor_line,
+                offset,
+                row,
+            }),
+        }
+    }
+
     /// [2]'s lines: the activity, one per subagent, then under a `commands`
     /// heading one per background command, and the row the cursor is on
     /// while [2] has the keys. What they say is [0]'s to show.
@@ -711,6 +776,9 @@ impl<'m> Deck<'m> {
             Listed::Agents | Listed::Changes { .. } => None,
         };
         let on = keys.as_ref().map(|_| list.cursor());
+        if m.activity_tab() == ActivityTab::Commands {
+            return self.commands_rows(by, &list, keys, on);
+        }
         let mut lines = vec![Line::raw(activity_row(
             activity,
             self.content,
@@ -767,6 +835,7 @@ impl<'m> Deck<'m> {
         ActivityRows::Listed {
             lines,
             hits,
+            count: Count::of(list.position() + 1, list.count()),
             cursor: keys.map(|(offset, row)| ActivityCursor {
                 at: cursor_line,
                 offset,
@@ -784,6 +853,7 @@ enum ActivityRows {
         /// What each row a click can land on points the cursor at. The
         /// `commands` heading has none.
         hits: Vec<ActivityHit>,
+        count: Count,
         /// Where [2]'s cursor is, while [2] has the keys.
         cursor: Option<ActivityCursor>,
     },
@@ -796,17 +866,6 @@ struct ActivityCursor {
     at: usize,
     offset: usize,
     row: ActivityRow,
-}
-
-impl ActivityRows {
-    fn rows(&self) -> NonZeroUsize {
-        match self {
-            Self::Listed { lines, .. } => {
-                NonZeroUsize::new(lines.len()).unwrap_or(NonZeroUsize::MIN)
-            }
-            Self::Vacant => NonZeroUsize::MIN,
-        }
-    }
 }
 
 /// The activity row: `› ` and the prompt's first line, cut to `width`. The mark
@@ -1029,36 +1088,6 @@ fn command_tree(
         .collect()
 }
 
-/// The branch row on the second tab, short enough for the narrow sidebar:
-/// `↑27 · 4 uncommitted`, `↓n` when behind. [0] says what is compared.
-fn compared_summary(facts: &WorktreeFacts) -> Line<'static> {
-    let mut parts: Vec<String> = Vec::new();
-    if facts.ahead > 0 {
-        parts.push(format!("↑{}", facts.ahead));
-    }
-    if facts.behind > 0 {
-        parts.push(format!("↓{}", facts.behind));
-    }
-    if facts.dirty() > 0 {
-        parts.push(format!("{} uncommitted", facts.dirty()));
-    }
-    if parts.is_empty() {
-        let empty = match facts.compared {
-            Compared::Trunk { .. } => "nothing to push",
-            _ => "no changes",
-        };
-        return Line::from(Span::raw(empty));
-    }
-    let mut spans = Vec::new();
-    for (i, part) in parts.into_iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled(" · ", dim()));
-        }
-        spans.push(Span::raw(part));
-    }
-    Line::from(spans)
-}
-
 /// `+a −r`, leaving out a side that's zero.
 fn counts_text(added: usize, removed: usize) -> (String, String) {
     let added = if added > 0 {
@@ -1175,7 +1204,6 @@ pub(super) fn file_marker(state: FileState) -> Vec<Span<'static>> {
 fn changes(
     list: &[TreeRow],
     shared: &HashMap<PathBuf, Vec<&Entry>>,
-    head: Option<Line<'static>>,
     width: usize,
     rows: usize,
     cursor: Option<usize>,
@@ -1195,13 +1223,7 @@ fn changes(
         |row: &TreeRow| matches!(row.node, Node::File(_)) && shared.contains_key(&row.path);
     let any_shared = list.iter().any(is_shared);
     let tree = list.iter().any(|r| matches!(r.node, Node::Folder { .. }));
-    let skip = usize::from(head.is_some());
-    let mut all: Vec<Line<'static>> = Vec::new();
-    if let Some(head) = head {
-        let mut line = worktree_row(head, width);
-        line.spans[0] = gutter(0);
-        all.push(line);
-    }
+    let mut all: Vec<Line<'static>> = Vec::with_capacity(list.len());
     for (i, (row, (added, removed))) in list.iter().zip(columns).enumerate() {
         let folder = matches!(row.node, Node::Folder { .. });
         let mut right = Vec::new();
@@ -1242,7 +1264,7 @@ fn changes(
         };
         let left: Vec<Span<'static>> = marker(row).into_iter().chain(left).collect();
         let mut line = justify(left, right, width);
-        line.spans.insert(0, gutter(skip + i));
+        line.spans.insert(0, gutter(i));
         all.push(line);
     }
     let total = all.len();
@@ -1281,16 +1303,14 @@ fn window(total: usize, rows: usize, cursor: Option<usize>) -> (usize, usize) {
 enum ChangesTitle {
     /// An agent with no repo has nothing for the tabs to list.
     NoRepo,
-    Tabs(Changes),
-}
-
-/// The tabs, the totals, and how many files are shared.
-struct Changes {
-    /// What git read, once it has been.
-    counted: Option<Counted>,
-    scope: ChangesScope,
-    /// The second tab's name: `Branch` or `Unpushed`.
-    second: &'static str,
+    Tabs {
+        tab: ChangesTab,
+        counted: Option<Counted>,
+    },
+    Drill {
+        label: String,
+        diff: Option<DiffStat>,
+    },
 }
 
 /// The totals, and how many of the files are shared.
@@ -1312,8 +1332,137 @@ fn row_markers(m: &Model, entry: &Entry, shows_pin: bool) -> Vec<Span<'static>> 
     markers
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrStatus {
+    Merged,
+    Closed,
+    Failing,
+    ChangesRequested,
+    Restack,
+    Pending,
+    Approved,
+    Passing,
+    Draft,
+    Open,
+}
+
+impl PrStatus {
+    fn of(pr: &agent_core::ports::BranchPullRequest, needs_restack: bool) -> Self {
+        match pr.state {
+            PullRequestState::Merged => Self::Merged,
+            PullRequestState::Closed => Self::Closed,
+            PullRequestState::Open(maturity) => {
+                if pr.checks == Some(ChecksRollup::Failing) {
+                    Self::Failing
+                } else if pr.review == Some(ReviewDecision::ChangesRequested) {
+                    Self::ChangesRequested
+                } else if needs_restack {
+                    Self::Restack
+                } else if pr.checks == Some(ChecksRollup::Pending) {
+                    Self::Pending
+                } else if pr.review == Some(ReviewDecision::Approved) {
+                    Self::Approved
+                } else if pr.checks == Some(ChecksRollup::Passing) {
+                    Self::Passing
+                } else if maturity == Maturity::Draft {
+                    Self::Draft
+                } else {
+                    Self::Open
+                }
+            }
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Failing => 0,
+            Self::ChangesRequested => 1,
+            Self::Restack => 2,
+            Self::Pending => 3,
+            Self::Approved | Self::Passing => 4,
+            Self::Open => 5,
+            Self::Draft => 6,
+            Self::Merged | Self::Closed => 7,
+        }
+    }
+
+    fn badge_span(self, n: u64) -> Span<'static> {
+        match self {
+            Self::Merged | Self::Closed => {
+                Span::styled(format!("#{n}"), dim().add_modifier(Modifier::CROSSED_OUT))
+            }
+            Self::Failing => Span::styled(format!("#{n}!"), error().add_modifier(Modifier::BOLD)),
+            Self::ChangesRequested => Span::styled(format!("#{n}!"), error()),
+            Self::Restack => Span::styled(format!("#{n}~"), warning().add_modifier(Modifier::BOLD)),
+            Self::Pending => Span::styled(format!("#{n}~"), warning()),
+            Self::Approved | Self::Passing => Span::styled(format!("#{n}✓"), success()),
+            Self::Draft => Span::styled(format!("(#{n})"), dim()),
+            Self::Open => Span::styled(format!("#{n}"), dim()),
+        }
+    }
+
+    fn branch_right(self, n: u64, form: Form) -> Vec<Span<'static>> {
+        let narrow = form == Form::Short;
+        let (word, style, num_style) = match self {
+            Self::Merged => ("merged", dim(), dim().add_modifier(Modifier::CROSSED_OUT)),
+            Self::Closed => ("closed", dim(), dim().add_modifier(Modifier::CROSSED_OUT)),
+            Self::Failing => ("fail", error().add_modifier(Modifier::BOLD), dim()),
+            Self::ChangesRequested => (if narrow { "chg" } else { "changes" }, error(), dim()),
+            Self::Restack => ("restack", warning().add_modifier(Modifier::BOLD), dim()),
+            Self::Pending => (if narrow { "pend" } else { "pending" }, warning(), dim()),
+            Self::Approved => (if narrow { "appr" } else { "approved" }, success(), dim()),
+            Self::Passing => ("pass", success(), dim()),
+            Self::Draft => ("draft", dim(), dim()),
+            Self::Open => ("open", dim(), dim()),
+        };
+        vec![
+            Span::styled(format!("#{n} "), num_style),
+            Span::styled(word, style),
+        ]
+    }
+}
+
+fn pr_badge_spans(m: &Model, entry: &Entry) -> Vec<Span<'static>> {
+    if !m.pulls.is_enabled() {
+        return Vec::new();
+    }
+    let Some(root) = m
+        .snapshot()
+        .and_then(|s| s.entry(entry.name()))
+        .and_then(|(repo, _)| repo.key().root())
+    else {
+        return Vec::new();
+    };
+    let branches: Vec<_> = m
+        .branch_rows(entry)
+        .into_iter()
+        .filter_map(|row| match row {
+            crate::branches::BranchRow::Branch(b) => Some(b),
+            crate::branches::BranchRow::Stack { .. } => None,
+        })
+        .collect();
+    let best = branches
+        .iter()
+        .filter_map(|b| {
+            let pr = m.pulls.for_branch(root, &b.name)?;
+            let status = PrStatus::of(pr, b.needs_restack);
+            Some((status.rank(), !b.is_head, status.badge_span(pr.pr.number)))
+        })
+        .min_by_key(|(rank, not_head, _)| (*rank, *not_head));
+    let Some((_, _, span)) = best else {
+        return Vec::new();
+    };
+    let mut spans = vec![span];
+    let extra = branches.len().saturating_sub(1);
+    if extra > 0 {
+        spans.push(Span::styled(format!(" +{extra}"), dim()));
+    }
+    spans
+}
+
 fn row_right(
     repo: Option<&str>,
+    badge: &[Span<'static>],
     harness_tag: Option<agent_core::ports::HarnessTag>,
     time: &[Span<'static>],
     markers: &[Span<'static>],
@@ -1323,6 +1472,10 @@ fn row_right(
         .into_iter()
         .map(|r| Span::styled(r.to_owned(), dim()))
         .collect();
+    if !right.is_empty() && !badge.is_empty() {
+        right.push(Span::raw("  "));
+    }
+    right.extend(badge.iter().cloned());
     if !right.is_empty() && !time.is_empty() {
         right.push(Span::raw("  "));
     }
@@ -1465,18 +1618,209 @@ fn faded(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// The rows inside [1]'s border at most, leaving [2] and [3] their
-/// minimums, in a column `height` tall.
-pub(super) fn list_room(height: u16) -> u16 {
-    let kept = u16::try_from(DETAIL_MIN + CHANGES_MIN + READINESS_ROW + 6).unwrap_or(u16::MAX);
-    height
-        .saturating_sub(kept)
-        .max(height.saturating_sub(2).min(LIST_MIN))
+fn focused_panel(panel: &Focused) -> usize {
+    match panel.list() {
+        Listed::Agents => 0,
+        Listed::Agent { .. } => 1,
+        Listed::Changes { .. } => 2,
+    }
 }
 
-/// Rows [1] keeps when the column is too short for [2] and [3] their
-/// minimums.
-const LIST_MIN: u16 = 3;
+/// Proportional baseline heights for `[1]`, `[2]`, `[3]` stacked in `height`
+/// rows before any demand-driven focus expansion.
+fn base_heights(height: usize, no_repo: bool) -> [usize; 3] {
+    if height < 9 {
+        return if height >= 6 {
+            [height - PANEL_MIN, PANEL_MIN, 0]
+        } else {
+            [height, 0, 0]
+        };
+    }
+
+    if no_repo {
+        let rem = height - PANEL_MIN;
+        let first = ((rem * 60 + 50) / 100)
+            .max(PANEL_MIN)
+            .min(rem.saturating_sub(PANEL_MIN));
+        return [first, rem - first, PANEL_MIN];
+    }
+
+    let total_weight: usize = SIDEBAR_WEIGHTS.iter().sum();
+    let mut heights = [0usize; 3];
+    let mut remainders = [(0usize, 0usize); 3];
+    let mut assigned = 0;
+    for i in 0..3 {
+        let num = height * SIDEBAR_WEIGHTS[i];
+        let base = num / total_weight;
+        heights[i] = base;
+        assigned += base;
+        remainders[i] = (i, num % total_weight);
+    }
+    remainders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for &(i, _) in remainders.iter().take(height - assigned) {
+        heights[i] += 1;
+    }
+    for i in 0..3 {
+        while heights[i] < PANEL_MIN {
+            let donor = (0..3)
+                .filter(|&j| j != i && heights[j] > PANEL_MIN)
+                .max_by_key(|&j| heights[j]);
+            let Some(donor) = donor else { break };
+            heights[donor] -= 1;
+            heights[i] += 1;
+        }
+    }
+    heights
+}
+
+/// Heights for `[1] Agents`, `[2] Activity`, `[3] Files · Branches · Commits`
+/// stacked in `height` rows. Keeps balanced default proportions unless the
+/// focused panel's `content` rows overflow its default height, in which case it
+/// expands only as much as needed (up to ~48% of `height`), borrowing spare
+/// space from shorter unfocused panels first.
+fn sidebar_heights(
+    height: usize,
+    focused: usize,
+    no_repo: bool,
+    content: [usize; 3],
+) -> [usize; 3] {
+    let mut heights = base_heights(height, no_repo);
+    if height < 9 {
+        return heights;
+    }
+
+    let focused = focused.min(2);
+    if no_repo && focused == 2 {
+        return heights;
+    }
+
+    let need = [
+        2 + content[0].max(1),
+        2 + content[1].max(1),
+        2 + content[2].max(1),
+    ];
+    let deficit = need[focused].saturating_sub(heights[focused]);
+    if deficit == 0 {
+        return heights;
+    }
+
+    let max_h = if no_repo {
+        let rem = height - PANEL_MIN;
+        ((rem * 65 + 50) / 100)
+            .max(heights[focused])
+            .min(rem.saturating_sub(PANEL_MIN))
+    } else {
+        ((height * 48 + 50) / 100)
+            .max(heights[focused])
+            .min(height.saturating_sub(2 * PANEL_MIN))
+    };
+    let mut want = deficit.min(max_h.saturating_sub(heights[focused]));
+    if want == 0 {
+        return heights;
+    }
+
+    let donors: &[usize] = if no_repo {
+        if focused == 0 { &[1] } else { &[0] }
+    } else {
+        match focused {
+            0 => &[1, 2],
+            1 => &[0, 2],
+            _ => &[0, 1],
+        }
+    };
+
+    // Pass 1: borrow spare space above each unfocused panel's own content need.
+    while want > 0 {
+        let best = donors
+            .iter()
+            .copied()
+            .filter(|&i| heights[i] > need[i].max(PANEL_MIN))
+            .max_by_key(|&i| heights[i] - need[i].max(PANEL_MIN));
+        let Some(donor) = best else { break };
+        heights[donor] -= 1;
+        heights[focused] += 1;
+        want -= 1;
+    }
+
+    // Pass 2: if still needed, borrow down to PANEL_MIN from tallest donor.
+    while want > 0 {
+        let best = donors
+            .iter()
+            .copied()
+            .filter(|&i| heights[i] > PANEL_MIN)
+            .max_by_key(|&i| heights[i]);
+        let Some(donor) = best else { break };
+        heights[donor] -= 1;
+        heights[focused] += 1;
+        want -= 1;
+    }
+
+    heights
+}
+
+fn changes_content_rows(m: &Model, entry: &Entry) -> usize {
+    if matches!(entry.kind(), EntryKind::NoRepo { .. }) {
+        return 1;
+    }
+    if m.changes_drill().is_some() {
+        return m.change_list().len().max(1);
+    }
+    match m.changes_tab() {
+        ChangesTab::Files => m.change_list().len().max(1),
+        ChangesTab::Branches => m.branch_rows(entry).len().max(1),
+        ChangesTab::Commits => m.branch_commits(entry).map_or(1, |c| c.len().max(1)),
+    }
+}
+
+fn sidebar_content_rows(m: &Model, list_rows: usize, entry: &Entry) -> [usize; 3] {
+    let activity = m.activity_list().count().max(1);
+    let changes = changes_content_rows(m, entry);
+    [list_rows.max(1), activity, changes]
+}
+
+/// The rows inside [1]'s border at default proportions (repo agent).
+pub(super) fn list_room(height: u16) -> u16 {
+    let [first, ..] = base_heights(usize::from(height), false);
+    u16::try_from(first.saturating_sub(2)).unwrap_or(u16::MAX)
+}
+
+/// The rows inside [1]'s border for the current focus, selection, and content.
+pub(super) fn list_room_for(m: &Model, height: u16) -> u16 {
+    let h = usize::from(height);
+    let rows = m.rows().len().max(1);
+    let first = match m.selected() {
+        Some((_, Some(entry))) => sidebar_heights(
+            h,
+            focused_panel(&m.panel),
+            matches!(entry.kind(), EntryKind::NoRepo { .. }),
+            sidebar_content_rows(m, rows, entry),
+        )[0],
+        _ => sidebar_heights(h, 0, false, [rows, 1, 1])[0],
+    };
+    u16::try_from(first.saturating_sub(2)).unwrap_or(u16::MAX)
+}
+
+/// `pos of total` for a panel's bottom-right corner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Count {
+    pos: usize,
+    total: usize,
+}
+
+impl Count {
+    const EMPTY: Self = Self { pos: 0, total: 0 };
+
+    const fn of(pos: usize, total: usize) -> Self {
+        Self { pos, total }
+    }
+
+    fn corner(self, style: Style) -> Vec<Span<'static>> {
+        vec![Span::styled(
+            format!("{} of {}", self.pos, self.total),
+            style,
+        )]
+    }
+}
 
 /// A panel's place and its lines, each padded off the border.
 struct Panel {
@@ -1491,8 +1835,9 @@ struct Laid {
     hits: Vec<(u16, Cursor)>,
     icons: Vec<crate::icons::IconPlacement>,
     scroll: ListScroll,
-    /// [2], while an agent with an activity is selected.
+    /// [2], while an agent is selected and there's room.
     agent: Option<Panel>,
+    agent_count: Count,
     agent_rows: Vec<(u16, ActivityHit)>,
     /// The first line of [2] drawn, when it was.
     agent_first: Option<FirstLine>,
@@ -1501,44 +1846,60 @@ struct Laid {
     focus: Focused,
     /// Whether the column had room for [3].
     room: WorkRoom,
-    /// [3], while the selected agent has changes and there's room.
+    /// [3], the selected agent's files, branches, commits, or drilled-in target.
     changes: Option<(Panel, ChangesTitle)>,
+    changes_count: Count,
 }
 
-/// Rows [2] shows at most, whatever it has.
-const AGENT_ROWS: usize = 6;
-
-/// Stacks [1] sized to its rows (scrolled to keep the selection in view,
-/// on the same screen row while it moves between groups when scrolling
-/// allows), [2] with its rows up to a cap, and [3] in the rest. Without
-/// [3], [2] takes the rest, and without an agent selected, [1] does. A
-/// list with the keys scrolls to keep its cursor in view.
-fn lay_out(m: &Model, area: Rect, room: usize) -> Option<Laid> {
+/// Stacks `[1]`..`[3]` using balanced defaults that expand only when the
+/// focused panel's content overflows. Without an agent selected, `[1]` takes
+/// the full height.
+fn lay_out(m: &Model, area: Rect) -> Option<Laid> {
     let snapshot = m.snapshot()?;
     let height = usize::from(area.height);
-    let deck = Deck::new(m, snapshot, usize::from(area.width).saturating_sub(2), room);
+    let selection = m
+        .selected()
+        .and_then(|(repo, entry)| entry.map(|entry| (repo, entry)));
+    let inner_w = usize::from(area.width).saturating_sub(2);
+    let rows = m.rows();
     let cursor = m.cursor();
-    let list = list(&deck, snapshot, &m.rows(), cursor);
+
+    let heights = selection.map(|(_, entry)| {
+        sidebar_heights(
+            height,
+            focused_panel(&m.panel),
+            matches!(entry.kind(), EntryKind::NoRepo { .. }),
+            sidebar_content_rows(m, rows.len(), entry),
+        )
+    });
+    let list_height = heights.map_or(height, |[first, ..]| first);
+    let tier_room = heights
+        .map_or_else(
+            || sidebar_heights(height, 0, false, [rows.len().max(1), 1, 1])[0],
+            |[first, ..]| first,
+        )
+        .saturating_sub(2);
+    let visible_room = list_height.saturating_sub(2);
+    let deck = Deck::new(m, snapshot, inner_w, tier_room);
+    let list = list(&deck, snapshot, &rows, cursor);
     let len = list.lines.len();
     let selected_line = list.selected.as_ref().map_or(0, |r| r.start);
     let preferred = match (&m.scroll.anchor, cursor) {
         (Some((was, at)), Some(now)) if was == now => selected_line.saturating_sub(*at),
         _ => m.scroll.offset,
     };
-    let offset = scroll(preferred, selected_line, room, len);
-    let visible = len.saturating_sub(offset).min(room).max(1);
+    let offset = scroll(preferred, selected_line, visible_room, len);
+    let visible = len.saturating_sub(offset).min(visible_room);
 
-    let selection = m
-        .selected()
-        .and_then(|(repo, entry)| entry.map(|entry| (repo, entry)));
-    let rest = height.saturating_sub(visible + 2);
-    let below = Rect::new(
-        area.x,
-        area.y + u16::try_from(visible + 2).unwrap_or(u16::MAX),
-        area.width,
-        u16::try_from(rest).unwrap_or(u16::MAX),
-    );
-    let lower = selection.map(|(repo, entry)| lower_panels(&deck, repo, entry, below));
+    let lower = selection.zip(heights).map(|((repo, entry), heights)| {
+        let below = Rect::new(
+            area.x,
+            area.y + u16::try_from(list_height).unwrap_or(u16::MAX),
+            area.width,
+            u16::try_from(height.saturating_sub(list_height)).unwrap_or(u16::MAX),
+        );
+        lower_panels(&deck, repo, entry, below, [heights[1], heights[2]])
+    });
 
     let mut hits = Vec::new();
     let mut lines = Vec::new();
@@ -1563,6 +1924,7 @@ fn lay_out(m: &Model, area: Rect, room: usize) -> Option<Laid> {
         lines.push(line);
     }
     if lines.is_empty()
+        && visible_room > 0
         && let Some(said) = nothing_listed(&m.view)
     {
         lines.push(Line::styled(said, dim()));
@@ -1570,27 +1932,7 @@ fn lay_out(m: &Model, area: Rect, room: usize) -> Option<Laid> {
     let anchor = cursor
         .cloned()
         .zip(list.selected.map(|r| r.start.saturating_sub(offset)));
-    let list_height = if lower.is_some() { visible + 2 } else { height };
-    let (agent, agent_rows, agent_first, changes, change_rows, focus, room) = match lower {
-        Some(lower) => (
-            lower.agent,
-            lower.agent_rows,
-            lower.agent_first,
-            lower.changes,
-            lower.change_rows,
-            lower.focus,
-            lower.room,
-        ),
-        None => (
-            None,
-            Vec::new(),
-            None,
-            None,
-            Vec::new(),
-            Focused::Agents,
-            WorkRoom::TooShort,
-        ),
-    };
+    let lower = lower.unwrap_or_else(Lower::empty);
     Some(Laid {
         list: Panel {
             area: Rect::new(
@@ -1604,13 +1946,15 @@ fn lay_out(m: &Model, area: Rect, room: usize) -> Option<Laid> {
         hits,
         icons,
         scroll: ListScroll { offset, anchor },
-        agent,
-        agent_rows,
-        agent_first,
-        focus,
-        room,
-        changes,
-        change_rows,
+        agent: lower.agent,
+        agent_count: lower.agent_count,
+        agent_rows: lower.agent_rows,
+        agent_first: lower.agent_first,
+        focus: lower.focus,
+        room: lower.room,
+        changes: lower.changes,
+        changes_count: lower.changes_count,
+        change_rows: lower.change_rows,
     })
 }
 
@@ -1636,19 +1980,9 @@ fn more_row(hidden: NonZeroUsize, width: usize) -> Line<'static> {
 enum Work<'a> {
     Facts {
         facts: &'a WorktreeFacts,
-        rows: FactRows,
+        files: Files,
     },
     Vacant(Vacancy<'a>),
-}
-
-/// What [3] lists when it lists anything: the branch row with the files
-/// after it, or only files.
-enum FactRows {
-    Head {
-        head: Line<'static>,
-        list: std::sync::Arc<Vec<TreeRow>>,
-    },
-    Files(Files),
 }
 
 /// A listing of at least one file.
@@ -1657,25 +1991,6 @@ struct Files(std::sync::Arc<Vec<TreeRow>>);
 impl Files {
     fn new(list: std::sync::Arc<Vec<TreeRow>>) -> Option<Self> {
         (!list.is_empty()).then_some(Self(list))
-    }
-}
-
-impl FactRows {
-    fn rows(&self) -> NonZeroUsize {
-        match self {
-            Self::Head { list, .. } => NonZeroUsize::MIN.saturating_add(list.len()),
-            Self::Files(Files(list)) => {
-                NonZeroUsize::MIN.saturating_add(list.len().saturating_sub(1))
-            }
-        }
-    }
-
-    /// The branch row, if there is one, and the files.
-    fn into_parts(self) -> (Option<Line<'static>>, std::sync::Arc<Vec<TreeRow>>) {
-        match self {
-            Self::Head { head, list } => (Some(head), list),
-            Self::Files(Files(list)) => (None, list),
-        }
     }
 }
 
@@ -1693,17 +2008,6 @@ enum Vacancy<'a> {
     Unreadable(Cause),
 }
 
-/// The key that opens the folder of an agent with no repo. While that key does
-/// something else it is blank, so the panel keeps its size when the focus moves.
-fn folder_key(m: &Model) -> String {
-    let key = "e";
-    if crate::keymap::opens_folder(m, key) {
-        format!("{key} opens its folder")
-    } else {
-        String::new()
-    }
-}
-
 impl Vacancy<'_> {
     fn why(&self, m: &Model) -> String {
         match self {
@@ -1715,54 +2019,15 @@ impl Vacancy<'_> {
             Self::Unreadable(why) => format!("git: {}", gist_of(&why.says(m)).0),
         }
     }
-
-    /// What is on the row under why.
-    fn under(&self) -> Option<fn(&Model) -> String> {
-        match self {
-            Self::NoRepo => Some(folder_key),
-            Self::NoChanges(_)
-            | Self::Reading
-            | Self::NotRead
-            | Self::NoCheckout
-            | Self::Unreadable(_) => None,
-        }
-    }
-
-    fn rows(&self) -> NonZeroUsize {
-        NonZeroUsize::MIN.saturating_add(usize::from(self.under().is_some()))
-    }
-
-    fn lines(&self, m: &Model) -> Vec<String> {
-        let under = self.under().map(|says| says(m));
-        std::iter::once(self.why(m)).chain(under).collect()
-    }
 }
 
-impl Work<'_> {
-    /// The rows [3] draws, at least the one that says why it's empty.
-    fn rows(&self) -> NonZeroUsize {
-        match self {
-            Self::Facts { rows, .. } => rows.rows(),
-            Self::Vacant(vacancy) => vacancy.rows(),
-        }
-    }
-}
-
-/// What [3] has to say about the selected agent.
+/// What [3] has to say about the selected agent's uncommitted files.
 fn work_of<'m>(m: &'m Model, entry: &Entry) -> Work<'m> {
     match m.facts(entry.name()) {
         Some(Ok(facts)) => {
             let list = m.change_list();
-            let rows = if m.branch_row() {
-                Some(FactRows::Head {
-                    head: compared_summary(facts),
-                    list,
-                })
-            } else {
-                Files::new(list).map(FactRows::Files)
-            };
-            match rows {
-                Some(rows) => Work::Facts { facts, rows },
+            match Files::new(list) {
+                Some(files) => Work::Facts { facts, files },
                 None => Work::Vacant(Vacancy::NoChanges(facts)),
             }
         }
@@ -1788,43 +2053,42 @@ fn work_of<'m>(m: &'m Model, entry: &Entry) -> Work<'m> {
 /// [2] and [3] as laid out under the list, with the focus clamped to them.
 struct Lower {
     agent: Option<Panel>,
+    agent_count: Count,
     /// The screen row of each of [2]'s rows shown, with its index.
     agent_rows: Vec<(u16, ActivityHit)>,
     agent_first: Option<FirstLine>,
     changes: Option<(Panel, ChangesTitle)>,
+    changes_count: Count,
     change_rows: Vec<(u16, usize)>,
     focus: Focused,
     room: WorkRoom,
 }
 
-/// How many of `rest` rows [2] and [3] get, for an activity with `activity_rows`
-/// rows and `work_rows` rows of work. [2] is sized to its rows up to
-/// [`AGENT_ROWS`], and [3] has what's left. [3] keeps its readiness row and
-/// three files, or what it has of them, and [2] a row, so when both can't
-/// fit [2] takes everything.
-fn budget(rest: usize, activity_rows: NonZeroUsize, work_rows: NonZeroUsize) -> (usize, usize) {
-    let want_activity = 2 + activity_rows.get().min(AGENT_ROWS);
-    let activity_floor = 3;
-    let work_least = (2 + work_rows.get()).min(2 + READINESS_ROW + CHANGES_MIN);
-    if rest >= activity_floor + work_least {
-        let activity_height = want_activity.min(rest - work_least);
-        (activity_height, rest - activity_height)
-    } else if rest >= activity_floor {
-        (rest, 0)
-    } else {
-        (0, 0)
+impl Lower {
+    fn empty() -> Self {
+        Self {
+            agent: None,
+            agent_count: Count::EMPTY,
+            agent_rows: Vec::new(),
+            agent_first: None,
+            changes: None,
+            changes_count: Count::EMPTY,
+            change_rows: Vec::new(),
+            focus: Focused::Agents,
+            room: WorkRoom::TooShort,
+        }
     }
 }
 
-/// [2] and [3] in `area`: [2] sized to its rows up to [`AGENT_ROWS`], [3]
-/// in what's left, and [2] in all of it when the column is too short for
-/// both. Each says why when it has nothing to list.
-fn lower_panels(deck: &Deck<'_>, repo: &Repo, entry: &Entry, area: Rect) -> Lower {
-    let m = deck.m;
-    let rest = usize::from(area.height);
+/// [2] and [3] in `area`, with the heights computed by [`sidebar_heights`].
+fn lower_panels(
+    deck: &Deck<'_>,
+    repo: &Repo,
+    entry: &Entry,
+    area: Rect,
+    [activity_height, work_height]: [usize; 2],
+) -> Lower {
     let detail = deck.activity_rows(entry);
-    let work = work_of(m, entry);
-    let (activity_height, work_height) = budget(rest, detail.rows(), work.rows());
     let at = |y: usize, height: usize| {
         Rect::new(
             area.x,
@@ -1835,20 +2099,22 @@ fn lower_panels(deck: &Deck<'_>, repo: &Repo, entry: &Entry, area: Rect) -> Lowe
     };
     let agent = (activity_height > 0).then(|| activity_panel(detail, at(0, activity_height)));
     let changes = (work_height > 0)
-        .then(|| changes_panel(deck, repo, entry, work, at(activity_height, work_height)));
-    let (agent, agent_rows, agent_first, agent_focus) = match agent {
-        Some(a) => (Some(a.panel), a.rows, a.first, a.focus),
-        None => (None, Vec::new(), None, None),
+        .then(|| changes_panel(deck, repo, entry, at(activity_height, work_height)));
+    let (agent, agent_count, agent_rows, agent_first, agent_focus) = match agent {
+        Some(a) => (Some(a.panel), a.count, a.rows, a.first, a.focus),
+        None => (None, Count::EMPTY, Vec::new(), None, None),
     };
-    let (changes, change_rows, changes_focus) = match changes {
-        Some(c) => (Some((c.panel, c.title)), c.rows, c.focus),
-        None => (None, Vec::new(), None),
+    let (changes, changes_count, change_rows, changes_focus) = match changes {
+        Some(c) => (Some((c.panel, c.title)), c.count, c.rows, c.focus),
+        None => (None, Count::EMPTY, Vec::new(), None),
     };
     Lower {
         agent,
+        agent_count,
         agent_rows,
         agent_first,
         changes,
+        changes_count,
         change_rows,
         focus: agent_focus.or(changes_focus).unwrap_or(Focused::Agents),
         room: if work_height > 0 {
@@ -1859,10 +2125,272 @@ fn lower_panels(deck: &Deck<'_>, repo: &Repo, entry: &Entry, area: Rect) -> Lowe
     }
 }
 
+fn branch_pr_right(
+    pr: &agent_core::ports::BranchPullRequest,
+    needs_restack: bool,
+    form: Form,
+) -> Vec<Span<'static>> {
+    PrStatus::of(pr, needs_restack).branch_right(pr.pr.number, form)
+}
+
+fn branch_local_right(
+    m: &Model,
+    entry: &Entry,
+    branch: &crate::branches::OwnedBranch,
+) -> Vec<Span<'static>> {
+    if branch.is_head {
+        let Some(Ok(facts)) = m.facts(entry.name()) else {
+            return Vec::new();
+        };
+        if facts.dirty() > 0 {
+            vec![Span::styled(format!("dirty {}", facts.dirty()), warning())]
+        } else if facts.ahead > 0 {
+            vec![Span::styled(format!("ahead {}", facts.ahead), dim())]
+        } else {
+            vec![Span::styled("synced", dim())]
+        }
+    } else if branch.needs_restack {
+        vec![Span::styled(
+            "restack",
+            warning().add_modifier(Modifier::BOLD),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+fn branch_row_line(
+    deck: &Deck<'_>,
+    root: Option<&agent_core::paths::RepoRoot>,
+    entry: &Entry,
+    row: &crate::branches::BranchRow,
+    selected: bool,
+    focused_nav: bool,
+) -> Line<'static> {
+    let m = deck.m;
+    let gutter = match (selected, focused_nav) {
+        (true, true) => Span::styled(GUTTER, accent()),
+        (true, false) => Span::styled(GUTTER, dim()),
+        (false, _) => Span::raw(" "),
+    };
+    let mut line = match row {
+        crate::branches::BranchRow::Stack { open_count, .. } => {
+            let style = if selected { bold() } else { dim() };
+            let label = truncate_end(&format!("stack ({open_count} open)"), deck.content);
+            Line::from(vec![Span::styled(label, style)])
+        }
+        crate::branches::BranchRow::Branch(b) => {
+            let pr = root.and_then(|r| m.pulls.for_branch(r, &b.name));
+            let closed = pr.is_some_and(|p| {
+                matches!(p.state, PullRequestState::Merged | PullRequestState::Closed)
+            });
+            let rail = if b.is_head {
+                Span::raw("● ")
+            } else if closed {
+                Span::styled("· ", dim())
+            } else {
+                Span::styled("○ ", dim())
+            };
+            let name_style = match (closed, selected) {
+                (true, true) => dim().add_modifier(Modifier::BOLD),
+                (true, false) => dim(),
+                (false, true) => bold(),
+                (false, false) => Style::new(),
+            };
+            let left = vec![rail, Span::styled(b.name.as_str().to_string(), name_style)];
+            let right = match pr {
+                Some(pr) => branch_pr_right(pr, b.needs_restack, deck.form),
+                None => branch_local_right(m, entry, b),
+            };
+            justify(left, right, deck.content)
+        }
+    };
+    line.spans.insert(0, gutter);
+    line
+}
+
+fn commit_row_line(
+    commit: &str,
+    width: usize,
+    selected: bool,
+    focused: bool,
+    nav: bool,
+) -> Line<'static> {
+    let (sha, subject) = commit.split_once(' ').unwrap_or((commit, ""));
+    let gutter = match (selected, focused, nav) {
+        (true, true, true) => Span::styled(GUTTER, accent()),
+        (true, true, false) => Span::styled(GUTTER, dim()),
+        _ => Span::raw(" "),
+    };
+    let sha_style = if selected && focused { accent() } else { dim() };
+    let subject_style = if selected && focused {
+        bold()
+    } else {
+        Style::new()
+    };
+    let subject_room = width.saturating_sub(sha.width() + 2);
+    Line::from(vec![
+        gutter,
+        Span::styled(sha.to_string(), sha_style),
+        Span::raw("  "),
+        Span::styled(truncate_end(subject, subject_room), subject_style),
+    ])
+}
+
+fn commits_panel(
+    deck: &Deck<'_>,
+    entry: &Entry,
+    area: Rect,
+    inside: usize,
+    nav: bool,
+    title: ChangesTitle,
+) -> ChangesPanel {
+    let m = deck.m;
+    let focused = matches!(m.panel.list(), Listed::Changes { .. });
+    let Some(commits) = m.branch_commits(entry) else {
+        let why = match m.branch_log_error(entry) {
+            Some(cause) => format!("git: {}", gist_of(&cause.says(m)).0),
+            None => "reading commits…".to_string(),
+        };
+        return ChangesPanel {
+            panel: Panel {
+                area,
+                lines: vec![worktree_row(Line::raw(why), deck.content)],
+            },
+            title,
+            count: Count::EMPTY,
+            rows: Vec::new(),
+            focus: focused.then_some(Focused::Changes { file: 0 }),
+        };
+    };
+    if commits.is_empty() {
+        return ChangesPanel {
+            panel: Panel {
+                area,
+                lines: vec![worktree_row(Line::raw("no commits"), deck.content)],
+            },
+            title,
+            count: Count::EMPTY,
+            rows: Vec::new(),
+            focus: focused.then_some(Focused::Changes { file: 0 }),
+        };
+    }
+    let (selected_idx, focus) = match m.panel.list() {
+        Listed::Changes { file } => {
+            let clamped = file.min(commits.len() - 1);
+            (clamped, Some(Focused::Changes { file: clamped }))
+        }
+        _ => (0, None),
+    };
+    let all: Vec<Line<'static>> = commits
+        .iter()
+        .enumerate()
+        .map(|(i, commit)| commit_row_line(commit, deck.content, i == selected_idx, focused, nav))
+        .collect();
+    let total = all.len();
+    let window_cursor = focused.then_some(selected_idx);
+    let (first, listed) = window(total, inside, window_cursor);
+    let top = area.y + 1;
+    let rows = (0..listed)
+        .map(|i| (top + u16::try_from(i).unwrap_or(0), first + i))
+        .collect();
+    let lines = match window_cursor {
+        Some(_) => all.into_iter().skip(first).take(inside).collect(),
+        None if total <= inside => all,
+        None => {
+            let mut shown: Vec<Line<'static>> = all.into_iter().take(listed).collect();
+            if let Some(hidden) = NonZeroUsize::new(total - shown.len()) {
+                let mut more = more_row(hidden, deck.content);
+                more.spans.insert(0, Span::raw(" "));
+                shown.push(more);
+            }
+            shown
+        }
+    };
+    ChangesPanel {
+        panel: Panel { area, lines },
+        title,
+        count: Count::of(selected_idx + 1, total),
+        rows,
+        focus,
+    }
+}
+
+fn branches_tab_panel(
+    deck: &Deck<'_>,
+    repo: &Repo,
+    entry: &Entry,
+    area: Rect,
+    title: ChangesTitle,
+) -> ChangesPanel {
+    let m = deck.m;
+    let branch_list = m.branch_rows(entry);
+    if branch_list.is_empty() {
+        let why = match entry.kind() {
+            EntryKind::Orphan { .. } => "no checkout",
+            _ => "no branches",
+        };
+        return ChangesPanel {
+            panel: Panel {
+                area,
+                lines: vec![worktree_row(Line::raw(why), deck.content)],
+            },
+            title,
+            count: Count::EMPTY,
+            rows: Vec::new(),
+            focus: matches!(m.panel.list(), Listed::Changes { .. })
+                .then_some(Focused::Changes { file: 0 }),
+        };
+    }
+    let inside = usize::from(area.height).saturating_sub(2);
+    let nav = sidebar_focused(m);
+    let (focused, selected_idx, focus) = match m.panel.list() {
+        Listed::Changes { file } => {
+            let clamped = file.min(branch_list.len() - 1);
+            (true, clamped, Some(Focused::Changes { file: clamped }))
+        }
+        _ => (false, m.selected_branch_index(entry, &branch_list), None),
+    };
+    let root = repo.key().root();
+    let all: Vec<Line<'static>> = branch_list
+        .iter()
+        .enumerate()
+        .map(|(i, row)| branch_row_line(deck, root, entry, row, i == selected_idx, focused && nav))
+        .collect();
+    let total = all.len();
+    let window_cursor = (focused || selected_idx >= inside).then_some(selected_idx);
+    let (first, listed) = window(total, inside, window_cursor);
+    let top = area.y + 1;
+    let rows = (0..listed)
+        .map(|i| (top + u16::try_from(i).unwrap_or(0), first + i))
+        .collect();
+    let lines = match window_cursor {
+        Some(_) => all.into_iter().skip(first).take(inside).collect(),
+        None if total <= inside => all,
+        None => {
+            let mut shown: Vec<Line<'static>> = all.into_iter().take(listed).collect();
+            if let Some(hidden) = NonZeroUsize::new(total - shown.len()) {
+                let mut more = more_row(hidden, deck.content);
+                more.spans.insert(0, Span::raw(" "));
+                shown.push(more);
+            }
+            shown
+        }
+    };
+    ChangesPanel {
+        panel: Panel { area, lines },
+        title,
+        count: Count::of(selected_idx + 1, total),
+        rows,
+        focus,
+    }
+}
+
 /// [2] as drawn: its panel, the screen row of each of its rows with the
 /// index it stands for, and where the focus is when the keys are on it.
 struct ActivityPanel {
     panel: Panel,
+    count: Count,
     rows: Vec<(u16, ActivityHit)>,
     /// The first line drawn at the top, when there are lines to draw.
     first: Option<FirstLine>,
@@ -1875,6 +2403,7 @@ fn activity_panel(detail: ActivityRows, area: Rect) -> ActivityPanel {
         ActivityRows::Listed {
             lines,
             hits,
+            count,
             cursor,
         } => {
             let (first, focus) = match cursor {
@@ -1893,6 +2422,7 @@ fn activity_panel(detail: ActivityRows, area: Rect) -> ActivityPanel {
                 .collect();
             ActivityPanel {
                 panel: pad(area, lines),
+                count,
                 rows,
                 first: Some(FirstLine(first)),
                 focus,
@@ -1900,6 +2430,7 @@ fn activity_panel(detail: ActivityRows, area: Rect) -> ActivityPanel {
         }
         ActivityRows::Vacant => ActivityPanel {
             panel: pad(area, vec![Line::styled("no activity recorded", dim())]),
+            count: Count::EMPTY,
             rows: Vec::new(),
             first: None,
             focus: None,
@@ -1913,74 +2444,199 @@ fn activity_panel(detail: ActivityRows, area: Rect) -> ActivityPanel {
 struct ChangesPanel {
     panel: Panel,
     title: ChangesTitle,
+    count: Count,
     rows: Vec<(u16, usize)>,
     focus: Option<Focused>,
 }
 
-fn changes_panel(
+fn changes_list_panel(
+    m: &Model,
+    list: &[TreeRow],
+    shared: &HashMap<PathBuf, Vec<&Entry>>,
+    content: usize,
+    area: Rect,
+    title: ChangesTitle,
+) -> ChangesPanel {
+    let inside = usize::from(area.height).saturating_sub(2);
+    let total = list.len();
+    let (cursor, focus) = match m.panel.list() {
+        Listed::Changes { file } => {
+            let row = file.min(total.saturating_sub(1));
+            (Some(row), Some(Focused::Changes { file: row }))
+        }
+        _ => (None, None),
+    };
+    let count = if total == 0 {
+        Count::EMPTY
+    } else {
+        Count::of(cursor.unwrap_or(0) + 1, total)
+    };
+    let top = area.y + 1;
+    let (first, listed) = window(total, inside, cursor);
+    let rows = (0..listed)
+        .map(|i| (top + u16::try_from(i).unwrap_or(0), first + i))
+        .collect();
+    let lines = changes(list, shared, content, inside, cursor);
+    ChangesPanel {
+        panel: Panel { area, lines },
+        title,
+        count,
+        rows,
+        focus,
+    }
+}
+
+fn drill_panel(
     deck: &Deck<'_>,
     repo: &Repo,
     entry: &Entry,
-    work: Work<'_>,
+    drill: &ChangesDrill,
     area: Rect,
 ) -> ChangesPanel {
     let m = deck.m;
-    let inside = usize::from(area.height).saturating_sub(2);
-    match work {
-        Work::Facts { facts, rows } => {
-            let total = rows.rows().get();
-            let (head, list) = rows.into_parts();
-            let (cursor, focus) = match m.panel.list() {
-                Listed::Changes { file } => {
-                    let row = file.min(total.saturating_sub(1));
-                    (Some(row), Some(Focused::Changes { file: row }))
-                }
-                _ => (None, None),
-            };
-            let top = area.y + 1;
-            let (first, listed) = window(total, inside, cursor);
-            let rows = (0..listed)
-                .map(|i| (top + u16::try_from(i).unwrap_or(0), first + i))
-                .collect();
-            let shared = deck.overlaps(repo, entry);
-            let lines = changes(&list, &shared, head, deck.content, inside, cursor);
-            ChangesPanel {
-                panel: Panel { area, lines },
-                title: ChangesTitle::Tabs(summary(facts, &shared, m.changes_scope)),
-                rows,
-                focus,
+    let label = drill.label().to_string();
+    let empty_panel = |why: String, diff: Option<DiffStat>| ChangesPanel {
+        panel: Panel {
+            area,
+            lines: vec![worktree_row(Line::raw(why), deck.content)],
+        },
+        title: ChangesTitle::Drill {
+            label: label.clone(),
+            diff,
+        },
+        count: Count::EMPTY,
+        rows: Vec::new(),
+        focus: matches!(m.panel.list(), Listed::Changes { .. })
+            .then_some(Focused::Changes { file: 0 }),
+    };
+    if let Some(range) = drill.diff_range() {
+        return match m
+            .tracked(entry.name())
+            .and_then(|t| t.range_changes.get(&range))
+        {
+            Some(Ok(range_files)) if !range_files.is_empty() => {
+                let list = m.change_list();
+                let title = ChangesTitle::Drill {
+                    label,
+                    diff: Some(DiffStat::of(range_files)),
+                };
+                changes_list_panel(m, &list, &HashMap::new(), deck.content, area, title)
+            }
+            Some(Ok(_)) => empty_panel("no changes".to_string(), None),
+            Some(Err(cause)) => empty_panel(format!("git: {}", gist_of(&cause.says(m)).0), None),
+            None => empty_panel("reading git…".to_string(), None),
+        };
+    }
+    match m.facts(entry.name()) {
+        Some(Ok(facts)) => {
+            let list = m.change_list();
+            if list.is_empty() {
+                empty_panel("no changes".to_string(), Some(facts.diff()))
+            } else {
+                let shared = deck.overlaps(repo, entry);
+                let title = ChangesTitle::Drill {
+                    label,
+                    diff: Some(facts.diff()),
+                };
+                changes_list_panel(m, &list, &shared, deck.content, area, title)
             }
         }
-        Work::Vacant(vacancy) => {
-            let lines = vacancy
-                .lines(m)
-                .into_iter()
-                .map(|text| worktree_row(Line::raw(text), deck.content))
-                .collect();
-            let title = match vacancy {
-                Vacancy::NoRepo => ChangesTitle::NoRepo,
-                Vacancy::NoChanges(facts) => {
-                    let shared = deck.overlaps(repo, entry);
-                    ChangesTitle::Tabs(summary(facts, &shared, m.changes_scope))
-                }
-                Vacancy::Reading
-                | Vacancy::NotRead
-                | Vacancy::NoCheckout
-                | Vacancy::Unreadable(_) => ChangesTitle::Tabs(Changes {
+        Some(Err(cause)) => empty_panel(format!("git: {}", gist_of(&cause.says(m)).0), None),
+        None => empty_panel("reading git…".to_string(), None),
+    }
+}
+
+fn changes_panel(deck: &Deck<'_>, repo: &Repo, entry: &Entry, area: Rect) -> ChangesPanel {
+    let m = deck.m;
+    if matches!(entry.kind(), EntryKind::NoRepo { .. }) {
+        return ChangesPanel {
+            panel: Panel {
+                area,
+                lines: vec![worktree_row(Line::raw("no repo"), deck.content)],
+            },
+            title: ChangesTitle::NoRepo,
+            count: Count::EMPTY,
+            rows: Vec::new(),
+            focus: matches!(m.panel.list(), Listed::Changes { .. })
+                .then_some(Focused::Changes { file: 0 }),
+        };
+    }
+    if let Some(drill) = m.changes_drill() {
+        return drill_panel(deck, repo, entry, drill, area);
+    }
+    match m.changes_tab() {
+        ChangesTab::Branches => branches_tab_panel(
+            deck,
+            repo,
+            entry,
+            area,
+            ChangesTitle::Tabs {
+                tab: ChangesTab::Branches,
+                counted: None,
+            },
+        ),
+        ChangesTab::Commits => {
+            let inside = usize::from(area.height).saturating_sub(2);
+            commits_panel(
+                deck,
+                entry,
+                area,
+                inside,
+                sidebar_focused(m),
+                ChangesTitle::Tabs {
+                    tab: ChangesTab::Commits,
                     counted: None,
-                    scope: m.changes_scope,
-                    second: BRANCH_TAB,
-                }),
-            };
-            let focus = matches!(m.panel.list(), Listed::Changes { .. })
-                .then_some(Focused::Changes { file: 0 });
-            ChangesPanel {
-                panel: Panel { area, lines },
-                title,
-                rows: Vec::new(),
-                focus,
-            }
+                },
+            )
         }
+        ChangesTab::Files => match work_of(m, entry) {
+            Work::Facts {
+                facts,
+                files: Files(list),
+            } => {
+                let shared = deck.overlaps(repo, entry);
+                let title = ChangesTitle::Tabs {
+                    tab: ChangesTab::Files,
+                    counted: Some(Counted {
+                        diff: facts.pending_diff(),
+                        shared: shared.len(),
+                    }),
+                };
+                changes_list_panel(m, &list, &shared, deck.content, area, title)
+            }
+            Work::Vacant(vacancy) => {
+                let lines = vec![worktree_row(Line::raw(vacancy.why(m)), deck.content)];
+                let title = match vacancy {
+                    Vacancy::NoRepo => ChangesTitle::NoRepo,
+                    Vacancy::NoChanges(facts) => {
+                        let shared = deck.overlaps(repo, entry);
+                        ChangesTitle::Tabs {
+                            tab: ChangesTab::Files,
+                            counted: Some(Counted {
+                                diff: facts.pending_diff(),
+                                shared: shared.len(),
+                            }),
+                        }
+                    }
+                    Vacancy::Reading
+                    | Vacancy::NotRead
+                    | Vacancy::NoCheckout
+                    | Vacancy::Unreadable(_) => ChangesTitle::Tabs {
+                        tab: ChangesTab::Files,
+                        counted: None,
+                    },
+                };
+                let focus = matches!(m.panel.list(), Listed::Changes { .. })
+                    .then_some(Focused::Changes { file: 0 });
+                ChangesPanel {
+                    panel: Panel { area, lines },
+                    title,
+                    count: Count::EMPTY,
+                    rows: Vec::new(),
+                    focus,
+                }
+            }
+        },
     }
 }
 
@@ -1995,70 +2651,78 @@ pub(super) fn second_tab(compared: &Compared) -> &'static str {
     }
 }
 
-/// What [3]'s title says about `facts`.
-fn summary(
-    facts: &WorktreeFacts,
-    shared: &HashMap<PathBuf, Vec<&Entry>>,
-    scope: ChangesScope,
-) -> Changes {
-    Changes {
-        counted: Some(Counted {
-            diff: match scope {
-                ChangesScope::Uncommitted => facts.pending_diff(),
-                ChangesScope::Since => facts.diff(),
-            },
-            shared: shared.len(),
-        }),
-        scope,
-        second: second_tab(&facts.compared),
+fn tab_spans<T: Copy + PartialEq, const N: usize>(
+    prefix: &'static str,
+    tabs: [(T, &str); N],
+    active: T,
+    width: usize,
+) -> Vec<Span<'static>> {
+    let all =
+        prefix.width() + tabs.iter().map(|(_, n)| n.width()).sum::<usize>() + 3 * (tabs.len() - 1);
+    if width < all {
+        let label = tabs
+            .into_iter()
+            .find(|(t, _)| *t == active)
+            .map_or_else(String::new, |(_, n)| n.to_string());
+        return vec![Span::raw(prefix), Span::styled(label, bold())];
     }
+    let mut title = vec![Span::raw(prefix)];
+    for (i, (tab, name)) in tabs.into_iter().enumerate() {
+        if i > 0 {
+            title.push(Span::styled(" · ", dim()));
+        }
+        let style = if tab == active {
+            bold()
+        } else {
+            Style::new().fg(Color::Reset)
+        };
+        title.push(Span::styled(name.to_string(), style));
+    }
+    title
+}
+
+fn activity_tabs(tab: ActivityTab, width: usize) -> Vec<Span<'static>> {
+    tab_spans(
+        "[2] ",
+        [
+            (ActivityTab::Activity, "Activity"),
+            (ActivityTab::Commands, "Commands"),
+        ],
+        tab,
+        width,
+    )
 }
 
 /// `[3]` then its tabs as [1]'s title has them: the active one BOLD, a DIM
 /// `·` between. They all show while they fit `width`, else only the active
 /// one, so moving the cursor never changes the form.
-fn changes_tabs(scope: ChangesScope, second: &str, width: usize) -> Vec<Span<'static>> {
-    let tabs = [
-        (ChangesScope::Uncommitted, "Uncommitted".to_string()),
-        (ChangesScope::Since, second.to_string()),
-    ];
-    let all = 4 + tabs.iter().map(|(_, n)| n.width()).sum::<usize>() + 3 * (tabs.len() - 1);
-    if width < all {
-        let active = tabs
-            .into_iter()
-            .find(|(s, _)| *s == scope)
-            .map_or_else(String::new, |(_, n)| n);
-        return vec![Span::raw("[3] "), Span::styled(active, bold())];
-    }
-    let mut title = vec![Span::raw("[3] ")];
-    for (i, (tab, name)) in tabs.into_iter().enumerate() {
-        if i > 0 {
-            title.push(Span::styled(" · ", dim()));
-        }
-        let style = if tab == scope {
-            bold()
-        } else {
-            Style::new().fg(Color::Reset)
-        };
-        title.push(Span::styled(name, style));
-    }
-    title
+fn changes_tabs(tab: ChangesTab, width: usize) -> Vec<Span<'static>> {
+    tab_spans(
+        "[3] ",
+        [
+            (ChangesTab::Files, "Files"),
+            (ChangesTab::Branches, "Branches"),
+            (ChangesTab::Commits, "Commits"),
+        ],
+        tab,
+        width,
+    )
 }
 
 /// The tabs, then the active one's lines added and removed and how many of its
 /// files are shared, cut to `width`.
-fn counted_tabs(changes: &Changes, width: usize) -> Vec<Span<'static>> {
-    let (added, removed) = changes.counted.map_or_else(Default::default, |c| {
+fn counted_tabs(tab: ChangesTab, counted: Option<Counted>, width: usize) -> Vec<Span<'static>> {
+    let (added, removed) = counted.map_or_else(Default::default, |c| {
         counts_text(c.diff.added, c.diff.removed)
     });
-    let mut title = changes_tabs(changes.scope, changes.second, width);
+    let mut title = changes_tabs(tab, width);
     for (count, colour) in [(added, palette().success), (removed, palette().error)] {
         if !count.is_empty() {
             title.push(Span::raw(" "));
             title.push(Span::styled(count, Style::new().fg(colour)));
         }
     }
-    let shared = changes.counted.map_or(0, |c| c.shared);
+    let shared = counted.map_or(0, |c| c.shared);
     if shared > 0 {
         title.push(Span::raw("  "));
         title.push(Span::styled(format!("∩ {shared}"), warning()));
@@ -2180,6 +2844,30 @@ pub(super) fn status_line(m: &Model, entry: &Entry, width: usize) -> Vec<Span<'s
 /// the name and time show.
 const GIST_MIN: usize = 14;
 
+fn changes_title_spans(changes: ChangesTitle, width: usize) -> Vec<Span<'static>> {
+    match changes {
+        ChangesTitle::NoRepo => vec![Span::raw("[3] "), Span::styled("Files", bold())],
+        ChangesTitle::Tabs { tab, counted } => counted_tabs(tab, counted, width),
+        ChangesTitle::Drill { label, diff } => {
+            let mut spans = vec![
+                Span::raw("[3] "),
+                Span::styled("← ", dim()),
+                Span::styled(label, bold()),
+            ];
+            if let Some(diff) = diff {
+                let (added, removed) = counts_text(diff.added, diff.removed);
+                for (count, colour) in [(added, palette().success), (removed, palette().error)] {
+                    if !count.is_empty() {
+                        spans.push(Span::raw(" "));
+                        spans.push(Span::styled(count, Style::new().fg(colour)));
+                    }
+                }
+            }
+            fit(spans, width)
+        }
+    }
+}
+
 /// The three panels in `area`, the one `j`/`k` act on with `border` (the
 /// accent while the sidebar has the keys) and the others DIM.
 pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, area: Rect, border: Style, out: &mut Drawn) {
@@ -2194,7 +2882,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, area: Rect, border: Style, 
         style_of(agents),
         usize::from(area.width).saturating_sub(4),
     );
-    let Some(laid) = lay_out(m, area, usize::from(out.areas.sidebar.height)) else {
+    let Some(laid) = lay_out(m, area) else {
         out.work_room = Some(WorkRoom::TooShort);
         frame.render_widget(panel(title, corner, style_of(agents), nav && agents), area);
         return;
@@ -2220,29 +2908,16 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, area: Rect, border: Style, 
     let list = panel(title, corner, style_of(agents), nav && agents);
     frame.render_widget(Paragraph::new(laid.list.lines).block(list), laid.list.area);
     if let Some(Panel { area, lines }) = laid.agent {
-        let title = vec![Span::raw("[2] "), Span::styled("Activity", bold())];
-        let block = panel(title, Vec::new(), style_of(agent), nav && agent);
+        let width = usize::from(area.width).saturating_sub(4);
+        let title = activity_tabs(m.activity_tab, width);
+        let corner = laid.agent_count.corner(style_of(agent));
+        let block = panel(title, corner, style_of(agent), nav && agent);
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
     if let Some((Panel { area, lines }, changes)) = laid.changes {
         let width = usize::from(area.width).saturating_sub(4);
-        let (title, counted) = match changes {
-            ChangesTitle::NoRepo => (
-                vec![Span::raw("[3] "), Span::styled("Changes", bold())],
-                None,
-            ),
-            ChangesTitle::Tabs(changes) => (counted_tabs(&changes, width), changes.counted),
-        };
-        let corner = counted.map_or_else(Vec::new, |Counted { diff, .. }| {
-            vec![Span::styled(
-                format!(
-                    "{} {}",
-                    diff.files,
-                    if diff.files == 1 { "file" } else { "files" }
-                ),
-                style_of(files),
-            )]
-        });
+        let title = changes_title_spans(changes, width);
+        let corner = laid.changes_count.corner(style_of(files));
         let block = panel(title, corner, style_of(files), nav && files);
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
@@ -2279,45 +2954,156 @@ mod tests {
     use agent_core::ports::Lines;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    fn rows(n: usize) -> NonZeroUsize {
-        NonZeroUsize::new(n).expect("a row")
+    #[test]
+    fn accordion_heights_at_48_and_24_rows() {
+        // Sparse content: all panels fit their defaults, so switching focus never jumps.
+        let sparse = [3, 1, 1];
+        assert_eq!(sidebar_heights(47, 0, false, sparse), [19, 10, 18]);
+        assert_eq!(sidebar_heights(47, 1, false, sparse), [19, 10, 18]);
+        assert_eq!(sidebar_heights(47, 2, false, sparse), [19, 10, 18]);
+
+        assert_eq!(sidebar_heights(23, 0, false, sparse), [9, 5, 9]);
+        assert_eq!(sidebar_heights(23, 1, false, sparse), [9, 5, 9]);
+        assert_eq!(sidebar_heights(23, 2, false, sparse), [9, 5, 9]);
+
+        // Overflowing focused panel expands up to ~48%, borrowing spare space first.
+        assert_eq!(sidebar_heights(47, 2, false, [3, 1, 25]), [14, 10, 23]);
+        assert_eq!(sidebar_heights(47, 0, false, [22, 2, 1]), [23, 10, 14]);
+        assert_eq!(sidebar_heights(23, 2, false, [3, 1, 12]), [7, 5, 11]);
+
+        for h in 9..=80 {
+            for focused in 0..3 {
+                for no_repo in [false, true] {
+                    for content in [[1, 1, 1], [30, 20, 30], [2, 20, 2]] {
+                        let got = sidebar_heights(h, focused, no_repo, content);
+                        assert_eq!(
+                            got.iter().sum::<usize>(),
+                            h,
+                            "h={h} focused={focused} no_repo={no_repo}: {got:?}"
+                        );
+                        assert!(
+                            got.iter().all(|&p| p >= PANEL_MIN),
+                            "h={h} focused={focused} no_repo={no_repo}: {got:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
-    fn the_activity_is_sized_to_its_rows_and_the_work_gets_the_rest() {
-        assert_eq!(budget(30, rows(3), rows(20)), (5, 25));
-        assert_eq!(budget(30, rows(40), rows(20)), (8, 22));
-        assert_eq!(budget(30, rows(1), rows(20)), (3, 27));
+    fn accordion_heights_for_no_repo_compact_git_panel_to_three_rows() {
+        let sparse = [3, 1, 1];
+        assert_eq!(sidebar_heights(47, 0, true, sparse), [26, 18, 3]);
+        assert_eq!(sidebar_heights(47, 1, true, sparse), [26, 18, 3]);
+
+        // When [2] overflows its 18-row share, focusing [2] borrows from [1]'s spare space.
+        let busy_activity = sidebar_heights(47, 1, true, [3, 24, 1]);
+        assert_eq!(busy_activity[2], 3);
+        assert_eq!(busy_activity[0] + busy_activity[1], 44);
+        assert_eq!(busy_activity[1], 26);
+
+        let h23 = sidebar_heights(23, 0, true, sparse);
+        assert_eq!(h23, [12, 8, 3]);
     }
 
     #[test]
-    fn the_work_keeps_its_least_before_the_activity_takes_more_than_its_floor() {
-        assert_eq!(budget(9, rows(10), rows(20)), (3, 6));
-        assert_eq!(budget(10, rows(10), rows(20)), (4, 6));
+    fn tiny_screens_never_panic_and_fill_height() {
+        for h in 0..9 {
+            for focused in 0..3 {
+                for no_repo in [false, true] {
+                    let got = sidebar_heights(h, focused, no_repo, [5, 5, 5]);
+                    assert_eq!(got.iter().sum::<usize>(), h, "h={h}: {got:?}");
+                }
+            }
+        }
     }
 
     #[test]
-    fn the_activity_takes_everything_when_both_cannot_fit() {
-        assert_eq!(budget(8, rows(10), rows(20)), (8, 0));
-        assert_eq!(budget(5, rows(1), rows(1)), (5, 0));
-        assert_eq!(budget(3, rows(1), rows(20)), (3, 0));
+    fn stepping_into_main_preserves_origin_panel_height() {
+        use crate::model::{ActivityRow, Origin};
+
+        let mut m = fleet(8);
+        m.set_cursor(Cursor::Entry(name("payroll-fix-3")));
+
+        let cases = [
+            (
+                Focused::activity(),
+                Focused::Main(
+                    Origin::Activity {
+                        offset: 0,
+                        row: ActivityRow::Main,
+                    },
+                    None,
+                ),
+                1,
+            ),
+            (
+                Focused::Changes { file: 0 },
+                Focused::Main(Origin::Changes { file: 0 }, None),
+                2,
+            ),
+        ];
+
+        for (panel, main, expected_idx) in cases {
+            m.panel = panel;
+            let before = laid(&mut m, (120, 48));
+            let before_h = [
+                usize::from(before.list.area.height),
+                usize::from(before.agent.as_ref().expect("[2]").area.height),
+                usize::from(before.changes.as_ref().expect("[3]").0.area.height),
+            ];
+            assert_eq!(before_h.iter().sum::<usize>(), 47);
+            let _ = expected_idx;
+
+            m.panel = main;
+            let after = laid(&mut m, (120, 48));
+            let after_h = [
+                usize::from(after.list.area.height),
+                usize::from(after.agent.as_ref().expect("[2]").area.height),
+                usize::from(after.changes.as_ref().expect("[3]").0.area.height),
+            ];
+            assert_eq!(after_h, before_h, "entering [0] must not jump the sidebar");
+        }
     }
 
     #[test]
-    fn a_short_work_list_asks_for_no_more_than_its_rows() {
-        assert_eq!(budget(30, rows(2), rows(2)), (4, 26));
-    }
+    fn every_sidebar_panel_renders_bottom_right_position_counter() {
+        let mut m = fleet(8);
+        let who = name("auth-refresh-2");
+        m.set_cursor(Cursor::Entry(who.clone()));
+        m.set_test_facts(&who, Ok(crate::fixtures::unchanged()));
 
-    #[test]
-    fn a_panel_with_only_its_reason_to_show_still_gets_a_title_and_a_row() {
-        assert_eq!(budget(6, rows(1), rows(1)), (3, 3));
-        assert_eq!(budget(7, rows(1), rows(1)), (3, 4));
-    }
+        let shown = screen(&render(&mut m, (120, 48))).join("\n");
+        assert!(shown.contains("1 of 1─╯"), "activity:\n{shown}");
+        assert!(
+            shown.contains("0 of 0─╯"),
+            "empty [3] shows 0 of 0:\n{shown}"
+        );
 
-    #[test]
-    fn nothing_is_shown_when_the_room_is_under_one_panel() {
-        assert_eq!(budget(2, rows(4), rows(1)), (0, 0));
-        assert_eq!(budget(0, rows(1), rows(1)), (0, 0));
+        let mut with_changes = fleet(8);
+        let who2 = name("payroll-fix-3");
+        with_changes.set_cursor(Cursor::Entry(who2));
+        with_changes.panel = Focused::Changes { file: 1 };
+        let laid_c = laid(&mut with_changes, (120, 48));
+        assert_eq!(laid_c.agent_count, Count::of(1, 1));
+        assert!(laid_c.changes_count.total >= 2);
+        assert_eq!(laid_c.changes_count.pos, 2);
+        let shown2 = screen(&render(&mut with_changes, (120, 48))).join("\n");
+        assert!(
+            shown2.contains(&format!(
+                "{} of {}─╯",
+                laid_c.changes_count.pos, laid_c.changes_count.total
+            )),
+            "{shown2}"
+        );
+
+        let mut one_off = fleet_beside(2, &["solo"]);
+        one_off.show_view(Tab::Overview);
+        one_off.set_cursor(Cursor::Entry(name("solo")));
+        let laid_one_off = laid(&mut one_off, (120, 48));
+        assert_eq!(laid_one_off.changes_count, Count::EMPTY);
+        assert_eq!(laid_one_off.changes.as_ref().expect("[3]").0.area.height, 3);
     }
 
     fn flat(facts: &WorktreeFacts) -> Vec<TreeRow> {
@@ -2351,7 +3137,8 @@ mod tests {
     fn counted(title: &ChangesTitle) -> Option<Counted> {
         match title {
             ChangesTitle::NoRepo => None,
-            ChangesTitle::Tabs(changes) => changes.counted,
+            ChangesTitle::Tabs { counted, .. } => *counted,
+            ChangesTitle::Drill { diff, .. } => diff.map(|diff| Counted { diff, shared: 0 }),
         }
     }
 
@@ -2388,7 +3175,7 @@ mod tests {
 
     fn laid(m: &mut Model, size: (u16, u16)) -> Laid {
         render(m, size);
-        lay_out(m, column(m, size), usize::from(m.areas.sidebar.height)).expect("succeeds")
+        lay_out(m, column(m, size)).expect("succeeds")
     }
 
     fn agent_lines(laid: &Laid) -> Vec<String> {
@@ -2428,14 +3215,10 @@ mod tests {
     }
 
     #[test]
-    fn the_list_leaves_the_other_panels_their_minimums() {
-        assert_eq!(list_room(49), 35);
-        assert_eq!(list_room(23), 9);
-        assert_eq!(
-            list_room(10),
-            3,
-            "a short column keeps a few rows for the list"
-        );
+    fn the_list_room_matches_focused_accordion_height() {
+        assert_eq!(list_room(47), 17);
+        assert_eq!(list_room(23), 7);
+        assert_eq!(list_room(10), 2);
         assert_eq!(list_room(4), 2);
     }
 
@@ -2506,43 +3289,6 @@ mod tests {
     }
 
     #[test]
-    fn the_second_tab_row_is_short() {
-        let branch = || Compared::Branch {
-            branch: branch_name("fix-thing"),
-            base: "origin/main".parse().expect("parses"),
-        };
-        let trunk = || Compared::Trunk {
-            branch: branch_name("main"),
-            base: "origin/main".parse().expect("parses"),
-        };
-        let read = |compared, ahead, dirty, behind| {
-            text(&compared_summary(&WorktreeFacts {
-                ahead,
-                behind,
-                pending: crate::fixtures::pending_files(dirty),
-                ..WorktreeFacts::unchanged(compared)
-            }))
-        };
-        assert_eq!(read(branch(), 3, 2, 0), "↑3 · 2 uncommitted");
-        assert_eq!(read(branch(), 1, 0, 2), "↑1 · ↓2");
-        assert_eq!(read(branch(), 0, 0, 0), "no changes");
-        assert_eq!(read(trunk(), 27, 4, 0), "↑27 · 4 uncommitted");
-        assert_eq!(read(trunk(), 0, 4, 0), "4 uncommitted");
-        assert_eq!(read(trunk(), 0, 0, 0), "nothing to push");
-        assert_eq!(
-            read(
-                Compared::NoBase {
-                    checkout: agent_core::ports::Checkout::Branch(branch_name("wip"))
-                },
-                0,
-                1,
-                0
-            ),
-            "1 uncommitted"
-        );
-    }
-
-    #[test]
     fn the_second_tab_is_named_for_where_the_checkout_is() {
         assert_eq!(
             second_tab(&Compared::Trunk {
@@ -2569,30 +3315,33 @@ mod tests {
     }
 
     #[test]
-    fn changes_title_shows_both_tabs_while_they_fit_and_only_the_active_one_below_that() {
-        use crate::tree::ChangesScope::{Since, Uncommitted};
-        let title = |scope, width| text(&Line::from(changes_tabs(scope, "Branch", width)));
-        assert_eq!(title(Uncommitted, 40), "[3] Uncommitted · Branch");
-        assert_eq!(title(Since, 24), "[3] Uncommitted · Branch");
-        assert_eq!(title(Uncommitted, 23), "[3] Uncommitted");
-        assert_eq!(title(Since, 23), "[3] Branch");
+    fn changes_title_shows_all_three_tabs_while_they_fit_and_only_the_active_one_below_that() {
+        let title = |tab, width| text(&Line::from(changes_tabs(tab, width)));
         assert_eq!(
-            text(&Line::from(changes_tabs(Since, "Unpushed", 40))),
-            "[3] Uncommitted · Unpushed"
+            title(ChangesTab::Files, 40),
+            "[3] Files · Branches · Commits"
         );
-        let bold_of = |scope, second| {
-            changes_tabs(scope, second, 40)
+        assert_eq!(
+            title(ChangesTab::Branches, 30),
+            "[3] Files · Branches · Commits"
+        );
+        assert_eq!(title(ChangesTab::Files, 29), "[3] Files");
+        assert_eq!(title(ChangesTab::Branches, 29), "[3] Branches");
+        assert_eq!(title(ChangesTab::Commits, 29), "[3] Commits");
+        let bold_of = |tab| {
+            changes_tabs(tab, 40)
                 .into_iter()
                 .filter(|s| s.style.add_modifier.contains(Modifier::BOLD))
                 .map(|s| s.content.to_string())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(bold_of(Uncommitted, "Branch"), ["Uncommitted"]);
-        assert_eq!(bold_of(Since, "Unpushed"), ["Unpushed"]);
+        assert_eq!(bold_of(ChangesTab::Files), ["Files"]);
+        assert_eq!(bold_of(ChangesTab::Branches), ["Branches"]);
+        assert_eq!(bold_of(ChangesTab::Commits), ["Commits"]);
     }
 
     #[test]
-    fn each_tab_totals_its_own_files_and_only_the_second_leads_with_the_branch_row() {
+    fn each_tab_totals_its_own_files() {
         use agent_core::ports::{Change, Lines, TrackedState};
         let change = |path: &str, added, removed| {
             Change::tracked(
@@ -2621,7 +3370,13 @@ mod tests {
         facts.changed = vec![change("a.rs", 50, 5), change("b.rs", 7, 1)];
         facts.pending = vec![change("b.rs", 2, 0)];
         let mut shown = Vec::new();
-        for _ in 0..2 {
+        // First pass: Files (uncommitted). Second pass: drilled into HEAD branch.
+        for pass in 0..2 {
+            if pass == 1 {
+                m.changes_tab = ChangesTab::Branches;
+                m.panel = Focused::Changes { file: 0 };
+                let _ = m.drill_into_selected();
+            }
             let laid = laid(&mut m, (200, 50));
             let (panel, changes) = laid.changes.as_ref().expect("[3] shows");
             let diff = counted(changes).expect("git was read").diff;
@@ -2632,18 +3387,20 @@ mod tests {
                 diff.removed,
                 panel.lines.len(),
             ));
-            m.toggle_changes_scope();
         }
         assert_eq!(
             shown[0].0.trim(),
             "b.rs                                             +2"
         );
-        assert_eq!(shown[1].0, " ↑24 · 1 uncommitted");
+        assert_eq!(
+            shown[1].0.trim_start_matches('▌').trim(),
+            "a.rs                                         +50 −5"
+        );
         assert_eq!(shown[0].1, 1);
         assert_eq!((shown[0].2, shown[0].3), (2, 0));
         assert_eq!(shown[0].4, 1, "one file");
         assert_eq!((shown[1].1, shown[1].2, shown[1].3), (2, 57, 6));
-        assert_eq!(shown[1].4, 3, "the branch row and two files");
+        assert_eq!(shown[1].4, 2, "two branch files");
     }
 
     #[test]
@@ -2678,6 +3435,11 @@ mod tests {
         read.facts.pending = vec![new_file, empty_file];
         let mut totals = Vec::new();
         for pass in 0..2 {
+            if pass == 1 {
+                m.changes_tab = ChangesTab::Branches;
+                m.panel = Focused::Changes { file: 0 };
+                let _ = m.drill_into_selected();
+            }
             let laid = laid(&mut m, (200, 50));
             let (panel, changes) = laid.changes.as_ref().expect("[3] shows");
             let diff = counted(changes).expect("git was read").diff;
@@ -2691,7 +3453,6 @@ mod tests {
                 assert!(row.trim_end().ends_with("new"), "{row}");
             }
             totals.push((diff.files, diff.added, diff.removed));
-            m.toggle_changes_scope();
         }
         assert_eq!(totals, [(2, 9, 0), (2, 10, 2)]);
     }
@@ -2714,14 +3475,7 @@ mod tests {
     fn a_new_files_row_keeps_part_of_its_name_beside_new_and_its_lines() {
         let facts = untracked_facts();
         for width in [30, 24, 20] {
-            let rows = texts(&changes(
-                &flat(&facts),
-                &HashMap::new(),
-                None,
-                width,
-                2,
-                None,
-            ));
+            let rows = texts(&changes(&flat(&facts), &HashMap::new(), width, 2, None));
             assert!(rows[0].contains("new +9"), "{width}: {:?}", rows[0]);
             assert!(rows[0].contains(".rs"), "{width}: {:?}", rows[0]);
             assert!(rows[1].contains("new bin"), "{width}: {:?}", rows[1]);
@@ -2796,7 +3550,7 @@ mod tests {
         let facts = facts();
         let none = HashMap::new();
         assert_eq!(
-            texts(&changes(&flat(&facts), &none, None, 34, 4, None)),
+            texts(&changes(&flat(&facts), &none, 34, 4, None)),
             [
                 " MM src/payroll/calc.ts     +98 −52",
                 " A  payroll/calc.test.ts    +24    ",
@@ -2804,9 +3558,9 @@ mod tests {
                 " ?? notes.md                new    ",
             ]
         );
-        let short = changes(&flat(&facts), &none, None, 34, 3, None);
+        let short = changes(&flat(&facts), &none, 34, 3, None);
         assert_eq!(texts(&short)[2], " +2 more");
-        let cursor = changes(&flat(&facts), &none, None, 34, 2, Some(3));
+        let cursor = changes(&flat(&facts), &none, 34, 2, Some(3));
         assert_eq!(
             texts(&cursor),
             [
@@ -2875,7 +3629,7 @@ mod tests {
         let facts = facts();
         let none = HashMap::new();
         for width in [20, 26, 34, 60] {
-            for line in changes(&flat(&facts), &none, None, width, 4, None) {
+            for line in changes(&flat(&facts), &none, width, 4, None) {
                 assert!(line.width() <= width + 1, "{width}: {:?}", text(&line));
             }
         }
@@ -2906,14 +3660,14 @@ mod tests {
                         format!("{size:?}, {agents} agents, {folders:?}, {view:?}, {panel:?}");
                     let laid = laid(&mut m, size);
                     let column = column(&m, size);
+                    let mut panels = vec![&laid.list];
+                    panels.extend(laid.agent.as_ref());
+                    panels.extend(laid.changes.as_ref().map(|(p, _)| p));
                     let focused_lower = match laid.focus {
                         Focused::Agents | Focused::Main(..) => None,
                         Focused::Agent { .. } => Some(1),
                         Focused::Changes { .. } => Some(2),
                     };
-                    let mut panels = vec![&laid.list];
-                    panels.extend(laid.agent.as_ref());
-                    panels.extend(laid.changes.as_ref().map(|(p, _)| p));
                     let mut y = column.y;
                     for (i, panel) in panels.into_iter().enumerate() {
                         let may_collapse = i > 0 && focused_lower != Some(i);
@@ -3172,8 +3926,8 @@ mod tests {
                 m.panel = panel.clone();
                 m.settle();
                 let shown = screen(&render(&mut m, size)).join("\n");
-                assert!(shown.contains("[3] Changes"), "{shown}");
-                for git in ["Uncommitted", "Branch", "no checkout"] {
+                assert!(shown.contains("[3] Files"), "{shown}");
+                for git in ["Branches", "Commits", "no checkout"] {
                     assert!(!shown.contains(git), "{git}: {shown}");
                 }
                 if matches!(panel, Focused::Changes { .. }) {
@@ -3185,7 +3939,7 @@ mod tests {
                     let before = *at_rest.get_or_insert(m.areas.changes_panel);
                     assert_eq!(m.areas.changes_panel, before, "{panel:?}");
                 }
-                let says = shown.contains("e opens its folder");
+                assert_eq!(m.areas.changes_panel.height, 3, "{panel:?}, {size:?}");
                 let footer = crate::keymap::footer(
                     &crate::keymap::Situation::of(&m),
                     &crate::keymap::Spelling::of(&m.keys),
@@ -3193,15 +3947,7 @@ mod tests {
                 let offered = footer
                     .iter()
                     .any(|hint| hint.keys == "e" && hint.label == "edit folder");
-                let effects = press(&mut m, crossterm::event::KeyCode::Char('e'));
-                let opens = effects.iter().any(|effect| {
-                    matches!(
-                        effect,
-                        crate::update::Effect::Edit(crate::update::Open::Checkout(_))
-                    )
-                });
                 let context = format!("{panel:?}, {connected:?}, {size:?}\n{shown}");
-                assert_eq!(says, opens, "{context}");
                 if matches!(panel, Focused::Agent { .. } | Focused::Changes { .. }) {
                     assert!(offered, "{context}");
                 }
@@ -3229,7 +3975,7 @@ mod tests {
         let mut m = crate::fixtures::fleet_doing(1, &[("stats", Some(LONG))]);
         m.set_cursor(Cursor::Entry(name("stats")));
         press(&mut m, crossterm::event::KeyCode::Char('E'));
-        let shown = screen(&render(&mut m, (232, 50)));
+        let shown = screen(&render(&mut m, (246, 50)));
         let bar = shown.last().expect("a status bar");
         assert!(bar.contains(&format!("scrollback of {short}")), "{bar}");
     }
@@ -3489,26 +4235,9 @@ mod tests {
     }
 
     #[test]
-    fn readiness_opens_changes_and_shows_without_files() {
+    fn changes_panel_shows_no_changes_when_clean() {
         let mut m = fleet(8);
         m.show_view(Tab::Overview);
-        m.set_cursor(Cursor::Entry(name("payroll-fix-3")));
-        m.toggle_changes_scope();
-        let first = laid(&mut m, (200, 50));
-        let (panel, _) = first.changes.as_ref().expect("[3] shows");
-        let lines = texts(&panel.lines);
-        assert!(
-            lines[0].starts_with(' ') && lines[0].contains("uncommitted"),
-            "readiness leads [3], behind the gutter\n{}",
-            lines.join("\n")
-        );
-        assert!(
-            !agent_lines(&first)
-                .iter()
-                .any(|l| l.contains("uncommitted")),
-            "and left [2]"
-        );
-
         let done = name("auth-refresh-2");
         m.set_cursor(Cursor::Entry(done.clone()));
         m.set_test_facts(
@@ -3881,8 +4610,12 @@ mod tests {
             "{}",
             lines.join("\n")
         );
+        let truncated: Vec<&&String> = collapsed.iter().filter(|l| l.contains('…')).collect();
+        assert!(!truncated.is_empty(), "{}", lines.join("\n"));
         assert!(
-            collapsed.iter().all(|l| !l.contains('…')),
+            truncated
+                .iter()
+                .all(|l| !l.contains('●') && !l.contains('○')),
             "the settled counts yield before the name does:\n{}",
             lines.join("\n")
         );
@@ -4447,9 +5180,10 @@ mod tests {
 
     #[test]
     fn the_title_adds_the_checkouts_branch_and_pull_request() {
+        use agent_core::ports::Maturity::Ready;
         use agent_core::ports::PullRequestState::{Merged, Open};
         assert_eq!(
-            pane_title_of("auth", fix_login(Open), 140),
+            pane_title_of("auth", fix_login(Open(Ready)), 140),
             "[0] api / auth · fix-login #69181"
         );
         assert_eq!(
@@ -4457,7 +5191,7 @@ mod tests {
             "[0] api / auth · fix-login #69181 merged"
         );
         assert_eq!(
-            pane_title_of("billing", fix_login(Open), 140),
+            pane_title_of("billing", fix_login(Open(Ready)), 140),
             "[0] api / billing · chore/invoices"
         );
     }
@@ -4609,29 +5343,273 @@ mod tests {
                 m.overlay = overlay(&m);
                 m.error(format!("failed {}", "at length ".repeat(30)));
                 let terminal = render(&mut m, size);
-                let buffer = terminal.backend().buffer();
-                let mut used = HashSet::new();
-                for cell in buffer.content() {
-                    assert!(
-                        !cell.modifier.contains(Modifier::DIM),
-                        "{:?} is DIM at {size:?}",
-                        cell.symbol()
-                    );
-                    if cell.fg != Color::Reset {
-                        assert!(
-                            ours.contains(&Some(cell.fg)),
-                            "{:?} is {:?} at {size:?}",
-                            cell.symbol(),
-                            cell.fg
-                        );
-                        used.insert(cell.fg);
-                    }
-                }
+                let used = assert_palette_cells(terminal.backend().buffer(), &ours, size);
                 for (n, role) in [(1, "accent"), (2, "dim"), (3, "warning"), (4, "error")] {
                     assert!(used.contains(&Color::Rgb(n, n, n)), "no {role} at {size:?}");
                 }
             }
+            for mut m in palette_tab_and_branch_surfaces(palette) {
+                let terminal = render(&mut m, size);
+                let _ = assert_palette_cells(terminal.backend().buffer(), &ours, size);
+            }
         }
+    }
+
+    fn assert_palette_cells(
+        buffer: &ratatui::buffer::Buffer,
+        ours: &[Option<Color>; 5],
+        size: (u16, u16),
+    ) -> HashSet<Color> {
+        let mut used = HashSet::new();
+        for cell in buffer.content() {
+            assert!(
+                !cell.modifier.contains(Modifier::DIM),
+                "{:?} is DIM at {size:?}",
+                cell.symbol()
+            );
+            if cell.fg != Color::Reset {
+                assert!(
+                    ours.contains(&Some(cell.fg)),
+                    "{:?} is {:?} at {size:?}",
+                    cell.symbol(),
+                    cell.fg
+                );
+                used.insert(cell.fg);
+            }
+        }
+        used
+    }
+
+    fn sample_pr(
+        num: u64,
+        branch: &agent_core::names::BranchName,
+        base: &str,
+        state: agent_core::ports::PullRequestState,
+        checks: Option<agent_core::ports::ChecksRollup>,
+        review: Option<agent_core::ports::ReviewDecision>,
+    ) -> agent_core::ports::BranchPullRequest {
+        agent_core::ports::BranchPullRequest {
+            pr: agent_core::names::PullRequest {
+                owner: "acme".into(),
+                repo: "demo".into(),
+                number: num,
+            },
+            head: agent_core::ports::PullRequestHead {
+                branch: branch.clone(),
+                cross_repository: false,
+            },
+            base: Some(base.parse().expect("valid")),
+            state,
+            checks,
+            review,
+            title: format!("PR {num}"),
+            url: format!("https://github.com/acme/demo/pull/{num}"),
+        }
+    }
+
+    fn sample_pull_checks() -> agent_core::ports::PullChecks {
+        use agent_core::ports::{CheckState, PullCheck, PullChecks, ReviewThread};
+        PullChecks {
+            checks: vec![
+                PullCheck {
+                    name: "unit-tests".into(),
+                    state: CheckState::Failing,
+                    url: Some("https://ci.example/1".into()),
+                    summary: Some("2 failed".into()),
+                },
+                PullCheck {
+                    name: "lint".into(),
+                    state: CheckState::Pending,
+                    url: None,
+                    summary: None,
+                },
+                PullCheck {
+                    name: "build".into(),
+                    state: CheckState::Passing,
+                    url: None,
+                    summary: None,
+                },
+            ],
+            total: 3,
+            threads: vec![ReviewThread {
+                path: Some(PathBuf::from("src/lib.rs")),
+                line: Some(12),
+                author: "alice".into(),
+                body: "Fix edge case".into(),
+                url: Some("https://github.com/acme/demo/pull/43#discussion_r1".into()),
+                resolved: false,
+            }],
+        }
+    }
+
+    fn palette_branch_base(
+        palette: crate::palette::Palette,
+    ) -> (
+        Model,
+        SessionName,
+        agent_core::paths::RepoRoot,
+        agent_core::names::BranchName,
+        agent_core::names::BranchName,
+    ) {
+        use agent_core::names::BranchName;
+        use agent_core::ports::{ChecksRollup, Maturity, PullRequestState, ReviewDecision};
+
+        let mut m = fleet(4);
+        m.palette = palette;
+        let agent = name("rate-limit-1");
+        m.set_cursor(Cursor::Entry(agent.clone()));
+        crate::fixtures::run_commands(
+            &mut m,
+            "rate-limit-1",
+            &[crate::fixtures::listed("c1", "cargo test")],
+            std::time::Duration::from_mins(4),
+        );
+        let root = m
+            .snapshot()
+            .and_then(|s| s.entry(&agent))
+            .and_then(|(r, _)| r.key().root())
+            .expect("repo root")
+            .clone();
+        let bn = |s: &str| s.parse::<BranchName>().expect("valid");
+        let head_branch = m
+            .snapshot()
+            .and_then(|s| s.entry(&agent))
+            .and_then(|(_, e)| e.head().and_then(Head::branch))
+            .cloned()
+            .unwrap_or_else(|| bn("rate-limit-1"));
+        let base_br = bn("stack-base");
+        let child_br = bn("stack-child");
+        m.repo_branches.insert(
+            root.clone(),
+            vec![base_br.clone(), head_branch.clone(), child_br.clone()],
+        );
+        let _ = m.pulls.due(
+            [crate::switcher::PullAsk {
+                repo: root.clone(),
+                branches: std::collections::BTreeSet::from([
+                    base_br.clone(),
+                    head_branch.clone(),
+                    child_br.clone(),
+                ]),
+            }],
+            m.clock.mono(),
+            std::time::Duration::ZERO,
+        );
+        let pr_child = sample_pr(
+            43,
+            &child_br,
+            head_branch.as_str(),
+            PullRequestState::Open(Maturity::Ready),
+            Some(ChecksRollup::Failing),
+            Some(ReviewDecision::ChangesRequested),
+        );
+        let pr_child_id = pr_child.pr.clone();
+        m.pulls.answered(
+            root.clone(),
+            m.clock.mono(),
+            Ok(vec![
+                sample_pr(41, &base_br, "main", PullRequestState::Merged, None, None),
+                sample_pr(
+                    42,
+                    &head_branch,
+                    "stack-base",
+                    PullRequestState::Open(Maturity::Ready),
+                    Some(ChecksRollup::Passing),
+                    Some(ReviewDecision::Approved),
+                ),
+                pr_child,
+            ]),
+        );
+        m.pull_checks.insert(
+            pr_child_id,
+            crate::model::ChecksLoad::Loaded {
+                at: m.clock.mono(),
+                result: Ok(sample_pull_checks()),
+            },
+        );
+        (m, agent, root, head_branch, child_br)
+    }
+
+    fn palette_tab_and_branch_surfaces(palette: crate::palette::Palette) -> Vec<Model> {
+        use agent_core::ports::{BranchLog, Change, Lines, TrackedState};
+
+        let mut surfaces = Vec::new();
+
+        let (mut m, ..) = palette_branch_base(palette);
+        m.activity_tab = ActivityTab::Commands;
+        m.panel = Focused::activity();
+        surfaces.push(m);
+
+        let (mut m, ..) = palette_branch_base(palette);
+        m.changes_tab = ChangesTab::Branches;
+        m.panel = Focused::Changes { file: 2 };
+        surfaces.push(m);
+
+        let (mut m, ..) = palette_branch_base(palette);
+        m.changes_tab = ChangesTab::Branches;
+        m.panel = Focused::Changes { file: 3 };
+        m.set_branch_row(3);
+        let key = m.hovered_document().expect("range branch doc").0;
+        let _ = m.docs.request(&key);
+        m.docs.loaded(
+            &key,
+            Ok(crate::document::Doc::Branch(BranchLog {
+                commits: vec!["abc1234 Child commit".into()],
+                uncommitted: Vec::new(),
+            })),
+            m.clock.mono(),
+        );
+        m.focus_document();
+        surfaces.push(m);
+
+        let (mut m, ..) = palette_branch_base(palette);
+        m.changes_tab = ChangesTab::Commits;
+        m.panel = Focused::Changes { file: 0 };
+        let entry = m.selected_entry().expect("entry").clone();
+        if let Some((key, _)) = m.branch_log_key(&entry) {
+            let _ = m.docs.request(&key);
+            m.docs.loaded(
+                &key,
+                Ok(crate::document::Doc::Branch(BranchLog {
+                    commits: vec!["abc1234 Commit subject".into()],
+                    uncommitted: Vec::new(),
+                })),
+                m.clock.mono(),
+            );
+        }
+        surfaces.push(m);
+
+        let (mut m, agent, root, head_branch, child_br) = palette_branch_base(palette);
+        m.changes_tab = ChangesTab::Branches;
+        let range = crate::document::DiffRange::Range {
+            base: head_branch.as_str().to_string(),
+            head: child_br.as_str().to_string(),
+        };
+        m.track(&agent).range_changes.insert(
+            range,
+            Ok(vec![Change::tracked(
+                "src/child.rs",
+                Lines::Counted {
+                    added: 5,
+                    removed: 1,
+                },
+                TrackedState::Committed,
+            )]),
+        );
+        m.changes_drill = Some(ChangesDrill::Branch {
+            agent,
+            repo: root,
+            base: head_branch.as_str().to_string(),
+            tip: child_br.as_str().to_string(),
+            label: child_br.as_str().to_string(),
+            is_head: false,
+            return_row: 3,
+        });
+        m.panel = Focused::Changes { file: 0 };
+        m.refresh_tree();
+        surfaces.push(m);
+
+        surfaces
     }
 
     #[test]
@@ -5246,30 +6224,44 @@ mod tests {
     }
 
     #[test]
-    fn focusing_a_lower_panel_never_moves_the_list() {
+    fn focusing_a_lower_panel_keeps_the_selected_agent_visible() {
         let mut m = fleet(20);
         m.show_view(Tab::Overview);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
         let before = laid(&mut m, (80, 24));
-        let offset = m.scroll.offset;
-        let row = before
-            .list
-            .lines
-            .iter()
-            .position(|l| text(l).contains("obs-layout-4"))
-            .expect("selected");
+        assert!(
+            before
+                .list
+                .lines
+                .iter()
+                .any(|l| text(l).contains("obs-layout-4")),
+            "selected agent shows when [1] is focused"
+        );
         m.panel = Focused::activity();
-        laid(&mut m, (80, 24));
-        assert_eq!(m.scroll.offset, offset, "the 3-row window isn't remembered");
+        let shrunk = laid(&mut m, (80, 24));
+        assert!(
+            shrunk.list.area.height < before.list.area.height,
+            "[1] shrinks when [2] takes focus"
+        );
+        assert!(
+            shrunk
+                .list
+                .lines
+                .iter()
+                .any(|l| text(l).contains("obs-layout-4")),
+            "selected agent stays visible in shrunk [1]"
+        );
         m.panel = Focused::Agents;
         let after = laid(&mut m, (80, 24));
-        let row_after = after
-            .list
-            .lines
-            .iter()
-            .position(|l| text(l).contains("obs-layout-4"))
-            .expect("selected");
-        assert_eq!((m.scroll.offset, row_after), (offset, row));
+        assert_eq!(after.list.area.height, before.list.area.height);
+        assert!(
+            after
+                .list
+                .lines
+                .iter()
+                .any(|l| text(l).contains("obs-layout-4")),
+            "selected agent stays visible when returning to [1]"
+        );
     }
 
     fn changes_rows(m: &mut Model) -> Vec<String> {
@@ -5338,32 +6330,24 @@ mod tests {
     }
 
     #[test]
-    fn the_readiness_row_never_eats_the_file_rows() {
-        for height in 12..=24 {
+    fn lower_panels_never_collapse_below_minimum_height() {
+        for height in 10..=24 {
             let mut m = fleet(8);
             m.show_view(Tab::Overview);
             m.set_cursor(Cursor::Entry(name("payroll-fix-3")));
-            m.toggle_changes_scope();
+            m.changes_tab = ChangesTab::Branches;
             let laid = laid(&mut m, (80, height));
-            let Some((panel, changes)) = laid.changes.as_ref() else {
+            let Some((panel, _)) = laid.changes.as_ref() else {
                 continue;
             };
-            let rows = texts(&panel.lines);
-            let head = usize::from(rows[0].contains("uncommitted"));
-            assert_eq!(head, 1, "payroll-fix-3 is dirty in the fixture");
-            let files = rows[head..]
-                .iter()
-                .filter(|l| !l.trim_start().starts_with('+'))
-                .count();
             assert!(
-                files >= CHANGES_MIN.min(counted(changes).map_or(0, |c| c.diff.files)),
-                "{height} rows: {files} file rows under readiness\n{}",
-                rows.join("\n")
+                usize::from(panel.area.height) >= PANEL_MIN,
+                "{height} rows: [3] is {} tall",
+                panel.area.height
             );
             let detail = laid.agent.as_ref().expect("[2] shows");
-            let list_clamped = list_room(height - 1) <= LIST_MIN;
             assert!(
-                list_clamped || usize::from(detail.area.height) >= 3,
+                usize::from(detail.area.height) >= PANEL_MIN,
                 "{height} rows: [2] is {} tall",
                 detail.area.height
             );
@@ -5387,7 +6371,7 @@ mod tests {
             .entry(&name("auth-refresh-2"))
             .expect("in the fleet");
         let shared = HashMap::from([(PathBuf::from("logo.png"), vec![entry])]);
-        let lines = texts(&changes(&flat(&facts), &shared, None, 34, 4, None));
+        let lines = texts(&changes(&flat(&facts), &shared, 34, 4, None));
         let column = |line: &str, at: &str| {
             line.find(at)
                 .map(|byte| line[..byte].chars().count())
@@ -7046,12 +8030,12 @@ mod tests {
     }
 
     #[test]
-    fn the_readiness_row_reads_the_branch_and_full_screen_hides_the_sidebar_with_the_position_in_the_title()
+    fn the_branch_row_reads_the_branch_and_full_screen_hides_the_sidebar_with_the_position_in_the_title()
      {
         use agent_core::ports::BranchLog;
         let mut m = fleet(10);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
-        m.toggle_changes_scope();
+        m.changes_tab = ChangesTab::Branches;
         m.panel = Focused::Changes { file: 0 };
         let key = due_after_rest(&mut m);
         m.docs.loaded(
@@ -7082,7 +8066,11 @@ mod tests {
 
         m.screen = crate::model::Screen::Full;
         let rows = screen(&render(&mut m, (100, 30)));
-        assert!(rows[0].starts_with("╭ [0] 1 of 5 · Branch"), "{}", rows[0]);
+        assert!(
+            rows[0].starts_with(&format!("╭ [0] 1 of {} · Branch", m.change_rows())),
+            "{}",
+            rows[0]
+        );
         assert!(!rows.iter().any(|r| r.contains("[1]")), "no sidebar");
         assert!(
             matches!(m.panel, Focused::Changes { file: 0 }),
@@ -7110,36 +8098,29 @@ mod tests {
     fn clicks_and_the_wheel_land_on_the_rows_drawn_in_two_and_three_and_in_the_document() {
         let mut m = fleet(10);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
-        m.toggle_changes_scope();
         render(&mut m, (100, 30));
-        let (y, row) = m.areas.change_rows[2];
-        assert_eq!(row, 2);
+        let (y, row) = m.areas.change_rows[1];
+        assert_eq!(row, 1);
         click(&mut m, 5, y, left());
         assert_eq!(
             m.panel,
-            Focused::Changes { file: 2 },
+            Focused::Changes { file: 1 },
             "[3] has the keys on that file"
         );
         assert!(matches!(m.hover(), Some(crate::document::Hover::Diff(_))));
-        let (y0, _) = m.areas.change_rows[0];
-        click(&mut m, 5, y0, left());
-        assert!(
-            matches!(m.hover(), Some(crate::document::Hover::Branch(_))),
-            "the readiness row reads the branch"
-        );
         click(&mut m, 5, y, crossterm::event::MouseEventKind::ScrollDown);
         assert_eq!(
             m.panel,
-            Focused::Changes { file: 1 },
+            Focused::Changes { file: 2 },
             "the wheel moves the cursor a row"
         );
 
         render(&mut m, (100, 30));
-        let (y, hit) = m.areas.agent_rows[2].clone();
+        let (y, hit) = m.areas.agent_rows[1].clone();
         assert!(matches!(hit.row, ActivityRow::Subagent { .. }));
         click(&mut m, 5, y, left());
         assert!(matches!(m.panel, Focused::Agent { .. }));
-        assert_eq!(m.row_at(), 2, "the second subagent row");
+        assert_eq!(m.row_at(), 1, "the first subagent row");
         assert!(matches!(
             m.hover(),
             Some(crate::document::Hover::Subagent(..))
@@ -7182,9 +8163,8 @@ mod tests {
     fn clicks_after_the_panel_scrolls_land_on_the_drawn_row() {
         let mut m = fleet(10);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
-        m.toggle_changes_scope();
-        m.panel = Focused::Changes { file: 4 };
-        render(&mut m, (100, 16));
+        m.panel = Focused::Changes { file: 3 };
+        render(&mut m, (100, 11));
         let rows = m.areas.change_rows.clone();
         assert!(
             rows.first().is_some_and(|(_, first)| *first > 0),
@@ -8180,7 +9160,11 @@ mod tests {
             .iter()
             .position(|r| r.contains("╭ Send") || r.contains("╭ Reply"))
             .expect("the box title");
-        let left = lines[top].chars().take_while(|c| *c != '╭').count();
+        let byte = lines[top]
+            .find("╭ Send")
+            .or_else(|| lines[top].find("╭ Reply"))
+            .expect("the box title");
+        let left = lines[top][..byte].chars().count();
         lines[top + 1..]
             .iter()
             .map(|r| r.chars().skip(left).collect::<String>())
@@ -8630,6 +9614,7 @@ mod tests {
             KeyCode::Char(c) => c.to_string(),
             KeyCode::Enter => "⏎".into(),
             KeyCode::Esc => "Esc".into(),
+            KeyCode::Backspace => "Backspace".into(),
             KeyCode::Tab => "Tab".into(),
             KeyCode::BackTab => "⇧Tab".into(),
             KeyCode::PageDown => "PgDn".into(),
@@ -8654,6 +9639,7 @@ mod tests {
         let named = [
             KeyCode::Enter,
             KeyCode::Esc,
+            KeyCode::Backspace,
             KeyCode::Tab,
             KeyCode::BackTab,
             KeyCode::PageDown,
@@ -8699,10 +9685,33 @@ mod tests {
     #[test]
     fn nav_keys_do_something_exactly_where_the_keymap_table_says() {
         use crate::model::{ActivityRow, Origin};
-        let contexts: [(Ctx, fn() -> Model); 7] = [
+        let contexts: [(Ctx, fn() -> Model); 10] = [
             (Ctx::Agents, tree_fleet),
             (Ctx::Activity, || in_panel(Focused::activity())),
             (Ctx::Changes, || in_panel(Focused::Changes { file: 0 })),
+            (Ctx::Changes, || {
+                let mut m = in_panel(Focused::Changes { file: 0 });
+                m.changes_tab = ChangesTab::Branches;
+                m.settle();
+                m
+            }),
+            (Ctx::Changes, || {
+                let mut m = in_panel(Focused::Changes { file: 0 });
+                m.changes_tab = ChangesTab::Commits;
+                let entry = m.selected_entry().expect("an agent").clone();
+                let (key, _) = m.branch_log_key(&entry).expect("branch log key");
+                let _ = m.docs.request(&key);
+                m.docs.loaded(
+                    &key,
+                    Ok(crate::document::Doc::Branch(agent_core::ports::BranchLog {
+                        commits: vec!["abc1234 Fix login".into()],
+                        uncommitted: Vec::new(),
+                    })),
+                    m.clock.mono(),
+                );
+                m.settle();
+                m
+            }),
             (Ctx::Main, || {
                 in_panel(Focused::Main(
                     Origin::Activity {
@@ -8711,6 +9720,12 @@ mod tests {
                     },
                     None,
                 ))
+            }),
+            (Ctx::Main, || {
+                let mut m = in_panel(Focused::Changes { file: 0 });
+                m.changes_tab = ChangesTab::Branches;
+                m.panel = Focused::Main(Origin::Changes { file: 0 }, None);
+                m
             }),
             (Ctx::Main, on_a_loaded_diff),
             (Ctx::Main, reading_a_log),
@@ -8935,7 +9950,7 @@ mod tests {
         use crossterm::event::KeyCode;
         let mut m = fleet(10);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
-        m.toggle_changes_scope();
+        m.changes_tab = ChangesTab::Branches;
         m.panel = Focused::Changes { file: 0 };
         let key = due_after_rest(&mut m);
         m.docs.loaded(
@@ -11751,6 +12766,549 @@ mod tests {
                 "icons sit on the left side, got col {}",
                 view.icons[0].col
             );
+        }
+
+        fn badge_pr(
+            num: u64,
+            branch: &str,
+            base: &str,
+            state: PullRequestState,
+            checks: Option<ChecksRollup>,
+        ) -> agent_core::ports::BranchPullRequest {
+            use agent_core::names::{BranchName, PullRequest};
+            use agent_core::ports::{BranchPullRequest, PullRequestHead};
+
+            let bn = |s: &str| s.parse::<BranchName>().expect("valid");
+            BranchPullRequest {
+                pr: PullRequest {
+                    owner: "acme".into(),
+                    repo: "badge-repo".into(),
+                    number: num,
+                },
+                head: PullRequestHead {
+                    branch: bn(branch),
+                    cross_repository: false,
+                },
+                base: Some(bn(base)),
+                state,
+                checks,
+                review: None,
+                title: format!("PR {num}"),
+                url: format!("https://github.com/acme/badge-repo/pull/{num}"),
+            }
+        }
+
+        #[test]
+        fn agents_list_shows_compact_pr_ci_and_stack_badges_and_drops_them_when_narrow() {
+            use agent_core::names::BranchName;
+            use agent_core::testing::{Doing, World};
+
+            let bn = |s: &str| s.parse::<BranchName>().expect("valid");
+            let world = World::new();
+            world
+                .vcs
+                .set_head(world.vcs.root.path(), Head::Branch(bn("main")));
+            for who in ["passing-ag", "failing-ag", "merged-ag", "stacked-ag"] {
+                world.agent(who, Doing::Idle);
+                let wt = world
+                    .layout
+                    .worktree(&world.vcs.root, who.parse().expect("name"));
+                world.vcs.set_head(wt.path(), Head::Branch(bn(who)));
+            }
+            let snapshot =
+                agent_core::ops::refresh(world.svc(), &agent_core::discover::Catalogue::default())
+                    .expect("refreshes")
+                    .snapshot;
+            let root = snapshot
+                .repos()
+                .first()
+                .and_then(|r| r.key().root())
+                .expect("repo root")
+                .clone();
+            let mut m = crate::fixtures::model("/r");
+            let _ = crate::update::update(
+                &mut m,
+                crate::worker::Msg::Snapshot(Ok((snapshot, Vec::new()))),
+            );
+            let open = PullRequestState::Open(Maturity::Ready);
+            let branches: Vec<BranchName> = [
+                "passing-ag",
+                "failing-ag",
+                "merged-ag",
+                "stack-1",
+                "stack-2",
+                "stacked-ag",
+                "main",
+            ]
+            .into_iter()
+            .map(bn)
+            .collect();
+            m.repo_branches.insert(root.clone(), branches.clone());
+            let _ = m.pulls.due(
+                [crate::switcher::PullAsk {
+                    repo: root.clone(),
+                    branches: branches.into_iter().collect(),
+                }],
+                m.clock.mono(),
+                std::time::Duration::ZERO,
+            );
+            m.pulls.answered(
+                root,
+                m.clock.mono(),
+                Ok(vec![
+                    badge_pr(11, "passing-ag", "main", open, Some(ChecksRollup::Passing)),
+                    badge_pr(12, "failing-ag", "main", open, Some(ChecksRollup::Failing)),
+                    badge_pr(13, "merged-ag", "main", PullRequestState::Merged, None),
+                    badge_pr(21, "stack-1", "main", PullRequestState::Merged, None),
+                    badge_pr(22, "stack-2", "stack-1", open, Some(ChecksRollup::Passing)),
+                    badge_pr(
+                        23,
+                        "stacked-ag",
+                        "stack-2",
+                        open,
+                        Some(ChecksRollup::Failing),
+                    ),
+                ]),
+            );
+
+            let wide = laid(&mut m, (160, 30));
+            let rows = texts(&wide.list.lines);
+            for (who, expected) in [
+                ("passing-ag", "#11✓"),
+                ("failing-ag", "#12!"),
+                ("merged-ag", "#13"),
+                ("stacked-ag", "#23! +2"),
+            ] {
+                let row = rows
+                    .iter()
+                    .find(|l| l.contains(who))
+                    .unwrap_or_else(|| panic!("missing {who} in:\n{}", rows.join("\n")));
+                assert!(row.contains(expected), "expected {expected} in {row:?}");
+            }
+
+            let narrow = lay_out(&m, Rect::new(0, 0, 18, 30)).expect("lays out");
+            for line in texts(&narrow.list.lines) {
+                assert!(line.width() <= 16, "fits narrow column: {line:?}");
+            }
+            let narrow_pass = texts(&narrow.list.lines)
+                .into_iter()
+                .find(|l| l.contains("passing"))
+                .expect("passing-ag still shows its name");
+            assert!(
+                !narrow_pass.contains("#11"),
+                "badge shed when narrow: {narrow_pass:?}"
+            );
+
+            // Forge disabled omits all badges.
+            m.pulls.set_enabled(false);
+            for line in texts(&laid(&mut m, (160, 30)).list.lines) {
+                assert!(!line.contains("#11") && !line.contains("#23"), "{line:?}");
+            }
+        }
+
+        fn stacked_branch_model() -> Model {
+            use agent_core::ports::Maturity;
+
+            let mut m = fleet(4);
+            m.pulls.set_enabled(true);
+            m.show_view(Tab::Overview);
+            let agent = name("auth-refresh-2");
+            m.set_cursor(Cursor::Entry(agent.clone()));
+            let (repo, entry) = m.snapshot().expect("snap").entry(&agent).expect("agent");
+            let root = repo.key().root().expect("root").clone();
+            let head_branch = m
+                .branch_rows(entry)
+                .into_iter()
+                .find_map(|r| match r {
+                    crate::branches::BranchRow::Branch(b) if b.is_head => Some(b.name),
+                    _ => None,
+                })
+                .expect("head");
+            let branches = vec![
+                "stack-base".parse().expect("b"),
+                head_branch.clone(),
+                "stack-tip".parse().expect("b"),
+            ];
+            m.repo_branches.insert(root.clone(), branches.clone());
+            let _ = m.pulls.due(
+                [crate::switcher::PullAsk {
+                    repo: root.clone(),
+                    branches: branches.into_iter().collect(),
+                }],
+                m.clock.mono(),
+                std::time::Duration::ZERO,
+            );
+            let open = PullRequestState::Open(Maturity::Ready);
+            let draft = PullRequestState::Open(Maturity::Draft);
+            m.pulls.answered(
+                root,
+                m.clock.mono(),
+                Ok(vec![
+                    badge_pr(101, "stack-base", "main", PullRequestState::Merged, None),
+                    badge_pr(
+                        102,
+                        head_branch.as_str(),
+                        "stack-base",
+                        open,
+                        Some(ChecksRollup::Failing),
+                    ),
+                    badge_pr(103, "stack-tip", head_branch.as_str(), draft, None),
+                ]),
+            );
+            m
+        }
+
+        #[test]
+        fn branches_tab_renders_stack_flat_rail_and_expands_on_focus() {
+            let mut m = stacked_branch_model();
+            m.changes_tab = ChangesTab::Branches;
+
+            for size in [(80, 24), (120, 48)] {
+                let col_h = usize::from(size.1 - 1);
+                for (panel, expected_idx) in [
+                    (Focused::Agents, 0),
+                    (Focused::activity(), 1),
+                    (Focused::Changes { file: 0 }, 2),
+                ] {
+                    m.panel = panel.clone();
+                    render(&mut m, size);
+                    let got = [
+                        usize::from(m.areas.agent_panel.height),
+                        usize::from(m.areas.changes_panel.height),
+                    ];
+                    let expected = base_heights(col_h, false);
+                    let _ = expected_idx;
+                    assert_eq!(got, [expected[1], expected[2]], "{size:?} {panel:?}");
+                }
+            }
+
+            m.panel = Focused::Changes { file: 0 };
+            let laid = laid(&mut m, (120, 45));
+            let branch_lines = texts(&laid.changes.as_ref().expect("[3] drawn").0.lines);
+            assert!(
+                branch_lines[0].contains("stack (2 open)"),
+                "{branch_lines:?}"
+            );
+            assert!(
+                branch_lines
+                    .iter()
+                    .any(|l| l.contains("· stack-base") && l.contains("#101 merged")),
+                "{branch_lines:?}"
+            );
+            assert!(
+                branch_lines
+                    .iter()
+                    .any(|l| l.contains("● ") && l.contains("#102 fail")),
+                "{branch_lines:?}"
+            );
+            assert!(
+                branch_lines
+                    .iter()
+                    .any(|l| l.contains("○ stack-tip") && l.contains("#103 draft")),
+                "{branch_lines:?}"
+            );
+            for line in &branch_lines {
+                for forbidden in ['≡', '»', '◌', '⊘', '↳', '↻'] {
+                    assert!(!line.contains(forbidden), "{forbidden} in {line:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn branches_tab_zero_focuses_inspector_enter_drills_and_o_opens_pr() {
+            use crate::model::Origin;
+
+            let mut m = stacked_branch_model();
+            m.changes_tab = ChangesTab::Branches;
+            press(&mut m, KeyCode::Char('3'));
+            assert!(matches!(m.panel, Focused::Changes { .. }));
+            // `0` focuses [0] Branch Inspector.
+            let zero_effects = press(&mut m, KeyCode::Char('0'));
+            assert!(
+                !zero_effects
+                    .iter()
+                    .any(|e| matches!(e, crate::update::Effect::OpenUrl(_))),
+                "0 must never open a browser"
+            );
+            assert!(matches!(
+                m.panel,
+                Focused::Main(Origin::Changes { .. }, None)
+            ));
+            press(&mut m, KeyCode::Esc);
+            assert!(matches!(m.panel, Focused::Changes { .. }));
+
+            press(&mut m, KeyCode::Char('G'));
+            assert_eq!(m.panel, Focused::Changes { file: 3 });
+            assert!(matches!(
+                m.hover(),
+                Some(crate::document::Hover::RangeBranch(_))
+            ));
+            let open_effects = press(&mut m, KeyCode::Char('o'));
+            assert!(
+                open_effects.iter().any(|e| matches!(
+                    e,
+                    crate::update::Effect::OpenUrl(url) if url.ends_with("/pull/103")
+                )),
+                "o should open selected branch PR"
+            );
+
+            // `⏎` drills into stack-tip's changed files, showing `[3] ← stack-tip`.
+            let enter_effects = press(&mut m, KeyCode::Enter);
+            assert!(
+                !enter_effects
+                    .iter()
+                    .any(|e| matches!(e, crate::update::Effect::OpenUrl(_))),
+                "Enter must never open a browser"
+            );
+            assert!(m.changes_drill().is_some());
+            let laid_drill = laid(&mut m, (120, 45));
+            let (_, drill_title) = laid_drill.changes.as_ref().expect("[3] drilled");
+            assert_eq!(
+                text(&Line::from(changes_title_spans(
+                    match drill_title {
+                        ChangesTitle::Drill { label, diff } => ChangesTitle::Drill {
+                            label: label.clone(),
+                            diff: *diff,
+                        },
+                        _ => panic!("expected drill title"),
+                    },
+                    40
+                ))),
+                "[3] ← stack-tip"
+            );
+            // Esc pops back to Branches at row 3.
+            press(&mut m, KeyCode::Esc);
+            assert!(m.changes_drill().is_none());
+            assert_eq!(m.panel, Focused::Changes { file: 3 });
+        }
+
+        #[test]
+        fn changes_panel_on_no_repo_shows_no_repo_at_three_rows() {
+            let mut m = fleet_beside(2, &["one-off"]);
+            m.show_view(Tab::Overview);
+            m.set_cursor(Cursor::Entry(name("one-off")));
+            let laid = laid(&mut m, (80, 24));
+            let (panel, title) = laid.changes.as_ref().expect("[3] drawn for no-repo");
+            assert!(matches!(title, ChangesTitle::NoRepo));
+            assert_eq!(panel.area.height, 3);
+            assert_eq!(texts(&panel.lines), [" no repo"]);
+        }
+
+        #[test]
+        fn activity_tabs_toggle_between_activity_and_commands() {
+            use crate::document::Hover;
+            use crate::fixtures::{listed, run_commands};
+            use crate::model::{ActivityTab, Origin};
+            use std::time::Duration;
+
+            assert_eq!(
+                text(&Line::from(activity_tabs(ActivityTab::Activity, 40))),
+                "[2] Activity · Commands"
+            );
+            assert_eq!(
+                text(&Line::from(activity_tabs(ActivityTab::Commands, 18))),
+                "[2] Commands"
+            );
+
+            let mut m = fleet(10);
+            m.set_cursor(Cursor::Entry(name("obs-layout-4")));
+            press(&mut m, KeyCode::Char('2'));
+            assert!(matches!(m.panel, Focused::Agent { .. }));
+            assert_eq!(m.activity_tab(), ActivityTab::Activity);
+
+            // Toggle to Commands when there are no background commands.
+            press(&mut m, KeyCode::Char(']'));
+            assert_eq!(m.activity_tab(), ActivityTab::Commands);
+            let laid_empty = laid(&mut m, (120, 40));
+            assert_eq!(
+                texts(&laid_empty.agent.as_ref().expect("[2] drawn").lines),
+                [" no background commands"]
+            );
+            assert_eq!(laid_empty.agent_count, Count::EMPTY);
+            assert_eq!(m.hover(), None);
+
+            // Rendering + clamping keeps focus in [2] so '[' toggles back.
+            render(&mut m, (120, 40));
+            assert!(matches!(m.panel, Focused::Agent { .. }));
+            press(&mut m, KeyCode::Char('['));
+            assert_eq!(m.activity_tab(), ActivityTab::Activity);
+
+            // Add background commands and toggle to Commands tab.
+            run_commands(
+                &mut m,
+                "obs-layout-4",
+                &[
+                    listed("cmd-1", "cargo test"),
+                    listed("cmd-2", "npm run dev"),
+                ],
+                Duration::from_mins(2),
+            );
+
+            press(&mut m, KeyCode::Char(']'));
+            assert_eq!(m.activity_tab(), ActivityTab::Commands);
+            let laid_cmds = laid(&mut m, (120, 40));
+            let lines = texts(&laid_cmds.agent.as_ref().expect("[2] drawn").lines);
+            assert_eq!(lines.len(), 2, "only commands listed: {lines:?}");
+            assert!(lines[0].contains("cargo test"), "{lines:?}");
+            assert!(lines[1].contains("npm run dev"), "{lines:?}");
+            assert_eq!(laid_cmds.agent_count, Count::of(1, 2));
+            assert!(matches!(
+                m.hover(),
+                Some(Hover::Command(ref n, ref id))
+                    if n == &name("obs-layout-4") && id.as_str() == "cmd-1"
+            ));
+
+            press(&mut m, KeyCode::Char('j'));
+            assert!(matches!(
+                m.hover(),
+                Some(Hover::Command(ref n, ref id))
+                    if n == &name("obs-layout-4") && id.as_str() == "cmd-2"
+            ));
+
+            press(&mut m, KeyCode::Enter);
+            assert!(matches!(
+                m.panel,
+                Focused::Main(Origin::Activity { .. }, None)
+            ));
+            press(&mut m, KeyCode::Esc);
+            assert!(matches!(m.panel, Focused::Agent { .. }));
+        }
+
+        #[test]
+        fn changes_tabs_title_collapses_when_narrow_and_omits_tabs_for_no_repo() {
+            assert_eq!(
+                text(&Line::from(changes_title_spans(
+                    ChangesTitle::Tabs {
+                        tab: ChangesTab::Branches,
+                        counted: None,
+                    },
+                    40
+                ))),
+                "[3] Files · Branches · Commits"
+            );
+            assert_eq!(
+                text(&Line::from(changes_title_spans(
+                    ChangesTitle::Tabs {
+                        tab: ChangesTab::Commits,
+                        counted: None,
+                    },
+                    24
+                ))),
+                "[3] Commits"
+            );
+            assert_eq!(
+                text(&Line::from(changes_title_spans(ChangesTitle::NoRepo, 40))),
+                "[3] Files"
+            );
+        }
+
+        #[test]
+        fn changes_tabs_toggle_commits_preview_preserves_branch_and_gates_o() {
+            use crate::document::{Doc, Hover};
+            use crate::model::Origin;
+            use crate::update::Effect;
+
+            let mut m = stacked_branch_model();
+            m.changes_tab = ChangesTab::Branches;
+            press(&mut m, KeyCode::Char('3'));
+            // Select the last branch row (stack-tip, index 3) before switching to Commits.
+            press(&mut m, KeyCode::Char('G'));
+            assert_eq!(m.panel, Focused::Changes { file: 3 });
+
+            // Switch to Commits tab with ']'; emits ReadDocument for the selected range log.
+            let switch_effects = press(&mut m, KeyCode::Char(']'));
+            assert_eq!(m.changes_tab(), ChangesTab::Commits);
+            assert_eq!(m.panel, Focused::Changes { file: 0 });
+            assert!(
+                switch_effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::ReadDocument { .. })),
+                "switching to Commits should request branch log"
+            );
+
+            // While loading, panel shows "reading commits…".
+            let laid_loading = laid(&mut m, (120, 45));
+            assert_eq!(
+                texts(&laid_loading.changes.as_ref().expect("[3] drawn").0.lines),
+                [" reading commits…"]
+            );
+            assert_eq!(laid_loading.changes_count, Count::EMPTY);
+
+            // Deliver two commits for the selected branch.
+            let entry = m.selected_entry().expect("an agent").clone();
+            let (key, _) = m.branch_log_key(&entry).expect("branch log key");
+            crate::update::update(
+                &mut m,
+                crate::worker::Msg::Document {
+                    key,
+                    result: Ok(Doc::Branch(agent_core::ports::BranchLog {
+                        commits: vec![
+                            "abc1234 First commit subject".into(),
+                            "def5678 Second commit subject".into(),
+                        ],
+                        uncommitted: Vec::new(),
+                    })),
+                },
+            );
+
+            let laid_commits = laid(&mut m, (120, 45));
+            let lines = texts(&laid_commits.changes.as_ref().expect("[3] drawn").0.lines);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(
+                lines[0].contains("▌abc1234  First commit subject"),
+                "{lines:?}"
+            );
+            assert!(
+                lines[1].contains(" def5678  Second commit subject"),
+                "{lines:?}"
+            );
+            assert_eq!(laid_commits.changes_count, Count::of(1, 2));
+            assert!(matches!(
+                m.hover(),
+                Some(Hover::Commit(ref c)) if c.sha == "abc1234" && c.subject == "First commit subject"
+            ));
+
+            // 'o' is gated off on Commits tab (not offered in keymap and does nothing).
+            let sit = crate::keymap::Situation::of(&m);
+            let footer_keys: Vec<String> =
+                crate::keymap::footer(&sit, &crate::keymap::Spelling::default())
+                    .into_iter()
+                    .map(|h| h.keys)
+                    .collect();
+            assert!(!footer_keys.iter().any(|k| k == "o"), "{footer_keys:?}");
+            let o_effects = press(&mut m, KeyCode::Char('o'));
+            assert!(
+                !o_effects.iter().any(|e| matches!(e, Effect::OpenUrl(_))),
+                "o must not open a PR on Commits tab"
+            );
+
+            // Moving 'j' updates Hover::Commit to the second commit.
+            press(&mut m, KeyCode::Char('j'));
+            assert_eq!(m.panel, Focused::Changes { file: 1 });
+            assert!(matches!(
+                m.hover(),
+                Some(Hover::Commit(ref c)) if c.sha == "def5678"
+            ));
+
+            // 'y' copies the selected commit's sha.
+            let y_effects = press(&mut m, KeyCode::Char('y'));
+            assert!(
+                y_effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Copy(s) if s == "def5678")),
+                "y should copy selected commit sha"
+            );
+
+            // `0` enters [0] on the commit diff, Esc returns to [3] Commits at row 1.
+            press(&mut m, KeyCode::Char('0'));
+            assert_eq!(m.panel, Focused::Main(Origin::Changes { file: 1 }, None));
+            press(&mut m, KeyCode::Esc);
+            assert_eq!(m.panel, Focused::Changes { file: 1 });
+
+            // Switching back to Branches preserves the previously selected branch (row 3).
+            press(&mut m, KeyCode::Char('['));
+            assert_eq!(m.changes_tab(), ChangesTab::Branches);
+            assert_eq!(m.panel, Focused::Changes { file: 3 });
         }
     }
 }

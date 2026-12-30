@@ -14,9 +14,10 @@ use agent_core::names::{self, BranchName, NameError, PullRequest};
 use agent_core::paths::{AgentWorktree, RepoRoot, Searchable, resolved};
 use agent_core::ports::{
     Added, Base, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change,
-    ChangeKind, Checkout, Compared, DiffBase, Edit, Fetch, FileDiff, FileState, Forge, Lines,
-    ListError, LocalBranch, PullRequestHead, PullRequestState, RemoteBranch, RemoteRef,
-    RepoWorktrees, TrackedState, Uncommitted, Unlisted, Vcs, WorktreeFacts, WorktreeStart,
+    ChangeKind, CheckState, Checkout, ChecksRollup, Compared, DiffBase, Edit, Fetch, FileDiff,
+    FileState, Forge, Lines, ListError, LocalBranch, Maturity, PullCheck, PullChecks,
+    PullRequestHead, PullRequestState, RemoteBranch, RemoteRef, RepoWorktrees, ReviewDecision,
+    ReviewThread, TrackedState, Uncommitted, Unlisted, Vcs, WorktreeFacts, WorktreeStart,
     reviewed_pull_request,
 };
 use agent_core::process::{self, Capped, CommandError};
@@ -76,6 +77,14 @@ impl Forge for GitHub {
         }
         Ok(found)
     }
+
+    fn pull_request_checks(
+        &self,
+        repo: &RepoRoot,
+        pr: &PullRequest,
+    ) -> Result<PullChecks, CommandError> {
+        ask_about_checks(repo, pr)
+    }
 }
 
 /// How long asking about a repo's branches may take.
@@ -86,7 +95,50 @@ const BRANCHES_PER_QUERY: usize = 50;
 /// Pull requests read per branch name. Forks open theirs from branches of
 /// the same name, so the repo's own may not be the newest.
 const PULLS_PER_BRANCH: usize = 10;
-const PULL_FIELDS: &str = "number title url state isCrossRepository headRefName";
+const PULL_FIELDS: &str = "number title url state isDraft isCrossRepository headRefName \
+    baseRefName reviewDecision \
+    commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
+const CHECKS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
+    repository(owner: $owner, name: $name) { \
+      pullRequest(number: $number) { \
+        commits(last: 1) { nodes { commit { statusCheckRollup { \
+          contexts(first: 50) { totalCount nodes { \
+            __typename \
+            ... on CheckRun { name status conclusion detailsUrl title } \
+            ... on StatusContext { context state targetUrl description } \
+          } } \
+        } } } } \
+        reviewThreads(first: 20) { nodes { \
+          isResolved path line \
+          comments(first: 1) { nodes { author { login } body url } } \
+        } } \
+      } \
+    } \
+  }";
+
+fn ask_about_checks(repo: &RepoRoot, pr: &PullRequest) -> Result<PullChecks, CommandError> {
+    let number = i32::try_from(pr.number).map_err(|_| CommandError::Parse {
+        command: "gh api graphql".into(),
+        detail: format!("pull request number {} out of range", pr.number),
+    })?;
+    let mut cmd = process::quiet("gh");
+    cmd.current_dir(repo.path())
+        .args(["api", "graphql"])
+        .args(["-f", &format!("owner={}", pr.owner)])
+        .args(["-f", &format!("name={}", pr.repo)])
+        .args(["-F", &format!("number={number}")])
+        .args(["-f", &format!("query={CHECKS_QUERY}")]);
+    let out = process::output_within(&mut cmd, GH_TIMEOUT)?;
+    if !out.status.success() {
+        return Err(gh_graphql_failed(&out));
+    }
+    parse_pull_request_checks(&String::from_utf8_lossy(&out.stdout)).map_err(|detail| {
+        CommandError::Parse {
+            command: "gh api graphql".into(),
+            detail,
+        }
+    })
+}
 
 fn ask_about_branches(
     repo: &RepoRoot,
@@ -114,7 +166,7 @@ fn ask_about_branches(
         Ok(found) => Ok(found),
         Err(_) if !out.status.success() => Err(ListError {
             kind: unlisted_by(&String::from_utf8_lossy(&out.stderr)),
-            error: process::failed(&cmd, &out),
+            error: gh_graphql_failed(&out),
         }),
         Err(detail) => Err(ListError {
             kind: Unlisted::Unreadable,
@@ -126,12 +178,26 @@ fn ask_about_branches(
     }
 }
 
-/// What `gh` says when the repo has no GitHub remote to ask about.
+fn gh_graphql_failed(out: &std::process::Output) -> CommandError {
+    CommandError::Failed {
+        command: "gh api graphql".into(),
+        status: out.status.to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    }
+}
+
+/// What `gh` says when the repo has no GitHub remote or isn't signed in.
 fn unlisted_by(stderr: &str) -> Unlisted {
     if stderr.contains("no git remotes found")
         || stderr.contains("remotes configured for this repository point to a known GitHub host")
     {
         Unlisted::NotHosted
+    } else if stderr.contains("gh auth login")
+        || stderr.contains("not logged into")
+        || stderr.contains("HTTP 401")
+        || stderr.contains("Bad credentials")
+    {
+        Unlisted::Unauthenticated
     } else {
         Unlisted::Unreachable
     }
@@ -222,9 +288,7 @@ fn parse_branch_pull_requests(
                 from_branch.push(pull);
             }
         }
-        let open = from_branch
-            .iter()
-            .position(|p| p.state == PullRequestState::Open);
+        let open = from_branch.iter().position(|p| p.state.is_open());
         if let Some(chosen) = open.or((!from_branch.is_empty()).then_some(0)) {
             found.push(from_branch.swap_remove(chosen));
         }
@@ -246,12 +310,39 @@ fn parse_pull_request_node(node: &Value) -> Result<BranchPullRequest, String> {
         .get("isCrossRepository")
         .and_then(Value::as_bool)
         .ok_or_else(|| format!("expected isCrossRepository in {node}"))?;
+    let is_draft = node
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let state = match text("state")? {
-        "OPEN" => PullRequestState::Open,
+        "OPEN" => PullRequestState::Open(if is_draft {
+            Maturity::Draft
+        } else {
+            Maturity::Ready
+        }),
         "MERGED" => PullRequestState::Merged,
         "CLOSED" => PullRequestState::Closed,
         other => return Err(format!("unknown pull request state {other:?}")),
     };
+    let base = node
+        .get("baseRefName")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok());
+    let review = match node.get("reviewDecision").and_then(Value::as_str) {
+        Some("APPROVED") => Some(ReviewDecision::Approved),
+        Some("CHANGES_REQUESTED") => Some(ReviewDecision::ChangesRequested),
+        Some("REVIEW_REQUIRED") => Some(ReviewDecision::ReviewRequired),
+        _ => None,
+    };
+    let checks = node
+        .pointer("/commits/nodes/0/commit/statusCheckRollup/state")
+        .and_then(Value::as_str)
+        .and_then(|s| match s {
+            "SUCCESS" => Some(ChecksRollup::Passing),
+            "FAILURE" | "ERROR" => Some(ChecksRollup::Failing),
+            "PENDING" | "EXPECTED" => Some(ChecksRollup::Pending),
+            _ => None,
+        });
     let url = text("url")?;
     let pr = match url.parse() {
         Ok(names::Checkout::PullRequest(pr)) => pr,
@@ -270,10 +361,171 @@ fn parse_pull_request_node(node: &Value) -> Result<BranchPullRequest, String> {
                 .map_err(|e: NameError| e.to_string())?,
             cross_repository,
         },
+        base,
         state,
+        checks,
+        review,
         title: text("title")?.to_string(),
         url: url.to_string(),
     })
+}
+
+fn parse_pull_request_checks(text: &str) -> Result<PullChecks, String> {
+    let answer: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if let Some(errors) = answer.get("errors").and_then(Value::as_array)
+        && let Some(error) = errors.first()
+    {
+        return Err(format!("GitHub said {error}"));
+    }
+    let pr = answer
+        .pointer("/data/repository/pullRequest")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| format!("no pullRequest in {text:?}"))?;
+    let (checks, total) = pr
+        .pointer("/commits/nodes/0/commit/statusCheckRollup/contexts")
+        .filter(|v| v.is_object())
+        .map(parse_check_contexts)
+        .unwrap_or_default();
+    let threads = pr
+        .get("reviewThreads")
+        .filter(|v| v.is_object())
+        .map(parse_review_threads)
+        .unwrap_or_default();
+    Ok(PullChecks {
+        checks,
+        total,
+        threads,
+    })
+}
+
+fn parse_check_contexts(contexts: &Value) -> (Vec<PullCheck>, usize) {
+    let total = contexts
+        .get("totalCount")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    let mut checks = Vec::new();
+    if let Some(nodes) = contexts.get("nodes").and_then(Value::as_array) {
+        for node in nodes {
+            let Some(kind) = node.get("__typename").and_then(Value::as_str) else {
+                continue;
+            };
+            match kind {
+                "CheckRun" => {
+                    let Some(name) = node.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let status = node.get("status").and_then(Value::as_str).unwrap_or("");
+                    let conclusion = node.get("conclusion").and_then(Value::as_str);
+                    let state = if status == "COMPLETED" {
+                        match conclusion {
+                            Some("SUCCESS") => CheckState::Passing,
+                            Some(
+                                "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED",
+                            ) => CheckState::Failing,
+                            Some("NEUTRAL" | "SKIPPED" | "CANCELLED" | "STALE") => {
+                                CheckState::Neutral
+                            }
+                            _ => CheckState::Pending,
+                        }
+                    } else {
+                        CheckState::Pending
+                    };
+                    checks.push(PullCheck {
+                        name: name.to_string(),
+                        state,
+                        url: node
+                            .get("detailsUrl")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        summary: node
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    });
+                }
+                "StatusContext" => {
+                    let Some(name) = node.get("context").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let state = match node.get("state").and_then(Value::as_str) {
+                        Some("SUCCESS") => CheckState::Passing,
+                        Some("FAILURE" | "ERROR") => CheckState::Failing,
+                        _ => CheckState::Pending,
+                    };
+                    checks.push(PullCheck {
+                        name: name.to_string(),
+                        state,
+                        url: node
+                            .get("targetUrl")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        summary: node
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let total = total.max(checks.len());
+    (checks, total)
+}
+
+fn parse_review_threads(review_threads: &Value) -> Vec<ReviewThread> {
+    let mut threads = Vec::new();
+    if let Some(nodes) = review_threads.get("nodes").and_then(Value::as_array) {
+        for node in nodes {
+            let Some(comment) = node.pointer("/comments/nodes/0") else {
+                continue;
+            };
+            let resolved = node
+                .get("isResolved")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let path = node
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let line = node
+                .get("line")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok());
+            let author = comment
+                .pointer("/author/login")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ghost")
+                .to_string();
+            let body = comment
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let url = comment
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            threads.push(ReviewThread {
+                path,
+                line,
+                author,
+                body,
+                url,
+                resolved,
+            });
+        }
+    }
+    threads
 }
 
 /// `<branch>\t<true|false>`, as `gh --jq @tsv` prints it.
@@ -1199,19 +1451,7 @@ impl Vcs for Git {
                 true
             }
         };
-        let (stdout, cut) = match process::output_capped(&mut cmd, DIFF_TIMEOUT, DIFF_BYTES)? {
-            Capped::Cut { stdout } => (stdout, true),
-            Capped::Whole(out) => {
-                // `--no-index` exits 1 when the files differ.
-                let ok = out.status.success() || (untracked && out.status.code() == Some(1));
-                if !ok {
-                    return Err(process::failed(&cmd, &out));
-                }
-                (out.stdout, false)
-            }
-        };
-        let text = String::from_utf8_lossy(&stdout);
-        Ok(parse_diff(&text, DIFF_LINES, cut).unwrap_or_else(binary))
+        run_capped_diff(&mut cmd, untracked, binary)
     }
 
     fn delete_branch(&self, repo: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError> {
@@ -1250,6 +1490,132 @@ impl Vcs for Git {
     fn trunk(&self, repo: &RepoRoot) -> Result<Option<RemoteRef>, CommandError> {
         Self::default_base(repo.path())
     }
+
+    fn local_branches(&self, repo: &RepoRoot) -> Result<Vec<BranchName>, CommandError> {
+        let mut cmd = git(repo.path());
+        cmd.args(["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+        let out = process::run(&mut cmd)?;
+        Ok(out.lines().filter_map(|line| line.parse().ok()).collect())
+    }
+
+    fn range_changes(
+        &self,
+        repo: &RepoRoot,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<Change>, CommandError> {
+        let mut cmd = git(repo.path());
+        cmd.args(["diff", "--numstat", "--no-renames", "-z"])
+            .arg(format!("{base}...{head}"));
+        let out = process::run(&mut cmd)?;
+        Ok(parse_numstat(&out))
+    }
+
+    fn range_log(
+        &self,
+        repo: &RepoRoot,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        let mut cmd = git(repo.path());
+        cmd.args(["log", "--oneline", "--no-decorate", "--max-count=500"])
+            .arg(format!("{base}..{head}"));
+        Ok(process::run(&mut cmd)?
+            .lines()
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn range_file_diff(
+        &self,
+        repo: &RepoRoot,
+        base: &str,
+        head: &str,
+        change: &Change,
+    ) -> Result<FileDiff, CommandError> {
+        if matches!(
+            change.kind,
+            ChangeKind::Tracked {
+                lines: Lines::Binary,
+                ..
+            }
+        ) {
+            return Ok(FileDiff::Binary { bytes: None });
+        }
+        let mut cmd = git(repo.path());
+        cmd.args(["diff", "--no-color", "--no-ext-diff"])
+            .arg(format!("{base}...{head}"))
+            .arg("--")
+            .arg(change.path.as_path());
+        run_capped_diff(&mut cmd, false, || FileDiff::Binary { bytes: None })
+    }
+
+    fn commit_changes(&self, repo: &RepoRoot, sha: &str) -> Result<Vec<Change>, CommandError> {
+        let mut cmd = git(repo.path());
+        cmd.args([
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "-r",
+            "--numstat",
+            "--no-renames",
+            "-z",
+            "-m",
+            "--first-parent",
+        ])
+        .arg(sha);
+        let out = process::run(&mut cmd)?;
+        Ok(parse_numstat(&out))
+    }
+
+    fn commit_file_diff(
+        &self,
+        repo: &RepoRoot,
+        sha: &str,
+        change: &Change,
+    ) -> Result<FileDiff, CommandError> {
+        if matches!(
+            change.kind,
+            ChangeKind::Tracked {
+                lines: Lines::Binary,
+                ..
+            }
+        ) {
+            return Ok(FileDiff::Binary { bytes: None });
+        }
+        let mut cmd = git(repo.path());
+        cmd.args([
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--format=",
+            "-m",
+            "--first-parent",
+        ])
+        .arg(sha)
+        .arg("--")
+        .arg(change.path.as_path());
+        run_capped_diff(&mut cmd, false, || FileDiff::Binary { bytes: None })
+    }
+}
+
+fn run_capped_diff(
+    cmd: &mut Command,
+    allow_exit_1: bool,
+    binary: impl FnOnce() -> FileDiff,
+) -> Result<FileDiff, CommandError> {
+    let (stdout, cut) = match process::output_capped(cmd, DIFF_TIMEOUT, DIFF_BYTES)? {
+        Capped::Cut { stdout } => (stdout, true),
+        Capped::Whole(out) => {
+            let ok = out.status.success() || (allow_exit_1 && out.status.code() == Some(1));
+            if !ok {
+                return Err(process::failed(cmd, &out));
+            }
+            (out.stdout, false)
+        }
+    };
+    let text = String::from_utf8_lossy(&stdout);
+    Ok(parse_diff(&text, DIFF_LINES, cut).unwrap_or_else(binary))
 }
 
 /// Undoes git's quoting of a path with a quote, backslash or control
@@ -1439,13 +1805,17 @@ mod tests {
             "{}",
             query.text
         );
-        assert!(query.text.contains(
-            "b0: pullRequests(headRefName: $b0, first: 10, orderBy: {field: CREATED_AT, direction: DESC}, states: [OPEN, MERGED, CLOSED]) { nodes { number title url state isCrossRepository headRefName } }"
-        ), "{}", query.text);
         assert!(
-            query.text.contains(
-                "b1: pullRequest(number: 7) { number title url state isCrossRepository headRefName }"
-            ),
+            query.text.contains(&format!(
+                "b0: pullRequests(headRefName: $b0, first: 10, orderBy: {{field: CREATED_AT, direction: DESC}}, states: [OPEN, MERGED, CLOSED]) {{ nodes {{ {PULL_FIELDS} }} }}"
+            )),
+            "{}",
+            query.text
+        );
+        assert!(
+            query
+                .text
+                .contains(&format!("b1: pullRequest(number: 7) {{ {PULL_FIELDS} }}")),
             "{}",
             query.text
         );
@@ -1490,11 +1860,134 @@ mod tests {
             found.iter().map(|p| (p.pr.number, p.state)).collect();
         assert_eq!(
             got,
-            [(10, PullRequestState::Open), (31, PullRequestState::Closed)],
+            [
+                (10, PullRequestState::Open(Maturity::Ready)),
+                (31, PullRequestState::Closed),
+            ],
             "with none open, the newest"
         );
         assert_eq!(found[0].title, "T 10");
         assert_eq!(found[0].pr.slug(), "acme/api");
+    }
+
+    #[test]
+    fn parses_draft_closed_base_review_and_checks_rollup() {
+        let text = r#"{"data":{"repository":{
+            "b0":{"nodes":[{
+                "number":41,"title":"OAuth","url":"https://github.com/acme/api/pull/41",
+                "state":"OPEN","isDraft":true,"isCrossRepository":false,
+                "headRefName":"feat/oauth","baseRefName":"feat/base",
+                "reviewDecision":"CHANGES_REQUESTED",
+                "additions":120,"deletions":45,
+                "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}
+            }]},
+            "b1":{"nodes":[{
+                "number":42,"title":"Old draft","url":"https://github.com/acme/api/pull/42",
+                "state":"CLOSED","isDraft":true,"isCrossRepository":false,
+                "headRefName":"feat/old","baseRefName":"main",
+                "reviewDecision":null,
+                "commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}
+            }]}
+        }}}"#;
+        let found = parse_branch_pull_requests(text, &[branch("feat/oauth"), branch("feat/old")])
+            .expect("parses");
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].state, PullRequestState::Open(Maturity::Draft));
+        assert_eq!(found[0].base, Some(branch("feat/base")));
+        assert_eq!(found[0].review, Some(ReviewDecision::ChangesRequested));
+        assert_eq!(found[0].checks, Some(ChecksRollup::Failing));
+        assert_eq!(
+            found[1].state,
+            PullRequestState::Closed,
+            "closed draft stays Closed"
+        );
+        assert_eq!(found[1].checks, None);
+    }
+
+    #[test]
+    fn parses_individual_check_runs_and_status_contexts() {
+        let text = r#"{"data":{"repository":{"pullRequest":{"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{
+            "totalCount":52,
+            "nodes":[
+                {"__typename":"CheckRun","name":"test-unit","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://ci/1","title":"2 failed"},
+                {"__typename":"CheckRun","name":"clippy","status":"IN_PROGRESS","conclusion":null,"detailsUrl":"","title":""},
+                {"__typename":"CheckRun","name":"docs","status":"COMPLETED","conclusion":"SKIPPED","detailsUrl":null,"title":null},
+                {"__typename":"StatusContext","context":"deploy","state":"SUCCESS","targetUrl":"https://ci/2","description":"ok"},
+                {"__typename":"StatusContext","context":"empty-url","state":"PENDING","targetUrl":"","description":""}
+            ]
+        }}}}]}}}}}"#;
+        let parsed = parse_pull_request_checks(text).expect("parses");
+        assert_eq!(parsed.total, 52);
+        assert_eq!(parsed.checks.len(), 5);
+        assert_eq!(parsed.checks[0].state, CheckState::Failing);
+        assert_eq!(parsed.checks[0].url.as_deref(), Some("https://ci/1"));
+        assert_eq!(parsed.checks[0].summary.as_deref(), Some("2 failed"));
+        assert_eq!(parsed.checks[1].state, CheckState::Pending);
+        assert_eq!(parsed.checks[1].url, None, "empty detailsUrl is filtered");
+        assert_eq!(parsed.checks[2].state, CheckState::Neutral);
+        assert_eq!(parsed.checks[3].state, CheckState::Passing);
+        assert_eq!(parsed.checks[3].url.as_deref(), Some("https://ci/2"));
+        assert_eq!(parsed.checks[4].state, CheckState::Pending);
+        assert_eq!(parsed.checks[4].url, None, "empty targetUrl is filtered");
+        assert_eq!(parsed.threads, Vec::new());
+    }
+
+    #[test]
+    fn parse_pull_request_checks_rejects_graphql_errors_and_missing_pull_request() {
+        let with_errors = r#"{"errors":[{"type":"FORBIDDEN","message":"rate limited"}],"data":{"repository":{"pullRequest":null}}}"#;
+        let err = parse_pull_request_checks(with_errors).expect_err("GraphQL error must fail");
+        assert!(err.contains("rate limited"));
+
+        let missing_pr = r#"{"data":{"repository":{"pullRequest":null}}}"#;
+        let err = parse_pull_request_checks(missing_pr).expect_err("missing pullRequest must fail");
+        assert!(err.contains("no pullRequest"));
+    }
+
+    #[test]
+    fn parses_review_threads_including_resolved_null_author_and_missing_checks() {
+        let text = r#"{"data":{"repository":{"pullRequest":{
+            "commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]},
+            "reviewThreads":{
+                "nodes":[
+                    {
+                        "isResolved":false,
+                        "path":"src/lib.rs",
+                        "line":42,
+                        "comments":{"nodes":[{"author":{"login":"alice"},"body":"  Fix this race  ","url":"https://github.com/acme/api/pull/1#discussion_r1"}]}
+                    },
+                    {
+                        "isResolved":true,
+                        "path":"src/main.rs",
+                        "line":null,
+                        "comments":{"nodes":[{"author":null,"body":"Already handled","url":"https://github.com/acme/api/pull/1#discussion_r2"}]}
+                    }
+                ]
+            }
+        }}}}"#;
+        let parsed = parse_pull_request_checks(text).expect("parses");
+        assert_eq!(parsed.checks, Vec::new());
+        assert_eq!(parsed.total, 0);
+        assert_eq!(
+            parsed.threads,
+            vec![
+                ReviewThread {
+                    path: Some(PathBuf::from("src/lib.rs")),
+                    line: Some(42),
+                    author: "alice".into(),
+                    body: "Fix this race".into(),
+                    url: Some("https://github.com/acme/api/pull/1#discussion_r1".into()),
+                    resolved: false,
+                },
+                ReviewThread {
+                    path: Some(PathBuf::from("src/main.rs")),
+                    line: None,
+                    author: "ghost".into(),
+                    body: "Already handled".into(),
+                    url: Some("https://github.com/acme/api/pull/1#discussion_r2".into()),
+                    resolved: true,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -1550,6 +2043,10 @@ mod tests {
                 "none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use `gh auth login`"
             ),
             Unlisted::NotHosted
+        );
+        assert_eq!(
+            unlisted_by("To get started with GitHub CLI, please run:  gh auth login\n"),
+            Unlisted::Unauthenticated
         );
         assert_eq!(
             unlisted_by("error connecting to api.github.com"),
@@ -3024,5 +3521,62 @@ mod tests {
             "{:?}",
             text(1)
         );
+    }
+
+    #[test]
+    fn commit_changes_and_file_diff_work_on_root_and_child_commits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sh = |script: &str| {
+            let out = Command::new("sh")
+                .args(["-c", script])
+                .current_dir(dir.path())
+                .output()
+                .expect("sh");
+            assert!(
+                out.status.success(),
+                "{script}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let commit = "git -c user.name=t -c user.email=t@t commit -q -m";
+        sh(&format!(
+            "git init -q -b main && printf 'hello\\n' > a.txt && git add a.txt && {commit} root"
+        ));
+        let root_sha = sh("git rev-parse HEAD");
+        sh(&format!(
+            "printf 'hello\\nworld\\n' > a.txt && printf 'new\\n' > b.txt && git add -A && {commit} second"
+        ));
+        let second_sha = sh("git rev-parse HEAD");
+
+        let repo = RepoRoot::new(dir.path().to_path_buf()).expect("repo root");
+
+        let root_files = Git.commit_changes(&repo, &root_sha).expect("root changes");
+        assert_eq!(root_files.len(), 1);
+        assert_eq!(root_files[0].path, PathBuf::from("a.txt"));
+        let root_diff = Git
+            .commit_file_diff(&repo, &root_sha, &root_files[0])
+            .expect("root file diff");
+        match root_diff {
+            FileDiff::Text { lines, .. } => {
+                assert!(lines.iter().any(|l| l == "+hello"), "{lines:?}");
+            }
+            FileDiff::Binary { .. } => panic!("expected text diff"),
+        }
+
+        let second_files = Git
+            .commit_changes(&repo, &second_sha)
+            .expect("second changes");
+        let paths: Vec<_> = second_files.iter().map(|c| c.path.clone()).collect();
+        assert_eq!(paths, [PathBuf::from("a.txt"), PathBuf::from("b.txt")]);
+        let a_diff = Git
+            .commit_file_diff(&repo, &second_sha, &second_files[0])
+            .expect("second file diff");
+        match a_diff {
+            FileDiff::Text { lines, .. } => {
+                assert!(lines.iter().any(|l| l == "+world"), "{lines:?}");
+            }
+            FileDiff::Binary { .. } => panic!("expected text diff"),
+        }
     }
 }

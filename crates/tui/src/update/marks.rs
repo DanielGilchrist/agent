@@ -75,7 +75,7 @@ fn skipped(name: &SessionName, why: impl Into<String>) -> Skipped {
     }
 }
 
-fn open_broadcast(m: &mut Model, to: Marks) {
+pub(super) fn open_broadcast(m: &mut Model, to: Marks) {
     match &m.broadcast {
         Broadcast::Sending(sending) => {
             let left = sending.waiting.len();
@@ -255,7 +255,7 @@ fn request_kills(m: &mut Model, marks: &Marks) {
     }
 }
 
-fn request_removals(m: &mut Model, marks: &Marks) -> Vec<Effect> {
+pub(super) fn request_removals(m: &mut Model, marks: &Marks) -> Vec<Effect> {
     let mut asked = Vec::new();
     let mut left = Vec::new();
     let mut effects = Vec::new();

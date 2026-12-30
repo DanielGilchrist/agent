@@ -660,6 +660,63 @@ pub trait Vcs: Send + Sync {
         change: &Change,
         base: DiffBase,
     ) -> Result<FileDiff, CommandError>;
+    /// Every local branch in `repo`, by short name.
+    fn local_branches(&self, repo: &RepoRoot) -> Result<Vec<BranchName>, CommandError> {
+        let _ = repo;
+        Ok(Vec::new())
+    }
+    /// Committed file changes in `base...head` inside `repo`.
+    fn range_changes(
+        &self,
+        repo: &RepoRoot,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<Change>, CommandError> {
+        let _ = (repo, base, head);
+        Ok(Vec::new())
+    }
+    /// Oneline commits in `base..head` inside `repo`.
+    fn range_log(
+        &self,
+        repo: &RepoRoot,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        let _ = (repo, base, head);
+        Ok(Vec::new())
+    }
+    /// Committed diff for one file in `base...head` inside `repo`.
+    fn range_file_diff(
+        &self,
+        repo: &RepoRoot,
+        base: &str,
+        head: &str,
+        change: &Change,
+    ) -> Result<FileDiff, CommandError> {
+        let _ = (repo, base, head, change);
+        Ok(FileDiff::Text {
+            lines: Vec::new(),
+            more: 0,
+        })
+    }
+    /// Files changed by commit `sha` inside `repo`, including root commits.
+    fn commit_changes(&self, repo: &RepoRoot, sha: &str) -> Result<Vec<Change>, CommandError> {
+        let _ = (repo, sha);
+        Ok(Vec::new())
+    }
+    /// Diff for one file in commit `sha` inside `repo`, including root commits.
+    fn commit_file_diff(
+        &self,
+        repo: &RepoRoot,
+        sha: &str,
+        change: &Change,
+    ) -> Result<FileDiff, CommandError> {
+        let _ = (repo, sha, change);
+        Ok(FileDiff::Text {
+            lines: Vec::new(),
+            more: 0,
+        })
+    }
 }
 
 /// What to fetch from origin, and the remote-tracking branch it lands in.
@@ -718,12 +775,79 @@ impl PullRequestHead {
     }
 }
 
+/// Whether an open pull request is ready for review or still a draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maturity {
+    Ready,
+    Draft,
+}
+
 /// Whether a pull request is still open, and how it stopped being.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PullRequestState {
-    Open,
+    Open(Maturity),
     Merged,
     Closed,
+}
+
+impl PullRequestState {
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+}
+
+/// Rolled-up CI check state on a pull request's head commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChecksRollup {
+    Passing,
+    Failing,
+    Pending,
+}
+
+/// Review decision reported by the forge for a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewDecision {
+    Approved,
+    ChangesRequested,
+    ReviewRequired,
+}
+
+/// Outcome of one individual CI check or status context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckState {
+    Passing,
+    Failing,
+    Pending,
+    Neutral,
+}
+
+/// One CI check run or commit status context on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullCheck {
+    pub name: String,
+    pub state: CheckState,
+    pub url: Option<String>,
+    pub summary: Option<String>,
+}
+
+/// One review thread on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewThread {
+    pub path: Option<PathBuf>,
+    pub line: Option<usize>,
+    pub author: String,
+    pub body: String,
+    pub url: Option<String>,
+    pub resolved: bool,
+}
+
+/// Individual CI checks and review threads for one pull request, with total
+/// counts so truncation past the query page size is surfaced honestly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullChecks {
+    pub checks: Vec<PullCheck>,
+    pub total: usize,
+    pub threads: Vec<ReviewThread>,
 }
 
 /// The pull request opened from a branch an agent is on: its open one if it
@@ -732,7 +856,10 @@ pub enum PullRequestState {
 pub struct BranchPullRequest {
     pub pr: PullRequest,
     pub head: PullRequestHead,
+    pub base: Option<BranchName>,
     pub state: PullRequestState,
+    pub checks: Option<ChecksRollup>,
+    pub review: Option<ReviewDecision>,
     pub title: String,
     pub url: String,
 }
@@ -751,7 +878,9 @@ pub enum Unlisted {
     NoTool,
     /// The repo isn't hosted on the forge.
     NotHosted,
-    /// The forge couldn't be asked: offline, signed out or slow.
+    /// The forge's tool isn't signed in.
+    Unauthenticated,
+    /// The forge couldn't be asked: offline or slow.
     Unreachable,
     /// The forge answered with something that couldn't be read.
     Unreadable,
@@ -777,6 +906,16 @@ pub trait Forge: Send + Sync {
         repo: &RepoRoot,
         branches: &[BranchName],
     ) -> Result<Vec<BranchPullRequest>, ListError>;
+    /// Individual CI checks on `pr`'s head commit, fetched lazily when the
+    /// user inspects the pull request.
+    fn pull_request_checks(
+        &self,
+        repo: &RepoRoot,
+        pr: &PullRequest,
+    ) -> Result<PullChecks, CommandError> {
+        let _ = (repo, pr);
+        Ok(PullChecks::default())
+    }
 }
 
 /// Whether a session is running or only resurrectable.

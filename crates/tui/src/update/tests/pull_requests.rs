@@ -297,6 +297,23 @@ fn a_repo_not_on_the_forge_says_nothing() {
 }
 
 #[test]
+fn missing_or_unauthenticated_forge_tool_says_nothing() {
+    for kind in [Unlisted::NoTool, Unlisted::Unauthenticated] {
+        let mut m = fleet();
+        tick(&mut m);
+        listed(
+            &mut m,
+            "/src/api",
+            Err(Unavailable {
+                kind,
+                cause: Cause::message("gh auth login".into()),
+            }),
+        );
+        assert_eq!(status(&m), None);
+    }
+}
+
+#[test]
 fn pull_requests_are_listed_at_a_slow_cadence_and_again_when_the_switcher_opens_on_stale_ones() {
     let mut m = indexed();
     assert_eq!(asked(&tick_after(&mut m, mins(1))), Vec::<String>::new());

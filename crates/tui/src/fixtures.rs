@@ -580,13 +580,6 @@ pub fn modified(path: &str) -> Change {
     )
 }
 
-/// `n` uncommitted files with no counts.
-pub fn pending_files(n: usize) -> Vec<Change> {
-    (0..n)
-        .map(|i| Change::untracked(format!("pending{i}"), Added::Unread))
-        .collect()
-}
-
 /// `n` entries over repos of [`PER_REPO`] (each repo's main checkout, then
 /// its agents), in states cycling through every kind a card shows, with
 /// git facts that overlap within a repo.
@@ -1071,7 +1064,7 @@ pub fn open_pull_request(
         number,
         branch,
         cross_repository,
-        agent_core::ports::PullRequestState::Open,
+        agent_core::ports::PullRequestState::Open(agent_core::ports::Maturity::Ready),
         title,
     )
 }
@@ -1094,7 +1087,10 @@ pub fn pull_request(
             branch: branch.parse().expect("parses"),
             cross_repository,
         },
+        base: None,
         state,
+        checks: None,
+        review: None,
         title: title.into(),
         url: format!("https://github.com/acme/api/pull/{number}"),
     }
