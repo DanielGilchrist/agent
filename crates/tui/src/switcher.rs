@@ -254,6 +254,9 @@ pub fn rows(m: &Model, switcher: &Switcher) -> Vec<SwitchRow> {
 }
 
 fn link_rows(m: &Model, pr: &PullRequest, head: &HeadLookup) -> Vec<SwitchRow> {
+    if !m.pulls.is_enabled() {
+        return vec![SwitchRow::Checkout(pr.clone())];
+    }
     let (branch, repos) = if let Some((root, found)) = m.pulls.find(pr) {
         (found.local_branch(), Repos::Only(root))
     } else {
@@ -317,6 +320,100 @@ enum Repos<'a> {
     /// Those whose lists show they are the pull request's repo, or any when
     /// none do, since a repo whose agents have no pull requests can't be told.
     Hosting(&'a PullRequest),
+}
+
+/// Pull request index when forge integration is enabled, or [`Self::Disabled`]
+/// when disabled in config.
+#[derive(Debug)]
+pub enum ForgeIndex {
+    Disabled,
+    Enabled(PullIndex),
+}
+
+impl Default for ForgeIndex {
+    fn default() -> Self {
+        Self::Enabled(PullIndex::default())
+    }
+}
+
+impl ForgeIndex {
+    pub fn is_enabled(&self) -> bool {
+        matches!(self, Self::Enabled(_))
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        match (self, enabled) {
+            (Self::Enabled(_), true) | (Self::Disabled, false) => {}
+            (slot @ Self::Disabled, true) => *slot = Self::Enabled(PullIndex::default()),
+            (slot @ Self::Enabled(_), false) => *slot = Self::Disabled,
+        }
+    }
+
+    pub fn as_enabled(&self) -> Option<&PullIndex> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled(pulls) => Some(pulls),
+        }
+    }
+
+    pub fn as_enabled_mut(&mut self) -> Option<&mut PullIndex> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled(pulls) => Some(pulls),
+        }
+    }
+
+    pub fn due(
+        &mut self,
+        wanted: impl IntoIterator<Item = PullAsk>,
+        now: Instant,
+        max_age: Duration,
+    ) -> Vec<PullAsk> {
+        self.as_enabled_mut()
+            .map_or_else(Vec::new, |pulls| pulls.due(wanted, now, max_age))
+    }
+
+    pub fn answered(
+        &mut self,
+        root: RepoRoot,
+        now: Instant,
+        result: Result<Vec<BranchPullRequest>, Unavailable>,
+    ) -> Option<Unavailable> {
+        self.as_enabled_mut()?.answered(root, now, result)
+    }
+
+    pub fn all_for_repo(&self, root: &RepoRoot) -> &[BranchPullRequest] {
+        self.as_enabled()
+            .map_or(&[], |pulls| pulls.all_for_repo(root))
+    }
+
+    pub fn invalidate(&mut self, root: &RepoRoot) {
+        if let Some(pulls) = self.as_enabled_mut() {
+            pulls.invalidate(root);
+        }
+    }
+
+    pub fn unlisted(&self, root: &RepoRoot) -> Option<Unlisted> {
+        self.as_enabled()?.unlisted(root)
+    }
+
+    pub fn retain(&mut self, keep: &HashSet<RepoRoot>) {
+        if let Some(pulls) = self.as_enabled_mut() {
+            pulls.retain(keep);
+        }
+    }
+
+    pub fn for_branch(&self, root: &RepoRoot, branch: &BranchName) -> Option<&BranchPullRequest> {
+        self.as_enabled()?.for_branch(root, branch)
+    }
+
+    pub fn find(&self, pr: &PullRequest) -> Option<(&RepoRoot, &BranchPullRequest)> {
+        self.as_enabled()?.find(pr)
+    }
+
+    pub fn hosts(&self, root: &RepoRoot, pr: &PullRequest) -> bool {
+        self.as_enabled().is_some_and(|p| p.hosts(root, pr))
+    }
 }
 
 /// The pull requests of each repo's agent branches, as last asked for, and
@@ -414,22 +511,26 @@ impl PullIndex {
     }
 
     /// The forge answered for `root`. A failure is returned the first time
-    /// its kind is heard, so the status bar says it once.
+    /// its kind is heard, so the status bar says it once, while preserving
+    /// any previously listed pull requests across transient failures.
     pub fn answered(
         &mut self,
         root: RepoRoot,
         now: Instant,
         result: Result<Vec<BranchPullRequest>, Unavailable>,
     ) -> Option<Unavailable> {
-        let Some(Listing::Asking { branches, .. }) = self.repos.remove(&root) else {
+        let Some(Listing::Asking { branches, last }) = self.repos.remove(&root) else {
             return None;
         };
         let (found, failed) = match result {
             Ok(found) => (Ok(found), None),
-            Err(failed) => (
-                Err(failed.kind),
-                self.told.insert(failed.kind).then_some(failed),
-            ),
+            Err(failed) => {
+                let kept = match last.map(|l| l.found) {
+                    Some(Ok(prev)) if !prev.is_empty() => Ok(prev),
+                    _ => Err(failed.kind),
+                };
+                (kept, self.told.insert(failed.kind).then_some(failed))
+            }
         };
         self.repos.insert(
             root,
@@ -440,6 +541,33 @@ impl PullIndex {
             }),
         );
         failed
+    }
+
+    /// Every pull request known for `root`.
+    pub fn all_for_repo(&self, root: &RepoRoot) -> &[BranchPullRequest] {
+        self.repos.get(root).map_or(&[], Listing::found)
+    }
+
+    /// Forces `root` to be re-asked on the next `due` check while keeping its
+    /// last known pull requests visible until the answer arrives.
+    pub fn invalidate(&mut self, root: &RepoRoot) {
+        if let Some(Listing::Listed(listed)) = self.repos.get_mut(root)
+            && let Some(stale) = listed.at.checked_sub(PULLS_REFRESH)
+        {
+            listed.at = stale;
+        }
+    }
+
+    /// Why `root`'s pull requests are unavailable, when the latest check failed
+    /// with no cached pull requests.
+    pub fn unlisted(&self, root: &RepoRoot) -> Option<Unlisted> {
+        self.repos
+            .get(root)?
+            .listed()?
+            .found
+            .as_ref()
+            .err()
+            .copied()
     }
 
     /// Forgets the repos `keep` doesn't name.
@@ -510,7 +638,10 @@ mod tests {
                 branch: branch.parse().expect("parses"),
                 cross_repository: false,
             },
-            state: agent_core::ports::PullRequestState::Open,
+            base: None,
+            state: agent_core::ports::PullRequestState::Open(agent_core::ports::Maturity::Ready),
+            checks: None,
+            review: None,
             title: title.into(),
             url: format!("https://github.com/acme/api/pull/{number}"),
         }

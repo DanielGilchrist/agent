@@ -329,6 +329,10 @@ const PANE_PADDING: Padding = Padding::horizontal(1);
 
 pub(crate) use page::command_heading_row;
 
+pub(crate) fn sidebar_list_room(m: &Model, area: Rect) -> u16 {
+    sidebar::list_room_for(m, area.height.saturating_sub(1))
+}
+
 pub fn geometry(area: Rect, screen: Screen) -> Geometry {
     let [body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     let borders = 2;
@@ -398,9 +402,17 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
         left,
         right,
         terminal,
-        sidebar: list,
+        sidebar: mut list,
         sidebar_shown,
     } = geometry(frame.area(), m.screen);
+    list.height = sidebar::list_room_for(
+        m,
+        if sidebar_shown {
+            left.height
+        } else {
+            frame.area().height.saturating_sub(1)
+        },
+    );
     let (sidebar_style, pane_style) = focus_styles(m);
     let mut drawn = Drawn {
         areas: Areas {
@@ -604,15 +616,15 @@ fn sidebar_count(m: &Model, border: Style, width: usize) -> Vec<Span<'static>> {
     if hidden > 0 && width >= HIDDEN_MIN {
         corner.push(Span::styled(format!("+{hidden} hidden"), dim()));
     }
-    if let Some(i) = m.cursor().and_then(|c| items.iter().position(|i| i == c)) {
-        if !corner.is_empty() {
-            corner.push(Span::styled(" · ", dim()));
-        }
-        corner.push(Span::styled(
-            format!("{} of {}", i + 1, items.len()),
-            border,
-        ));
+    let count = match m.cursor().and_then(|c| items.iter().position(|i| i == c)) {
+        Some(i) => format!("{} of {}", i + 1, items.len()),
+        None if m.snapshot().is_some() => format!("0 of {}", items.len()),
+        None => return corner,
+    };
+    if !corner.is_empty() {
+        corner.push(Span::styled(" · ", dim()));
     }
+    corner.push(Span::styled(count, border));
     corner
 }
 
@@ -742,7 +754,8 @@ const WORK_SEPARATOR: &str = " · ";
 /// ` #N`, then `merged` or `closed` DIM unless the pull request is open.
 fn pull_spans(p: &BranchPullRequest, number: Style) -> Vec<Span<'static>> {
     let state = match p.state {
-        PullRequestState::Open => None,
+        PullRequestState::Open(agent_core::ports::Maturity::Ready) => None,
+        PullRequestState::Open(agent_core::ports::Maturity::Draft) => Some(" draft"),
         PullRequestState::Merged => Some(" merged"),
         PullRequestState::Closed => Some(" closed"),
     };

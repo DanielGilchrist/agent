@@ -21,9 +21,10 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
-    ActivityDetail, BranchPullRequest, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint,
-    HostError, Log, Observation, Place, Probe, PullRequestHead, ReadTo, Rendering, SessionInfo,
-    Sighting, StoreError, TitleRead, TranscriptStamp,
+    ActivityDetail, BranchLog, BranchPullRequest, Change, ClientId, CommandOutput, Extent,
+    FileDiff, HarnessId, Hint, HostError, Log, Observation, Place, Probe, PullChecks,
+    PullRequestHead, ReadTo, Rendering, SessionInfo, Sighting, StoreError, TitleRead,
+    TranscriptStamp,
 };
 use agent_core::process::LaunchSpec;
 use crossterm::event::{KeyEvent, MouseEvent};
@@ -173,6 +174,22 @@ pub enum Msg {
     PullRequests {
         repo: RepoRoot,
         result: Result<Vec<BranchPullRequest>, Unavailable>,
+    },
+    /// Every local branch in `repo`.
+    RepoBranches {
+        repo: RepoRoot,
+        branches: Vec<BranchName>,
+    },
+    /// Individual CI checks for `pr`.
+    PullChecks {
+        pr: PullRequest,
+        result: Result<PullChecks, Cause>,
+    },
+    /// Committed file changes in a ref range or single commit for `name`.
+    RangeChanges {
+        name: SessionName,
+        range: crate::document::DiffRange,
+        result: Result<Vec<Change>, Cause>,
     },
     /// The harness's model named the prompt as of `edit` (or couldn't).
     NameSuggested {
@@ -560,6 +577,9 @@ pub struct Workers {
     looker: Arc<Looker>,
     catalogues: Lane<Ask>,
     pulls: Arc<PullLists>,
+    repo_branches: Arc<RepoBranchLister>,
+    pull_checks: Arc<PullChecksReader>,
+    range_changes: Arc<RangeChangesReader>,
     lookouts: Lookouts,
     pub refresh: Sender<()>,
 }
@@ -659,6 +679,38 @@ impl Workers {
     /// repo.
     pub fn list_pull_requests(&self, ask: PullAsk) {
         self.pulls.request(ask.repo, ask.branches);
+    }
+
+    pub fn list_repo_branches(&self, repo: RepoRoot) {
+        self.repo_branches.request(repo, ());
+    }
+
+    pub fn read_pull_checks(&self, repo: RepoRoot, pr: PullRequest) {
+        self.pull_checks.request(pr, repo);
+    }
+
+    pub fn read_range_changes(
+        &self,
+        name: SessionName,
+        repo: RepoRoot,
+        range: crate::document::DiffRange,
+    ) {
+        self.range_changes.request((name, range), repo);
+    }
+
+    pub fn open_url(url: String) {
+        thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            let program = "open";
+            #[cfg(not(target_os = "macos"))]
+            let program = "xdg-open";
+            let _ = std::process::Command::new(program)
+                .arg(&url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
     }
 }
 
@@ -832,10 +884,21 @@ fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector
             vec![Msg::Inspected {
                 name: name.clone(),
                 read: facts
-                    .map(|facts| Inspected {
-                        facts,
-                        real_root: std::fs::canonicalize(checkout.path()).ok(),
-                        asked_events,
+                    .map(|facts| {
+                        let created_branches = match &checkout {
+                            Checkout::Agent(wt) => backend
+                                .vcs
+                                .created_branches(wt)
+                                .map(|v| v.into_iter().map(|b| b.name().clone()).collect())
+                                .unwrap_or_default(),
+                            Checkout::Main(_) | Checkout::External(_) => Vec::new(),
+                        };
+                        Inspected {
+                            facts,
+                            real_root: std::fs::canonicalize(checkout.path()).ok(),
+                            asked_events,
+                            created_branches,
+                        }
                     })
                     .map_err(|e| Cause::of(&e)),
             }]
@@ -878,6 +941,24 @@ fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Doc
                         .file_diff(&checkout, c, folder.base)
                         .map_err(|e| Cause::of(&e))
                 }))),
+                Key::RangeDiff(diff) => match &diff.range {
+                    crate::document::DiffRange::Range { base, head } => backend
+                        .vcs
+                        .range_file_diff(&diff.repo, base, head, &diff.change),
+                    crate::document::DiffRange::Commit { sha } => {
+                        backend.vcs.commit_file_diff(&diff.repo, sha, &diff.change)
+                    }
+                }
+                .map(Doc::Diff),
+                Key::RangeBranch(branch) => backend
+                    .vcs
+                    .range_log(&branch.repo, &branch.base, &branch.head)
+                    .map(|commits| {
+                        Doc::Branch(BranchLog {
+                            commits,
+                            uncommitted: Vec::new(),
+                        })
+                    }),
             }
             .map_err(|e| Cause::of(&e));
             vec![Msg::Document { key, result }]
@@ -1182,6 +1263,62 @@ fn spawn_pull_listers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<PullLis
     })
 }
 
+type RepoBranchLister = Queue<RepoRoot, ()>;
+
+fn spawn_repo_branch_listers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<RepoBranchLister> {
+    spawn_readers(backend, msgs, NonZeroUsize::MIN, |backend, repo, ()| {
+        let branches = backend.vcs.local_branches(repo).unwrap_or_default();
+        vec![Msg::RepoBranches {
+            repo: repo.clone(),
+            branches,
+        }]
+    })
+}
+
+type PullChecksReader = Queue<PullRequest, RepoRoot>;
+
+fn spawn_pull_checks_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<PullChecksReader> {
+    spawn_readers(backend, msgs, PULL_LISTERS, |backend, pr, repo| {
+        let result = backend
+            .forge
+            .pull_request_checks(&repo, pr)
+            .map_err(|e| Cause::of(&e));
+        vec![Msg::PullChecks {
+            pr: pr.clone(),
+            result,
+        }]
+    })
+}
+
+type RangeChangesReader = Queue<(SessionName, crate::document::DiffRange), RepoRoot>;
+
+fn spawn_range_changes_readers(
+    backend: &Arc<Backend>,
+    msgs: &Sender<Msg>,
+) -> Arc<RangeChangesReader> {
+    spawn_readers(
+        backend,
+        msgs,
+        NonZeroUsize::MIN,
+        |backend, (name, range), repo| {
+            let result = match range {
+                crate::document::DiffRange::Range { base, head } => {
+                    backend.vcs.range_changes(&repo, base, head)
+                }
+                crate::document::DiffRange::Commit { sha } => {
+                    backend.vcs.commit_changes(&repo, sha)
+                }
+            }
+            .map_err(|e| Cause::of(&e));
+            vec![Msg::RangeChanges {
+                name: name.clone(),
+                range: range.clone(),
+                result,
+            }]
+        },
+    )
+}
+
 /// Answers requests on one thread of its own. A request still waiting when
 /// a newer one comes is dropped, so only the latest is answered.
 fn spawn_one_at_a_time<V: Send + 'static>(
@@ -1321,6 +1458,9 @@ pub fn spawn(
         spawn_looker(move |path| look_at(&backend, home.as_deref(), path), &msgs)
     };
     let pulls = spawn_pull_listers(&backend, &msgs);
+    let repo_branches = spawn_repo_branch_listers(&backend, &msgs);
+    let pull_checks = spawn_pull_checks_readers(&backend, &msgs);
+    let range_changes = spawn_range_changes_readers(&backend, &msgs);
     let restarts = spawn_restarter(
         Arc::clone(&backend),
         Arc::clone(&snapshots),
@@ -1349,6 +1489,9 @@ pub fn spawn(
         looker,
         catalogues: cataloguer.asks,
         pulls,
+        repo_branches,
+        pull_checks,
+        range_changes,
         lookouts,
         refresh,
     }

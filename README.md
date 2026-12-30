@@ -77,7 +77,7 @@ Run `agent` inside a repo to open the TUI, then press `n` to start an agent. It 
 | `ctrl-]` | Go back to the list |
 | `s` | Send a message without opening the agent |
 | `a` | Go to the agent that needs you most |
-| `3` | See what the agent has changed |
+| `3` | See what the agent has changed: files, branches, pull requests, CI checks and commits (`[` / `]` switches tabs) |
 | `D` | Remove the agent, its worktree and its branches |
 | `?` | Every other key |
 
@@ -250,6 +250,13 @@ error = "bright-red"
 success = "green"
 ```
 Each is `#rrggbb`, `default` or one of your terminal's colours, like `cyan` or `bright-cyan`. `dim` can also be `faint`. Setting `NO_COLOR` turns colour off.
+
+### Forge
+Pull request, CI check and review thread lookups run through `gh` when available. To turn them off completely
+```toml
+[forge]
+enabled = false
+```
 
 ### Clipboard
 Agents can copy to your clipboard through your terminal. To stop them

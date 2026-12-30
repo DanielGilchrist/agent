@@ -209,16 +209,16 @@ def press(*keys):
     return [step for key in keys for step in (f"keys:{key}", "wait:700")]
 
 
-# How tall each shot is and the keys it presses. The TUI opens on weather's
-# main checkout, with csv-export the row below it.
+# How tall each shot is and the keys it presses. Starting from `G` puts the
+# cursor on forecast-cache, with csv-export the row above it.
 SHOTS = {
-    "list": (36, press("j")),
-    "new": (26, press("n", "Show the next five days with weather --days 5", "\\t") + ["wait:2500"]),
-    "send": (26, press("j", "s", "Quote names that have a comma in them too")),
-    "subagents": (24, press("j", "j", "2")),
-    "diff": (28, press("j", "3", "j", "j", "\\r", "j", "j", "j", "j", "j", "c", "Flush once in the caller instead")),
-    "actions": (26, press("j", "x")),
-    "brand": (26, press("j")),
+    "list": (36, press("G", "k")),
+    "new": (26, press("G", "k", "n", "Show the next five days with weather --days 5", "\\t") + ["wait:2500"]),
+    "send": (26, press("G", "k", "s", "Quote names that have a comma in them too")),
+    "subagents": (24, press("G", "2")),
+    "diff": (28, press("G", "k", "3", "j", "j", "\\r", "j", "j", "j", "j", "j", "c", "Flush once in the caller instead")),
+    "actions": (26, press("G", "k", "x")),
+    "brand": (26, press("G", "k")),
 }
 
 
@@ -347,7 +347,7 @@ class Demo:
         styled = self.dir / f"{name}.ansi"
         self.env["ROWS"] = str(rows)
         harness = ROOT / "target/debug/examples/harness"
-        self.run(harness, self.bin, "wait:4000", *keys, f"styled:{styled}", cwd=self.home / "code/weather")
+        self.run(harness, self.bin, "wait:5000", *keys, f"styled:{styled}", cwd=self.home / "code/weather")
         draw(styled.read_text(), OUT / f"{name}.png", title, self.dir)
 
     def close(self):

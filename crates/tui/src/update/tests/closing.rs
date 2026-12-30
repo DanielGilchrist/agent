@@ -411,7 +411,7 @@ fn dot_and_marks_are_as_they_are_in_an_open_group() {
 #[test]
 fn a_group_shut_for_room_opens_under_the_cursor_and_is_never_closed_for_good() {
     let mut m = agents_tab(ALONE);
-    sized(&mut m, 22);
+    sized(&mut m, 18);
     let headings = |m: &Model| {
         let mut rows = listed(m);
         rows.retain(|row| row.contains(' '));

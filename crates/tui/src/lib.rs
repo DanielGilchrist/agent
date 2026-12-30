@@ -1,3 +1,4 @@
+mod branches;
 mod cause;
 mod document;
 mod folders;
@@ -571,90 +572,108 @@ impl Runtime {
                 }
                 continue;
             }
-            match effect {
-                Effect::Quit => return Ok(Flow::Quit),
-                Effect::Job(job) => self.send(job)?,
-                Effect::Restart(restarts) => self.restart(restarts)?,
-                Effect::Make(making) => {
-                    let sent = self.workers.makings.send(making).ok();
-                    sent.context("the worker that makes agents stopped")?;
-                }
-                Effect::Move(moving) => {
-                    let sent = self.workers.moves.send(moving).ok();
-                    sent.context("the worker that moves agents stopped")?;
-                }
-                Effect::CheckElsewhere(look) => self.workers.look_elsewhere(look),
-                Effect::Inspect {
-                    name,
-                    checkout,
-                    events,
-                } => self.workers.inspect(name, checkout, events),
-                Effect::ReadDocument {
-                    key,
-                    checkout,
-                    reuse,
-                } => self.workers.read_document(key, checkout, reuse),
-                Effect::ReadSubagent { name, id, workdir } => {
-                    self.workers.read_subagent(name, id, workdir);
-                }
-                Effect::ReadActivity { name, workdir } => {
-                    self.workers.read_activity(name, workdir);
-                }
-                Effect::ReadCommandOutput(request) => self.workers.read_command_output(request),
-                Effect::ProbeTranscript {
-                    name,
-                    at,
-                    standing,
-                    seen,
-                } => self.workers.probe(name, at, standing, seen),
-                Effect::ReadTitle { name, at, from } => self.workers.read_title(name, at, from),
-                Effect::SuggestName {
-                    prompt,
-                    harness,
-                    edit,
-                } => self.workers.suggest_name(prompt, harness, edit),
-                Effect::ReadFolders(read) => self.workers.read_folders(read),
-                Effect::LookAt(path) => self.workers.look_at(path),
-                Effect::AddSource(new) => self.workers.add_source(new),
-                Effect::LookUpBranch { pr, ticket } => self.workers.look_up_branch(pr, ticket),
-                Effect::ListPullRequests(ask) => self.workers.list_pull_requests(ask),
-                Effect::Attach { name, ticket } => {
-                    let spec = self.backend.services().attach(&name);
-                    let result = self.connect(m, &name, spec, ticket);
-                    Self::connect_failed(m, ticket, result);
-                }
-                Effect::Observe {
-                    observation,
-                    ticket,
-                } => {
-                    if let Err(e) = self.observe(m, observation, ticket) {
-                        update::observe_failed(m, ticket, Cause::of(e.as_ref()));
-                    }
-                }
-                Effect::Connect { shown, ticket } => {
-                    let result = self.connect(m, &shown.session, shown.spec, ticket);
-                    Self::connect_failed(m, ticket, result);
-                }
-                Effect::Edit(open) => self.open(m, terminal, &open),
-                Effect::Interactive { label, launch } => {
-                    self.run_interactive(m, terminal, &label, &launch);
-                }
-                Effect::Copy(text) => {
-                    let write = ClipboardWrite::new(Selections::clipboard(), text);
-                    if let Err(e) = copy_to_clipboard(terminal, &write) {
-                        m.error(format!("copying: {e}"));
-                    }
-                }
-                Effect::Pty { to, bytes } => type_into(m, &to, bytes),
-                Effect::Bell => ring(terminal),
-                Effect::TerminalEvent { name, value } => {
-                    if let Err(e) = set_user_var(terminal, name.as_str(), value.as_bytes()) {
-                        m.error(format!("sending {}: {e}", name.as_str()));
-                    }
-                }
-                Effect::EditTask(task) => self.edit_form_task(m, terminal, &task),
-                Effect::EditMessage { to, text } => self.edit_message(m, terminal, &to, &text),
+            if matches!(self.apply_one(m, terminal, effect)?, Flow::Quit) {
+                return Ok(Flow::Quit);
             }
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn apply_one(
+        &self,
+        m: &mut Model,
+        terminal: &mut DefaultTerminal,
+        effect: Effect,
+    ) -> Result<Flow> {
+        match effect {
+            Effect::Quit => return Ok(Flow::Quit),
+            Effect::Job(job) => self.send(job)?,
+            Effect::Restart(restarts) => self.restart(restarts)?,
+            Effect::Make(making) => {
+                let sent = self.workers.makings.send(making).ok();
+                sent.context("the worker that makes agents stopped")?;
+            }
+            Effect::Move(moving) => {
+                let sent = self.workers.moves.send(moving).ok();
+                sent.context("the worker that moves agents stopped")?;
+            }
+            Effect::CheckElsewhere(look) => self.workers.look_elsewhere(look),
+            Effect::Inspect {
+                name,
+                checkout,
+                events,
+            } => self.workers.inspect(name, checkout, events),
+            Effect::ReadDocument {
+                key,
+                checkout,
+                reuse,
+            } => self.workers.read_document(key, checkout, reuse),
+            Effect::ReadSubagent { name, id, workdir } => {
+                self.workers.read_subagent(name, id, workdir);
+            }
+            Effect::ReadActivity { name, workdir } => {
+                self.workers.read_activity(name, workdir);
+            }
+            Effect::ReadCommandOutput(request) => self.workers.read_command_output(request),
+            Effect::ProbeTranscript {
+                name,
+                at,
+                standing,
+                seen,
+            } => self.workers.probe(name, at, standing, seen),
+            Effect::ReadTitle { name, at, from } => self.workers.read_title(name, at, from),
+            Effect::SuggestName {
+                prompt,
+                harness,
+                edit,
+            } => self.workers.suggest_name(prompt, harness, edit),
+            Effect::ReadFolders(read) => self.workers.read_folders(read),
+            Effect::LookAt(path) => self.workers.look_at(path),
+            Effect::AddSource(new) => self.workers.add_source(new),
+            Effect::LookUpBranch { pr, ticket } => self.workers.look_up_branch(pr, ticket),
+            Effect::ListPullRequests(ask) => self.workers.list_pull_requests(ask),
+            Effect::ListRepoBranches(repo) => self.workers.list_repo_branches(repo),
+            Effect::ReadPullChecks { repo, pr } => self.workers.read_pull_checks(repo, pr),
+            Effect::ReadRangeChanges { name, repo, range } => {
+                self.workers.read_range_changes(name, repo, range);
+            }
+            Effect::OpenUrl(url) => Workers::open_url(url),
+            Effect::Attach { name, ticket } => {
+                let spec = self.backend.services().attach(&name);
+                let result = self.connect(m, &name, spec, ticket);
+                Self::connect_failed(m, ticket, result);
+            }
+            Effect::Observe {
+                observation,
+                ticket,
+            } => {
+                if let Err(e) = self.observe(m, observation, ticket) {
+                    update::observe_failed(m, ticket, Cause::of(e.as_ref()));
+                }
+            }
+            Effect::Connect { shown, ticket } => {
+                let result = self.connect(m, &shown.session, shown.spec, ticket);
+                Self::connect_failed(m, ticket, result);
+            }
+            Effect::Edit(open) => self.open(m, terminal, &open),
+            Effect::Interactive { label, launch } => {
+                self.run_interactive(m, terminal, &label, &launch);
+            }
+            Effect::Copy(text) => {
+                let write = ClipboardWrite::new(Selections::clipboard(), text);
+                if let Err(e) = copy_to_clipboard(terminal, &write) {
+                    m.error(format!("copying: {e}"));
+                }
+            }
+            Effect::Pty { to, bytes } => type_into(m, &to, bytes),
+            Effect::Bell => ring(terminal),
+            Effect::TerminalEvent { name, value } => {
+                if let Err(e) = set_user_var(terminal, name.as_str(), value.as_bytes()) {
+                    m.error(format!("sending {}: {e}", name.as_str()));
+                }
+            }
+            Effect::EditTask(task) => self.edit_form_task(m, terminal, &task),
+            Effect::EditMessage { to, text } => self.edit_message(m, terminal, &to, &text),
         }
         Ok(Flow::Continue)
     }
@@ -901,6 +920,7 @@ fn init_model(
     rt.start_keys(m, keys, &config)?;
     load_closed(m, rt.backend.store.as_ref());
     m.actions = config.actions;
+    m.pulls.set_enabled(config.forge.enabled);
     m.palette = palette;
     m.config_path = rt.backend.config.path().to_path_buf();
     Ok(())
@@ -1045,9 +1065,23 @@ fn event_loop(
 /// the runner may look for.
 fn refusal(effect: &Effect) -> Option<(StatusKind, String)> {
     match effect {
-        Effect::Edit(open) => Some(open.dir())
-            .filter(|dir| !dir.is_dir())
-            .map(|dir| (StatusKind::Info, format!("{} is gone", dir.display()))),
+        Effect::Edit(open) => {
+            if !open.dir().is_dir() {
+                return Some((
+                    StatusKind::Info,
+                    format!("{} is gone", open.dir().display()),
+                ));
+            }
+            if let Open::File { root, file } = open
+                && !root.join(file).exists()
+            {
+                return Some((
+                    StatusKind::Info,
+                    format!("{} is not in the working tree", file.display()),
+                ));
+            }
+            None
+        }
         Effect::Interactive { label, launch } => launch
             .cwd
             .as_deref()
@@ -1140,6 +1174,13 @@ mod tests {
         assert!(why.contains("deleted") && why.ends_with("is gone"), "{why}");
         assert!(refusal(&Effect::Edit(Open::Checkout(gone.clone()))).is_some());
         assert!(refusal(&Effect::Edit(Open::Checkout(dir.path().into()))).is_none());
+        let missing_file = Effect::Edit(Open::File {
+            root: dir.path().into(),
+            file: "deleted.rs".into(),
+        });
+        let (kind, why) = refusal(&missing_file).expect("missing file refused");
+        assert_eq!(kind, StatusKind::Info);
+        assert_eq!(why, "deleted.rs is not in the working tree");
 
         let interactive = |cwd| Effect::Interactive {
             label: "lazygit".into(),

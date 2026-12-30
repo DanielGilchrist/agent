@@ -8,10 +8,26 @@ use crate::model::Direction;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineKind {
     /// A hunk header or a `\ No newline` note: shown, never selected.
     Header,
+    /// A pull request header or stack branch link. Its `text` is the URL.
+    Link,
+    /// A restack warning in the branch view.
+    Restack {
+        quote: String,
+    },
+    /// A failing or pending CI check in the branch view.
+    Check {
+        quote: String,
+        url: Option<String>,
+    },
+    /// An unresolved review thread in the branch view.
+    Thread {
+        quote: String,
+        url: Option<String>,
+    },
     /// A commit in the branch view. Its `text` is the log line.
     Commit,
     /// An uncommitted file in the branch view. Its `text` is its status code.

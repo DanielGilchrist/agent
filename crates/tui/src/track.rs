@@ -8,15 +8,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use agent_core::activity::{AgentId, Standing, Subagent, TaskId, TranscriptRef};
 use agent_core::model::Presence;
-use agent_core::names::GivenTitle;
+use agent_core::names::{BranchName, GivenTitle};
 use agent_core::ports::{ActivityDetail, Log, ReadTo, TranscriptStamp, WorktreeFacts};
 
 use crate::cause::Cause;
+use crate::document::DiffRange;
 use crate::log::Nav;
 use crate::model::{CheckHealth, Company, Inspection, Ticket, Unreported};
 use crate::output::OutputWatch;
 use crate::touched::Baseline;
-use crate::tree::{ChangesScope, ChangesView, TreeRow};
+use crate::tree::{ChangesView, TreeRow};
 use crate::typed::Message;
 
 /// Which read of an agent's git facts something was made from. Reads are
@@ -51,13 +52,21 @@ impl Compose {
     }
 }
 
+/// What file list a [`CachedTree`] was built from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeSource {
+    Uncommitted,
+    HeadBranch,
+    Range(DiffRange),
+}
+
 /// The tree built for an agent, rebuilt only when its facts, the view or
 /// its closed folders change.
 pub struct CachedTree {
     /// The facts it was built from, none while there were none.
     pub epoch: Option<FactsEpoch>,
     pub view: ChangesView,
-    pub scope: ChangesScope,
+    pub source: TreeSource,
     pub collapsed: HashSet<PathBuf>,
     pub rows: Arc<Vec<TreeRow>>,
 }
@@ -137,6 +146,8 @@ pub struct Tracked {
     /// Its changed files when that activity began.
     pub baseline: Baseline,
     pub mark: crate::marks::Mark,
+    pub branch_row_selected: Option<usize>,
+    pub range_changes: HashMap<DiffRange, Result<Vec<agent_core::ports::Change>, Cause>>,
 }
 
 /// What reading an agent's worktree found, and when in its reports it was
@@ -148,6 +159,7 @@ pub struct Inspected {
     pub real_root: Option<PathBuf>,
     /// How many events the agent had reported when the read was asked for.
     pub asked_events: Option<u64>,
+    pub created_branches: Vec<BranchName>,
 }
 
 impl Inspected {
@@ -158,6 +170,7 @@ impl Inspected {
             facts,
             real_root: None,
             asked_events: None,
+            created_branches: Vec::new(),
         }
     }
 }

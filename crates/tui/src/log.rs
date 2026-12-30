@@ -590,12 +590,18 @@ pub enum Whose<'a> {
     Subagent(Option<&'a str>),
 }
 
-/// What a reply answers: one line of a log entry. Only [`Quote::of`] makes
-/// one, so it holds a single line with no control characters.
+/// What a reply answers: one line of a log entry or branch inspector row.
+/// Only [`Quote::of`] and [`Quote::from_text`] make one, so it holds a single
+/// line with no control characters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Quote(String);
 
 impl Quote {
+    pub fn from_text(text: &str) -> Option<Self> {
+        let line = scrub(text);
+        (!line.is_empty()).then_some(Self(line))
+    }
+
     pub fn of(entry: &Entry<'_>, whose: Whose<'_>) -> Option<Self> {
         let line = scrub(&entry.head()?);
         if line.is_empty() {
