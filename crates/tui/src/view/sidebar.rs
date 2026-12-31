@@ -1331,7 +1331,9 @@ impl PrStatus {
                     Reason::Running(_) => Some(Self::Pending),
                     Reason::Passing(_) => Some(Self::Passing),
                     Reason::Approved => Some(Self::Approved),
-                    Reason::ThreadsOpen(_) | Reason::ReviewRequired => None,
+                    Reason::ThreadsOpen(_) | Reason::ReviewRequired | Reason::ChecksForbidden => {
+                        None
+                    }
                 });
                 let worst = marks.min_by_key(|status| status.rank());
                 worst.unwrap_or(match maturity {
@@ -5205,8 +5207,7 @@ mod tests {
     fn find_pulls(m: &mut Model, found: Vec<agent_core::ports::BranchPullRequest>) {
         crate::fixtures::tick(m);
         let repo = agent_core::paths::RepoRoot::new("/src/api".into()).expect("absolute");
-        let result = Ok(found);
-        crate::update::update(m, crate::worker::Msg::PullRequests { repo, result });
+        crate::fixtures::hear_pulls(m, &repo, found);
     }
 
     fn switcher_line(m: &mut Model, size: (u16, u16), holding: &str) -> String {
@@ -5540,7 +5541,7 @@ mod tests {
     fn sample_pull_checks() -> agent_core::ports::PullChecks {
         use agent_core::ports::{CheckState, Checks, Partial, PullCheck, PullChecks, ReviewThread};
         PullChecks {
-            checks: Checks {
+            checks: Checks::Listed {
                 left_out: 0,
                 read: vec![
                     PullCheck {
@@ -5610,18 +5611,6 @@ mod tests {
         let child_br = bn("stack-child");
         let refs = crate::fixtures::refs(["stack-base", head_branch.as_str(), "stack-child"]);
         crate::fixtures::set_refs(&mut m, &root, refs);
-        let _ = m.pulls.due(
-            [crate::switcher::PullAsk {
-                repo: root.clone(),
-                branches: std::collections::BTreeSet::from([
-                    base_br.clone(),
-                    head_branch.clone(),
-                    child_br.clone(),
-                ]),
-            }],
-            m.clock.mono(),
-            std::time::Duration::ZERO,
-        );
         let pr_child = sample_pr(
             43,
             &child_br,
@@ -5631,10 +5620,11 @@ mod tests {
             Some(ReviewDecision::ChangesRequested),
         );
         let pr_child_id = pr_child.pr.clone();
-        m.pulls.answered(
-            root.clone(),
-            m.clock.mono(),
-            Ok(vec![
+        crate::fixtures::answer_pulls(
+            &mut m,
+            &root,
+            [base_br.clone(), head_branch.clone(), child_br.clone()],
+            vec![
                 sample_pr(41, &base_br, "main", crate::fixtures::MERGED, None, None),
                 sample_pr(
                     42,
@@ -5645,14 +5635,9 @@ mod tests {
                     Some(ReviewDecision::Approved),
                 ),
                 pr_child,
-            ]),
+            ],
         );
-        let read = crate::model::ChecksLoad::Read {
-            at: m.clock.mono(),
-            ask: m.ticket(),
-            found: sample_pull_checks(),
-        };
-        m.pull_checks.insert(pr_child_id, read);
+        crate::fixtures::read_checks(&mut m, &pr_child_id, sample_pull_checks());
         (m, agent, head_branch, child_br)
     }
 
@@ -12967,18 +12952,11 @@ mod tests {
                 "main",
             ];
             crate::fixtures::set_refs(&mut m, &root, crate::fixtures::refs(branches));
-            let _ = m.pulls.due(
-                [crate::switcher::PullAsk {
-                    repo: root.clone(),
-                    branches: branches.map(bn).into(),
-                }],
-                m.clock.mono(),
-                std::time::Duration::ZERO,
-            );
-            m.pulls.answered(
-                root,
-                m.clock.mono(),
-                Ok(vec![
+            crate::fixtures::answer_pulls(
+                &mut m,
+                &root,
+                branches.map(bn),
+                vec![
                     badge_pr(11, "passing-ag", "main", open, Some(ChecksRollup::Passing)),
                     badge_pr(12, "failing-ag", "main", open, Some(ChecksRollup::Failing)),
                     badge_pr(13, "merged-ag", "main", crate::fixtures::MERGED, None),
@@ -12991,7 +12969,7 @@ mod tests {
                         open,
                         Some(ChecksRollup::Failing),
                     ),
-                ]),
+                ],
             );
 
             let wide = laid(&mut m, (160, 30));
@@ -13108,20 +13086,13 @@ mod tests {
             ];
             let refs = crate::fixtures::refs(branches.iter().map(BranchName::as_str));
             crate::fixtures::set_refs(&mut m, &root, refs);
-            let _ = m.pulls.due(
-                [crate::switcher::PullAsk {
-                    repo: root.clone(),
-                    branches: branches.into_iter().collect(),
-                }],
-                m.clock.mono(),
-                std::time::Duration::ZERO,
-            );
             let open = PullRequestState::Open(Maturity::Ready);
             let draft = PullRequestState::Open(Maturity::Draft);
-            m.pulls.answered(
-                root,
-                m.clock.mono(),
-                Ok(vec![
+            crate::fixtures::answer_pulls(
+                &mut m,
+                &root,
+                branches,
+                vec![
                     badge_pr(101, "stack-base", "main", base, None),
                     badge_pr(
                         102,
@@ -13131,7 +13102,7 @@ mod tests {
                         Some(ChecksRollup::Failing),
                     ),
                     badge_pr(103, "stack-tip", head_branch.as_str(), draft, None),
-                ]),
+                ],
             );
             m
         }
@@ -13202,12 +13173,6 @@ mod tests {
                 .collect();
             crate::fixtures::set_refs(&mut m, &root, crate::fixtures::refs(here.iter().copied()));
             m.track(&agent).created_branches = here.iter().map(|b| branch_name(b)).collect();
-            let ask = crate::switcher::PullAsk {
-                repo: root.clone(),
-                branches: branches.iter().map(|b| branch_name(b.0)).collect(),
-            };
-            let now = m.clock.mono();
-            let _ = m.pulls.due([ask], now, std::time::Duration::ZERO);
             let pulls = branches
                 .iter()
                 .filter(|b| !b.1.is_empty())
@@ -13215,7 +13180,8 @@ mod tests {
                     badge_pr(*number, branch, base, *state, *checks)
                 })
                 .collect();
-            m.pulls.answered(root, now, Ok(pulls));
+            let all = branches.iter().map(|b| branch_name(b.0));
+            crate::fixtures::answer_pulls(&mut m, &root, all, pulls);
             m.show_tab(ChangesTab::Branches);
             m.enter_changes();
             m.settle();
@@ -13834,6 +13800,8 @@ mod tests {
                     " cache-key was merged into main. The pull request still goes into cache-key.",
                     " ! checks failing",
                     "",
+                    " loading checks…",
+                    "",
                     " nothing ahead of main",
                 ]
             );
@@ -14031,18 +13999,10 @@ mod tests {
 
         #[test]
         fn the_mark_and_the_reasons_come_from_the_checks_once_they_are_read() {
-            use crate::model::ChecksLoad;
-
             let mut m = on_branches("fix", &[("fix", "main", 42, READY, PASS)], &[]);
             let pr = m.selected_branch_pr().expect("listed").pr.clone();
             assert!(drawn(&mut m)[1].ends_with("#42✓"));
-            let (at, checks) = (m.clock.mono(), sample_pull_checks());
-            let load = ChecksLoad::Read {
-                at,
-                ask: m.ticket(),
-                found: checks,
-            };
-            m.pull_checks.insert(pr.clone(), load);
+            crate::fixtures::read_checks(&mut m, &pr, sample_pull_checks());
             assert!(drawn(&mut m)[1].ends_with("#42!"));
             let page = page_of(&mut m, "fix", (140, 40)).join("\n");
             assert!(page.contains(" ! 1 check failing"), "{page}");
@@ -14064,13 +14024,8 @@ mod tests {
             let root = repo.key().root().expect("root").clone();
             let mut pulls = m.pulls.all_for_repo(&root).to_vec();
             pulls.iter_mut().for_each(change);
-            let ask = crate::switcher::PullAsk {
-                repo: root.clone(),
-                branches: pulls.iter().map(|pr| pr.head.branch.clone()).collect(),
-            };
-            let zero = std::time::Duration::ZERO;
-            let _ = m.pulls.due([ask], m.clock.mono(), zero);
-            let _ = m.pulls.answered(root, m.clock.mono(), Ok(pulls));
+            let all: Vec<_> = pulls.iter().map(|pr| pr.head.branch.clone()).collect();
+            crate::fixtures::answer_pulls(m, &root, all, pulls);
             m.settle();
         }
 
@@ -14802,12 +14757,20 @@ mod tests {
             let mut m = on_branches("forecast-cache", &SPLIT, &[]);
             press(&mut m, KeyCode::Char('S'));
             m.pull_checks.clear();
-            let effects = tick(&mut m);
-            let asked = effects.iter().filter_map(|e| match e {
-                Effect::ReadPullChecks { pr, .. } => Some(pr.number),
-                _ => None,
-            });
-            assert_eq!(asked.collect::<Vec<_>>(), [39, 41, 42]);
+            let mut asked = Vec::new();
+            for _ in 0..3 {
+                let rested = m.clock.after(crate::document::REST);
+                for effect in crate::update::tick_at(&mut m, rested) {
+                    let Effect::ReadPullChecks { pr, listed, .. } = effect else {
+                        continue;
+                    };
+                    asked.push(pr.number);
+                    let result = Ok(sample_pull_checks());
+                    let answer = crate::worker::Msg::PullChecks { pr, listed, result };
+                    crate::update::update(&mut m, answer);
+                }
+            }
+            assert_eq!(asked, [39, 41, 42]);
         }
 
         #[test]
@@ -14846,7 +14809,6 @@ mod tests {
 
         #[test]
         fn what_a_branch_with_nothing_to_compare_with_lists_is_scrolled_copied_and_quoted() {
-            use crate::model::ChecksLoad;
             use crate::update::Effect;
 
             let branches = [
@@ -14858,13 +14820,7 @@ mod tests {
             crate::fixtures::point_at_branch(&mut m, "high");
             m.settle();
             let pr = m.selected_branch_pr().expect("listed").pr.clone();
-            let (at, checks) = (m.clock.mono(), sample_pull_checks());
-            let load = ChecksLoad::Read {
-                at,
-                ask: m.ticket(),
-                found: checks,
-            };
-            m.pull_checks.insert(pr, load);
+            crate::fixtures::read_checks(&mut m, &pr, sample_pull_checks());
             render(&mut m, (100, 16));
             press(&mut m, KeyCode::Char('0'));
             let copied = |m: &mut Model| {

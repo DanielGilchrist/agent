@@ -7,9 +7,9 @@ use agent_core::contents::grouped;
 use agent_core::model::{Head, RepoKey};
 use agent_core::names::{BranchName, CarriageReturn, SessionName, clean};
 use agent_core::ports::{
-    Added, BranchLog, BranchPullRequest, Change, CheckState, CommandOutput, Compared, Count, Cut,
-    DiffStat, Edit, FileDiff, FileState, Maturity, PullCheck, PullChecks, PullRequestState,
-    ReviewThread,
+    Added, BranchLog, BranchPullRequest, Change, CheckState, Checks, CommandOutput, Compared,
+    Count, Cut, DiffStat, Edit, FileDiff, FileState, Maturity, PullCheck, PullChecks,
+    PullRequestState, ReviewThread,
 };
 use agent_core::revision::{BranchBase, BranchRange, DiffRange, ReadRange};
 use ratatui::layout::Rect;
@@ -861,12 +861,13 @@ fn check_quote(check: &PullCheck, state_word: &str) -> String {
 }
 
 fn append_checks(
-    load: &ChecksLoad,
+    load: Option<&ChecksLoad>,
     room: usize,
     rows: &mut Vec<Line<'static>>,
     items: &mut Vec<LineInfo>,
 ) {
-    let (why, last) = (load.why(), load.read());
+    let why = load.and_then(ChecksLoad::why);
+    let last = load.and_then(ChecksLoad::read);
     if why.is_none() && last.is_none() {
         rows.push(Line::raw(""));
         rows.push(Line::styled(" loading checks…", dim()));
@@ -879,12 +880,15 @@ fn append_checks(
     let listed: Vec<_> = glyphs
         .into_iter()
         .flat_map(|glyph| {
-            let checks = last.into_iter().flat_map(|pc| &pc.checks.read);
+            let checks = last.into_iter().flat_map(|pc| pc.checks.read());
             let checks = checks.filter(move |c| c.state == glyph.0);
             checks.map(move |check| (check, glyph))
         })
         .collect();
-    let (read, total) = last.map_or((0, 0), |pc| (pc.checks.read.len(), pc.checks.total()));
+    let (read, total) = match last.map(|pc| &pc.checks) {
+        Some(Checks::Listed { read, left_out }) => (read.len(), read.len() + left_out),
+        Some(Checks::Forbidden) | None => (0, 0),
+    };
     if why.is_some() || read < total || !listed.is_empty() {
         let mut heading = " Checks".to_string();
         if read < total {
@@ -1038,7 +1042,7 @@ fn sentences(lost: &Lost, compared: Option<&BranchName>, columns: usize) -> Vec<
 fn reason_row(reason: Reason) -> Line<'static> {
     let (glyph, style) = match reason {
         Reason::Failing(_) | Reason::ChangesRequested => (" ! ", error()),
-        Reason::ThreadsOpen(_) | Reason::ReviewRequired => (" · ", dim()),
+        Reason::ThreadsOpen(_) | Reason::ReviewRequired | Reason::ChecksForbidden => (" · ", dim()),
         Reason::Running(_) => (" ~ ", warning()),
         Reason::Passing(_) | Reason::Approved => (" ✓ ", success()),
     };
@@ -1063,6 +1067,7 @@ fn reason_words(reason: Reason) -> String {
         }
         Reason::Running(count) => checks(count, "running"),
         Reason::Passing(count) => checks(count, "passing"),
+        Reason::ChecksForbidden => "checks can't be read".to_string(),
         Reason::Approved => "approved".to_string(),
         Reason::ReviewRequired => "review required".to_string(),
     }
@@ -1108,7 +1113,7 @@ fn header_rows(
         }
     }
     rows.extend(said);
-    if let Pull::Open(_, Some(load)) = header.pull {
+    if let Pull::Open(_, load) = header.pull {
         append_checks(load, room, &mut rows, &mut items);
     }
     if !rows.is_empty() {
@@ -1786,10 +1791,11 @@ fn size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use agent_core::ports::{Checks, ChecksRollup, Partial, Rest, ReviewDecision};
+    use agent_core::ports::{ChecksRollup, Partial, Rest, ReviewDecision};
     use agent_core::testing::{commit, sha};
 
     use super::*;
+    use crate::model::ListedAs;
 
     #[test]
     fn a_new_file_says_new_before_its_lines_and_alone_when_it_has_none() {
@@ -1931,12 +1937,12 @@ mod tests {
             .collect()
     }
 
-    fn sample_pull_checks() -> ChecksLoad {
+    fn sample_pull_checks(pr: &BranchPullRequest) -> ChecksLoad {
         ChecksLoad::Read {
             at: std::time::Instant::now(),
-            ask: crate::fixtures::model("/src/demo").ticket(),
+            ask: ListedAs::of(pr),
             found: PullChecks {
-                checks: Checks {
+                checks: Checks::Listed {
                     left_out: 2,
                     read: vec![
                         test_check("lint", CheckState::Passing, None),
@@ -2014,7 +2020,7 @@ mod tests {
             Some(ReviewDecision::ChangesRequested),
             "Add branch inspector",
         );
-        let (shown, items) = drawn(&pr, &sample_pull_checks());
+        let (shown, items) = drawn(&pr, &sample_pull_checks(&pr));
         assert_eq!(
             shown,
             " #42  Add branch inspector  open
@@ -2069,7 +2075,7 @@ mod tests {
         };
         let passes = pr(Some(ChecksRollup::Passing), Some(ReviewDecision::Approved));
         let asking = ChecksLoad::Asking {
-            ask: crate::fixtures::model("/src/demo").ticket(),
+            ask: ListedAs::of(&passes),
             last: None,
             why: None,
         };
@@ -2077,9 +2083,9 @@ mod tests {
         assert!(shown.contains("\n\n ✓ checks passing\n ✓ approved\n\n loading checks…\n"));
         let read = ChecksLoad::Read {
             at: std::time::Instant::now(),
-            ask: crate::fixtures::model("/src/demo").ticket(),
+            ask: ListedAs::of(&passes),
             found: PullChecks {
-                checks: Checks {
+                checks: Checks::Listed {
                     left_out: 0,
                     read: vec![
                         test_check("lint", CheckState::Passing, None),
@@ -2092,35 +2098,62 @@ mod tests {
         let (shown, _) = drawn(&passes, &read);
         assert!(shown.contains("\n\n ✓ 2 checks passing\n ✓ approved\n\n Commits"));
 
+        let waits = pr(None, Some(ReviewDecision::ReviewRequired));
         let failed = ChecksLoad::Failed {
             at: std::time::Instant::now(),
-            ask: crate::fixtures::model("/src/demo").ticket(),
+            ask: ListedAs::of(&waits),
             last: None,
             why: "gh failed".into(),
         };
-        let waits = pr(None, Some(ReviewDecision::ReviewRequired));
         let (shown, _) = drawn(&waits, &failed);
         assert!(
             shown.contains("/pull/11\n\n · review required\n\n Checks\n gh failed\n\n Commits")
         );
 
-        let last = sample_pull_checks().read().cloned();
+        let last = sample_pull_checks(&waits).read().cloned();
         let failed = ChecksLoad::Failed {
             at: std::time::Instant::now(),
-            ask: crate::fixtures::model("/src/demo").ticket(),
-            last,
+            ask: ListedAs::of(&waits),
+            last: last.map(|found| (ListedAs::of(&waits), found)),
             why: "gh failed".into(),
         };
-        let again = ChecksLoad::Asking {
-            ask: crate::fixtures::model("/src/demo").ticket(),
-            last: failed.read().cloned(),
-            why: failed.why().cloned(),
-        };
+        let again = ChecksLoad::asking(Some(failed.clone()), ListedAs::of(&waits));
         for load in [failed, again] {
             let (shown, _) = drawn(&waits, &load);
             assert!(
                 shown.contains("\n Checks (5 of 7 read)\n gh failed\n ! unit-tests  2 failed\n")
             );
         }
+    }
+
+    #[test]
+    fn a_branch_says_its_checks_cant_be_read_and_has_the_mark_of_what_is_known() {
+        let pr = |checks| {
+            let open = PullRequestState::Open(Maturity::Ready);
+            let review = Some(ReviewDecision::Approved);
+            test_pr(11, "fix", "main", open, checks, review, "Fix")
+        };
+        let threads = "\n Review threads (1 unresolved)";
+        for (rollup, says) in [
+            (
+                Some(ChecksRollup::Forbidden),
+                " · 1 thread open\n · checks can't be read\n ✓ approved\n",
+            ),
+            (
+                Some(ChecksRollup::Failing),
+                " ! checks failing\n · 1 thread open\n · checks can't be read\n ✓ approved\n",
+            ),
+        ] {
+            let pr = pr(rollup);
+            let ChecksLoad::Read { at, ask, mut found } = sample_pull_checks(&pr) else {
+                panic!("they were read");
+            };
+            found.checks = Checks::Forbidden;
+            let (shown, _) = drawn(&pr, &ChecksLoad::Read { at, ask, found });
+            assert!(shown.contains(&format!("\n\n{says}{threads}")), "{shown}");
+        }
+        let listed = pr(Some(ChecksRollup::Forbidden));
+        let reasons = reasons(&listed, None);
+        assert_eq!(reasons, [Reason::ChecksForbidden, Reason::Approved]);
     }
 }

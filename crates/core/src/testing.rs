@@ -26,8 +26,8 @@ use crate::ports::{
     AgentRecord, Attachment, Base, Began, BranchAge, BranchLog, BranchPullRequest, BranchState,
     Branches, CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared,
     ConfigFile, DiffBase, Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError,
-    HarnessId, Harnesses, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching, ListError,
-    Listing, Liveness, LocalBranch, Lookup, Maker, Observation, OtherCase, PaneCommand,
+    HarnessId, Harnesses, Heard, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching,
+    ListError, Listing, Liveness, LocalBranch, Lookup, Maker, Observation, OtherCase, PaneCommand,
     PendingPrompt, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo, RemoteBranch, Rendering,
     ReplaceError, Replaced, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo, SessionStatus,
     Stop, Store, StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp, Trunk, Unlisted,
@@ -615,28 +615,30 @@ impl Forge for FakeForge {
             })
     }
 
-    fn branch_pull_requests(
-        &self,
-        repo: &RepoRoot,
-        branches: &[BranchName],
-    ) -> Result<Vec<BranchPullRequest>, ListError> {
+    fn branch_pull_requests(&self, repo: &RepoRoot, branches: &[BranchName]) -> Heard {
         self.asked.lock().expect("lock").push(branches.to_vec());
         let known = self.by_branch.lock().expect("lock");
         let Some(prs) = known.get(repo) else {
-            return Err(ListError {
-                kind: Unlisted::NotHosted,
-                error: CommandError::Failed {
-                    command: "gh api graphql".into(),
-                    status: "exit status: 1".into(),
-                    stderr: "no git remotes found".into(),
-                },
-            });
+            return Heard {
+                failed: Some(ListError {
+                    kind: Unlisted::NotHosted,
+                    error: CommandError::Failed {
+                        command: "gh api graphql".into(),
+                        status: "exit status: 1".into(),
+                        stderr: "no git remotes found".into(),
+                    },
+                }),
+                ..Heard::default()
+            };
         };
-        Ok(prs
+        let mine = prs
             .iter()
-            .filter(|pr| branches.contains(&pr.local_branch()))
-            .cloned()
-            .collect())
+            .filter(|pr| branches.contains(&pr.local_branch()));
+        Heard {
+            about: branches.iter().cloned().collect(),
+            found: mine.cloned().collect(),
+            failed: None,
+        }
     }
 
     fn pull_request_checks(

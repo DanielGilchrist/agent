@@ -2,9 +2,9 @@
 
 use std::num::NonZeroUsize;
 
-use agent_core::ports::{BranchPullRequest, CheckState, ChecksRollup, ReviewDecision};
+use agent_core::ports::{BranchPullRequest, CheckState, Checks, ChecksRollup, ReviewDecision};
 
-use crate::model::ChecksLoad;
+use crate::model::{ChecksLoad, ListedAs};
 
 /// Checks are counted once they were read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,30 +15,37 @@ pub enum Reason {
     Running(Option<NonZeroUsize>),
     /// Only when none fails or runs. Skipped and neutral ones count.
     Passing(Option<NonZeroUsize>),
+    /// The user may not read them.
+    ChecksForbidden,
     Approved,
     ReviewRequired,
 }
 
 /// The mark in [3] and what [0] says both come from these. The forge's rollup
-/// stands in for checks that weren't read, and for those left out of a read.
+/// stands in for checks that weren't or can't be read, that are out of date, and
+/// that were left out of a read.
 pub fn reasons(pr: &BranchPullRequest, load: Option<&ChecksLoad>) -> Vec<Reason> {
-    let read = load.and_then(ChecksLoad::read);
-    let rollup = pr
-        .checks
-        .filter(|_| read.is_none_or(|pc| pc.checks.left_out > 0));
+    let read = load.and_then(|load| load.read_for(&ListedAs::of(pr)));
+    let complete = matches!(
+        read.map(|pc| &pc.checks),
+        Some(Checks::Listed { left_out: 0, .. })
+    );
+    let rollup = pr.checks.filter(|_| !complete);
+    let listed = read.map_or(&[][..], |pc| pc.checks.read());
     let checks = |state, rolled_up| {
-        let count = read.map_or(0, |pc| {
-            pc.checks.read.iter().filter(|c| c.state == state).count()
-        });
+        let count = listed.iter().filter(|c| c.state == state).count();
         let count = NonZeroUsize::new(count);
         (count.is_some() || rollup == Some(rolled_up)).then_some(count)
     };
     let failing = checks(CheckState::Failing, ChecksRollup::Failing);
     let running = checks(CheckState::Pending, ChecksRollup::Pending);
-    let count = NonZeroUsize::new(read.map_or(0, |pc| pc.checks.read.len()));
-    let complete = count.is_some() && read.is_some_and(|pc| pc.checks.left_out == 0);
-    let passes = complete || rollup == Some(ChecksRollup::Passing);
+    let count = NonZeroUsize::new(listed.len());
+    let passes = (complete && count.is_some()) || rollup == Some(ChecksRollup::Passing);
     let passing = (failing.is_none() && running.is_none() && passes).then_some(count);
+    let forbidden = match read.map(|pc| &pc.checks) {
+        Some(checks) => *checks == Checks::Forbidden,
+        None => pr.checks == Some(ChecksRollup::Forbidden),
+    };
     let unresolved = read.map_or(0, |pc| {
         pc.threads.read.iter().filter(|t| !t.resolved).count()
     });
@@ -49,6 +56,7 @@ pub fn reasons(pr: &BranchPullRequest, load: Option<&ChecksLoad>) -> Vec<Reason>
         NonZeroUsize::new(unresolved).map(Reason::ThreadsOpen),
         running.map(Reason::Running),
         passing.map(Reason::Passing),
+        forbidden.then_some(Reason::ChecksForbidden),
         review(ReviewDecision::Approved, Reason::Approved),
         review(ReviewDecision::ReviewRequired, Reason::ReviewRequired),
     ]

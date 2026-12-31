@@ -16,7 +16,7 @@ use agent_core::paths::{AgentWorktree, RepoRoot, Searchable, resolved};
 use agent_core::ports::{
     Added, Base, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change,
     ChangeKind, CheckState, Checkout, Checks, ChecksRollup, Compared, DiffBase, Edit, Fetch,
-    FileDiff, FileState, Forge, HeadSince, Lines, ListError, LocalBranch, Maturity, Partial,
+    FileDiff, FileState, Forge, HeadSince, Heard, Lines, ListError, LocalBranch, Maturity, Partial,
     PullCheck, PullChecks, PullRequestHead, PullRequestState, RangeFiles, RemoteBranch,
     RepoWorktrees, Rest, ReviewDecision, ReviewThread, TrackedState, Trunk, Uncommitted, Unlisted,
     Vcs, WorktreeFacts, WorktreeStart, reviewed_pull_request,
@@ -88,6 +88,40 @@ impl GitHub {
         let answer = ask(&BranchQuery::of(branches, Stacks::Unknown))?;
         read_branch_pull_requests(&answer, branches)
     }
+
+    /// Asks about `branches` some at a time, and gives up on the rest once one
+    /// fails in a way the next would too.
+    fn every_pull_of(
+        &self,
+        repo: &RepoRoot,
+        branches: &[BranchName],
+        ask: impl Fn(&BranchQuery) -> Result<Output, ListError>,
+    ) -> Heard {
+        let mut heard = Heard::default();
+        for chunk in branches.chunks(BRANCHES_PER_QUERY) {
+            match self.pulls_of(repo, chunk, &ask) {
+                Ok(found) => {
+                    heard.about.extend(chunk.iter().cloned());
+                    heard.found.extend(found);
+                }
+                Err(why) => match why.kind {
+                    Unlisted::Unreadable => {
+                        heard.failed.get_or_insert(why);
+                    }
+                    Unlisted::NoTool
+                    | Unlisted::NotHosted
+                    | Unlisted::Unauthenticated
+                    | Unlisted::NoAccess
+                    | Unlisted::RateLimited
+                    | Unlisted::Unreachable => {
+                        heard.failed = Some(why);
+                        break;
+                    }
+                },
+            }
+        }
+        heard
+    }
 }
 
 impl Forge for GitHub {
@@ -103,16 +137,8 @@ impl Forge for GitHub {
         })
     }
 
-    fn branch_pull_requests(
-        &self,
-        repo: &RepoRoot,
-        branches: &[BranchName],
-    ) -> Result<Vec<BranchPullRequest>, ListError> {
-        let mut found = Vec::new();
-        for chunk in branches.chunks(BRANCHES_PER_QUERY) {
-            found.extend(self.pulls_of(repo, chunk, |query| ask_about_branches(repo, query))?);
-        }
-        Ok(found)
+    fn branch_pull_requests(&self, repo: &RepoRoot, branches: &[BranchName]) -> Heard {
+        self.every_pull_of(repo, branches, |query| ask_about_branches(repo, query))
     }
 
     fn pull_request_checks(
@@ -161,12 +187,12 @@ fn ask_about_checks(repo: &RepoRoot, pr: &PullRequest) -> Result<PullChecks, Com
         ask_about_pull_request(repo, pr, fields, after, deadline)
     };
     let first = ask(&[CHECK_FIELDS, THREAD_FIELDS], None)?;
-    let checks = parse_check_contexts(&first).map_err(graphql_unreadable)?;
-    let threads = ThreadPage::of(&first).map_err(graphql_unreadable)?;
+    let threads = ThreadPage::of(&first.fields).map_err(graphql_unreadable)?;
     Ok(PullChecks {
-        checks,
+        checks: first.checks,
         threads: every_thread(threads, |after| {
-            ThreadPage::of(&ask(&[THREAD_FIELDS], Some(after))?).map_err(graphql_unreadable)
+            let page = ask(&[THREAD_FIELDS], Some(after))?;
+            ThreadPage::of(&page.fields).map_err(graphql_unreadable)
         }),
     })
 }
@@ -186,7 +212,7 @@ fn ask_about_pull_request(
     fields: &[&str],
     after: Option<&str>,
     deadline: Instant,
-) -> Result<Value, CommandError> {
+) -> Result<PullAnswer, CommandError> {
     let number = i32::try_from(pr.number).map_err(|_| {
         graphql_unreadable(format!("pull request number {} out of range", pr.number))
     })?;
@@ -208,10 +234,22 @@ fn ask_about_pull_request(
     }
     let left = deadline.saturating_duration_since(Instant::now());
     let out = process::output_within(&mut cmd, left)?;
-    if !out.status.success() {
-        return Err(gh_graphql_failed(&out));
-    }
-    parse_pull_request(&String::from_utf8_lossy(&out.stdout)).map_err(graphql_unreadable)
+    read_answer(&out, parse_pull_request)
+}
+
+/// `gh` fails when GitHub says anything is wrong, with what it did answer in
+/// its output.
+fn read_answer<T>(
+    out: &Output,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, CommandError> {
+    parse(&String::from_utf8_lossy(&out.stdout)).map_err(|detail| {
+        if out.status.success() {
+            graphql_unreadable(detail)
+        } else {
+            gh_graphql_failed(out)
+        }
+    })
 }
 
 /// `first` and the pages after it, up to [`THREAD_PAGES`] and to the first
@@ -288,17 +326,10 @@ fn read_branch_pull_requests(
     out: &Output,
     branches: &[BranchName],
 ) -> Result<Vec<BranchPullRequest>, ListError> {
-    match parse_branch_pull_requests(&String::from_utf8_lossy(&out.stdout), branches) {
-        Ok(found) => Ok(found),
-        Err(_) if !out.status.success() => Err(ListError {
-            kind: unlisted_by(&String::from_utf8_lossy(&out.stderr)),
-            error: gh_graphql_failed(out),
-        }),
-        Err(detail) => Err(ListError {
-            kind: Unlisted::Unreadable,
-            error: graphql_unreadable(detail),
-        }),
-    }
+    read_answer(out, |text| parse_branch_pull_requests(text, branches)).map_err(|error| ListError {
+        kind: unlisted_by(out),
+        error,
+    })
 }
 
 fn gh_graphql_failed(out: &Output) -> CommandError {
@@ -309,8 +340,12 @@ fn gh_graphql_failed(out: &Output) -> CommandError {
     }
 }
 
-/// What `gh` says when the repo has no GitHub remote or isn't signed in.
-fn unlisted_by(stderr: &str) -> Unlisted {
+/// Why `gh` didn't list anything. Its exit code doesn't say, since it is 1 for
+/// any error GitHub answers with, which is then in the output.
+fn unlisted_by(out: &Output) -> Unlisted {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let mut errors = answer["errors"].as_array().into_iter().flatten();
     if stderr.contains("no git remotes found")
         || stderr.contains("remotes configured for this repository point to a known GitHub host")
     {
@@ -321,8 +356,17 @@ fn unlisted_by(stderr: &str) -> Unlisted {
         || stderr.contains("Bad credentials")
     {
         Unlisted::Unauthenticated
-    } else {
+    } else if stderr.contains("rate limit")
+        || stderr.contains("HTTP 429")
+        || errors.clone().any(|error| error["type"] == "RATE_LIMITED")
+    {
+        Unlisted::RateLimited
+    } else if out.stdout.trim_ascii().is_empty() {
         Unlisted::Unreachable
+    } else if errors.any(|error| error["path"] == serde_json::json!(["repository"])) {
+        Unlisted::NoAccess
+    } else {
+        Unlisted::Unreadable
     }
 }
 
@@ -383,41 +427,87 @@ impl BranchQuery {
     }
 }
 
+/// What GitHub answered. A pull request it can't find is null in it.
+struct Answer {
+    data: Value,
+    /// Where in `data` the pull requests are whose checks the user may not
+    /// read. The rest of each is there.
+    no_checks: HashSet<String>,
+}
+
+impl Answer {
+    fn of(text: &str) -> Result<Self, String> {
+        let mut answer: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut no_checks = HashSet::new();
+        let errors = answer.get("errors").and_then(Value::as_array);
+        for error in errors.into_iter().flatten() {
+            let forbidden = match json_text(error, "type") {
+                Some("NOT_FOUND") => continue,
+                Some("FORBIDDEN") => pull_request_of_checks(&error["path"]),
+                _ => None,
+            };
+            no_checks.insert(forbidden.ok_or_else(|| format!("GitHub said {error}"))?);
+        }
+        Ok(Self {
+            data: answer.get_mut("data").map_or(Value::Null, Value::take),
+            no_checks,
+        })
+    }
+}
+
+/// Where the pull request is that `path` leads through to its checks, if it
+/// does.
+fn pull_request_of_checks(path: &Value) -> Option<String> {
+    let steps = path.as_array()?;
+    let commits = steps.iter().position(|step| step == "commits")?;
+    let (pull, checks) = steps.split_at(commits);
+    checks.iter().find(|step| *step == "statusCheckRollup")?;
+    let pointer = pull.iter().map(|step| match step {
+        Value::String(name) => format!("/{name}"),
+        other => format!("/{other}"),
+    });
+    Some(pointer.collect())
+}
+
+fn json_text<'a>(node: &'a Value, key: &str) -> Option<&'a str> {
+    node.get(key)?.as_str()
+}
+
 /// The answer to a [`BranchQuery`] for `branches`: each branch's open pull
 /// request if it has one, else its newest. An alias that is null or absent
-/// is a branch with none, and a pull request number GitHub can't find is
-/// the only error it may come with.
+/// is a branch with none.
 fn parse_branch_pull_requests(
     text: &str,
     branches: &[BranchName],
 ) -> Result<Vec<BranchPullRequest>, String> {
-    let answer: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    if let Some(errors) = answer.get("errors").and_then(Value::as_array)
-        && let Some(error) = errors
-            .iter()
-            .find(|e| e.get("type").and_then(Value::as_str) != Some("NOT_FOUND"))
-    {
-        return Err(format!("GitHub said {error}"));
-    }
+    let answer = Answer::of(text)?;
     let repository = answer
-        .pointer("/data/repository")
+        .data
+        .get("repository")
         .filter(|r| r.is_object())
         .ok_or_else(|| format!("no repository in {text:?}"))?;
     let mut found = Vec::new();
     for (i, branch) in branches.iter().enumerate() {
+        let at = format!("/repository/b{i}");
         let candidates = match repository.get(format!("b{i}")) {
             None | Some(Value::Null) => continue,
             Some(field) => match field.get("nodes") {
-                Some(Value::Array(nodes)) => nodes.iter().collect(),
+                Some(Value::Array(nodes)) => {
+                    let at = |n| format!("{at}/nodes/{n}");
+                    (0..).map(at).zip(nodes).collect()
+                }
                 Some(other) => {
                     return Err(format!("expected a list of pull requests, got {other}"));
                 }
-                None => vec![field],
+                None => vec![(at, field)],
             },
         };
         let mut from_branch = Vec::new();
-        for node in candidates {
-            let pull = parse_pull_request_node(node)?;
+        for (at, node) in candidates {
+            let mut pull = parse_pull_request_node(node)?;
+            if answer.no_checks.contains(&at) {
+                pull.checks = Some(ChecksRollup::Forbidden);
+            }
             if &pull.local_branch() == branch {
                 from_branch.push(pull);
             }
@@ -431,11 +521,7 @@ fn parse_branch_pull_requests(
 }
 
 fn parse_pull_request_node(node: &Value) -> Result<BranchPullRequest, String> {
-    let text = |key: &str| {
-        node.get(key)
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("expected {key} in {node}"))
-    };
+    let text = |key| json_text(node, key).ok_or_else(|| format!("expected {key} in {node}"));
     let number = node
         .get("number")
         .and_then(Value::as_u64)
@@ -459,11 +545,8 @@ fn parse_pull_request_node(node: &Value) -> Result<BranchPullRequest, String> {
         "CLOSED" => PullRequestState::Closed(parse_head_since(node, &head_sha)?),
         other => return Err(format!("unknown pull request state {other:?}")),
     };
-    let base = node
-        .get("baseRefName")
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse().ok());
-    let review = match node.get("reviewDecision").and_then(Value::as_str) {
+    let base = json_text(node, "baseRefName").and_then(|s| s.parse().ok());
+    let review = match json_text(node, "reviewDecision") {
         Some("APPROVED") => Some(ReviewDecision::Approved),
         Some("CHANGES_REQUESTED") => Some(ReviewDecision::ChangesRequested),
         Some("REVIEW_REQUIRED") => Some(ReviewDecision::ReviewRequired),
@@ -533,23 +616,31 @@ fn parse_head_since(node: &Value, ended: &CommitSha) -> Result<HeadSince, String
     })
 }
 
-fn parse_pull_request(text: &str) -> Result<Value, String> {
-    let mut answer: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    if let Some(errors) = answer.get("errors").and_then(Value::as_array)
-        && let Some(error) = errors.first()
-    {
-        return Err(format!("GitHub said {error}"));
-    }
-    answer
-        .pointer_mut("/data/repository/pullRequest")
-        .filter(|v| v.is_object())
+/// A `pullRequest` object with what was asked of it.
+#[derive(Debug)]
+struct PullAnswer {
+    fields: Value,
+    checks: Checks,
+}
+
+fn parse_pull_request(text: &str) -> Result<PullAnswer, String> {
+    const AT: &str = "/repository/pullRequest";
+    let mut answer = Answer::of(text)?;
+    let fields = answer.data.pointer_mut(AT).filter(|v| v.is_object());
+    let fields = fields
         .map(Value::take)
-        .ok_or_else(|| format!("no pullRequest in {text:?}"))
+        .ok_or_else(|| format!("no pullRequest in {text:?}"))?;
+    let checks = if answer.no_checks.contains(AT) {
+        Checks::Forbidden
+    } else {
+        parse_check_contexts(&fields)?
+    };
+    Ok(PullAnswer { fields, checks })
 }
 
 /// The link at `key` of `node`, or none when it isn't one a browser opens.
 fn web_link(node: &Value, key: &str) -> Option<WebLink> {
-    node.get(key)?.as_str()?.parse().ok()
+    json_text(node, key)?.parse().ok()
 }
 
 /// The nodes GitHub gave of `list`, and how many it says there are.
@@ -575,68 +666,43 @@ fn parse_check_contexts(pr: &Value) -> Result<Checks, String> {
         return Ok(Checks::default());
     };
     let (nodes, total) = listed(contexts)?;
-    let mut checks = Vec::new();
-    for node in nodes {
-        let Some(kind) = node.get("__typename").and_then(Value::as_str) else {
-            continue;
-        };
-        match kind {
-            "CheckRun" => {
-                let Some(name) = node.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                let status = node.get("status").and_then(Value::as_str).unwrap_or("");
-                let conclusion = node.get("conclusion").and_then(Value::as_str);
-                let state = if status == "COMPLETED" {
-                    match conclusion {
-                        Some("SUCCESS") => CheckState::Passing,
-                        Some(
-                            "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED"
-                            | "CANCELLED",
-                        ) => CheckState::Failing,
-                        Some("NEUTRAL" | "SKIPPED") => CheckState::Neutral,
-                        _ => CheckState::Pending,
-                    }
-                } else {
-                    CheckState::Pending
-                };
-                checks.push(PullCheck {
-                    name: name.to_string(),
-                    state,
-                    url: web_link(node, "detailsUrl"),
-                    summary: node
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
-                });
-            }
-            "StatusContext" => {
-                let Some(name) = node.get("context").and_then(Value::as_str) else {
-                    continue;
-                };
-                let state = match node.get("state").and_then(Value::as_str) {
-                    Some("SUCCESS") => CheckState::Passing,
-                    Some("FAILURE" | "ERROR") => CheckState::Failing,
-                    _ => CheckState::Pending,
-                };
-                checks.push(PullCheck {
-                    name: name.to_string(),
-                    state,
-                    url: web_link(node, "targetUrl"),
-                    summary: node
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
-                });
-            }
-            _ => {}
+    let read: Vec<PullCheck> = nodes.iter().filter_map(parse_check).collect();
+    Ok(Checks::Listed {
+        left_out: total.max(nodes.len()) - read.len(),
+        read,
+    })
+}
+
+fn parse_check(node: &Value) -> Option<PullCheck> {
+    let text = |key| json_text(node, key);
+    let (name, state, url, summary) = match text("__typename")? {
+        "CheckRun" => {
+            let state = match text("conclusion") {
+                _ if text("status") != Some("COMPLETED") => CheckState::Pending,
+                Some("SUCCESS") => CheckState::Passing,
+                Some(
+                    "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED" | "CANCELLED",
+                ) => CheckState::Failing,
+                Some("NEUTRAL" | "SKIPPED") => CheckState::Neutral,
+                _ => CheckState::Pending,
+            };
+            ("name", state, "detailsUrl", "title")
         }
-    }
-    Ok(Checks {
-        left_out: total.max(nodes.len()) - checks.len(),
-        read: checks,
+        "StatusContext" => {
+            let state = match text("state") {
+                Some("SUCCESS") => CheckState::Passing,
+                Some("FAILURE" | "ERROR") => CheckState::Failing,
+                _ => CheckState::Pending,
+            };
+            ("context", state, "targetUrl", "description")
+        }
+        _ => return None,
+    };
+    Some(PullCheck {
+        name: text(name)?.to_string(),
+        state,
+        url: web_link(node, url),
+        summary: text(summary).filter(|s| !s.is_empty()).map(str::to_string),
     })
 }
 
@@ -683,9 +749,7 @@ fn parse_review_threads(nodes: &[Value]) -> Vec<ReviewThread> {
             .get("isResolved")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let path = node
-            .get("path")
-            .and_then(Value::as_str)
+        let path = json_text(node, "path")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         let line = node
@@ -698,12 +762,7 @@ fn parse_review_threads(nodes: &[Value]) -> Vec<ReviewThread> {
             .filter(|s| !s.is_empty())
             .unwrap_or("ghost")
             .to_string();
-        let body = comment
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let body = json_text(comment, "body").unwrap_or("").trim().to_string();
         threads.push(ReviewThread {
             path,
             line,
@@ -957,14 +1016,21 @@ fn parse_error(cmd: &Command, detail: impl Into<String>) -> CommandError {
     }
 }
 
-/// Runs a query whose exit code 1 means "no" (`rev-parse --verify --quiet`).
-fn query(cmd: &mut Command) -> Result<bool, CommandError> {
+/// What `cmd` says, trimmed. `None` when it exits with 1, by which git means
+/// no (`rev-parse --verify --quiet`).
+fn answer(cmd: &mut Command) -> Result<Option<String>, CommandError> {
     let out = process::output(cmd)?;
     match out.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )),
+        Some(1) => Ok(None),
         _ => Err(process::failed(cmd, &out)),
     }
+}
+
+fn query(cmd: &mut Command) -> Result<bool, CommandError> {
+    answer(cmd).map(|said| said.is_some())
 }
 
 /// The whole name of a local branch. Its short one could be a tag's too, and
@@ -1117,27 +1183,13 @@ impl Git {
     fn symbolic_ref(dir: &Path, name: &str) -> Result<Option<String>, CommandError> {
         let mut cmd = git(dir);
         cmd.args(["symbolic-ref", "--quiet", name]);
-        let out = process::output(&mut cmd)?;
-        match out.status.code() {
-            Some(0) => Ok(Some(
-                String::from_utf8_lossy(&out.stdout).trim().to_string(),
-            )),
-            Some(1) => Ok(None),
-            _ => Err(process::failed(&cmd, &out)),
-        }
+        answer(&mut cmd)
     }
 
     fn config(repo: &RepoRoot, key: &str) -> Result<Option<String>, CommandError> {
         let mut cmd = git(repo.path());
         cmd.args(["config", "--get", key]);
-        let out = process::output(&mut cmd)?;
-        match out.status.code() {
-            Some(0) => Ok(Some(
-                String::from_utf8_lossy(&out.stdout).trim().to_string(),
-            )),
-            Some(1) => Ok(None),
-            _ => Err(process::failed(&cmd, &out)),
-        }
+        answer(&mut cmd)
     }
 
     /// Lines changed per file since `since`, committed or not.
@@ -1294,12 +1346,8 @@ impl Git {
     fn tip(dir: &Path, reference: &str) -> Result<Option<CommitSha>, CommandError> {
         let mut cmd = git(dir);
         cmd.args(["rev-parse", "--verify", "--quiet", reference]);
-        let out = process::output(&mut cmd)?;
-        match out.status.code() {
-            Some(0) => parsed(&cmd, String::from_utf8_lossy(&out.stdout).trim()).map(Some),
-            Some(1) => Ok(None),
-            _ => Err(process::failed(&cmd, &out)),
-        }
+        let at = answer(&mut cmd)?;
+        at.map(|at| parsed(&cmd, &at)).transpose()
     }
 
     /// The newest commits of `head` that `base` doesn't have.
@@ -2065,6 +2113,16 @@ mod tests {
         )
     }
 
+    fn output(code: i32, stdout: String, stderr: &str) -> Output {
+        use std::os::unix::process::ExitStatusExt;
+
+        Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.into_bytes(),
+            stderr: stderr.into(),
+        }
+    }
+
     #[test]
     fn a_query_asks_for_each_head_branch_by_variable_and_each_pr_branch_by_number() {
         let query = BranchQuery::of(
@@ -2170,25 +2228,20 @@ mod tests {
     #[test]
     fn a_server_that_doesnt_know_stacks_is_asked_without_them_from_then_on() {
         use std::cell::RefCell;
-        use std::os::unix::process::ExitStatusExt;
 
-        let answer = |code: i32, stdout: String| Output {
-            status: std::process::ExitStatus::from_raw(code << 8),
-            stdout: stdout.into_bytes(),
-            stderr: Vec::new(),
-        };
         let asked = RefCell::new(Vec::new());
         let ask = |query: &BranchQuery| {
             let stacks = query.text.contains(STACK_FIELD);
             asked.borrow_mut().push(stacks);
             Ok(if stacks {
                 let refusal = r#"{"errors":[{"path":["query","repository","b0","nodes","stack"],"extensions":{"code":"undefinedField","typeName":"PullRequest","fieldName":"stack"},"message":"Field 'stack' doesn't exist on type 'PullRequest'"}]}"#;
-                answer(1, refusal.into())
+                output(1, refusal.into(), "")
             } else {
                 let fix = node(41, "fix", "OPEN", false);
-                answer(
+                output(
                     0,
                     format!(r#"{{"data":{{"repository":{{"b0":{{"nodes":[{fix}]}}}}}}}}"#),
+                    "",
                 )
             })
         };
@@ -2239,6 +2292,13 @@ mod tests {
         assert_eq!(found[1].checks, None);
     }
 
+    fn left_out(checks: &Checks) -> usize {
+        match checks {
+            Checks::Listed { left_out, .. } => *left_out,
+            Checks::Forbidden => panic!("they can be read"),
+        }
+    }
+
     #[test]
     fn parses_individual_check_runs_and_status_contexts() {
         let text = r#"{"data":{"repository":{"pullRequest":{"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{
@@ -2253,11 +2313,10 @@ mod tests {
                 {"__typename":"StatusContext","context":"empty-url","state":"PENDING","targetUrl":"","description":""}
             ]
         }}}}]}}}}}"#;
-        let pr = parse_pull_request(text).expect("parses");
-        let checks = parse_check_contexts(&pr).expect("parses");
-        assert_eq!((checks.total(), checks.left_out), (52, 45));
+        let checks = parse_pull_request(text).expect("parses").checks;
+        assert_eq!((checks.read().len(), left_out(&checks)), (7, 45));
         let read: Vec<_> = checks
-            .read
+            .read()
             .iter()
             .map(|c| (c.state, c.url.as_ref().map(WebLink::as_str)))
             .collect();
@@ -2274,7 +2333,143 @@ mod tests {
             ],
             "a link that is empty or no web link is none"
         );
-        assert_eq!(checks.read[0].summary.as_deref(), Some("2 failed"));
+        assert_eq!(checks.read()[0].summary.as_deref(), Some("2 failed"));
+    }
+
+    /// What a token that isn't allowed the checks gets, one error a place.
+    fn forbidden(data: &str, paths: &[&str]) -> String {
+        let errors: Vec<String> = paths
+            .iter()
+            .map(|path| {
+                format!(
+                    r#"{{"type":"FORBIDDEN","path":{path},"extensions":{{"saml_failure":false}},"locations":[{{"line":1,"column":300}}],"message":"Resource not accessible by personal access token"}}"#
+                )
+            })
+            .collect();
+        format!(r#"{{"data":{data},"errors":[{}]}}"#, errors.join(","))
+    }
+
+    #[test]
+    fn a_list_whose_checks_cant_be_read_keeps_its_pull_requests() {
+        let pull = |number, branch, checks: &str| {
+            let commits = format!(
+                r#"{{"commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{checks}}}}}]}},"reviewDecision":"APPROVED","#
+            );
+            node(number, branch, "OPEN", branch == "main").replacen('{', &commits, 1)
+        };
+        let data = format!(
+            r#"{{"repository":{{"b0":{{"nodes":[{},{}]}},"b1":{},"b2":{{"nodes":[{}]}}}}}}"#,
+            pull(9, "other", "null"),
+            pull(1, "fix", "null"),
+            pull(7, "main", "null"),
+            pull(3, "tidy", "null"),
+        );
+        let first =
+            r#"["repository","b0","nodes",1,"commits","nodes",0,"commit","statusCheckRollup"]"#;
+        let second = r#"["repository","b1","commits","nodes",0,"commit","statusCheckRollup"]"#;
+        let branches = ["fix", "pr/7", "tidy"].map(branch);
+        let text = forbidden(&data, &[first, second]);
+        let out = output(
+            1,
+            text,
+            "gh: Resource not accessible by personal access token",
+        );
+        let found = read_branch_pull_requests(&out, &branches).expect("lists");
+        let read: Vec<_> = found.iter().map(|p| (p.pr.number, p.checks)).collect();
+        let hidden = Some(ChecksRollup::Forbidden);
+        assert_eq!(read, [(1, hidden), (7, hidden), (3, None)]);
+        assert_eq!(found[0].title, "T 1");
+        assert_eq!(found[0].review, Some(ReviewDecision::Approved));
+
+        for elsewhere in [
+            r#"["repository","b0","nodes",1,"reviewDecision"]"#,
+            r#"["repository"]"#,
+            "null",
+        ] {
+            let text = forbidden(&data, &[first, elsewhere]);
+            let read = parse_branch_pull_requests(&text, &branches);
+            assert!(read.is_err(), "{elsewhere}");
+        }
+    }
+
+    #[test]
+    fn threads_are_read_when_the_checks_cant_be() {
+        let pull = |rollup: &str| {
+            format!(
+                r#"{{"repository":{{"pullRequest":{{"commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{rollup}}}}}]}},"reviewThreads":{{"totalCount":1,"pageInfo":{{"hasNextPage":false,"endCursor":"c"}},"nodes":[{{"isResolved":false,"path":"a.rs","line":3,"comments":{{"nodes":[{{"author":{{"login":"alice"}},"body":"Why?","url":"https://github.com/acme/api/pull/1#discussion_r1"}}]}}}}]}}}}}}}}"#
+            )
+        };
+        let at = |rest: &str| {
+            format!(
+                r#"["repository","pullRequest","commits","nodes",0,"commit","statusCheckRollup"{rest}]"#
+            )
+        };
+        let each = r#"{"contexts":{"totalCount":2,"nodes":[null,{"__typename":"StatusContext","context":"ci","state":"SUCCESS"}]}}"#;
+        for (rollup, rest) in [("null", ""), (each, r#","contexts","nodes",0"#)] {
+            let text = forbidden(&pull(rollup), &[&at(rest)]);
+            let out = output(
+                1,
+                text,
+                "gh: Resource not accessible by personal access token",
+            );
+            let pr = read_answer(&out, parse_pull_request).expect("reads");
+            assert_eq!(pr.checks, Checks::Forbidden, "{rest}");
+            let threads = ThreadPage::of(&pr.fields).expect("parses").threads;
+            assert_eq!(threads.len(), 1, "{rest}");
+        }
+        let threads = r#"["repository","pullRequest","reviewThreads"]"#;
+        let refused = parse_pull_request(&forbidden(&pull("null"), &[&at(""), threads]));
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn what_was_answered_is_kept_when_asking_about_more_branches_fails() {
+        let branches: Vec<BranchName> = (0..150).map(|i| branch(&format!("b-{i}"))).collect();
+        let api = RepoRoot::new("/src/api".into()).expect("absolute");
+        let offline = "error connecting to api.github.com";
+        let failed_alone = r#"{"data":null,"errors":[{"message":"Something went wrong"}]}"#;
+        let hidden = r#"{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"],"message":"Could not resolve to a Repository"}]}"#;
+        let limited = r#"{"errors":[{"type":"RATE_LIMITED","message":"slow down"}]}"#;
+        for (says, stderr, kind, answered) in [
+            ("", offline, Unlisted::Unreachable, 50),
+            (
+                failed_alone,
+                "gh: Something went wrong",
+                Unlisted::Unreadable,
+                100,
+            ),
+            (hidden, "gh: Could not resolve", Unlisted::NoAccess, 50),
+            (limited, "gh: slow down", Unlisted::RateLimited, 50),
+        ] {
+            let ask = |query: &BranchQuery| {
+                let first = query.variables[0].1.as_str();
+                Ok(if first == "b-50" {
+                    output(1, says.into(), stderr)
+                } else {
+                    let pull = node(41, first, "OPEN", false);
+                    let data = format!(r#"{{"repository":{{"b0":{{"nodes":[{pull}]}}}}}}"#);
+                    output(0, format!(r#"{{"data":{data}}}"#), "")
+                })
+            };
+            let heard = GitHub::default().every_pull_of(&api, &branches, ask);
+            assert_eq!(heard.failed.map(|why| why.kind), Some(kind));
+            assert_eq!(heard.about.len(), answered, "{kind:?}");
+            assert_eq!(heard.found.len(), answered / BRANCHES_PER_QUERY);
+            assert!(!heard.about.contains(&branches[50]));
+        }
+
+        let asked = std::cell::Cell::new(0);
+        let heard = GitHub::default().every_pull_of(&api, &branches, |_| {
+            asked.set(asked.get() + 1);
+            Ok(match asked.get() {
+                1 => output(1, failed_alone.into(), "gh: Something went wrong"),
+                _ => output(1, String::new(), offline),
+            })
+        });
+        assert_eq!(asked.get(), 2, "going offline after one failed stops it");
+        assert!(heard.about.is_empty());
+        let ended_by = heard.failed.map(|why| why.kind);
+        assert_eq!(ended_by, Some(Unlisted::Unreachable));
     }
 
     #[test]
@@ -2311,9 +2506,9 @@ mod tests {
             }
         }}}}"#;
         let pr = parse_pull_request(text).expect("parses");
-        assert_eq!(parse_check_contexts(&pr), Ok(Checks::default()));
+        assert_eq!(pr.checks, Checks::default());
         assert_eq!(
-            ThreadPage::of(&pr).expect("parses").threads,
+            ThreadPage::of(&pr.fields).expect("parses").threads,
             vec![
                 ReviewThread {
                     path: Some(PathBuf::from("src/lib.rs")),
@@ -2424,7 +2619,7 @@ mod tests {
             "reviewThreads": {"totalCount": 4, "nodes": [{"comments": {"nodes": []}}]},
         });
         let checks = parse_check_contexts(&pr).expect("parses");
-        assert_eq!((checks.read.len(), checks.total()), (1, 3));
+        assert_eq!((checks.read().len(), left_out(&checks)), (1, 2));
         let threads = every_thread(ThreadPage::of(&pr).expect("parses"), |_| panic!("one page"));
         assert_eq!(
             (threads.read.len(), threads.total(), threads.rest),
@@ -2501,22 +2696,43 @@ mod tests {
     }
 
     #[test]
-    fn a_repo_with_no_github_remote_is_not_hosted_and_anything_else_unreachable() {
-        assert_eq!(unlisted_by("no git remotes found\n"), Unlisted::NotHosted);
-        assert_eq!(
-            unlisted_by(
-                "none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use `gh auth login`"
+    fn why_nothing_was_listed_is_read_from_what_gh_said() {
+        let saml = r#"{"data":{"repository":null},"errors":[{"type":"FORBIDDEN","path":["repository"],"extensions":{"saml_failure":true},"message":"Resource protected by organization SAML enforcement."}]}"#;
+        for (stdout, stderr, kind) in [
+            ("", "no git remotes found\n", Unlisted::NotHosted),
+            (
+                "",
+                "none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use `gh auth login`",
+                Unlisted::NotHosted,
             ),
-            Unlisted::NotHosted
-        );
-        assert_eq!(
-            unlisted_by("To get started with GitHub CLI, please run:  gh auth login\n"),
-            Unlisted::Unauthenticated
-        );
-        assert_eq!(
-            unlisted_by("error connecting to api.github.com"),
-            Unlisted::Unreachable
-        );
+            (
+                "",
+                "To get started with GitHub CLI, please run:  gh auth login\n",
+                Unlisted::Unauthenticated,
+            ),
+            (
+                r#"{"message":"Bad credentials"}"#,
+                "gh: Bad credentials (HTTP 401)",
+                Unlisted::Unauthenticated,
+            ),
+            (
+                "",
+                "error connecting to api.github.com",
+                Unlisted::Unreachable,
+            ),
+            (saml, "gh: Resource protected", Unlisted::NoAccess),
+            ("<html>", "gh: HTTP 502", Unlisted::Unreadable),
+            ("{}", "gh: Forbidden (HTTP 403)", Unlisted::Unreadable),
+            (
+                r#"{"message":"You have exceeded a secondary rate limit."}"#,
+                "gh: You have exceeded a secondary rate limit. (HTTP 403)",
+                Unlisted::RateLimited,
+            ),
+            ("", "gh: HTTP 429", Unlisted::RateLimited),
+        ] {
+            let said = output(1, stdout.into(), stderr);
+            assert_eq!(unlisted_by(&said), kind, "{stderr}");
+        }
     }
 
     #[test]

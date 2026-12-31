@@ -1,5 +1,5 @@
 use super::*;
-use agent_core::ports::BranchPullRequest;
+use agent_core::ports::{BranchPullRequest, Heard};
 
 const AUTH_PR: &str = "https://github.com/acme/api/pull/69181";
 
@@ -11,14 +11,14 @@ fn open(number: u64, branch: &str, cross_repository: bool, title: &str) -> Branc
     crate::fixtures::open_pull_request(number, branch, cross_repository, title)
 }
 
-fn listed(m: &mut Model, repo: &str, result: Result<Vec<BranchPullRequest>, Unavailable>) {
-    update(
-        m,
-        Msg::PullRequests {
-            repo: root(repo),
-            result,
-        },
-    );
+fn listed(m: &mut Model, repo: &str, found: Vec<BranchPullRequest>) {
+    crate::fixtures::hear_pulls(m, &root(repo), found);
+}
+
+fn unlisted(m: &mut Model, repo: &str, kind: Unlisted, why: &str) {
+    let heard = crate::fixtures::unlisted(kind, why);
+    let repo = root(repo);
+    update(m, Msg::PullRequests { repo, heard });
 }
 
 /// Every repo asked for, `api` answering with its open pull requests and
@@ -29,12 +29,12 @@ fn indexed() -> Model {
     listed(
         &mut m,
         "/src/api",
-        Ok(vec![
+        vec![
             open(69181, "fix-login", false, "Refresh tokens on 401"),
             open(7, "main", true, "Docs from a fork"),
-        ]),
+        ],
     );
-    listed(&mut m, "/src/web", Ok(Vec::new()));
+    listed(&mut m, "/src/web", Vec::new());
     m
 }
 
@@ -96,13 +96,6 @@ fn switcher_rows(m: &Model) -> Vec<SwitchRow> {
     match &m.overlay {
         Overlay::Switcher(switcher) => switcher::rows(m, switcher),
         _ => panic!("the switcher is open"),
-    }
-}
-
-fn unreachable(text: &str) -> Unavailable {
-    Unavailable {
-        kind: Unlisted::Unreachable,
-        cause: Cause::message(text.into()),
     }
 }
 
@@ -268,14 +261,24 @@ fn a_failed_lookup_still_offers_the_checkout() {
 fn a_failed_listing_leaves_search_on_local_fields_and_says_so_once_per_kind() {
     let mut m = fleet();
     assert_eq!(asked(&tick(&mut m)).len(), 2);
-    listed(&mut m, "/src/api", Err(unreachable("error connecting")));
+    unlisted(
+        &mut m,
+        "/src/api",
+        Unlisted::Unreachable,
+        "error connecting",
+    );
     assert!(
         status(&m).is_some_and(|s| s.contains("error connecting")),
         "{:?}",
         status(&m)
     );
     m.status = None;
-    listed(&mut m, "/src/web", Err(unreachable("error connecting")));
+    unlisted(
+        &mut m,
+        "/src/web",
+        Unlisted::Unreachable,
+        "error connecting",
+    );
     assert_eq!(status(&m), None, "the same kind isn't said again");
     assert_eq!(names(&m, "invoices"), ["billing"]);
     assert_eq!(names(&m, "69181"), Vec::<String>::new());
@@ -285,13 +288,11 @@ fn a_failed_listing_leaves_search_on_local_fields_and_says_so_once_per_kind() {
 fn a_repo_not_on_the_forge_says_nothing() {
     let mut m = fleet();
     tick(&mut m);
-    listed(
+    unlisted(
         &mut m,
         "/src/api",
-        Err(Unavailable {
-            kind: Unlisted::NotHosted,
-            cause: Cause::message("no git remotes found".into()),
-        }),
+        Unlisted::NotHosted,
+        "no git remotes found",
     );
     assert_eq!(status(&m), None);
 }
@@ -301,14 +302,7 @@ fn missing_or_unauthenticated_forge_tool_says_nothing() {
     for kind in [Unlisted::NoTool, Unlisted::Unauthenticated] {
         let mut m = fleet();
         tick(&mut m);
-        listed(
-            &mut m,
-            "/src/api",
-            Err(Unavailable {
-                kind,
-                cause: Cause::message("gh auth login".into()),
-            }),
-        );
+        unlisted(&mut m, "/src/api", kind, "gh auth login");
         assert_eq!(status(&m), None);
     }
 }
@@ -340,8 +334,8 @@ fn pull_requests_are_listed_at_a_slow_cadence_and_again_when_the_switcher_opens_
         "not asked again while asking"
     );
     assert_eq!(names(&m, "#69181"), ["auth"], "kept while asking");
-    listed(&mut m, "/src/api", Ok(Vec::new()));
-    listed(&mut m, "/src/web", Ok(Vec::new()));
+    listed(&mut m, "/src/api", Vec::new());
+    listed(&mut m, "/src/web", Vec::new());
     update(&mut m, key(KeyCode::Esc));
 
     assert_eq!(asked(&tick_after(&mut m, mins(4))), Vec::<String>::new());
@@ -358,7 +352,7 @@ fn a_late_answer_for_a_repo_not_being_asked_about_is_dropped() {
     listed(
         &mut m,
         "/src/web",
-        Ok(vec![open(1, "fix-login", false, "stray")]),
+        vec![open(1, "fix-login", false, "stray")],
     );
     assert_eq!(names(&m, "stray"), Vec::<String>::new());
 }
@@ -389,13 +383,13 @@ fn a_merged_pull_request_is_found_and_its_link_selects_the_agent() {
     listed(
         &mut m,
         "/src/api",
-        Ok(vec![crate::fixtures::pull_request(
+        vec![crate::fixtures::pull_request(
             69181,
             "fix-login",
             false,
             crate::fixtures::MERGED,
             "Refresh tokens on 401",
-        )]),
+        )],
     );
     assert_eq!(names(&m, "#69181"), ["auth"]);
     update(&mut m, key(KeyCode::Char(' ')));
@@ -415,8 +409,8 @@ fn a_repo_is_asked_again_when_its_agents_branches_change_but_not_while_asking() 
         Vec::<String>::new(),
         "not asked again while asking"
     );
-    listed(&mut m, "/src/api", Ok(Vec::new()));
-    listed(&mut m, "/src/web", Ok(Vec::new()));
+    listed(&mut m, "/src/api", Vec::new());
+    listed(&mut m, "/src/web", Vec::new());
     assert_eq!(
         asked_branches(&tick(&mut m)),
         [(
@@ -432,8 +426,120 @@ fn a_repo_is_asked_again_when_its_agents_branches_change_but_not_while_asking() 
     listed(
         &mut m,
         "/src/api",
-        Ok(vec![open(69200, "fix-logout", false, "Log out")]),
+        vec![open(69200, "fix-logout", false, "Log out")],
     );
     assert_eq!(names(&m, "#69200"), ["auth"]);
     assert_eq!(asked(&tick(&mut m)), Vec::<String>::new());
+}
+
+fn api_ask(effects: &[Effect]) -> Option<Vec<String>> {
+    let mut asked = asked_branches(effects).into_iter();
+    asked.find_map(|(repo, branches)| (repo == "/src/api").then_some(branches))
+}
+
+#[test]
+fn a_forge_that_wasnt_reached_is_asked_again_sooner_and_other_failures_wait() {
+    for (kind, wait) in [
+        (Unlisted::Unreachable, switcher::PULLS_RETRY),
+        (Unlisted::Unreadable, PULLS_REFRESH),
+        (Unlisted::NoAccess, PULLS_REFRESH),
+        (Unlisted::RateLimited, PULLS_REFRESH),
+        (Unlisted::NotHosted, PULLS_REFRESH),
+        (Unlisted::NoTool, PULLS_REFRESH),
+        (Unlisted::Unauthenticated, PULLS_REFRESH),
+    ] {
+        let mut m = fleet();
+        tick(&mut m);
+        let second = Duration::from_secs(1);
+        for _ in 0..3 {
+            unlisted(&mut m, "/src/api", kind, "failed");
+            let early = tick_after(&mut m, wait.saturating_sub(second));
+            assert_eq!(api_ask(&early), None, "{kind:?}");
+            assert!(api_ask(&tick_after(&mut m, second)).is_some(), "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn what_was_answered_of_a_failed_list_is_kept_and_the_rest_isnt_taken_as_having_none() {
+    let [invoices, login, fork]: [BranchName; 3] =
+        ["chore/invoices", "fix-login", "pr/7"].map(|b| b.parse().expect("parses"));
+    let api = root("/src/api");
+    let answer = |m: &mut Model, about: &[&BranchName], found| {
+        let heard = Heard {
+            about: about.iter().copied().cloned().collect(),
+            found,
+            ..crate::fixtures::unlisted(Unlisted::Unreachable, "offline")
+        };
+        let repo = root("/src/api");
+        update(m, Msg::PullRequests { repo, heard });
+    };
+    let mut m = indexed();
+    assert!(api_ask(&tick_after(&mut m, PULLS_REFRESH)).is_some());
+    let sent = open(12, "chore/invoices", false, "Send invoices");
+    answer(&mut m, &[&invoices, &fork], vec![sent]);
+    let number = |branch| m.pulls.for_branch(&api, branch).map(|p| p.pr.number);
+    assert_eq!(number(&invoices), Some(12), "answered now");
+    assert_eq!(number(&login), Some(69181), "answered before");
+    assert_eq!(number(&fork), None);
+    assert!(m.pulls.has_none_for(&api, &fork), "answered with none");
+
+    let mut m = fleet();
+    tick(&mut m);
+    answer(&mut m, &[&invoices], Vec::new());
+    assert!(m.pulls.has_none_for(&api, &invoices));
+    assert!(!m.pulls.has_none_for(&api, &login), "never answered");
+    let said = status(&m).expect("why the rest weren't");
+    assert!(
+        said.starts_with("reading the pull requests of api: "),
+        "{said}"
+    );
+    let retry = tick_after(&mut m, switcher::PULLS_RETRY);
+    assert!(api_ask(&retry).is_some(), "though some were answered");
+}
+
+#[test]
+fn a_second_answer_leaves_what_the_first_said() {
+    let mut m = indexed();
+    listed(&mut m, "/src/api", Vec::new());
+    assert_eq!(names(&m, "#69181"), ["auth"]);
+}
+
+#[test]
+fn every_local_branch_is_asked_about_at_once_only_in_a_repo_with_a_session_or_the_cursor() {
+    let repos = ["/src/api", "/src/web"];
+    let local: Vec<String> = (1000..1600).map(|i| format!("a-{i}")).collect();
+    let with = |sessions| {
+        let on_fix = |path: &str| RepoWorktrees {
+            main: crate::fixtures::on_branch(path, "fix"),
+            linked: vec![crate::fixtures::on_branch(&format!("{path}-idle"), "idle")],
+        };
+        let observation = Observation {
+            sessions: agent_core::testing::standing(sessions),
+            repos: repos.map(|path| (root(path), on_fix(path))).into(),
+            ..Observation::default()
+        };
+        let layout = Layout::new("/w".into()).expect("absolute");
+        let (snapshot, _) = assemble(&observation, &layout, &[], agent_core::testing::NAME_LIMIT);
+        let mut m = crate::fixtures::model("/elsewhere");
+        update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+        for repo in repos {
+            let refs = crate::fixtures::refs(local.iter().map(String::as_str));
+            crate::fixtures::set_refs(&mut m, &root(repo), refs);
+        }
+        m.set_cursor(Cursor::Entry(name("web")));
+        m
+    };
+    let every = |asked: &[String]| local.iter().all(|b| asked.contains(b));
+    let live = crate::fixtures::live("api", "/src/api");
+    assert!(every(
+        &api_ask(&tick(&mut with(vec![live]))).expect("asked")
+    ));
+
+    let mut m = with(Vec::new());
+    let checked_out = api_ask(&tick(&mut m)).expect("asked");
+    assert!(checked_out.contains(&"fix".to_string()) && !every(&checked_out));
+    listed(&mut m, "/src/api", Vec::new());
+    m.set_cursor(Cursor::Entry(name("api")));
+    assert!(every(&api_ask(&tick(&mut m)).expect("asked again")));
 }

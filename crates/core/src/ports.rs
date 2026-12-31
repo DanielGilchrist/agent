@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -787,6 +787,8 @@ pub enum ChecksRollup {
     Passing,
     Failing,
     Pending,
+    /// The forge has one the user may not read.
+    Forbidden,
 }
 
 /// Review decision reported by the forge for a pull request.
@@ -890,16 +892,33 @@ impl<T> Default for Partial<T> {
 }
 
 /// The checks on the one page that is asked for.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Checks {
-    pub read: Vec<PullCheck>,
-    /// How many more the pull request has, those that made no check included.
-    pub left_out: usize,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checks {
+    Listed {
+        read: Vec<PullCheck>,
+        /// How many more the pull request has, those that made no check
+        /// included.
+        left_out: usize,
+    },
+    /// The user may not read them.
+    Forbidden,
 }
 
 impl Checks {
-    pub fn total(&self) -> usize {
-        self.read.len() + self.left_out
+    pub fn read(&self) -> &[PullCheck] {
+        match self {
+            Self::Listed { read, .. } => read,
+            Self::Forbidden => &[],
+        }
+    }
+}
+
+impl Default for Checks {
+    fn default() -> Self {
+        Self::Listed {
+            read: Vec::new(),
+            left_out: 0,
+        }
     }
 }
 
@@ -945,6 +964,10 @@ pub enum Unlisted {
     Unauthenticated,
     /// The forge couldn't be asked: offline or slow.
     Unreachable,
+    /// The forge was asked too much.
+    RateLimited,
+    /// The forge has no such repo, or doesn't let the user see it.
+    NoAccess,
     /// The forge answered with something that couldn't be read.
     Unreadable,
 }
@@ -957,6 +980,16 @@ pub struct ListError {
     pub error: CommandError,
 }
 
+/// What the forge said of the branches it was asked about.
+#[derive(Debug, Default)]
+pub struct Heard {
+    /// The branches it was answered about.
+    pub about: BTreeSet<BranchName>,
+    pub found: Vec<BranchPullRequest>,
+    /// Why it wasn't about all of them.
+    pub failed: Option<ListError>,
+}
+
 /// The code host, for what git alone can't answer.
 pub trait Forge: Send + Sync {
     /// The branch a pull request was opened from, and whether from a fork.
@@ -964,11 +997,7 @@ pub trait Forge: Send + Sync {
     /// The pull request of each of `branches` that has one, by
     /// [`BranchPullRequest::local_branch`]: a `pr/N` branch is pull
     /// request N from a fork, any other the one opened from it in `repo`.
-    fn branch_pull_requests(
-        &self,
-        repo: &RepoRoot,
-        branches: &[BranchName],
-    ) -> Result<Vec<BranchPullRequest>, ListError>;
+    fn branch_pull_requests(&self, repo: &RepoRoot, branches: &[BranchName]) -> Heard;
     /// The CI checks on `pr`'s head commit and its review threads.
     fn pull_request_checks(
         &self,

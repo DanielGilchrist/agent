@@ -635,8 +635,8 @@ impl Runtime {
             Effect::LookUpBranch { pr, ticket } => self.workers.look_up_branch(pr, ticket),
             Effect::ListPullRequests(ask) => self.workers.list_pull_requests(ask),
             Effect::ReadRepoRefs(repo) => self.workers.read_repo_refs(repo),
-            Effect::ReadPullChecks { repo, pr, ticket } => {
-                self.workers.read_pull_checks(repo, pr, ticket);
+            Effect::ReadPullChecks { repo, pr, listed } => {
+                self.workers.read_pull_checks(repo, pr, listed);
             }
             Effect::ReadRangeChanges {
                 name,

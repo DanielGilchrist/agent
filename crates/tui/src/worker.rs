@@ -22,9 +22,9 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
-    ActivityDetail, BranchPullRequest, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint,
-    HostError, Log, Observation, Place, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo,
-    Rendering, SessionInfo, Sighting, StoreError, TitleRead, TranscriptStamp, Vcs,
+    ActivityDetail, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Heard, Hint, HostError,
+    Log, Observation, Place, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo, Rendering,
+    SessionInfo, Sighting, StoreError, TitleRead, TranscriptStamp, Vcs,
 };
 use agent_core::process::{CommandError, LaunchSpec};
 use agent_core::revision::DiffRange;
@@ -34,10 +34,11 @@ use crate::cause::Cause;
 use crate::document::{DiffOf, Doc, Key, assemble};
 use crate::folders::{self, FolderRead, NoFolders};
 use crate::model::{
-    CheckoutNaming, Company, Finish, Found, Inspected, Launchable, Look, Need, PromptEdit,
-    RepoChoice, RepoRefs, Stacking, Ticket, Tips, starting,
+    CheckoutNaming, Company, Finish, Found, Inspected, Launchable, ListedAs, Look, Need,
+    PromptEdit, RepoChoice, RepoRefs, Stacking, Ticket, Tips, starting,
 };
-use crate::switcher::{PullAsk, Unavailable};
+use crate::switcher::PullAsk;
+use crate::update::CHECKS_AT_ONCE;
 
 /// How much of a failed action's stderr is read for its last line.
 const STDERR_TAIL: u64 = 64 * 1024;
@@ -170,11 +171,10 @@ pub enum Msg {
         ticket: Ticket,
         result: Result<PullRequestHead, Cause>,
     },
-    /// The pull requests of the agents' branches in the repo at `repo`, or
-    /// why they couldn't be asked for.
+    /// The pull requests of branches of the repo at `repo`.
     PullRequests {
         repo: RepoRoot,
-        result: Result<Vec<BranchPullRequest>, Unavailable>,
+        heard: Heard,
     },
     RepoRefs {
         repo: RepoRoot,
@@ -188,7 +188,7 @@ pub enum Msg {
     /// Individual CI checks for `pr`.
     PullChecks {
         pr: PullRequest,
-        ticket: Ticket,
+        listed: ListedAs,
         result: Result<PullChecks, Cause>,
     },
     /// Committed file changes in a ref range or single commit for `name`.
@@ -692,8 +692,7 @@ impl Workers {
         let _ = self.catalogues.send(Ask::Add(new));
     }
 
-    /// Asks the forge for the pull requests of the agents' branches in a
-    /// repo.
+    /// Asks the forge for the pull requests of a repo's branches.
     pub fn list_pull_requests(&self, ask: PullAsk) {
         self.pulls.request(ask.repo, ask.branches);
     }
@@ -702,8 +701,8 @@ impl Workers {
         self.repo_refs.request(repo, ());
     }
 
-    pub fn read_pull_checks(&self, repo: RepoRoot, pr: PullRequest, ticket: Ticket) {
-        self.pull_checks.request(pr, (repo, ticket));
+    pub fn read_pull_checks(&self, repo: RepoRoot, pr: PullRequest, listed: ListedAs) {
+        self.pull_checks.request(pr, (repo, listed));
     }
 
     pub fn read_range_changes(
@@ -1269,8 +1268,8 @@ fn folders_in(dir: &Path, start: &str) -> Result<Vec<String>, NoFolders> {
     Ok(found)
 }
 
-/// Asks for the pull requests of repos' agent branches, one thread per slow
-/// repo at most.
+/// Asks for the pull requests of repos' branches, one thread per slow repo at
+/// most.
 type PullLists = Queue<RepoRoot, BTreeSet<BranchName>>;
 
 /// Threads listing pull requests.
@@ -1280,12 +1279,7 @@ fn spawn_pull_listers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<PullLis
     spawn_readers(backend, msgs, PULL_LISTERS, |backend, root, branches| {
         vec![Msg::PullRequests {
             repo: root.clone(),
-            result: ops::branch_pull_requests(backend.services(), root, &branches).map_err(|e| {
-                Unavailable {
-                    kind: e.kind,
-                    cause: Cause::of(&e),
-                }
-            }),
+            heard: ops::branch_pull_requests(backend.services(), root, branches),
         }]
     })
 }
@@ -1312,21 +1306,21 @@ fn read_refs(vcs: &dyn Vcs, repo: &RepoRoot) -> Result<RepoRefs, CommandError> {
     })
 }
 
-type PullChecksReader = Queue<PullRequest, (RepoRoot, Ticket)>;
+type PullChecksReader = Queue<PullRequest, (RepoRoot, ListedAs)>;
 
 fn spawn_pull_checks_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<PullChecksReader> {
     spawn_readers(
         backend,
         msgs,
-        PULL_LISTERS,
-        |backend, pr, (repo, ticket)| {
+        CHECKS_AT_ONCE,
+        |backend, pr, (repo, listed)| {
             let result = backend
                 .forge
                 .pull_request_checks(&repo, pr)
                 .map_err(|e| Cause::of(&e));
             vec![Msg::PullChecks {
                 pr: pr.clone(),
-                ticket,
+                listed,
                 result,
             }]
         },

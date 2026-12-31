@@ -1124,6 +1124,63 @@ pub fn set_refs(m: &mut Model, root: &agent_core::paths::RepoRoot, refs: crate::
     m.refresh_branches();
 }
 
+/// The forge's answer about none of a repo's branches.
+pub fn unlisted(kind: agent_core::ports::Unlisted, why: &str) -> agent_core::ports::Heard {
+    agent_core::ports::Heard {
+        failed: Some(agent_core::ports::ListError {
+            kind,
+            error: agent_core::process::CommandError::Parse {
+                command: "gh".into(),
+                detail: why.into(),
+            },
+        }),
+        ..Default::default()
+    }
+}
+
+/// `found` as the answer about every branch `root` is being asked about.
+pub fn hear_pulls(
+    m: &mut Model,
+    root: &agent_core::paths::RepoRoot,
+    found: Vec<agent_core::ports::BranchPullRequest>,
+) -> Vec<crate::update::Effect> {
+    let heard = agent_core::ports::Heard {
+        about: m.pulls.asking(root),
+        found,
+        failed: None,
+    };
+    let repo = root.clone();
+    update(m, Msg::PullRequests { repo, heard })
+}
+
+/// Has `root` asked about `branches` now, with `found` as the answer.
+pub fn answer_pulls(
+    m: &mut Model,
+    root: &agent_core::paths::RepoRoot,
+    branches: impl IntoIterator<Item = agent_core::names::BranchName>,
+    found: Vec<agent_core::ports::BranchPullRequest>,
+) -> Vec<crate::update::Effect> {
+    let ask = crate::switcher::PullAsk {
+        repo: root.clone(),
+        branches: branches.into_iter().collect(),
+    };
+    let _ = m.pulls.due([ask], m.clock.mono(), Duration::ZERO);
+    hear_pulls(m, root, found)
+}
+
+/// `found` as the checks read of `pr` now, as it is listed.
+pub fn read_checks(
+    m: &mut Model,
+    pr: &agent_core::names::PullRequest,
+    found: agent_core::ports::PullChecks,
+) {
+    let (_, listed) = m.pulls.find(pr).expect("listed");
+    let ask = crate::model::ListedAs::of(listed);
+    let at = m.clock.mono();
+    let load = crate::model::ChecksLoad::Read { at, ask, found };
+    m.pull_checks.insert(pr.clone(), load);
+}
+
 /// `files` as what `range` had when it was read where its branches are now.
 pub fn read_range(
     m: &mut Model,

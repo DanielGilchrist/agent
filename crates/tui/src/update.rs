@@ -12,9 +12,7 @@ use agent_core::activity::{
 };
 use agent_core::config::{KeyField, SavedEntry};
 use agent_core::discover::{RepoFolder, Searched, SourceKind};
-use agent_core::model::{
-    Checkout, Entry, EntryKind, EntryState, RepoKey, Snapshot, Startable, Unremovable,
-};
+use agent_core::model::{Checkout, Entry, EntryState, RepoKey, Snapshot, Startable, Unremovable};
 use agent_core::names::{
     BranchName, CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, WebLink, clean,
 };
@@ -23,8 +21,8 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
-    ActivityDetail, CheckState, ClientId, Edit, FileState, Listing, LocalBranch, Log, Observation,
-    Probe, PullChecks, RangeFiles, ReadTo, TitleRead, TranscriptStamp, Unlisted,
+    ActivityDetail, CheckState, ClientId, Edit, FileState, Heard, Listing, LocalBranch, Log,
+    Observation, Probe, PullChecks, RangeFiles, ReadTo, TitleRead, TranscriptStamp, Unlisted,
 };
 use agent_core::revision::{Commit, DiffRange};
 use agent_core::several::Several;
@@ -47,18 +45,17 @@ use crate::model::{
     CheckHealth, Checked, ChecksLoad, CommentDraft, Company, Confirm, Cursor, DirCheck, Direction,
     Drawn, Edge, Enter, Entering, Errand, Field, FirstField, FirstLine, Focus, Fold, Follow,
     FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing, Launchable, Listed,
-    LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState, Need, NewAgent, Overlay,
-    Pane, Panel, Peek, Phase, Planning, PromptEdit, Query, Reach, Recipient, RefsLoad, RefsNews,
-    Reply, ReplyTo, RepoInput, RepoRefs, RepoRows, Screen, Stacking, StatusKind, Submission,
-    TerminalFocus, Ticket, Tips, Underway, Unreachable, View, WARNING_TTL, Watch, WatchView,
-    WorkRoom, Written, elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
+    ListedAs, LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState, Need, NewAgent,
+    Overlay, Pane, Panel, Peek, Phase, Planning, PromptEdit, Query, Reach, Recipient, RefsLoad,
+    RefsNews, Reply, ReplyTo, RepoInput, RepoRefs, RepoRows, Screen, Stacking, StatusKind,
+    Submission, TerminalFocus, Ticket, Tips, Underway, Unreachable, View, WARNING_TTL, Watch,
+    WatchView, WorkRoom, Written, elsewhere_banner, fuzzy_match, match_rank, repo_matches,
+    unlisted,
 };
 pub(crate) use marks::{Untypeable, untypeable};
 
 use crate::picker::{Adding, At, Is, RepoPicker, count_of};
-use crate::switcher::{
-    self, PULLS_REFRESH, PULLS_STALE_ON_OPEN, PullAsk, SwitchRow, Switcher, Unavailable,
-};
+use crate::switcher::{self, PULLS_REFRESH, PULLS_STALE_ON_OPEN, PullAsk, SwitchRow, Switcher};
 use crate::touched::Baseline;
 use crate::track::{
     CommitsRead, Compose, Content, Found, ImagePaste, Probed, RangeRead, Seen, Starting,
@@ -225,7 +222,7 @@ pub enum Effect {
         harness: agent_core::ports::HarnessId,
         edit: PromptEdit,
     },
-    /// Ask for the pull requests of the agents' branches in a repo.
+    /// Ask for the pull requests of a repo's branches.
     ListPullRequests(PullAsk),
     /// Read a repo's branches and which is its trunk.
     ReadRepoRefs(RepoRoot),
@@ -233,7 +230,7 @@ pub enum Effect {
     ReadPullChecks {
         repo: RepoRoot,
         pr: PullRequest,
-        ticket: Ticket,
+        listed: ListedAs,
     },
     /// Read committed file changes in a ref range or single commit for an agent.
     ReadRangeChanges {
@@ -408,11 +405,11 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         Msg::DefaultHarnessSet { ticket, result } => on_default_harness_set(m, ticket, result),
         Msg::NameSuggested { edit, name } => in_form(m, |form| form.model_named(edit, name)),
         Msg::PullRequestBranch { ticket, result } => on_pull_request_branch(m, ticket, result),
-        Msg::PullRequests { repo, result } => on_pull_requests(m, &repo, result),
+        Msg::PullRequests { repo, heard } => on_pull_requests(m, &repo, heard),
         Msg::RepoRefs { repo, result } => no_effect(|| on_repo_refs(m, &repo, result)),
         Msg::LinkOpened { link, result } => no_effect(|| on_link_opened(m, &link, result)),
-        Msg::PullChecks { pr, ticket, result } => {
-            no_effect(|| on_pull_checks(m, &pr, ticket, result))
+        Msg::PullChecks { pr, listed, result } => {
+            no_effect(|| on_pull_checks(m, &pr, listed, result))
         }
         Msg::RangeChanges {
             name,
@@ -5076,12 +5073,6 @@ fn open_switcher(m: &mut Model) -> Vec<Effect> {
     list_pull_requests(m, PULLS_STALE_ON_OPEN)
 }
 
-/// Maximum number of branches queried for pull requests per repo.
-const MAX_PR_BRANCHES: usize = 50;
-
-/// How many more are, of those that open pull requests are onto.
-const MAX_PR_BASES: usize = 20;
-
 /// Asks for each repo's refs once per snapshot, since anything may have made
 /// a branch or fetched one since.
 fn read_repo_refs(m: &mut Model) -> Vec<Effect> {
@@ -5130,21 +5121,26 @@ fn on_link_opened(m: &mut Model, link: &WebLink, result: Result<(), Cause>) {
     }
 }
 
+/// A thread is resolved or a check run again without the listing changing.
+const PULL_CHECKS_TTL: Duration = Duration::from_mins(2);
 const PULL_CHECKS_PENDING_TTL: Duration = Duration::from_secs(30);
 const PULL_CHECKS_ERROR_TTL: Duration = Duration::from_secs(15);
+/// Pull requests whose checks are asked for at a time. The rest aren't until
+/// one is answered, so what the cursor left never waits before what it is on.
+pub const CHECKS_AT_ONCE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
 fn on_pull_checks(
     m: &mut Model,
     pr: &PullRequest,
-    ticket: Ticket,
+    listed: ListedAs,
     result: Result<PullChecks, Cause>,
 ) {
     let at = m.clock.mono();
     let result = result.map_err(|why| why.first_line(m));
     let asked = m.pull_checks.get(pr);
-    if matches!(asked, Some(ChecksLoad::Asking { ask, .. }) if *ask == ticket) {
+    if matches!(asked, Some(ChecksLoad::Asking { ask, .. }) if *ask == listed) {
         m.docs.invalidate_layout();
-        ChecksLoad::answer(&mut m.pull_checks, pr.clone(), ticket, at, result);
+        ChecksLoad::answer(&mut m.pull_checks, pr.clone(), listed, at, result);
     }
 }
 
@@ -5209,8 +5205,8 @@ fn request_branch_log(m: &mut Model) -> Option<Effect> {
 }
 
 /// The open pull requests of the hovered branch, or of those in the hovered
-/// stack.
-fn hovered_pulls(m: &Model) -> Option<(RepoRoot, Vec<PullRequest>)> {
+/// stack, as they are listed.
+fn hovered_pulls(m: &Model) -> Option<(RepoRoot, Vec<(PullRequest, ListedAs)>)> {
     use crate::document::Hover;
 
     let (name, branches) = match m.hover()? {
@@ -5235,85 +5231,83 @@ fn hovered_pulls(m: &Model) -> Option<(RepoRoot, Vec<PullRequest>)> {
     let repo = repo.key().root()?.clone();
     let pulls = branches.iter().filter_map(|b| m.pulls.for_branch(&repo, b));
     let open = pulls.filter(|pull| pull.state.is_open());
-    let open = open.map(|pull| pull.pr.clone()).collect();
+    let open = open.map(|pull| (pull.pr.clone(), ListedAs::of(pull)));
+    let open = open.collect();
     m.pulls.unlisted(&repo).is_none().then_some((repo, open))
 }
 
 fn has_pending(pc: &PullChecks) -> bool {
-    let mut checks = pc.checks.read.iter();
+    let mut checks = pc.checks.read().iter();
     checks.any(|c| c.state == CheckState::Pending)
 }
 
-/// Requests individual CI checks for each hovered PR that isn't yet in
-/// `m.pull_checks`, or whose previous load failed, in part or whole, or had
-/// pending checks and has gone stale.
+/// Asks for the checks and threads of the pull requests on screen that are
+/// due, once the cursor has rested there.
 fn request_pull_checks(m: &mut Model) -> Vec<Effect> {
+    let now = m.clock.mono();
+    if !m.hover().is_some_and(|hover| m.docs.rested_on(&hover, now)) {
+        return Vec::new();
+    }
     let Some((repo, mut pulls)) = hovered_pulls(m) else {
         return Vec::new();
     };
-    pulls.retain(|pr| needs_checks(m, pr));
+    pulls.retain(|(pr, listed)| needs_checks(m, pr, listed));
+    pulls.sort_by_key(|(pr, _)| m.pull_checks.get(pr).and_then(ChecksLoad::at));
+    let asking = |load: &&ChecksLoad| matches!(load, ChecksLoad::Asking { .. });
+    let asking = m.pull_checks.values().filter(asking).count();
     let asks = pulls.into_iter();
-    asks.map(|pr| ask_pull_checks(m, repo.clone(), pr))
+    asks.take(CHECKS_AT_ONCE.get().saturating_sub(asking))
+        .map(|(pr, listed)| ask_pull_checks(m, repo.clone(), pr, listed))
         .collect()
 }
 
-fn needs_checks(m: &Model, pr: &PullRequest) -> bool {
-    let now = m.clock.mono();
-    match m.pull_checks.get(pr) {
-        None => true,
-        Some(ChecksLoad::Asking { .. }) => false,
-        Some(ChecksLoad::Failed { at, .. }) => {
-            now.saturating_duration_since(*at) >= PULL_CHECKS_ERROR_TTL
+fn needs_checks(m: &Model, pr: &PullRequest, listed: &ListedAs) -> bool {
+    let Some(load) = m.pull_checks.get(pr) else {
+        return true;
+    };
+    let (at, lasts) = match load {
+        ChecksLoad::Asking { .. } => return false,
+        ChecksLoad::Failed { at, .. } => (at, PULL_CHECKS_ERROR_TTL),
+        ChecksLoad::Read { at, found, .. } if found.threads.failure().is_some() => {
+            (at, PULL_CHECKS_ERROR_TTL)
         }
-        Some(ChecksLoad::Read {
-            at, found: checks, ..
-        }) => {
-            let age = now.saturating_duration_since(*at);
-            let failed = checks.threads.failure().is_some();
-            (failed && age >= PULL_CHECKS_ERROR_TTL)
-                || (age >= PULL_CHECKS_PENDING_TTL && has_pending(checks))
-        }
-    }
+        ChecksLoad::Read { at, found, .. } if has_pending(found) => (at, PULL_CHECKS_PENDING_TTL),
+        ChecksLoad::Read { at, .. } => (at, PULL_CHECKS_TTL),
+    };
+    load.ask() != listed || m.clock.mono().saturating_duration_since(*at) >= lasts
 }
 
-fn ask_pull_checks(m: &mut Model, repo: RepoRoot, pr: PullRequest) -> Effect {
-    let ticket = m.ticket();
-    let load = ChecksLoad::asking(m.pull_checks.remove(&pr), ticket);
+fn ask_pull_checks(m: &mut Model, repo: RepoRoot, pr: PullRequest, listed: ListedAs) -> Effect {
+    let load = ChecksLoad::asking(m.pull_checks.remove(&pr), listed.clone());
     m.pull_checks.insert(pr.clone(), load);
     m.docs.invalidate_layout();
-    Effect::ReadPullChecks { repo, pr, ticket }
+    Effect::ReadPullChecks { repo, pr, listed }
 }
 
-/// Asks for the pull requests of the branches each repo's agents are on,
-/// for every repo answered longer ago than `max_age`, about other branches,
-/// or never.
+/// Asks for the pull requests of each repo's branches, for every repo answered
+/// longer ago than `max_age`, or with branches it wasn't asked about. One with
+/// no session and no selected entry is asked only about what is checked out.
 fn list_pull_requests(m: &mut Model, max_age: Duration) -> Vec<Effect> {
     let Some(snapshot) = m.snapshot() else {
         return Vec::new();
     };
+    let selected = m.selected_entry().map(Entry::name);
     let wanted: Vec<PullAsk> = snapshot
         .repos()
         .iter()
         .filter_map(|r| {
             let repo = r.key().root()?.clone();
             let heads = r.entries().iter().filter_map(|e| e.head()?.branch());
-            let agents = r.entries().iter();
-            let created = agents
-                .filter(|e| matches!(e.kind(), EntryKind::Agent { .. }))
+            let mut entries = r.entries().iter();
+            let in_use = entries.any(|e| e.session().is_some() || Some(e.name()) == selected);
+            let refs = m.repo_refs(&repo).filter(|_| in_use);
+            let local = refs.into_iter().flat_map(|refs| &refs.branches.local);
+            let created = r.entries().iter().filter(|_| in_use);
+            let created = created
                 .filter_map(|e| m.tracked(e.name()))
                 .flat_map(|t| &t.created_branches);
-            let refs = m.repo_refs(&repo).into_iter();
-            let local = refs.flat_map(|refs| refs.branches.local.iter().map(LocalBranch::name));
-            let mut seen = HashSet::new();
-            let agents_first = heads.collect::<BTreeSet<_>>().into_iter();
-            let agents_first = agents_first
-                .chain(created.collect::<BTreeSet<_>>())
-                .chain(local.collect::<BTreeSet<_>>());
-            let branches: Vec<&BranchName> = agents_first
-                .filter(|branch| seen.insert(*branch))
-                .take(MAX_PR_BRANCHES)
-                .collect();
-            let branches = with_bases(m, &repo, &branches);
+            let branches = heads.chain(created).chain(local.map(LocalBranch::name));
+            let branches = with_bases(m, &repo, branches);
             Some(PullAsk { repo, branches })
         })
         .collect();
@@ -5324,15 +5318,19 @@ fn list_pull_requests(m: &mut Model, max_age: Duration) -> Vec<Effect> {
         .collect()
 }
 
-/// `branches`, and those the open ones are onto, each down to the trunk
-/// before the next. What is under one is only known once it was asked about,
-/// so a chain takes an ask for each, and the limit drops only the last found.
-fn with_bases(m: &Model, repo: &RepoRoot, branches: &[&BranchName]) -> BTreeSet<BranchName> {
+/// `branches`, and those the open ones are onto, down to the trunk. What is
+/// under one is only known once it was asked about, so a chain takes an ask for
+/// each.
+fn with_bases<'a>(
+    m: &'a Model,
+    repo: &RepoRoot,
+    branches: impl Iterator<Item = &'a BranchName>,
+) -> BTreeSet<BranchName> {
+    let branches: BTreeSet<&BranchName> = branches.collect();
     let mut asked: BTreeSet<BranchName> = branches.iter().copied().cloned().collect();
     let Some(refs) = m.repo_refs(repo) else {
         return asked;
     };
-    let most = asked.len() + MAX_PR_BASES;
     let pull = |branch: &BranchName| m.pulls.for_branch(repo, branch);
     let onto = |branch: &BranchName| {
         let base = pull(branch)?.base.as_ref();
@@ -5341,54 +5339,36 @@ fn with_bases(m: &Model, repo: &RepoRoot, branches: &[&BranchName]) -> BTreeSet<
     let mut followed = HashSet::new();
     for branch in branches.iter().filter(|b| Work::of(pull(b)) == Work::Open) {
         let under = std::iter::successors(onto(branch), |base| onto(base));
-        for base in under.take_while(|base| followed.insert(*base)) {
-            if asked.len() < most {
-                asked.insert(base.clone());
-            }
-        }
+        asked.extend(under.take_while(|base| followed.insert(*base)).cloned());
     }
     asked
 }
 
-fn on_pull_requests(
-    m: &mut Model,
-    repo: &RepoRoot,
-    result: Result<Vec<agent_core::ports::BranchPullRequest>, Unavailable>,
-) -> Vec<Effect> {
-    let name = repo.name().into_owned();
-    let before = m.pulls.all_for_repo(repo);
-    let answered = result.is_ok();
-    let failed = m.pulls.answered(repo.clone(), m.clock.mono(), result);
-    let hovered = hovered_pulls(m).map_or_else(Vec::new, |(_, pulls)| pulls);
-    let mut asks = Vec::new();
-    for pr in m.pulls.all_for_repo(repo).iter().filter(|_| answered) {
-        let was = before.iter().find(|b| b.pr == pr.pr);
-        let changed =
-            was.is_some_and(|was| (&was.head_sha, was.checks) != (&pr.head_sha, pr.checks));
-        let load = m.pull_checks.get(&pr.pr);
-        let pending = matches!(load, Some(ChecksLoad::Read { found, .. }) if has_pending(found));
-        if !changed && !pending {
-            continue;
-        }
-        if hovered.contains(&pr.pr) {
-            asks.push(ask_pull_checks(m, repo.clone(), pr.pr.clone()));
-        } else {
-            m.pull_checks.remove(&pr.pr);
+fn on_pull_requests(m: &mut Model, repo: &RepoRoot, heard: Heard) -> Vec<Effect> {
+    let on_screen = hovered_pulls(m).map_or_else(Vec::new, |(_, pulls)| pulls);
+    for pull in &heard.found {
+        let load = m.pull_checks.get(&pull.pr);
+        let running = matches!(load, Some(ChecksLoad::Read { found, .. }) if has_pending(found));
+        // The rollup can be the same once they finish, and only what is on
+        // screen is read again.
+        if running && !on_screen.iter().any(|(pr, _)| *pr == pull.pr) {
+            m.pull_checks.remove(&pull.pr);
         }
     }
-    if let Some(failed) = failed
+    if let Some(failed) = m.pulls.answered(repo.clone(), m.clock.mono(), heard)
         && !matches!(
             failed.kind,
             Unlisted::NoTool | Unlisted::NotHosted | Unlisted::Unauthenticated
         )
     {
         m.info(format!(
-            "no pull requests for {name}: {}",
-            failed.cause.first_line(m)
+            "reading the pull requests of {}: {}",
+            repo.name(),
+            Cause::of(&failed).first_line(m)
         ));
     }
     m.docs.invalidate_layout();
-    asks
+    request_pull_checks(m)
 }
 
 /// GitHub answered the lookup `ticket` asked, for the switcher or the form,
@@ -6052,7 +6032,9 @@ mod tests {
     use agent_core::activity::Hold;
     use agent_core::discover::{Observation, assemble};
     use agent_core::paths::{Layout, RepoRoot};
-    use agent_core::ports::{Identity, RepoWorktrees, SessionInfo, SessionStatus};
+    use agent_core::ports::{
+        BranchPullRequest, Identity, RepoWorktrees, SessionInfo, SessionStatus,
+    };
     use agent_core::revision::{BranchBase, BranchRange, Commit};
     use agent_core::testing::{commit, local_branch, remote_branch, sha};
     use crossterm::event::KeyEvent;
@@ -10647,21 +10629,14 @@ mod tests {
             url: crate::fixtures::link(&format!("https://github.com/acme/api/pull/{number}")),
             stack: None,
         };
-        let _ = m.pulls.due(
-            [crate::switcher::PullAsk {
-                repo: root.clone(),
-                branches: std::collections::BTreeSet::from([base_br.clone(), child_br.clone()]),
-            }],
-            m.clock.mono(),
-            Duration::ZERO,
-        );
-        m.pulls.answered(
-            root,
-            m.clock.mono(),
-            Ok(vec![
+        crate::fixtures::answer_pulls(
+            &mut m,
+            &root,
+            [base_br.clone(), child_br.clone()],
+            vec![
                 make_pr(41, &base_br, "main"),
                 make_pr(42, &child_br, "feature"),
-            ]),
+            ],
         );
         crate::fixtures::read_range(
             &mut m,
@@ -10852,6 +10827,7 @@ mod tests {
             m.show_tab(ChangesTab::Branches);
             m.enter_changes();
             crate::fixtures::point_at_branch(&mut m, "feature-child");
+            m.settle();
             let pr = m.selected_branch_pr().expect("a pull request").pr.clone();
             let threads = Partial {
                 read: Vec::new(),
@@ -10862,16 +10838,7 @@ mod tests {
                 checks: Checks::default(),
                 threads,
             };
-            let at = m.clock.mono();
-            let ticket = m.ticket();
-            m.pull_checks.insert(
-                pr,
-                ChecksLoad::Read {
-                    at,
-                    ask: ticket,
-                    found: checks,
-                },
-            );
+            crate::fixtures::read_checks(&mut m, &pr, checks);
             let early = m.clock.after(PULL_CHECKS_ERROR_TTL / 2);
             m.clock = early;
             assert!(request_pull_checks(&mut m).is_empty(), "{rest:?}");
@@ -10880,9 +10847,136 @@ mod tests {
         }
     }
 
+    /// `feature-child` under the cursor in [3], which has just got there.
+    fn on_child() -> (Model, RepoRoot, PullRequest) {
+        let mut m = stacked_branch_fixture();
+        let (repo, _) = m.selected().expect("selected");
+        let root = repo.key().root().expect("repo root").clone();
+        m.show_tab(ChangesTab::Branches);
+        m.enter_changes();
+        crate::fixtures::point_at_branch(&mut m, "feature-child");
+        m.settle();
+        let pr = m.selected_branch_pr().expect("a pull request").pr.clone();
+        (m, root, pr)
+    }
+
+    type Asked = (PullRequest, ListedAs);
+
+    fn checks_asked(m: &mut Model, after: Duration) -> Vec<Asked> {
+        let at = m.clock.after(after);
+        let asked = tick_at(m, at).into_iter().filter_map(|e| match e {
+            Effect::ReadPullChecks { pr, listed, .. } => Some((pr, listed)),
+            _ => None,
+        });
+        asked.collect()
+    }
+
+    fn answer_checks(m: &mut Model, (pr, listed): Asked, result: Result<PullChecks, Cause>) {
+        update(m, Msg::PullChecks { pr, listed, result });
+    }
+
+    #[test]
+    fn checks_that_finished_are_asked_for_again_only_while_they_are_on_screen() {
+        let (mut m, _, pr) = on_child();
+        let zero = Duration::ZERO;
+        let asked = checks_asked(&mut m, crate::document::REST).remove(0);
+        answer_checks(&mut m, asked, Ok(checks_of(CheckState::Passing)));
+        let early = PULL_CHECKS_TTL.saturating_sub(Duration::from_millis(1));
+        assert_eq!(checks_asked(&mut m, early), []);
+
+        update(&mut m, key(KeyCode::Char('1')));
+        assert_eq!(checks_asked(&mut m, PULL_CHECKS_TTL), [], "not on screen");
+        update(&mut m, key(KeyCode::Char('3')));
+        assert_eq!(checks_asked(&mut m, zero), [], "only just there");
+        let again = checks_asked(&mut m, crate::document::REST);
+        assert!(matches!(&again[..], [(asked, _)] if *asked == pr));
+        let last = m.pull_checks.get(&pr).and_then(ChecksLoad::read);
+        assert_eq!(last, Some(&checks_of(CheckState::Passing)), "shown still");
+        assert_eq!(checks_asked(&mut m, PULL_CHECKS_TTL), [], "asked once");
+    }
+
+    #[test]
+    fn checks_of_a_branch_the_cursor_passed_are_never_asked_for() {
+        let (mut m, _, pr) = on_child();
+        let passing = crate::document::REST.saturating_sub(Duration::from_millis(1));
+        crate::fixtures::point_at_branch(&mut m, "feature");
+        assert_eq!(checks_asked(&mut m, Duration::ZERO), []);
+        assert_eq!(checks_asked(&mut m, passing), []);
+        crate::fixtures::point_at_branch(&mut m, "feature-child");
+        assert_eq!(checks_asked(&mut m, passing), []);
+        let asked = checks_asked(&mut m, crate::document::REST);
+        let asked: Vec<_> = asked.into_iter().map(|(pr, _)| pr).collect();
+        assert_eq!(asked, [pr]);
+    }
+
+    /// The whole stack `s1` to `s4` shown, which the cursor just got to, and
+    /// `alone` beside it.
+    fn on_stack_of_four() -> Model {
+        use agent_core::ports::{Maturity, PullRequestState};
+
+        let (mut m, root, _) = on_child();
+        let names = ["s1", "s2", "s3", "s4", "alone"];
+        crate::fixtures::set_refs(&mut m, &root, crate::fixtures::refs(names));
+        let agent = name("obs-layout-4");
+        m.track(&agent).created_branches = names
+            .map(|b| b.parse::<BranchName>().expect("valid"))
+            .into();
+        let onto = ["main", "s1", "s2", "s3", "main"];
+        let open = PullRequestState::Open(Maturity::Ready);
+        let pull = |((number, branch), base): ((u64, &str), &str)| {
+            make_test_pr(number, branch.parse().expect("valid"), base, open)
+        };
+        answer_pulls(
+            &mut m,
+            &root,
+            (1..).zip(names).zip(onto).map(pull).collect(),
+        );
+        m.settle();
+        crate::fixtures::point_at_branch(&mut m, "s4");
+        update(&mut m, key(KeyCode::Char('S')));
+        assert!(matches!(m.hover(), Some(Hover::WholeStack(_))));
+        m
+    }
+
+    fn numbers(asked: &[Asked]) -> Vec<u64> {
+        asked.iter().map(|(pr, _)| pr.number).collect()
+    }
+
+    #[test]
+    fn checks_never_read_are_asked_for_before_those_due_again() {
+        let mut m = on_stack_of_four();
+        let failed = || Err(Cause::message("gh timed out".into()));
+        let mut asked = checks_asked(&mut m, Duration::ZERO);
+        asked.extend(checks_asked(&mut m, crate::document::REST));
+        for next in [[3, 4], [1, 2], [3, 4]] {
+            m.clock = m.clock.after(PULL_CHECKS_ERROR_TTL);
+            for ask in asked.split_off(0) {
+                answer_checks(&mut m, ask, failed());
+            }
+            asked = checks_asked(&mut m, PULL_CHECKS_ERROR_TTL);
+            assert_eq!(numbers(&asked), next);
+        }
+    }
+
+    #[test]
+    fn checks_on_screen_are_asked_for_some_at_a_time_and_before_what_the_cursor_left() {
+        let mut m = on_stack_of_four();
+        let mut waits = checks_asked(&mut m, Duration::ZERO);
+        waits.extend(checks_asked(&mut m, crate::document::REST));
+        assert_eq!(numbers(&waits), [1, 2]);
+
+        crate::fixtures::point_at_branch(&mut m, "alone");
+        waits.extend(checks_asked(&mut m, Duration::ZERO));
+        waits.extend(checks_asked(&mut m, crate::document::REST));
+        let failed = || Err(Cause::message("gh timed out".into()));
+        answer_checks(&mut m, waits.remove(0), failed());
+        let next = checks_asked(&mut m, Duration::ZERO);
+        assert_eq!(numbers(&next), [5], "what the cursor is on is next");
+    }
+
     fn checks_of(state: CheckState) -> PullChecks {
         PullChecks {
-            checks: agent_core::ports::Checks {
+            checks: agent_core::ports::Checks::Listed {
                 read: vec![agent_core::ports::PullCheck {
                     name: "unit-tests".into(),
                     state,
@@ -10898,32 +10992,25 @@ mod tests {
     fn list_again(
         m: &mut Model,
         root: &RepoRoot,
-        change: impl Fn(&mut agent_core::ports::BranchPullRequest),
+        change: impl Fn(&mut BranchPullRequest),
     ) -> Vec<Effect> {
         let mut found = m.pulls.all_for_repo(root).to_vec();
         found.iter_mut().for_each(change);
         answer_pulls(m, root, found)
     }
 
-    fn answer_pulls(
-        m: &mut Model,
-        root: &RepoRoot,
-        pulls: Vec<agent_core::ports::BranchPullRequest>,
-    ) -> Vec<Effect> {
-        let ask = crate::switcher::PullAsk {
-            repo: root.clone(),
-            branches: pulls.iter().map(|p| p.head.branch.clone()).collect(),
-        };
-        let _ = m.pulls.due([ask], m.clock.mono(), Duration::ZERO);
-        on_pull_requests(m, root, Ok(pulls))
+    fn answer_pulls(m: &mut Model, root: &RepoRoot, pulls: Vec<BranchPullRequest>) -> Vec<Effect> {
+        let branches: Vec<_> = pulls.iter().map(|p| p.head.branch.clone()).collect();
+        crate::fixtures::answer_pulls(m, root, branches, pulls)
     }
 
     #[test]
-    fn checks_that_were_read_go_once_the_forge_says_something_else_or_they_were_pending() {
-        use agent_core::ports::{BranchPullRequest, ChecksRollup};
+    fn checks_off_screen_count_until_it_is_listed_as_something_else_or_they_were_running() {
+        use crate::pulls::{Reason, reasons};
+        use agent_core::ports::ChecksRollup;
 
         let same: fn(&mut BranchPullRequest) = |_| {};
-        for (what, state, change, kept) in [
+        for (what, state, change, count) in [
             ("nothing", CheckState::Passing, same, true),
             (
                 "the rollup",
@@ -10943,63 +11030,83 @@ mod tests {
             let (repo, _) = m.selected().expect("selected");
             let root = repo.key().root().expect("repo root").clone();
             let pr = m.pulls.all_for_repo(&root)[0].pr.clone();
-            let (at, checks) = (m.clock.mono(), checks_of(state));
-            let load = ChecksLoad::Read {
-                at,
-                ask: m.ticket(),
-                found: checks,
-            };
-            m.pull_checks.insert(pr.clone(), load);
+            crate::fixtures::read_checks(&mut m, &pr, checks_of(state));
             list_again(&mut m, &root, change);
-            let has = m.pull_checks.contains_key(&pr);
-            assert_eq!(has, kept, "{what} changed, {state:?}");
+            let listed = &m.pulls.all_for_repo(&root)[0];
+            let counted = reasons(listed, m.pull_checks.get(&pr));
+            let counted = counted.iter().any(|reason| {
+                matches!(reason, Reason::Passing(Some(_)) | Reason::Running(Some(_)))
+            });
+            assert_eq!(counted, count, "{what} changed, {state:?}");
         }
     }
 
     #[test]
-    fn checks_are_taken_only_from_the_ask_that_is_still_waited_for() {
-        let mut m = stacked_branch_fixture();
-        let (repo, _) = m.selected().expect("selected");
-        let root = repo.key().root().expect("repo root").clone();
-        let pr = m.pulls.all_for_repo(&root)[0].pr.clone();
-        let ask = |m: &mut Model| match ask_pull_checks(m, root.clone(), pr.clone()) {
-            Effect::ReadPullChecks { ticket, .. } => ticket,
-            _ => panic!("the checks are read"),
+    fn checks_of_an_older_head_never_count_while_or_after_they_are_read_again() {
+        use crate::pulls::{Reason, reasons};
+        use agent_core::ports::ChecksRollup;
+
+        let (mut m, root, pr) = on_child();
+        let before = checks_asked(&mut m, crate::document::REST).remove(0);
+        answer_checks(&mut m, before, Ok(checks_of(CheckState::Passing)));
+        list_again(&mut m, &root, |pr| {
+            pr.head_sha = agent_core::testing::sha("b2");
+            pr.checks = Some(ChecksRollup::Failing);
+        });
+        let says = |m: &Model| {
+            let (_, listed) = m.pulls.find(&pr).expect("listed");
+            reasons(listed, m.pull_checks.get(&pr))
         };
-        let answer = |m: &mut Model, ticket, state| {
-            let (pr, result) = (pr.clone(), Ok(checks_of(state)));
-            update(m, Msg::PullChecks { pr, ticket, result });
+        let load = |m: &Model| m.pull_checks.get(&pr).cloned();
+        let Some(ChecksLoad::Asking { ask, .. }) = load(&m) else {
+            panic!("asked again");
         };
-        let dropped = ask(&mut m);
+        assert_eq!(says(&m), [Reason::Failing(None)], "while asking");
+        let failed = Err(Cause::message("gh timed out".into()));
+        answer_checks(&mut m, (pr.clone(), ask), failed);
+        assert!(matches!(load(&m), Some(ChecksLoad::Failed { .. })));
+        assert_eq!(says(&m), [Reason::Failing(None)], "after it failed");
+
+        let again = checks_asked(&mut m, PULL_CHECKS_ERROR_TTL).remove(0);
+        answer_checks(&mut m, again, Ok(checks_of(CheckState::Failing)));
+        let count = NonZeroUsize::new(1);
+        assert_eq!(says(&m), [Reason::Failing(count)]);
+        assert_eq!(checks_asked(&mut m, PULL_CHECKS_TTL).len(), 1);
+        assert_eq!(says(&m), [Reason::Failing(count)], "of the same head");
+    }
+
+    #[test]
+    fn checks_read_of_what_a_pull_request_was_are_read_again() {
+        let (mut m, root, pr) = on_child();
+        let before = checks_asked(&mut m, crate::document::REST).remove(0);
         list_again(&mut m, &root, |pr| {
             pr.head_sha = agent_core::testing::sha("b2");
         });
-        answer(&mut m, dropped, CheckState::Failing);
-        assert_eq!(m.pull_checks.get(&pr), None);
-
-        let wanted = ask(&mut m);
-        answer(&mut m, dropped, CheckState::Failing);
-        answer(&mut m, wanted, CheckState::Passing);
+        assert_eq!(checks_asked(&mut m, Duration::ZERO), [], "one at a time");
+        answer_checks(&mut m, before.clone(), Ok(checks_of(CheckState::Failing)));
+        let after = checks_asked(&mut m, Duration::ZERO).remove(0);
+        assert_ne!(after, before);
+        answer_checks(&mut m, before, Ok(checks_of(CheckState::Failing)));
+        answer_checks(&mut m, after, Ok(checks_of(CheckState::Passing)));
         let read = m.pull_checks.get(&pr).and_then(ChecksLoad::read);
         assert_eq!(read, Some(&checks_of(CheckState::Passing)));
+        assert_eq!(checks_asked(&mut m, Duration::ZERO), []);
+
+        let asks = list_again(&mut m, &root, |pr| {
+            pr.head_sha = agent_core::testing::sha("c3");
+        });
+        let at_once = |e: &Effect| matches!(e, Effect::ReadPullChecks { .. });
+        assert!(asks.iter().any(at_once), "before a frame is drawn");
     }
 
     #[test]
     fn checks_that_were_read_stay_when_reading_them_again_fails() {
-        let mut m = stacked_branch_fixture();
-        let (repo, _) = m.selected().expect("selected");
-        let root = repo.key().root().expect("repo root").clone();
-        let pr = m.pulls.all_for_repo(&root)[0].pr.clone();
+        let (mut m, _, pr) = on_child();
         let failed = || Err(Cause::message("gh timed out".into()));
         for result in [Ok(checks_of(CheckState::Failing)), failed(), failed()] {
-            let Effect::ReadPullChecks { pr, ticket, .. } =
-                ask_pull_checks(&mut m, root.clone(), pr.clone())
-            else {
-                panic!("the checks are read");
-            };
-            let pr_read = pr.clone();
-            update(&mut m, Msg::PullChecks { pr, ticket, result });
-            let read = m.pull_checks.get(&pr_read).and_then(ChecksLoad::read);
+            let asked = checks_asked(&mut m, PULL_CHECKS_TTL).remove(0);
+            answer_checks(&mut m, asked, result);
+            let read = m.pull_checks.get(&pr).and_then(ChecksLoad::read);
             assert_eq!(read, Some(&checks_of(CheckState::Failing)));
         }
     }
@@ -11024,6 +11131,7 @@ mod tests {
             agent.created_branches = vec![child.clone()];
             agent.branch_spot = Some(BranchSpot::Branch(child));
             m.settle();
+            m.clock = m.clock.after(crate::document::REST);
             assert_eq!(!request_pull_checks(&mut m).is_empty(), asked, "{state:?}");
         }
     }
@@ -11032,29 +11140,13 @@ mod tests {
     fn checks_asked_for_again_stay_shown_and_the_cursor_stays_on_its_check() {
         use agent_core::ports::ChecksRollup;
 
-        let mut m = stacked_branch_fixture();
-        m.show_tab(ChangesTab::Branches);
-        m.enter_changes();
-        crate::fixtures::point_at_branch(&mut m, "feature-child");
-        m.settle();
+        let (mut m, root, pr) = on_child();
         let page = m.hovered_document().expect("its page").0;
         let rested = m.clock.after(crate::document::REST);
         let _ = tick_at(&mut m, rested);
         let log = crate::document::Doc::Branch(agent_core::ports::BranchLog::default());
         m.docs.loaded(&page, Ok(log), m.clock.mono());
-        let (repo, _) = m.selected().expect("selected");
-        let root = repo.key().root().expect("repo root").clone();
-        let pr = m.selected_branch_pr().expect("a pull request").pr.clone();
-        let (at, checks) = (m.clock.mono(), checks_of(CheckState::Pending));
-        let ticket = m.ticket();
-        m.pull_checks.insert(
-            pr,
-            ChecksLoad::Read {
-                at,
-                ask: ticket,
-                found: checks,
-            },
-        );
+        crate::fixtures::read_checks(&mut m, &pr, checks_of(CheckState::Pending));
         let on_check = |m: &mut Model| {
             let backend = ratatui::backend::TestBackend::new(120, 40);
             let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
@@ -11072,14 +11164,14 @@ mod tests {
             let mut asks = effects.iter();
             asks.any(|e| matches!(e, Effect::ReadPullChecks { .. }))
         };
-        let stale = m.clock.after(PULL_CHECKS_PENDING_TTL);
-        assert!(asks(tick_at(&mut m, stale)));
+        let was_asked = checks_asked(&mut m, PULL_CHECKS_PENDING_TTL).remove(0);
         assert!(on_check(&mut m), "stale");
 
-        let mut listed = list_again(&mut m, &root, |pr| pr.checks = Some(ChecksRollup::Passing));
+        let relisted = |pr: &mut BranchPullRequest| pr.checks = Some(ChecksRollup::Passing);
+        assert!(!asks(list_again(&mut m, &root, relisted)), "still asking");
+        answer_checks(&mut m, was_asked, Ok(checks_of(CheckState::Pending)));
         let now = m.clock;
-        listed.extend(tick_at(&mut m, now));
-        assert!(asks(listed));
+        assert!(asks(tick_at(&mut m, now)));
         assert!(on_check(&mut m), "listed as something else");
     }
 
@@ -11269,7 +11361,7 @@ mod tests {
         assert!(shown.contains("mid vs low"), "{shown}");
         assert!(shown.contains("/pull/2"), "{shown}");
         assert!(!shown.contains("/pull/3"), "{shown}");
-        let asked = hovered_pulls(&m).map(|(_, pulls)| pulls[0].number);
+        let asked = hovered_pulls(&m).map(|(_, pulls)| pulls[0].0.number);
         assert_eq!(asked, Some(2));
     }
 
@@ -11600,8 +11692,7 @@ mod tests {
         let br = |name: &str| name.parse::<BranchName>().expect("valid");
         let open = PullRequestState::Open(Maturity::Ready);
         let mut asked = |found: Vec<_>| {
-            let now = m.clock.mono();
-            m.pulls.answered(root.clone(), now, Ok(found));
+            crate::fixtures::hear_pulls(&mut m, &root, found);
             let asks = list_pull_requests(&mut m, Duration::MAX / 4);
             asks.into_iter().find_map(|effect| match effect {
                 Effect::ListPullRequests(ask) if ask.repo == root => Some(ask.branches),
@@ -11632,43 +11723,6 @@ mod tests {
     }
 
     #[test]
-    fn what_an_agents_branch_is_on_is_asked_about_before_what_other_branches_are() {
-        use agent_core::ports::{Maturity, PullRequestState};
-
-        let mut m = stacked_branch_fixture();
-        let root = m
-            .selected()
-            .and_then(|(r, _)| r.key().root().cloned())
-            .expect("repo root");
-        let br = |name: &str| name.parse::<BranchName>().expect("valid");
-        let open = PullRequestState::Open(Maturity::Ready);
-        let others: Vec<String> = (10..40).map(|i| format!("a-{i}")).collect();
-        let refs = crate::fixtures::refs(others.iter().map(String::as_str));
-        crate::fixtures::set_refs(&mut m, &root, refs);
-        m.track(&name("obs-layout-4")).created_branches = vec![br("mine")];
-        let mut found = vec![
-            make_test_pr(1, br("mine"), "under", open),
-            make_test_pr(2, br("under"), "lowest", crate::fixtures::MERGED),
-        ];
-        found.extend((10..40).map(|i| {
-            let (branch, base) = (format!("a-{i}"), format!("base-{i}"));
-            make_test_pr(i, br(&branch), &base, open)
-        }));
-        let _ = list_pull_requests(&mut m, Duration::ZERO);
-        let now = m.clock.mono();
-        m.pulls.answered(root.clone(), now, Ok(found));
-        let asks = list_pull_requests(&mut m, Duration::ZERO);
-        let asked = asks.into_iter().find_map(|effect| match effect {
-            Effect::ListPullRequests(ask) if ask.repo == root => Some(ask.branches),
-            _ => None,
-        });
-        let asked = asked.expect("their bases are news");
-        assert!(asked.contains(&br("under")) && asked.contains(&br("lowest")));
-        let bases = asked.iter().filter(|b| b.as_str().starts_with("base-"));
-        assert_eq!(bases.count(), MAX_PR_BASES - 2);
-    }
-
-    #[test]
     fn branches_listed_in_another_order_are_no_news() {
         let mut m = stacked_branch_fixture();
         let root = m
@@ -11680,8 +11734,7 @@ mod tests {
             let refs = crate::fixtures::refs(names.iter().map(String::as_str));
             crate::fixtures::set_refs(&mut m, &root, refs);
             let asks = list_pull_requests(&mut m, Duration::MAX / 4);
-            let now = m.clock.mono();
-            m.pulls.answered(root.clone(), now, Ok(Vec::new()));
+            crate::fixtures::hear_pulls(&mut m, &root, Vec::new());
             asks.iter()
                 .any(|e| matches!(e, Effect::ListPullRequests(ask) if ask.repo == root))
         };
@@ -11729,7 +11782,6 @@ mod tests {
     }
 
     fn branch_inspector_with_checks_and_threads() -> (Model, SessionName) {
-        use crate::model::ChecksLoad;
         use agent_core::names::BranchName;
         use agent_core::ports::{
             CheckState, Checks, Maturity, Partial, PullCheck, PullChecks, PullRequestState,
@@ -11746,56 +11798,45 @@ mod tests {
         let feature_br: BranchName = "feature".parse().expect("valid");
         let refs = crate::fixtures::refs(["parent-base", "feature"]);
         crate::fixtures::set_refs(&mut m, &root, refs);
-        let _ = m.pulls.due(
-            [crate::switcher::PullAsk {
-                repo: root.clone(),
-                branches: std::collections::BTreeSet::from([parent_br.clone(), feature_br.clone()]),
-            }],
-            m.clock.mono(),
-            Duration::ZERO,
-        );
         let pr41_obj = make_test_pr(
             41,
-            feature_br,
+            feature_br.clone(),
             "parent-base",
             PullRequestState::Open(Maturity::Ready),
         );
         let pr41 = pr41_obj.pr.clone();
-        m.pulls.answered(
-            root,
-            m.clock.mono(),
-            Ok(vec![
+        crate::fixtures::answer_pulls(
+            &mut m,
+            &root,
+            [parent_br.clone(), feature_br],
+            vec![
                 make_test_pr(40, parent_br, "main", crate::fixtures::MERGED),
                 pr41_obj,
-            ]),
+            ],
         );
-        let ask = m.ticket();
-        m.pull_checks.insert(
-            pr41,
-            ChecksLoad::Read {
-                at: m.clock.mono(),
-                ask,
-                found: PullChecks {
-                    checks: Checks {
-                        left_out: 0,
-                        read: vec![PullCheck {
-                            name: "unit-tests".into(),
-                            state: CheckState::Failing,
-                            url: Some(crate::fixtures::link("https://ci.example/runs/41")),
-                            summary: Some("2 failed".into()),
-                        }],
-                    },
-                    threads: Partial::whole(vec![ReviewThread {
-                        path: Some(PathBuf::from("src/auth.rs")),
-                        line: Some(12),
-                        author: "alice".into(),
-                        body: "Handle expired tokens".into(),
-                        url: Some(crate::fixtures::link(
-                            "https://github.com/acme/api/pull/41#discussion_r1",
-                        )),
-                        resolved: false,
-                    }]),
+        crate::fixtures::read_checks(
+            &mut m,
+            &pr41,
+            PullChecks {
+                checks: Checks::Listed {
+                    left_out: 0,
+                    read: vec![PullCheck {
+                        name: "unit-tests".into(),
+                        state: CheckState::Failing,
+                        url: Some(crate::fixtures::link("https://ci.example/runs/41")),
+                        summary: Some("2 failed".into()),
+                    }],
                 },
+                threads: Partial::whole(vec![ReviewThread {
+                    path: Some(PathBuf::from("src/auth.rs")),
+                    line: Some(12),
+                    author: "alice".into(),
+                    body: "Handle expired tokens".into(),
+                    url: Some(crate::fixtures::link(
+                        "https://github.com/acme/api/pull/41#discussion_r1",
+                    )),
+                    resolved: false,
+                }]),
             },
         );
         m.size = ratatui::layout::Rect::new(0, 0, 120, 40);
