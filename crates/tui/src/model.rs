@@ -40,8 +40,8 @@ use crate::branches::{
 };
 use crate::cause::Cause;
 use crate::document::{
-    BranchKey, CommitKey, DiffKey, Documents, FolderKey, Hover, Key, RangeBranchKey, RangeDiffKey,
-    StackKey,
+    BranchKey, CommitKey, DiffKey, Documents, FolderKey, FolderOf, Hover, Key, RangeBranchKey,
+    RangeDiffKey, StackKey,
 };
 use crate::folders::{PathField, place_of};
 use crate::keyspec::Sendable;
@@ -53,8 +53,8 @@ use crate::palette::Palette;
 use crate::picker::RepoPicker;
 use crate::touched::{self, Roots, TouchedFile};
 use crate::track::{
-    BranchesFrom, CachedBranches, CachedTree, Compose, Content, FactsEpoch, FactsRead, Starting,
-    TreeSource,
+    BranchesFrom, CachedBranches, CachedTree, Compose, Content, FactsEpoch, FactsRead, RangeRead,
+    Starting, TreeSource,
 };
 pub use crate::track::{Inspected, Tracked, Watched};
 use crate::tree::{self, ChangesView, Node, TreeRow};
@@ -357,7 +357,7 @@ pub enum ChangesDrill {
     Commit {
         agent: SessionName,
         repo: RepoRoot,
-        sha: CommitSha,
+        commit: Commit,
         return_row: usize,
     },
 }
@@ -378,7 +378,7 @@ impl ChangesDrill {
                 RangeOf::Branch => range.head.as_str(),
                 RangeOf::WholeStack => "whole stack",
             },
-            Self::Commit { sha, .. } => sha.short(),
+            Self::Commit { commit, .. } => commit.sha.short(),
         }
     }
 
@@ -388,7 +388,9 @@ impl ChangesDrill {
         match self {
             Self::Head { .. } => None,
             Self::Range { repo, range, .. } => Some((repo, DiffRange::Branch(range.clone()))),
-            Self::Commit { repo, sha, .. } => Some((repo, DiffRange::Commit(sha.clone()))),
+            Self::Commit { repo, commit, .. } => {
+                Some((repo, DiffRange::Commit(commit.sha.clone())))
+            }
         }
     }
 }
@@ -3782,6 +3784,10 @@ impl Model {
             .collect()
     }
 
+    pub fn range_read(&self, agent: &SessionName, range: &DiffRange) -> Option<&RangeRead> {
+        self.tracked(agent)?.range_changes.get(range)
+    }
+
     pub fn changes(&self) -> &[Change] {
         let Some(entry) = self.selected_entry() else {
             return &[];
@@ -3793,13 +3799,8 @@ impl Model {
             },
             Some(drill) => drill
                 .diff_range()
-                .and_then(|(_, range)| {
-                    self.tracked(entry.name())?
-                        .range_changes
-                        .get(&range)?
-                        .files()
-                })
-                .unwrap_or_default(),
+                .and_then(|(_, range)| self.range_read(entry.name(), &range)?.files())
+                .map_or(&[], |read| &read.files),
             None if self.changes_tab == ChangesTab::Files => match self.facts(entry.name()) {
                 Some(Ok(facts)) => &facts.pending,
                 Some(Err(_)) | None => &[],
@@ -3948,7 +3949,7 @@ impl Model {
         Some(ChangesDrill::Commit {
             agent: entry.name().clone(),
             repo: root.clone(),
-            sha: commits.get(return_row)?.sha.clone(),
+            commit: commits.get(return_row)?.clone(),
             return_row,
         })
     }
@@ -4032,6 +4033,19 @@ impl Model {
             }),
             checkout,
         ))
+    }
+
+    /// What the commits [3] lists are of: a branch, or a short sha when a
+    /// commit is checked out.
+    pub fn commits_of(&self, entry: &Entry) -> Option<String> {
+        Some(match self.branch_view(entry) {
+            BranchView::Range(key) => key.range.head.to_string(),
+            BranchView::Unbased(branch, _) => branch.to_string(),
+            BranchView::Missing(missing) => missing.name.to_string(),
+            BranchView::Head | BranchView::Finished => {
+                self.facts(entry.name())?.ok()?.compared.head().to_string()
+            }
+        })
     }
 
     pub fn branch_commits(&self, entry: &Entry) -> Option<&[Commit]> {
@@ -4953,10 +4967,12 @@ impl Model {
                     }),
                     (None, Some(path)) => Hover::Folder(FolderKey {
                         files: self.folder_files(&path),
-                        base: DiffBase::Head,
                         name,
                         path,
-                        epoch,
+                        of: FolderOf::Checkout {
+                            base: DiffBase::Head,
+                            epoch,
+                        },
                     }),
                     (None, None) => return None,
                 };
@@ -5043,23 +5059,33 @@ impl Model {
                     })),
                     (None, Some(path)) => Some(Hover::Folder(FolderKey {
                         files: self.folder_files(&path),
-                        base,
                         name: name.clone(),
                         path,
-                        epoch,
+                        of: FolderOf::Checkout { base, epoch },
                     })),
                     (None, None) => None,
                 }
             }
             ChangesDrill::Range { .. } | ChangesDrill::Commit { .. } => {
                 let (repo, range) = drill.diff_range()?;
-                Some(Hover::RangeDiff(RangeDiffKey {
-                    agent: name.clone(),
-                    repo: repo.clone(),
-                    tips: self.tips(repo, &range),
-                    range,
-                    change: change?,
-                }))
+                let (agent, repo, tips) = (name.clone(), repo.clone(), self.tips(repo, &range));
+                let read = self.range_read(name, &range)?.files()?.read.clone();
+                match (change, folder) {
+                    (Some(change), _) => Some(Hover::RangeDiff(RangeDiffKey {
+                        agent,
+                        repo,
+                        read,
+                        tips,
+                        change,
+                    })),
+                    (None, Some(path)) => Some(Hover::Folder(FolderKey {
+                        files: self.folder_files(&path),
+                        name: agent,
+                        path,
+                        of: FolderOf::Range { repo, read, tips },
+                    })),
+                    (None, None) => None,
+                }
             }
         }
     }

@@ -25,13 +25,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
+use super::log::plural;
+use super::page::{base_name, count_spans, read_against};
 use super::{
     COMMAND_GLYPH, NAME_MIN, accent, ago, at_least, bold, dim, error, fit, glyph, justify,
     line_width, name_style, nothing_listed, palette, panel, put_beside, repo_heading, scroll,
     selected_tab, selected_tab_elsewhere, sidebar_count, sidebar_focused, sidebar_title, spinner,
-    success, truncate_end, truncate_start, unselected_tab, warning, with_others_open,
+    success, title_text, truncate_end, truncate_start, unselected_tab, warning, with_others_open,
 };
-use crate::branches::{self, Arm, Away, BranchRow, Heading, OwnedBranch, Room, Standing};
+use crate::branches::{self, Arm, Away, BranchRow, BranchTree, Heading, OwnedBranch, Room};
 use crate::cause::Cause;
 use crate::model::{
     ActivityHit, ActivityRow, ActivityTab, AgentStatus, BranchView, ChangesDrill, ChangesTab,
@@ -39,6 +41,7 @@ use crate::model::{
     Model, Panel as Focused, Placement, Presence, Pulse, Row, Spot, Target, Underway, WorkRoom,
 };
 use crate::pulls::{self, Reason};
+use crate::track::RangeRead;
 use crate::tree::{Counts, Node, TreeRow};
 
 /// Relative weights of `[1] Agents`, `[2] Activity`, `[3] Files · Branches · Commits`
@@ -1304,24 +1307,41 @@ fn window(total: usize, rows: usize, cursor: Option<usize>) -> (usize, usize) {
     }
 }
 
+/// What [3] lists, for its top and bottom border. Files are counted once they
+/// were read.
 enum ChangesTitle {
     /// An agent with no repo has nothing for the tabs to list.
     NoRepo,
-    Tabs {
-        tab: ChangesTab,
-        counted: Option<Counted>,
+    Files(Option<Counted>),
+    Branches,
+    Commits {
+        of: Option<String>,
     },
     Drill {
         label: String,
-        diff: Option<DiffStat>,
+        beside: Beside,
+        foot: Option<Foot>,
     },
 }
 
-/// The totals, and how many of the files are shared.
-#[derive(Clone, Copy)]
 struct Counted {
-    diff: DiffStat,
+    total: DiffStat,
+    /// How many of them another agent changed too.
     shared: usize,
+}
+
+enum Foot {
+    Total(DiffStat),
+    /// Why they couldn't be read again, when that has no line of its own.
+    Failed(String),
+}
+
+/// What the title says after the name of what [3] drilled into.
+enum Beside {
+    Nothing,
+    /// Left out when it doesn't fit.
+    ComparedWith(String),
+    Subject(String),
 }
 
 fn row_markers(m: &Model, entry: &Entry, shows_pin: bool) -> Vec<Span<'static>> {
@@ -1344,7 +1364,6 @@ enum PrStatus {
     Closed,
     Failing,
     ChangesRequested,
-    HasToMove,
     Pending,
     Approved,
     Passing,
@@ -1353,12 +1372,7 @@ enum PrStatus {
 }
 
 impl PrStatus {
-    /// `standing` is none while the repo's refs aren't read.
-    fn of(
-        m: &Model,
-        pr: &agent_core::ports::BranchPullRequest,
-        standing: Option<&Standing>,
-    ) -> Self {
+    fn of(m: &Model, pr: &agent_core::ports::BranchPullRequest) -> Self {
         match pr.state {
             PullRequestState::Merged(_) => match branches::Work::of(Some(pr)) {
                 branches::Work::Finished => Self::Merged,
@@ -1375,10 +1389,7 @@ impl PrStatus {
                     Reason::Approved => Some(Self::Approved),
                     Reason::ThreadsOpen(_) | Reason::ReviewRequired => None,
                 });
-                let has_to_move = standing.is_some_and(Standing::has_to_move);
-                let worst = marks
-                    .chain(has_to_move.then_some(Self::HasToMove))
-                    .min_by_key(|status| status.rank());
+                let worst = marks.min_by_key(|status| status.rank());
                 worst.unwrap_or(match maturity {
                     Maturity::Draft => Self::Draft,
                     Maturity::Ready => Self::Open,
@@ -1391,12 +1402,11 @@ impl PrStatus {
         match self {
             Self::Failing => 0,
             Self::ChangesRequested => 1,
-            Self::HasToMove => 2,
-            Self::Pending => 3,
-            Self::Approved | Self::Passing => 4,
-            Self::Open => 5,
-            Self::Draft | Self::MovedOn => 6,
-            Self::Merged | Self::Closed => 7,
+            Self::Pending => 2,
+            Self::Approved | Self::Passing => 3,
+            Self::Open => 4,
+            Self::Draft | Self::MovedOn => 5,
+            Self::Merged | Self::Closed => 6,
         }
     }
 
@@ -1407,9 +1417,6 @@ impl PrStatus {
             }
             Self::Failing => Span::styled(format!("#{n}!"), error().add_modifier(Modifier::BOLD)),
             Self::ChangesRequested => Span::styled(format!("#{n}!"), error()),
-            Self::HasToMove => {
-                Span::styled(format!("#{n}~"), warning().add_modifier(Modifier::BOLD))
-            }
             Self::Pending => Span::styled(format!("#{n}~"), warning()),
             Self::Approved | Self::Passing => Span::styled(format!("#{n}✓"), success()),
             Self::Draft => Span::styled(format!("(#{n})"), dim()),
@@ -1425,7 +1432,6 @@ impl PrStatus {
             Self::MovedOn
             | Self::Failing
             | Self::ChangesRequested
-            | Self::HasToMove
             | Self::Pending
             | Self::Approved
             | Self::Passing
@@ -1435,41 +1441,54 @@ impl PrStatus {
     }
 }
 
-fn pr_badge_spans(m: &Model, entry: &Entry) -> Vec<Span<'static>> {
-    if !m.pulls.is_enabled() {
-        return Vec::new();
+/// What a branch that isn't finished adds to the counts of its stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Health {
+    NeedsWork,
+    Running,
+    Passing,
+    Other,
+}
+
+impl Health {
+    fn of(m: &Model, root: Option<&RepoRoot>, branch: &OwnedBranch) -> Option<Self> {
+        let pr = root.and_then(|root| m.pulls.for_branch(root, &branch.name));
+        match (pr.map(|pr| PrStatus::of(m, pr)), branch.wrong()) {
+            (Some(PrStatus::Merged | PrStatus::Closed), _) => None,
+            (Some(PrStatus::Failing | PrStatus::ChangesRequested), _) | (_, Some(_)) => {
+                Some(Self::NeedsWork)
+            }
+            (Some(PrStatus::Pending), None) => Some(Self::Running),
+            (Some(PrStatus::Approved | PrStatus::Passing), None) => Some(Self::Passing),
+            (Some(PrStatus::MovedOn | PrStatus::Draft | PrStatus::Open) | None, None) => {
+                Some(Self::Other)
+            }
+        }
     }
-    let Some(root) = m
+}
+
+/// The pull request of the branch that is checked out, then how many others
+/// of its stack need work.
+fn pr_badge_spans(m: &Model, entry: &Entry) -> Vec<Span<'static>> {
+    let root = m
         .snapshot()
         .and_then(|s| s.entry(entry.name()))
-        .and_then(|(repo, _)| repo.key().root())
-    else {
+        .and_then(|(repo, _)| repo.key().root());
+    let tree = m.branch_tree(entry);
+    let owned = tree.and_then(BranchTree::head).map(|b| &b.name);
+    let Some((root, head)) = root.zip(entry.head().and_then(Head::branch).or(owned)) else {
         return Vec::new();
     };
-    let Some(tree) = m.branch_tree(entry) else {
-        let head = entry.head().and_then(agent_core::model::Head::branch);
-        let pr = head.and_then(|branch| m.pulls.for_branch(root, branch));
-        let badge = pr.map(|pr| PrStatus::of(m, pr, None).badge_span(pr.pr.number));
-        return badge.into_iter().collect();
-    };
-    let branches = tree.branches();
-    let best = branches
-        .iter()
-        .filter_map(|b| {
-            let pr = m.pulls.for_branch(root, &b.name)?;
-            let status = PrStatus::of(m, pr, Some(&b.standing));
-            Some((status.rank(), !b.is_head, status.badge_span(pr.pr.number)))
-        })
-        .min_by_key(|(rank, not_head, _)| (*rank, *not_head));
-    let Some((_, _, span)) = best else {
-        return Vec::new();
-    };
-    let mut spans = vec![span];
-    let extra = branches.len().saturating_sub(1);
-    if extra > 0 {
-        spans.push(Span::styled(format!(" +{extra}"), dim()));
-    }
-    spans
+    let own = m.pulls.for_branch(root, head);
+    let own = own.map(|pr| PrStatus::of(m, pr).badge_span(pr.pr.number));
+    let stack = tree.map_or_else(Vec::new, |tree| tree.stack_of(head));
+    let others = stack.into_iter().filter(|b| b.name != *head);
+    let others = others
+        .filter(|b| Health::of(m, Some(root), b) == Some(Health::NeedsWork))
+        .count();
+    let gap = if own.is_some() { " " } else { "" };
+    let others = (others > 0).then(|| Span::styled(format!("{gap}{others}!"), error()));
+    own.into_iter().chain(others).collect()
 }
 
 fn row_right(
@@ -1774,8 +1793,11 @@ fn changes_content_rows(m: &Model, entry: &Entry) -> usize {
     if matches!(entry.kind(), EntryKind::NoRepo { .. }) {
         return 1;
     }
-    if m.changes_drill().is_some() {
-        return m.change_list().len().max(1);
+    if let Some(drill) = m.changes_drill() {
+        let range = drill.diff_range();
+        let read = range.and_then(|(_, range)| m.range_read(entry.name(), &range));
+        let failed = read.and_then(RangeRead::why).is_some();
+        return m.change_list().len().max(1) + usize::from(failed);
     }
     match m.changes_tab() {
         ChangesTab::Files => m.change_list().len().max(1),
@@ -2028,7 +2050,7 @@ impl Vacancy<'_> {
             Self::NotRead => "git not read yet".to_string(),
             Self::NoCheckout => "no checkout".to_string(),
             Self::NoRepo => "no repo".to_string(),
-            Self::Unreadable(why) => format!("git: {}", gist_of(&why.says(m)).0),
+            Self::Unreadable(why) => git_says(m, why),
         }
     }
 }
@@ -2162,7 +2184,7 @@ pub(super) fn branch_mark(
         let none = m.pulls.has_none_for(root, branch);
         return none.then(|| Span::styled("no PR", dim()));
     };
-    Some(PrStatus::of(m, pr, None).branch_mark(pr.pr.number))
+    Some(PrStatus::of(m, pr).branch_mark(pr.pr.number))
 }
 
 /// What is drawn before a name for its `arms`, at most `most` of them. When
@@ -2191,33 +2213,17 @@ fn stack_right<'a>(
     root: Option<&RepoRoot>,
     branches: impl Iterator<Item = &'a OwnedBranch>,
 ) -> Vec<Span<'static>> {
-    let (mut needs_work, mut running, mut other, mut passing) = (0, 0, 0, 0);
-    for branch in branches.filter(|b| b.work == branches::Work::Open) {
-        let pr = root.and_then(|r| m.pulls.for_branch(r, &branch.name));
-        match pr.map(|pr| PrStatus::of(m, pr, None)) {
-            _ if branch.wrong().is_some() => needs_work += 1,
-            Some(PrStatus::Failing | PrStatus::ChangesRequested) => needs_work += 1,
-            Some(PrStatus::Pending) => running += 1,
-            Some(PrStatus::Approved | PrStatus::Passing) => passing += 1,
-            Some(
-                PrStatus::Merged
-                | PrStatus::MovedOn
-                | PrStatus::Closed
-                | PrStatus::HasToMove
-                | PrStatus::Draft
-                | PrStatus::Open,
-            )
-            | None => other += 1,
-        }
-    }
+    let open: Vec<_> = branches.filter_map(|b| Health::of(m, root, b)).collect();
+    let count = |health| open.iter().filter(|of| **of == health).count();
+    let (failing, running) = (count(Health::NeedsWork), count(Health::Running));
     let mut marks = Vec::new();
-    if needs_work > 0 {
-        marks.push(Span::styled(format!("{needs_work}!"), error()));
+    if failing > 0 {
+        marks.push(Span::styled(format!("{failing}!"), error()));
     }
     if running > 0 {
         marks.push(Span::styled(format!("{running}~"), warning()));
     }
-    if marks.is_empty() && other == 0 && passing > 0 {
+    if !open.is_empty() && count(Health::Passing) == open.len() {
         marks.push(Span::styled("✓", success()));
     }
     marks
@@ -2343,47 +2349,43 @@ fn commit_row_line(
     ])
 }
 
-fn commits_panel(
-    deck: &Deck<'_>,
-    entry: &Entry,
-    area: Rect,
-    inside: usize,
-    nav: bool,
-    title: ChangesTitle,
-) -> ChangesPanel {
+/// [3] with nothing to list and `why`.
+fn vacant_panel(deck: &Deck<'_>, area: Rect, why: String, title: ChangesTitle) -> ChangesPanel {
+    ChangesPanel {
+        panel: Panel {
+            area,
+            lines: vec![worktree_row(Line::raw(why), deck.content)],
+        },
+        title,
+        count: Count::EMPTY,
+        rows: Vec::new(),
+        focus: matches!(deck.m.panel.list(), Listed::Changes { .. })
+            .then_some(Focused::Changes { file: 0 }),
+    }
+}
+
+fn git_says(m: &Model, why: &Cause) -> String {
+    format!("git: {}", gist_of(&why.says(m)).0)
+}
+
+fn commits_panel(deck: &Deck<'_>, entry: &Entry, area: Rect, title: ChangesTitle) -> ChangesPanel {
     let m = deck.m;
+    let inside = usize::from(area.height).saturating_sub(2);
+    let nav = sidebar_focused(m);
     let focused = matches!(m.panel.list(), Listed::Changes { .. });
     let Some(commits) = m.branch_commits(entry) else {
         let why = match (m.branch_log_error(entry), m.branch_view(entry)) {
-            (Some(cause), _) => format!("git: {}", gist_of(&cause.says(m)).0),
+            (Some(cause), _) => git_says(m, cause),
             (None, BranchView::Unbased(_, why)) => why.to_string(),
             (None, BranchView::Missing(missing)) => missing.to_string(),
             (None, BranchView::Head | BranchView::Range(_) | BranchView::Finished) => {
                 "reading commits…".to_string()
             }
         };
-        return ChangesPanel {
-            panel: Panel {
-                area,
-                lines: vec![worktree_row(Line::raw(why), deck.content)],
-            },
-            title,
-            count: Count::EMPTY,
-            rows: Vec::new(),
-            focus: focused.then_some(Focused::Changes { file: 0 }),
-        };
+        return vacant_panel(deck, area, why, title);
     };
     if commits.is_empty() {
-        return ChangesPanel {
-            panel: Panel {
-                area,
-                lines: vec![worktree_row(Line::raw("no commits"), deck.content)],
-            },
-            title,
-            count: Count::EMPTY,
-            rows: Vec::new(),
-            focus: focused.then_some(Focused::Changes { file: 0 }),
-        };
+        return vacant_panel(deck, area, "no commits".into(), title);
     }
     let (selected_idx, focus) = match m.panel.list() {
         Listed::Changes { file } => {
@@ -2446,21 +2448,11 @@ fn branches_tab_panel(
                 .get(root)
                 .and_then(crate::model::RefsLoad::trouble)
             {
-                Some(cause) => format!("git: {}", gist_of(&cause.says(m)).0),
+                Some(cause) => git_says(m, cause),
                 None => "reading branches…".to_string(),
             },
         };
-        return ChangesPanel {
-            panel: Panel {
-                area,
-                lines: vec![worktree_row(Line::raw(why), deck.content)],
-            },
-            title,
-            count: Count::EMPTY,
-            rows: Vec::new(),
-            focus: matches!(m.panel.list(), Listed::Changes { .. })
-                .then_some(Focused::Changes { file: 0 }),
-        };
+        return vacant_panel(deck, area, why, title);
     }
     let nav = sidebar_focused(m);
     let focused = matches!(m.panel.list(), Listed::Changes { .. });
@@ -2623,152 +2615,108 @@ fn drill_panel(
     area: Rect,
 ) -> ChangesPanel {
     let m = deck.m;
-    let label = drill.label().to_string();
-    let empty_panel = |why: String, diff: Option<DiffStat>| ChangesPanel {
-        panel: Panel {
-            area,
-            lines: vec![worktree_row(Line::raw(why), deck.content)],
-        },
-        title: ChangesTitle::Drill {
-            label: label.clone(),
-            diff,
-        },
-        count: Count::EMPTY,
-        rows: Vec::new(),
-        focus: matches!(m.panel.list(), Listed::Changes { .. })
-            .then_some(Focused::Changes { file: 0 }),
-    };
-    if let Some((_, range)) = drill.diff_range() {
-        return match m
-            .tracked(entry.name())
-            .and_then(|t| t.range_changes.get(&range))
-            .map(|read| (read.files(), read.why()))
-        {
-            Some((Some(range_files), _)) if !range_files.is_empty() => {
-                let list = m.change_list();
-                let title = ChangesTitle::Drill {
-                    label,
-                    diff: Some(DiffStat::of(range_files)),
-                };
-                changes_list_panel(m, &list, &HashMap::new(), deck.content, area, title)
-            }
-            Some((_, Some(cause))) => {
-                empty_panel(format!("git: {}", gist_of(&cause.says(m)).0), None)
-            }
-            Some((Some(_), None)) => empty_panel("no changes".to_string(), None),
-            Some((None, None)) | None => empty_panel("reading git…".to_string(), None),
-        };
-    }
-    match m.facts(entry.name()) {
-        Some(Ok(facts)) => {
-            let list = m.change_list();
-            if list.is_empty() {
-                empty_panel("no changes".to_string(), Some(facts.diff()))
-            } else {
-                let shared = deck.overlaps(repo, entry);
-                let title = ChangesTitle::Drill {
-                    label,
-                    diff: Some(facts.diff()),
-                };
-                changes_list_panel(m, &list, &shared, deck.content, area, title)
-            }
+    let (total, base, failed) = match drill.diff_range() {
+        Some((_, range)) => {
+            let read = m.range_read(entry.name(), &range);
+            let files = read.and_then(RangeRead::files);
+            (
+                files.map(|read| DiffStat::of(&read.files)),
+                files.and_then(|files| read_against(&files.read)),
+                read.and_then(RangeRead::why),
+            )
         }
-        Some(Err(cause)) => empty_panel(format!("git: {}", gist_of(&cause.says(m)).0), None),
-        None => empty_panel("reading git…".to_string(), None),
+        None => match m.facts(entry.name()) {
+            Some(Ok(facts)) => {
+                let base = facts.compared.base();
+                let base = base.map(|base| base_name(base, facts.compared.head()));
+                (Some(facts.diff()), base, None)
+            }
+            Some(Err(cause)) => (None, None, Some(cause)),
+            None => (None, None, None),
+        },
+    };
+    let beside = match drill {
+        ChangesDrill::Commit { commit, .. } => Beside::Subject(commit.subject.clone()),
+        ChangesDrill::Head { .. } | ChangesDrill::Range { .. } => {
+            base.map_or(Beside::Nothing, Beside::ComparedWith)
+        }
+    };
+    let title = |foot| ChangesTitle::Drill {
+        label: drill.label().to_string(),
+        beside,
+        foot,
+    };
+    let failed = failed.map(|cause| git_says(m, cause));
+    let foot = total.map(Foot::Total);
+    if total.is_none_or(|total| total.files == 0) {
+        let empty = if total.is_some() {
+            "no changes"
+        } else {
+            "reading git…"
+        };
+        let why = failed.unwrap_or_else(|| empty.to_string());
+        return vacant_panel(deck, area, why, title(foot));
     }
+    let (failed, foot) = match failed {
+        Some(why) if usize::from(area.height) <= PANEL_MIN => (None, Some(Foot::Failed(why))),
+        failed => (failed, foot),
+    };
+    let shared = match drill {
+        ChangesDrill::Head { .. } => deck.overlaps(repo, entry),
+        ChangesDrill::Range { .. } | ChangesDrill::Commit { .. } => HashMap::new(),
+    };
+    let list = m.change_list();
+    let listed = Rect {
+        height: area.height - u16::from(failed.is_some()),
+        ..area
+    };
+    let mut drawn = changes_list_panel(m, &list, &shared, deck.content, listed, title(foot));
+    drawn.panel.area = area;
+    let failed = failed.map(|why| worktree_row(Line::raw(why), deck.content));
+    drawn.panel.lines.extend(failed);
+    drawn
 }
 
 fn changes_panel(deck: &Deck<'_>, repo: &Repo, entry: &Entry, area: Rect) -> ChangesPanel {
     let m = deck.m;
     if matches!(entry.kind(), EntryKind::NoRepo { .. }) {
-        return ChangesPanel {
-            panel: Panel {
-                area,
-                lines: vec![worktree_row(Line::raw("no repo"), deck.content)],
-            },
-            title: ChangesTitle::NoRepo,
-            count: Count::EMPTY,
-            rows: Vec::new(),
-            focus: matches!(m.panel.list(), Listed::Changes { .. })
-                .then_some(Focused::Changes { file: 0 }),
-        };
+        return vacant_panel(deck, area, "no repo".into(), ChangesTitle::NoRepo);
     }
     if let Some(drill) = m.changes_drill() {
         return drill_panel(deck, repo, entry, drill, area);
     }
     match m.changes_tab() {
-        ChangesTab::Branches => branches_tab_panel(
-            deck,
-            repo,
-            entry,
-            area,
-            ChangesTitle::Tabs {
-                tab: ChangesTab::Branches,
-                counted: None,
-            },
-        ),
+        ChangesTab::Branches => branches_tab_panel(deck, repo, entry, area, ChangesTitle::Branches),
         ChangesTab::Commits => {
-            let inside = usize::from(area.height).saturating_sub(2);
-            commits_panel(
-                deck,
-                entry,
-                area,
-                inside,
-                sidebar_focused(m),
-                ChangesTitle::Tabs {
-                    tab: ChangesTab::Commits,
-                    counted: None,
-                },
-            )
+            let of = m.commits_of(entry);
+            commits_panel(deck, entry, area, ChangesTitle::Commits { of })
         }
-        ChangesTab::Files => match work_of(m, entry) {
-            Work::Facts {
-                facts,
-                files: Files(list),
-            } => {
-                let shared = deck.overlaps(repo, entry);
-                let title = ChangesTitle::Tabs {
-                    tab: ChangesTab::Files,
-                    counted: Some(Counted {
-                        diff: facts.pending_diff(),
-                        shared: shared.len(),
-                    }),
-                };
-                changes_list_panel(m, &list, &shared, deck.content, area, title)
-            }
-            Work::Vacant(vacancy) => {
-                let lines = vec![worktree_row(Line::raw(vacancy.why(m)), deck.content)];
-                let title = match vacancy {
-                    Vacancy::NoRepo => ChangesTitle::NoRepo,
-                    Vacancy::NoChanges(facts) => {
-                        let shared = deck.overlaps(repo, entry);
-                        ChangesTitle::Tabs {
-                            tab: ChangesTab::Files,
-                            counted: Some(Counted {
-                                diff: facts.pending_diff(),
-                                shared: shared.len(),
-                            }),
-                        }
-                    }
-                    Vacancy::Reading
-                    | Vacancy::NotRead
-                    | Vacancy::NoCheckout
-                    | Vacancy::Unreadable(_) => ChangesTitle::Tabs {
-                        tab: ChangesTab::Files,
-                        counted: None,
-                    },
-                };
-                let focus = matches!(m.panel.list(), Listed::Changes { .. })
-                    .then_some(Focused::Changes { file: 0 });
-                ChangesPanel {
-                    panel: Panel { area, lines },
-                    title,
-                    count: Count::EMPTY,
-                    rows: Vec::new(),
-                    focus,
+        ChangesTab::Files => {
+            let shared = deck.overlaps(repo, entry);
+            let counted = |facts: &WorktreeFacts| {
+                ChangesTitle::Files(Some(Counted {
+                    total: facts.pending_diff(),
+                    shared: shared.len(),
+                }))
+            };
+            match work_of(m, entry) {
+                Work::Facts { facts, files } => {
+                    let title = counted(facts);
+                    changes_list_panel(m, &files.0, &shared, deck.content, area, title)
+                }
+                Work::Vacant(vacancy) => {
+                    let title = match &vacancy {
+                        Vacancy::NoChanges(facts) => counted(facts),
+                        Vacancy::NoRepo => ChangesTitle::NoRepo,
+                        Vacancy::Reading
+                        | Vacancy::NotRead
+                        | Vacancy::NoCheckout
+                        | Vacancy::Unreadable(_) => ChangesTitle::Files(None),
+                    };
+                    vacant_panel(deck, area, vacancy.why(m), title)
                 }
             }
-        },
+        }
     }
 }
 
@@ -2843,30 +2791,67 @@ fn changes_tabs(tab: ChangesTab, selected: Style, width: usize) -> Vec<Span<'sta
     )
 }
 
-/// The tabs, then the active one's lines added and removed and how many of its
-/// files are shared, cut to `width`.
-fn counted_tabs(
-    tab: ChangesTab,
-    counted: Option<Counted>,
-    selected: Style,
-    width: usize,
-) -> Vec<Span<'static>> {
-    let (added, removed) = counted.map_or_else(Default::default, |c| {
-        counts_text(c.diff.added, c.diff.removed)
-    });
-    let mut title = changes_tabs(tab, selected, width);
-    for (count, colour) in [(added, palette().success), (removed, palette().error)] {
-        if !count.is_empty() {
-            title.push(Span::raw(" "));
-            title.push(Span::styled(count, Style::new().fg(colour)));
-        }
+/// How many files and lines, in the most words that fit `room`.
+fn total_spans(total: DiffStat, room: usize) -> Vec<Span<'static>> {
+    let files = || Span::styled(plural(total.files, "file", "files"), dim());
+    let lines = |added: fn(usize) -> String, removed: fn(usize) -> String| {
+        [
+            (total.added, added, success()),
+            (total.removed, removed, error()),
+        ]
+        .into_iter()
+        .filter(|(n, ..)| *n > 0)
+        .map(|(n, said, style)| Span::styled(said(n), style))
+    };
+    let between = |gap: &'static str, said: Vec<Span<'static>>| {
+        let gapped = said
+            .into_iter()
+            .flat_map(|span| [Span::styled(gap, dim()), span]);
+        gapped.skip(1).collect()
+    };
+    let words = lines(|n| format!("{n} added"), |n| format!("{n} removed"));
+    let short = lines(
+        |n| format!("+{}", thousands(n)),
+        |n| format!("−{}", thousands(n)),
+    );
+    [
+        between(", ", std::iter::once(files()).chain(words).collect()),
+        count_spans(total.count()),
+        between(" ", short.collect()),
+        vec![files()],
+    ]
+    .into_iter()
+    .find(|said| !said.is_empty() && line_width(said) <= room)
+    .unwrap_or_default()
+}
+
+fn thousands(n: usize) -> String {
+    match n {
+        0..1000 => n.to_string(),
+        1000..999_500 => format!("{}k", (n + 500) / 1000),
+        _ => format!("{}M", (n + 500_000) / 1_000_000),
     }
-    let shared = counted.map_or(0, |c| c.shared);
-    if shared > 0 {
-        title.push(Span::raw("  "));
-        title.push(Span::styled(format!("∩ {shared}"), warning()));
+}
+
+/// What [3]'s bottom border says on the left in `room` columns.
+fn changes_foot(changes: &ChangesTitle, room: usize) -> Vec<Span<'static>> {
+    match changes {
+        ChangesTitle::Files(Some(Counted { total, .. }))
+        | ChangesTitle::Drill {
+            foot: Some(Foot::Total(total)),
+            ..
+        } if total.files > 0 => total_spans(*total, room),
+        ChangesTitle::Commits { of: Some(said) }
+        | ChangesTitle::Drill {
+            foot: Some(Foot::Failed(said)),
+            ..
+        } if room > 0 => vec![Span::styled(truncate_end(said, room), dim())],
+        ChangesTitle::Files(_)
+        | ChangesTitle::Drill { .. }
+        | ChangesTitle::Commits { .. }
+        | ChangesTitle::Branches
+        | ChangesTitle::NoRepo => Vec::new(),
     }
-    fit(title, width)
 }
 
 /// A panel holding `lines`, each a column off the left border.
@@ -2983,28 +2968,43 @@ pub(super) fn status_line(m: &Model, entry: &Entry, width: usize) -> Vec<Span<'s
 /// the name and time show.
 const GIST_MIN: usize = 14;
 
-fn changes_title_spans(changes: ChangesTitle, selected: Style, width: usize) -> Vec<Span<'static>> {
-    match changes {
+fn changes_title_spans(
+    changes: &ChangesTitle,
+    selected: Style,
+    width: usize,
+) -> Vec<Span<'static>> {
+    let tabs = |tab| changes_tabs(tab, selected, width);
+    let title = match changes {
         ChangesTitle::NoRepo => vec![Span::raw("[3] "), Span::styled("Files", selected)],
-        ChangesTitle::Tabs { tab, counted } => counted_tabs(tab, counted, selected, width),
-        ChangesTitle::Drill { label, diff } => {
-            let mut spans = vec![
+        ChangesTitle::Branches => tabs(ChangesTab::Branches),
+        ChangesTitle::Commits { .. } => tabs(ChangesTab::Commits),
+        ChangesTitle::Files(counted) => {
+            let mut title = tabs(ChangesTab::Files);
+            let shared = counted.as_ref().map(|counted| counted.shared);
+            if let Some(shared) = shared.filter(|shared| *shared > 0) {
+                title.push(Span::styled(format!("  ∩ {shared}"), warning()));
+            }
+            title
+        }
+        ChangesTitle::Drill { label, beside, .. } => {
+            let mut title = vec![
                 Span::raw("[3] "),
                 Span::styled("← ", unselected_tab()),
-                Span::styled(label, selected),
+                Span::styled(label.clone(), selected),
             ];
-            if let Some(diff) = diff {
-                let (added, removed) = counts_text(diff.added, diff.removed);
-                for (count, colour) in [(added, palette().success), (removed, palette().error)] {
-                    if !count.is_empty() {
-                        spans.push(Span::raw(" "));
-                        spans.push(Span::styled(count, Style::new().fg(colour)));
-                    }
+            let beside = match beside {
+                Beside::Nothing => None,
+                Beside::ComparedWith(base) => {
+                    let said = Span::styled(format!(" vs {base}"), unselected_tab());
+                    Some(said).filter(|said| line_width(&title) + said.width() <= width)
                 }
-            }
-            fit(spans, width)
+                Beside::Subject(subject) => Some(Span::styled(format!(" {subject}"), title_text())),
+            };
+            title.extend(beside);
+            title
         }
-    }
+    };
+    fit(title, width)
 }
 
 /// The three panels in `area`, the one `j`/`k` act on with `border` (the
@@ -3062,9 +3062,12 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, area: Rect, border: Style, 
     }
     if let Some((Panel { area, lines }, changes)) = laid.changes {
         let width = usize::from(area.width).saturating_sub(4);
-        let title = changes_title_spans(changes, tab_of(files), width);
+        let title = changes_title_spans(&changes, tab_of(files), width);
         let corner = laid.changes_count.corner(style_of(files));
-        let block = panel(title, corner, style_of(files), nav && files);
+        let room = usize::from(area.width).saturating_sub(7 + line_width(&corner));
+        let foot = pad_title(changes_foot(&changes, room));
+        let block =
+            panel(title, corner, style_of(files), nav && files).title_bottom(Line::from(foot));
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
     out.work_room = Some(laid.room);
@@ -3283,11 +3286,17 @@ mod tests {
         NonZeroUsize::new(n).expect("succeeds")
     }
 
-    fn counted(title: &ChangesTitle) -> Option<Counted> {
+    fn total(title: &ChangesTitle) -> Option<DiffStat> {
         match title {
-            ChangesTitle::NoRepo => None,
-            ChangesTitle::Tabs { counted, .. } => *counted,
-            ChangesTitle::Drill { diff, .. } => diff.map(|diff| Counted { diff, shared: 0 }),
+            ChangesTitle::Files(counted) => counted.as_ref().map(|counted| counted.total),
+            ChangesTitle::Drill {
+                foot: Some(Foot::Total(total)),
+                ..
+            } => Some(*total),
+            ChangesTitle::Drill { .. }
+            | ChangesTitle::NoRepo
+            | ChangesTitle::Branches
+            | ChangesTitle::Commits { .. } => None,
         }
     }
 
@@ -3528,7 +3537,7 @@ mod tests {
             }
             let laid = laid(&mut m, (200, 50));
             let (panel, changes) = laid.changes.as_ref().expect("[3] shows");
-            let diff = counted(changes).expect("git was read").diff;
+            let diff = total(changes).expect("git was read");
             shown.push((
                 texts(&panel.lines)[0].clone(),
                 diff.files,
@@ -3591,7 +3600,7 @@ mod tests {
             }
             let laid = laid(&mut m, (200, 50));
             let (panel, changes) = laid.changes.as_ref().expect("[3] shows");
-            let diff = counted(changes).expect("git was read").diff;
+            let diff = total(changes).expect("git was read");
             let rows = texts(&panel.lines).join("\n");
             assert!(rows.contains("new +9"), "a new file's row says so\n{rows}");
             if pass == 0 {
@@ -4434,7 +4443,10 @@ mod tests {
         m.set_cursor(Cursor::Entry(name("rate-limit-1")));
         let first = laid(&mut m, (200, 50));
         let (panel, changes) = first.changes.as_ref().expect("[3] shows");
-        assert_eq!(counted(changes).map(|c| c.shared), Some(1));
+        assert!(matches!(
+            changes,
+            ChangesTitle::Files(Some(Counted { shared: 1, .. }))
+        ));
         let flow = panel
             .lines
             .iter()
@@ -4473,7 +4485,7 @@ mod tests {
         );
         let first = laid(&mut m, (200, 50));
         let (panel, changes) = first.changes.as_ref().expect("[3] shows");
-        assert_eq!(counted(changes).map(|c| c.diff.files), Some(0));
+        assert_eq!(total(changes).map(|total| total.files), Some(0));
         assert_eq!(texts(&panel.lines), [" no changes"]);
         assert!(
             panel.lines[0].spans[1]
@@ -6637,7 +6649,7 @@ mod tests {
         let laid = laid(&mut m, (200, 50));
         let (panel, changes) = laid.changes.as_ref().expect("[3] shows");
         assert_eq!(texts(&panel.lines), [" git: fatal: not a repo"]);
-        assert!(counted(changes).is_none(), "nothing was counted");
+        assert!(total(changes).is_none(), "nothing was counted");
     }
 
     #[test]
@@ -9817,8 +9829,11 @@ mod tests {
         let crate::document::Key::Folder(folder) = &key else {
             panic!("a folder is read as a folder");
         };
+        let crate::document::FolderOf::Checkout { base, .. } = &folder.of else {
+            panic!("it is of the checkout");
+        };
         assert_eq!(
-            folder.base,
+            *base,
             agent_core::ports::DiffBase::Head,
             "the Uncommitted tab reads against HEAD"
         );
@@ -13129,7 +13144,7 @@ mod tests {
                 ("passing-ag", "#11✓"),
                 ("failing-ag", "#12!"),
                 ("merged-ag", "#13"),
-                ("stacked-ag", "#23! +2"),
+                ("stacked-ag", "#23! "),
             ] {
                 let row = rows
                     .iter()
@@ -13205,7 +13220,7 @@ mod tests {
                 );
 
                 let pr = badge_pr(101, "stack-base", "main", state, None);
-                let badge = PrStatus::of(&m, &pr, None).badge_span(101);
+                let badge = PrStatus::of(&m, &pr).badge_span(101);
                 let is_struck = badge.style.add_modifier.contains(Modifier::CROSSED_OUT);
                 assert_eq!(is_struck, struck, "{since:?}");
             }
@@ -14361,7 +14376,7 @@ mod tests {
         fn a_branch_that_leaves_the_stack_leaves_its_page_and_two_make_a_stack() {
             let mut m = on_branches("forecast-cache", &SPLIT, &[]);
             press(&mut m, KeyCode::Char('S'));
-            assert!(title(&mut m).contains("3 branches vs main"));
+            assert!(title(&mut m).contains("3 branches"));
             let onto_main = |number| {
                 move |pr: &mut agent_core::ports::BranchPullRequest| {
                     if pr.pr.number == number {
@@ -14370,7 +14385,7 @@ mod tests {
                 }
             };
             pulls_change(&mut m, onto_main(41));
-            assert!(title(&mut m).contains("2 branches vs main"));
+            assert!(title(&mut m).contains("2 branches"));
             pulls_change(&mut m, onto_main(42));
             assert!(title(&mut m).contains("Branch · forecast-cache"));
             assert_eq!(hinted(&m, "S"), None);
@@ -14411,11 +14426,11 @@ mod tests {
             let asks = effects.into_iter().filter_map(|e| match e {
                 Effect::ReadRangeChanges {
                     name, range, tips, ..
-                } => Some(move |result| crate::worker::Msg::RangeChanges {
+                } => Some(move |result: FilesRead| crate::worker::Msg::RangeChanges {
                     name: name.clone(),
                     range: range.clone(),
                     tips: tips.clone(),
-                    result,
+                    result: result.map(|files| crate::fixtures::range_files(range.clone(), files)),
                 }),
                 _ => None,
             });
@@ -14469,6 +14484,435 @@ mod tests {
             }
             press(&mut m, KeyCode::Enter);
             assert_eq!(m.changes().len(), 1);
+            for size in SIZES {
+                m.settle();
+                let rows = drawn_at(&mut m, size);
+                assert!(rows[0].contains("key.rs"), "{rows:?}");
+                assert_eq!(rows[1..], [" git: git timed out"]);
+            }
+        }
+
+        #[test]
+        fn the_smallest_panel_says_on_its_border_that_its_files_couldnt_be_read_again() {
+            let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+            let files = ["src/key.rs", "src/store.rs"].map(crate::fixtures::modified);
+            crate::fixtures::point_at_branch(&mut m, "auth-login");
+            m.settle();
+            drill(&mut m, false, files.into());
+            move_branch(&mut m, "auth-login");
+            let asked = range_asks(tick(&mut m));
+            let failed = crate::cause::Cause::message("git timed out".into());
+            let _ = crate::update::update(&mut m, asked[0](Err(failed)));
+            let foot = foot_of_changes(&mut m, (120, 10));
+            assert_eq!(m.areas.changes_panel.height, 3);
+            assert!(foot.starts_with("╰ git: git timed out ─"), "{foot}");
+        }
+
+        fn row_of_changes(m: &mut Model, size: (u16, u16), row: impl Fn(Rect) -> u16) -> String {
+            let terminal = render(m, size);
+            let area = m.areas.changes_panel;
+            let buffer = terminal.backend().buffer();
+            let cells = (area.left()..area.right()).map(|x| buffer[(x, row(area))].symbol());
+            cells.collect()
+        }
+
+        fn top_of_changes(m: &mut Model, size: (u16, u16)) -> String {
+            row_of_changes(m, size, Rect::top)
+        }
+
+        fn foot_of_changes(m: &mut Model, size: (u16, u16)) -> String {
+            row_of_changes(m, size, |area| area.bottom() - 1)
+        }
+
+        #[test]
+        fn a_total_says_as_much_as_there_is_room_for() {
+            let of = |files, added, removed| DiffStat {
+                files,
+                added,
+                removed,
+            };
+            let cases: [(DiffStat, &[&str]); 8] = [
+                (
+                    of(128, 10_000, 10_000),
+                    &[
+                        "128 files, 10000 added, 10000 removed",
+                        "+10000 −10000",
+                        "+10k −10k",
+                        "",
+                    ],
+                ),
+                (
+                    of(3, 12_499, 1500),
+                    &[
+                        "3 files, 12499 added, 1500 removed",
+                        "+12499 −1500",
+                        "+12k −2k",
+                        "3 files",
+                        "",
+                    ],
+                ),
+                (
+                    of(3, 37, 7),
+                    &["3 files, 37 added, 7 removed", "+37 −7", ""],
+                ),
+                (
+                    of(1, 999_499, 999_500),
+                    &[
+                        "1 file, 999499 added, 999500 removed",
+                        "+999499 −999500",
+                        "+999k −1M",
+                        "1 file",
+                        "",
+                    ],
+                ),
+                (of(1, 37, 0), &["1 file, 37 added", "+37", ""]),
+                (of(1, 0, 7), &["1 file, 7 removed", "−7", ""]),
+                (of(1, 0, 0), &["1 file", ""]),
+                (of(2, 0, 0), &["2 files", ""]),
+            ];
+            for (total, steps) in cases {
+                for pair in steps.windows(2) {
+                    let said = |room| text(&Line::from(total_spans(total, room)));
+                    assert_eq!(said(pair[0].width()), pair[0]);
+                    assert_eq!(said(pair[0].width() - 1), pair[1]);
+                }
+            }
+        }
+
+        /// `files` as what `asked` had, though its head was moved onto main.
+        fn read_from_main(m: &mut Model, asked: DiffRange, files: Vec<agent_core::ports::Change>) {
+            let DiffRange::Branch(range) = &asked else {
+                panic!("a branch");
+            };
+            let used = DiffRange::Branch(BranchRange {
+                base: crate::fixtures::origin_main(),
+                head: range.head.clone(),
+            });
+            let files = crate::fixtures::range_files(used, files);
+            crate::fixtures::read_range_as(m, &name("auth-refresh-2"), asked, files);
+        }
+
+        fn drill(m: &mut Model, whole: bool, files: Vec<agent_core::ports::Change>) {
+            if whole {
+                press(m, KeyCode::Char('S'));
+            }
+            press(m, KeyCode::Enter);
+            let (_, range) = m
+                .changes_drill()
+                .expect("drilled")
+                .diff_range()
+                .expect("a range");
+            crate::fixtures::read_range(m, &name("auth-refresh-2"), range, files);
+            m.settle();
+        }
+
+        #[test]
+        fn every_list_of_files_totals_them_on_its_bottom_border() {
+            let big = |path| {
+                agent_core::ports::Change::tracked(
+                    path,
+                    Lines::Counted {
+                        added: 10_000,
+                        removed: 10_000,
+                    },
+                    agent_core::ports::TrackedState::Committed,
+                )
+            };
+            let one = crate::fixtures::modified("src/key.rs");
+            for (files, wide, narrow, of) in [
+                (
+                    vec![big("src/key.rs"), big("src/store.rs")],
+                    "2 files, 20000 added, 20000 removed",
+                    "+20000 −20000",
+                    2,
+                ),
+                (vec![one], "1 file, 2 added, 1 removed", "+2 −1", 1),
+                (Vec::new(), "", "", 0),
+            ] {
+                for list in ["uncommitted", "head", "branch", "stack"] {
+                    let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+                    let mut facts = crate::fixtures::unchanged();
+                    facts.compared = Compared::Branch {
+                        branch: branch_name("forecast-cache"),
+                        base: crate::fixtures::origin_main(),
+                    };
+                    facts.pending.clone_from(&files);
+                    facts.changed.clone_from(&files);
+                    m.set_test_facts(&name("auth-refresh-2"), Ok(facts));
+                    match list {
+                        "uncommitted" => {
+                            m.changes_tab = ChangesTab::Files;
+                            m.panel = Focused::Changes { file: 0 };
+                        }
+                        "head" => drop(press(&mut m, KeyCode::Enter)),
+                        _ => {
+                            crate::fixtures::point_at_branch(&mut m, "auth-login");
+                            m.settle();
+                            drill(&mut m, list == "stack", files.clone());
+                        }
+                    }
+                    let place = if of == 0 {
+                        "0 of 0".to_string()
+                    } else {
+                        format!("1 of {of}")
+                    };
+                    for (size, says) in [((200, 50), wide), ((80, 24), narrow)] {
+                        let foot = foot_of_changes(&mut m, size);
+                        let foot = foot.trim_matches(['╰', '─', '╯', ' ']);
+                        let (said, at) = foot.split_once(" ─").unwrap_or(("", foot));
+                        assert_eq!(said, says, "{list} {size:?}");
+                        assert_eq!(at.trim_matches(['─', ' ']), place, "{list} {size:?}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn an_agents_row_has_its_own_pull_request_and_how_many_others_need_work() {
+            let mut finished = SPLIT;
+            finished[1].3 = crate::fixtures::MERGED;
+            let mut without = SPLIT;
+            without[4] = ("forecast-cache", "", 0, READY, None);
+            let mut failing = SPLIT;
+            failing[2].4 = FAIL;
+            failing[4].4 = FAIL;
+            let closed = [
+                ("low", "main", 1, CLOSED, FAIL),
+                ("top", "low", 2, READY, PASS),
+            ];
+            let on_none = [("a", "", 0, READY, None), ("b", "a", 2, READY, FAIL)];
+            let mut has_to_move = SPLIT;
+            has_to_move[0].3 = crate::fixtures::MERGED;
+            let away = [
+                ("b", "elsewhere", 2, crate::fixtures::MERGED, None),
+                ("c", "b", 3, READY, PASS),
+            ];
+            let cases: [(&str, &[Listed<'_>], &str); 11] = [
+                ("fix-timezone", &SPLIT, "#37✓"),
+                ("auth-types", &has_to_move, "#50✓ 1!"),
+                ("c", &away, "#3✓"),
+                ("forecast-cache", &SPLIT, "#42~ 1!"),
+                ("forecast-cache", &failing, "#42! 2!"),
+                ("cache-store", &SPLIT, "#41!"),
+                ("forecast-cache", &finished, "#42~ 1!"),
+                ("cache-store", &finished, "#41 2!"),
+                ("forecast-cache", &without, ""),
+                ("top", &closed, "#2✓"),
+                ("a", &on_none, "1!"),
+            ];
+            let badge = |m: &Model| {
+                let entry = m.selected_entry().expect("an agent");
+                text(&Line::from(pr_badge_spans(m, entry)))
+            };
+            for (head, branches, says) in cases {
+                let mut m = on_branches(head, branches, &[]);
+                assert_eq!(badge(&m), says, "{head}");
+                let row = format!("{says}  ");
+                let list = texts(&laid(&mut m, (200, 50)).list.lines);
+                assert!(list.iter().any(|line| line.contains(&row)), "{list:?}");
+                m.pulls.set_enabled(false);
+                m.settle();
+                assert_eq!(badge(&m), "", "{head}");
+            }
+            let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+            let mut facts = crate::fixtures::unchanged();
+            facts.compared = Compared::Detached {
+                sha: "abc1234".into(),
+                base: crate::fixtures::origin_main(),
+            };
+            m.set_test_facts(&name("auth-refresh-2"), Ok(facts));
+            m.settle();
+            assert_eq!(badge(&m), "", "no branch is checked out");
+        }
+
+        #[test]
+        fn a_branch_that_cant_be_compared_needs_work_without_a_pull_request() {
+            let branches = [("a", "", 0, READY, None), ("b", "a", 2, READY, PASS)];
+            let mut m = on_branches("b", &branches, &[]);
+            let mut refs = crate::fixtures::refs(["a", "b"]);
+            refs.trunk = agent_core::ports::Trunk::Assumed;
+            let (repo, _) = m.selected().expect("selected");
+            let root = repo.key().root().expect("root").clone();
+            crate::fixtures::set_refs(&mut m, &root, refs);
+            m.settle();
+            let badge = pr_badge_spans(&m, m.selected_entry().expect("an agent"));
+            assert_eq!(text(&Line::from(badge)), "#2✓ 1!");
+            press(&mut m, KeyCode::Char('-'));
+            let rows = drawn(&mut m);
+            assert!(rows.iter().any(|row| row.ends_with(" 1!")), "{rows:?}");
+        }
+
+        #[test]
+        fn commits_say_which_branch_they_are_of() {
+            let mut m = on_branches("forecast-cache", &SPLIT, &["auth-login"]);
+            for branch in ["forecast-cache", "cache-store", "fix-timezone"] {
+                m.changes_tab = ChangesTab::Branches;
+                crate::fixtures::point_at_branch(&mut m, branch);
+                m.changes_tab = ChangesTab::Commits;
+                for size in SIZES {
+                    let foot = foot_of_changes(&mut m, size);
+                    assert!(foot.starts_with(&format!("╰ {branch} ─")), "{foot}");
+                }
+            }
+            let of = |of: &str| ChangesTitle::Commits {
+                of: Some(of.into()),
+            };
+            let foot = |room| text(&Line::from(changes_foot(&of("forecast-cache"), room)));
+            assert_eq!(
+                [foot(14), foot(9), foot(0)],
+                ["forecast-cache", "forecast…", ""]
+            );
+        }
+
+        #[test]
+        fn a_drilled_branch_says_what_it_is_compared_with_where_there_is_room() {
+            for (whole, wide, narrow) in [
+                (
+                    false,
+                    "[3] ← auth-login vs auth-types ",
+                    "[3] ← auth-login ─",
+                ),
+                (
+                    true,
+                    "[3] ← whole stack vs main ",
+                    "[3] ← whole stack vs main ",
+                ),
+            ] {
+                let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+                crate::fixtures::point_at_branch(&mut m, "auth-login");
+                m.settle();
+                drill(&mut m, whole, vec![crate::fixtures::modified("src/key.rs")]);
+                for (size, says) in [((120, 48), wide), ((80, 24), narrow)] {
+                    let top = top_of_changes(&mut m, size);
+                    assert!(top.contains(says), "{top}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_title_names_the_base_the_files_were_read_against_and_none_before() {
+            let branches = [
+                ("low", "main", 40, KEPT, PASS),
+                ("one", "low", 41, READY, PASS),
+                ("two", "one", 42, READY, PASS),
+            ];
+            for (whole, label) in [(false, "← one"), (true, "← whole stack")] {
+                let mut m = on_branches("two", &branches, &[]);
+                crate::fixtures::point_at_branch(&mut m, "one");
+                m.settle();
+                if whole {
+                    press(&mut m, KeyCode::Char('S'));
+                    assert!(title(&mut m).contains("Whole stack · 2 branches ─"));
+                }
+                press(&mut m, KeyCode::Enter);
+                let top = |m: &mut Model| top_of_changes(m, (120, 48));
+                assert!(top(&mut m).contains(&format!("{label} ─")));
+
+                let (_, asked) = m
+                    .changes_drill()
+                    .and_then(ChangesDrill::diff_range)
+                    .expect("a range");
+                let files = vec![crate::fixtures::modified("src/key.rs")];
+                read_from_main(&mut m, asked, files);
+                m.settle();
+                let against_main = format!("{label} vs main ");
+                assert!(top(&mut m).contains(&against_main));
+
+                move_branch(&mut m, if whole { "two" } else { "one" });
+                let asked = range_asks(tick(&mut m));
+                assert!(
+                    top(&mut m).contains(&against_main),
+                    "while it is read again"
+                );
+                let failed = crate::cause::Cause::message("git timed out".into());
+                let _ = crate::update::update(&mut m, asked[0](Err(failed)));
+                assert!(top(&mut m).contains(&against_main), "the last files stay");
+                press(&mut m, KeyCode::Esc);
+                if whole {
+                    assert!(title(&mut m).contains("Whole stack · 2 branches vs main ─"));
+                }
+            }
+        }
+
+        #[test]
+        fn a_drilled_commit_has_its_subject_in_the_title() {
+            let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+            let (repo, _) = m.selected().expect("selected");
+            m.changes_drill = Some(ChangesDrill::Commit {
+                agent: name("auth-refresh-2"),
+                repo: repo.key().root().expect("root").clone(),
+                commit: commit("1634607", "Write the file in one rename"),
+                return_row: 0,
+            });
+            for (size, says) in [
+                ((200, 50), "[3] ← 1634607 Write the file in one rename ─"),
+                ((80, 24), "[3] ← 1634607 Write the"),
+            ] {
+                let top = top_of_changes(&mut m, size);
+                assert!(top.contains(says), "{top}");
+            }
+        }
+
+        /// Drills into the files of `forecast-cache` or its whole stack, on
+        /// the folder that holds both.
+        fn on_a_drilled_folder(whole: bool) -> Model {
+            let mut m = on_branches("fix-timezone", &SPLIT, &[]);
+            crate::fixtures::point_at_branch(&mut m, "forecast-cache");
+            m.changes_view = crate::tree::ChangesView::Tree;
+            m.settle();
+            let files = ["src/key.rs", "src/store.rs"].map(crate::fixtures::modified);
+            drill(&mut m, whole, files.into());
+            m
+        }
+
+        #[test]
+        fn a_folder_of_a_range_shows_its_files_and_then_their_diffs() {
+            use crate::document::{Doc, Key, LOADING_AFTER, REST, assemble};
+            use agent_core::ports::FileDiff;
+
+            for whole in [false, true] {
+                let mut m = on_a_drilled_folder(whole);
+                let listed = page_as_it_is(&mut m, (140, 48));
+                assert!(listed[0].contains("[0] src/ 2 files +4 −2"), "{listed:?}");
+                assert_eq!(listed.len(), 3, "{listed:?}");
+                assert!(listed[1].contains("key.rs"), "{listed:?}");
+                assert_eq!(
+                    crate::update::commit_rev(&m),
+                    Some(crate::review::Rev::Branch(branch_name("forecast-cache")))
+                );
+
+                let rested = m.clock.after(REST);
+                let reads = crate::update::tick_at(&mut m, rested);
+                let key = reads.into_iter().find_map(|e| match e {
+                    Effect::ReadDocument { key, .. } => Some(key),
+                    _ => None,
+                });
+                let Some(Key::Folder(folder)) = &key else {
+                    panic!("{key:?}");
+                };
+                let late = m.clock.after(LOADING_AFTER);
+                let _ = crate::update::tick_at(&mut m, late);
+                let waiting = screen(&render(&mut m, (140, 48))).join("\n");
+                assert!(waiting.contains("loading"), "{waiting}");
+
+                let docs = assemble(&folder.files, Vec::new(), |change| {
+                    if change.path.ends_with("key.rs") {
+                        Err(Cause::message("git timed out".into()))
+                    } else {
+                        Ok(FileDiff::Text {
+                            lines: vec!["@@ -1 +1 @@".into(), "+stored".into()],
+                            more: 0,
+                        })
+                    }
+                });
+                let (key, result) = (key.expect("asked"), Ok(Doc::Folder(docs)));
+                let _ = crate::update::update(&mut m, crate::worker::Msg::Document { key, result });
+                m.settle();
+                let read = page_as_it_is(&mut m, (140, 48)).join("\n");
+                for said in ["git timed out", "+stored"] {
+                    assert!(read.contains(said), "{said}: {read}");
+                }
+            }
         }
 
         #[test]
@@ -14775,22 +15219,7 @@ mod tests {
                 "Enter must never open a browser"
             );
             assert!(m.changes_drill().is_some());
-            let laid_drill = laid(&mut m, (120, 45));
-            let (_, drill_title) = laid_drill.changes.as_ref().expect("[3] drilled");
-            assert_eq!(
-                text(&Line::from(changes_title_spans(
-                    match drill_title {
-                        ChangesTitle::Drill { label, diff } => ChangesTitle::Drill {
-                            label: label.clone(),
-                            diff: *diff,
-                        },
-                        _ => panic!("expected drill title"),
-                    },
-                    bold(),
-                    40
-                ))),
-                "[3] ← stack-tip"
-            );
+            assert!(top_of_changes(&mut m, (120, 45)).contains("[3] ← stack-tip ─"));
             // Esc pops back to Branches at row 2.
             press(&mut m, KeyCode::Esc);
             assert!(m.changes_drill().is_none());
@@ -14899,36 +15328,14 @@ mod tests {
 
         #[test]
         fn changes_tabs_title_collapses_when_narrow_and_omits_tabs_for_no_repo() {
-            assert_eq!(
-                text(&Line::from(changes_title_spans(
-                    ChangesTitle::Tabs {
-                        tab: ChangesTab::Branches,
-                        counted: None,
-                    },
-                    bold(),
-                    40
-                ))),
-                "[3] Files · Branches · Commits"
-            );
-            assert_eq!(
-                text(&Line::from(changes_title_spans(
-                    ChangesTitle::Tabs {
-                        tab: ChangesTab::Commits,
-                        counted: None,
-                    },
-                    bold(),
-                    24
-                ))),
-                "[3] Commits"
-            );
-            assert_eq!(
-                text(&Line::from(changes_title_spans(
-                    ChangesTitle::NoRepo,
-                    bold(),
-                    40
-                ))),
-                "[3] Files"
-            );
+            for (title, width, says) in [
+                (ChangesTitle::Branches, 40, "[3] Files · Branches · Commits"),
+                (ChangesTitle::Commits { of: None }, 24, "[3] Commits"),
+                (ChangesTitle::NoRepo, 40, "[3] Files"),
+            ] {
+                let spans = changes_title_spans(&title, bold(), width);
+                assert_eq!(text(&Line::from(spans)), says);
+            }
         }
 
         #[test]

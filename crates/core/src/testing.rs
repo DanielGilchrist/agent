@@ -28,13 +28,13 @@ use crate::ports::{
     ConfigFile, DiffBase, Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError,
     HarnessId, Harnesses, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching, ListError,
     Listing, Liveness, LocalBranch, Lookup, Maker, Observation, OtherCase, PaneCommand,
-    PendingPrompt, Probe, PullChecks, PullRequestHead, ReadTo, RemoteBranch, Rendering,
+    PendingPrompt, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo, RemoteBranch, Rendering,
     ReplaceError, Replaced, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo, SessionStatus,
     Stop, Store, StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp, Trunk, Unlisted,
     Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
-use crate::revision::{BranchBase, BranchRange, Commit, CommitSha, DiffRange};
+use crate::revision::{BranchBase, BranchRange, Commit, CommitSha, DiffRange, ReadRange};
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
 
 /// What the fakes did to the world, in order, so a test can assert that one
@@ -498,18 +498,21 @@ impl Vcs for FakeVcs {
         Ok(Vec::new())
     }
 
-    fn range_changes(&self, _: &RepoRoot, _: &DiffRange) -> Result<Vec<Change>, CommandError> {
-        Ok(Vec::new())
+    fn range_changes(&self, _: &RepoRoot, range: &DiffRange) -> Result<RangeFiles, CommandError> {
+        Ok(RangeFiles {
+            read: ReadRange::found(range.clone()),
+            files: Vec::new(),
+        })
     }
 
     fn range_file_diff(
         &self,
         _: &RepoRoot,
-        _: &DiffRange,
+        read: &ReadRange,
         _: &Change,
     ) -> Result<FileDiff, CommandError> {
         Ok(FileDiff::Text {
-            lines: Vec::new(),
+            lines: vec![read.range().to_string()],
             more: 0,
         })
     }

@@ -24,7 +24,7 @@ use crate::names::{
 use crate::paths::{AgentWorktree, RepoRoot, Searchable};
 use crate::predecessor::Inheritance;
 use crate::process::{CommandError, LaunchSpec};
-use crate::revision::{BranchBase, BranchRange, Commit, CommitSha, DiffRange};
+use crate::revision::{BranchBase, BranchRange, Commit, CommitSha, DiffRange, ReadRange};
 use crate::sentence::Sentence;
 use crate::size::TermSize;
 use crate::tenancy::{Deletable, DeletableSession, OwnName};
@@ -433,6 +433,18 @@ impl DiffStat {
             removed: counted().map(|(_, removed)| removed).sum(),
         }
     }
+
+    pub fn count(self) -> Count {
+        let Self { added, removed, .. } = self;
+        Count::Edited { added, removed }
+    }
+}
+
+/// The files of a range, and what they and their diffs are read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeFiles {
+    pub read: ReadRange,
+    pub files: Vec<Change>,
 }
 
 /// What a file's diff is read against.
@@ -659,21 +671,18 @@ pub trait Vcs: Send + Sync {
         base: &DiffBase,
     ) -> Result<FileDiff, CommandError>;
     /// Slow on a big range: call it off the UI thread.
-    fn range_changes(
-        &self,
-        repo: &RepoRoot,
-        range: &DiffRange,
-    ) -> Result<Vec<Change>, CommandError>;
+    fn range_changes(&self, repo: &RepoRoot, range: &DiffRange)
+    -> Result<RangeFiles, CommandError>;
     fn range_file_diff(
         &self,
         repo: &RepoRoot,
-        range: &DiffRange,
+        range: &ReadRange,
         change: &Change,
     ) -> Result<FileDiff, CommandError>;
     /// The commits of `range`, newest first. They and the files of the range
     /// are read against origin's default branch when the head was moved onto
     /// it off the range's own base, or shares nothing with that.
-    /// [`BranchLog::base`] says which.
+    /// [`BranchLog::base`] and [`RangeFiles::read`] say which.
     fn range_log(&self, repo: &RepoRoot, range: &BranchRange) -> Result<BranchLog, CommandError>;
 }
 

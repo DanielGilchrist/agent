@@ -16,8 +16,8 @@ use crate::document::Hover;
 use crate::keyspec::Sendable;
 use crate::marks::Mark;
 use crate::model::{
-    ActivityTab, ChangesList, ChangesTab, Fold, LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab,
-    Underway, Visibility,
+    ActivityTab, ChangesDrill, ChangesList, ChangesTab, Fold, LEAVE_PAUSED, MOVE_HERE, Model,
+    Panel, Reach, Tab, Underway, Visibility,
 };
 use crate::track::Content;
 use crate::tree::{ChangesView, Node};
@@ -124,8 +124,8 @@ pub struct Situation {
     pub next_activity_tab: &'static str,
     /// Which tab [3] is on.
     pub changes_tab: ChangesTab,
-    /// True when [3] has drilled into a branch/stack/commit's changed files.
-    pub changes_drilled: bool,
+    /// Whether the files [3] has drilled into can be edited, while it has.
+    pub changes_drilled: Option<Avail>,
     /// True when [3]'s file list is on the checked-out HEAD.
     pub changes_on_head: bool,
     /// What `]` names while [3] has the keys.
@@ -385,11 +385,13 @@ impl Situation {
     }
 
     fn changes_lists_files(&self) -> bool {
-        self.changes_drilled || self.changes_tab == ChangesTab::Files
+        self.changes_drilled.is_some() || self.changes_tab == ChangesTab::Files
     }
 
     fn lists_branches(&self) -> bool {
-        self.lists_changes() && !self.changes_drilled && self.changes_tab == ChangesTab::Branches
+        self.lists_changes()
+            && self.changes_drilled.is_none()
+            && self.changes_tab == ChangesTab::Branches
     }
 
     /// What `⏎` does in [3] when it lists branches or commits.
@@ -431,7 +433,7 @@ impl Situation {
             Ctx::Changes | Ctx::Main if self.reading == Reading::WholeStack(Avail::Offered) => {
                 Some("open stack")
             }
-            Ctx::Changes => (!self.changes_drilled
+            Ctx::Changes => (self.changes_drilled.is_none()
                 && self.changes_tab == ChangesTab::Branches
                 && self.branch_has_pr())
             .then_some("open PR"),
@@ -565,7 +567,10 @@ impl Situation {
                 ActivityTab::Commands => "tab: commands",
             },
             changes_tab: m.changes_tab(),
-            changes_drilled: m.changes_drill().is_some(),
+            changes_drilled: m.changes_drill().map(|drill| match drill {
+                ChangesDrill::Head { .. } | ChangesDrill::Commit { .. } => Avail::Offered,
+                ChangesDrill::Range { .. } => Avail::Absent,
+            }),
             changes_on_head: m.changes_on_head(),
             next_changes_tab: match m.changes_tab().next() {
                 ChangesTab::Files => "tab: files",
@@ -1050,7 +1055,7 @@ pub const BINDINGS: &[Binding] = &[
         Ctxs::of(&[Ctx::Changes]),
         RankBy(|s| (s.changes_lists_files() && (s.file_row() || s.folder().is_some())).then_some(7)),
         By(|s| {
-            if !s.changes_lists_files() {
+            if !s.changes_lists_files() || s.changes_drilled == Some(Avail::Absent) {
                 return None;
             }
             match (s.file_row(), s.folder()) {
@@ -1104,10 +1109,10 @@ pub const BINDINGS: &[Binding] = &[
         &["y"],
         Ctxs::of(&[Ctx::Changes]),
         RankBy(|s| {
-            (!s.changes_drilled && s.changes_tab == ChangesTab::Commits && s.diff()).then_some(5)
+            (s.changes_drilled.is_none() && s.changes_tab == ChangesTab::Commits && s.diff()).then_some(5)
         }),
         By(|s| {
-            (!s.changes_drilled && s.changes_tab == ChangesTab::Commits && s.diff())
+            (s.changes_drilled.is_none() && s.changes_tab == ChangesTab::Commits && s.diff())
                 .then_some("copy sha")
         }),
         "Copy the selected commit's sha to the clipboard.",
@@ -1211,7 +1216,7 @@ pub const BINDINGS: &[Binding] = &[
                 Ctx::Activity => place == Some(WorkPlace::OwnFolder) && !s.subagent_row(),
                 Ctx::Changes => {
                     (place == Some(WorkPlace::OwnFolder) && !s.subagent_row())
-                        || (!s.changes_drilled
+                        || (s.changes_drilled.is_none()
                             && s.changes_tab == ChangesTab::Branches
                             && s.branch_is_head())
                 }
@@ -1255,8 +1260,8 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["[", "]"],
         Ctxs::of(&[Ctx::Changes]),
-        RankBy(|s| (s.lists_changes() && !s.changes_drilled).then_some(4)),
-        By(|s| (s.lists_changes() && !s.changes_drilled).then_some(s.next_changes_tab)),
+        RankBy(|s| (s.lists_changes() && s.changes_drilled.is_none()).then_some(4)),
+        By(|s| (s.lists_changes() && s.changes_drilled.is_none()).then_some(s.next_changes_tab)),
         "Cycle [3]'s tabs: Files (uncommitted working-tree files), Branches (owned branches as they were started from each other, with PR status) and Commits (commits on the selected branch).",
     ),
     Binding::new(
@@ -1728,7 +1733,7 @@ mod tests {
             next_tab: "tab: agents",
             next_activity_tab: "tab: commands",
             changes_tab: ChangesTab::Files,
-            changes_drilled: false,
+            changes_drilled: None,
             changes_on_head: true,
             next_changes_tab: "tab: branches",
             marked: None,

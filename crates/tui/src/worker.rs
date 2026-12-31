@@ -22,16 +22,16 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
-    ActivityDetail, BranchPullRequest, Change, ClientId, CommandOutput, Extent, FileDiff,
-    HarnessId, Hint, HostError, Log, Observation, Place, Probe, PullChecks, PullRequestHead,
-    ReadTo, Rendering, SessionInfo, Sighting, StoreError, TitleRead, TranscriptStamp, Vcs,
+    ActivityDetail, BranchPullRequest, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint,
+    HostError, Log, Observation, Place, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo,
+    Rendering, SessionInfo, Sighting, StoreError, TitleRead, TranscriptStamp, Vcs,
 };
 use agent_core::process::{CommandError, LaunchSpec};
 use agent_core::revision::DiffRange;
 use crossterm::event::{KeyEvent, MouseEvent};
 
 use crate::cause::Cause;
-use crate::document::{Doc, Key, assemble};
+use crate::document::{Doc, FolderOf, Key, assemble};
 use crate::folders::{self, FolderRead, NoFolders};
 use crate::model::{
     CheckoutNaming, Company, Finish, Found, Inspected, Launchable, Look, Need, PromptEdit,
@@ -196,7 +196,7 @@ pub enum Msg {
         name: SessionName,
         range: DiffRange,
         tips: Tips,
-        result: Result<Vec<Change>, Cause>,
+        result: Result<RangeFiles, Cause>,
     },
     /// The harness's model named the prompt as of `edit` (or couldn't).
     NameSuggested {
@@ -982,14 +982,19 @@ fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Doc
                             }))
                         }),
                     Key::Folder(folder) => Ok(Doc::Folder(assemble(&folder.files, reuse, |c| {
-                        backend
-                            .vcs
-                            .file_diff(&checkout, c, &folder.base)
-                            .map_err(|e| Cause::of(&e))
+                        match &folder.of {
+                            FolderOf::Checkout { base, .. } => {
+                                backend.vcs.file_diff(&checkout, c, base)
+                            }
+                            FolderOf::Range { repo, read, .. } => {
+                                backend.vcs.range_file_diff(repo, read, c)
+                            }
+                        }
+                        .map_err(|e| Cause::of(&e))
                     }))),
                     Key::RangeDiff(diff) => backend
                         .vcs
-                        .range_file_diff(&diff.repo, &diff.range, &diff.change)
+                        .range_file_diff(&diff.repo, &diff.read, &diff.change)
                         .map(Doc::Diff),
                     Key::RangeBranch(branch) => backend
                         .vcs
@@ -2331,6 +2336,8 @@ mod tests {
     use agent_core::discover::SearchedFolder;
 
     use super::*;
+    use agent_core::revision::ReadRange;
+
     use crate::document::CommitKey;
     use crate::fixtures::PATIENCE;
 
@@ -3224,6 +3231,35 @@ mod tests {
                 _ => panic!("a document"),
             },
         );
+    }
+
+    #[test]
+    fn a_folder_of_a_range_is_read_from_that_range_and_not_the_checkout() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (backend, repo) = backend_in(dir.path(), agent_core::testing::FakeHost::default());
+        let (msgs, replies) = mpsc::channel();
+        let documents = spawn_document_readers(&backend, &msgs);
+        let sha = agent_core::testing::sha("a1");
+        let key = Key::Folder(crate::document::FolderKey {
+            name: "fix".parse().expect("a name"),
+            path: "src".into(),
+            files: vec![crate::fixtures::modified("src/key.rs")],
+            of: FolderOf::Range {
+                repo: repo.clone(),
+                read: ReadRange::found(DiffRange::Commit(sha.clone())),
+                tips: Tips::default(),
+            },
+        });
+        documents.request(key.slot(), (Checkout::Main(repo), key, Vec::new()));
+        let Ok(Msg::Document {
+            result: Ok(Doc::Folder(docs)),
+            ..
+        }) = replies.recv_timeout(PATIENCE)
+        else {
+            panic!("a folder");
+        };
+        let lines = vec![sha.to_string()];
+        assert_eq!(docs.files[0].diff, Ok(FileDiff::Text { lines, more: 0 }));
     }
 
     #[test]

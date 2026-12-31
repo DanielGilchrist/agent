@@ -1131,10 +1131,31 @@ pub fn read_range(
     range: agent_core::revision::DiffRange,
     files: Vec<Change>,
 ) {
+    let files = range_files(range.clone(), files);
+    read_range_as(m, agent, range, files);
+}
+
+pub fn range_files(
+    used: agent_core::revision::DiffRange,
+    files: Vec<Change>,
+) -> agent_core::ports::RangeFiles {
+    let read = agent_core::revision::ReadRange::found(used);
+    agent_core::ports::RangeFiles { read, files }
+}
+
+/// `files` as the answer to an ask for `range`.
+pub fn read_range_as(
+    m: &mut Model,
+    agent: &SessionName,
+    range: agent_core::revision::DiffRange,
+    files: agent_core::ports::RangeFiles,
+) {
     let (repo, _) = m.snapshot().and_then(|s| s.entry(agent)).expect("listed");
     let tips = m.tips(repo.key().root().expect("a repo"), &range);
     let read = crate::track::RangeRead::Read { tips, files };
-    m.track(agent).range_changes.insert(range, read);
+    let tracked = m.track(agent);
+    tracked.range_changes.insert(range, read);
+    tracked.tree = None;
 }
 
 /// Puts the cursor of [3] Branches on `branch`, which is listed.

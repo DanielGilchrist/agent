@@ -10,7 +10,7 @@ use agent_core::activity::{AgentId, Standing, Subagent, TaskId, TranscriptRef};
 use agent_core::model::Presence;
 use agent_core::names::{BranchName, GivenTitle};
 use agent_core::ports::{
-    ActivityDetail, BranchPullRequest, Change, Log, ReadTo, TranscriptStamp, WorktreeFacts,
+    ActivityDetail, BranchPullRequest, Log, RangeFiles, ReadTo, TranscriptStamp, WorktreeFacts,
 };
 use agent_core::revision::DiffRange;
 
@@ -237,26 +237,26 @@ pub struct Tracked {
 /// when that fails.
 pub enum RangeRead {
     Asking {
-        last: Option<Vec<Change>>,
+        last: Option<RangeFiles>,
         /// Why the read before failed, until this one is answered.
         why: Option<Cause>,
     },
     Read {
         /// Where its branches were when they were asked for.
         tips: Tips,
-        files: Vec<Change>,
+        files: RangeFiles,
     },
     Failed {
         at: Instant,
-        last: Option<Vec<Change>>,
+        last: Option<RangeFiles>,
         why: Cause,
     },
 }
 
 impl RangeRead {
-    pub fn files(&self) -> Option<&[Change]> {
+    pub fn files(&self) -> Option<&RangeFiles> {
         match self {
-            Self::Asking { last, .. } | Self::Failed { last, .. } => last.as_deref(),
+            Self::Asking { last, .. } | Self::Failed { last, .. } => last.as_ref(),
             Self::Read { files, .. } => Some(files),
         }
     }
