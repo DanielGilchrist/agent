@@ -29,7 +29,11 @@ impl Slot {
         }
     }
 
+    /// None for a link, since what it leads to says nothing of the name.
     pub(crate) fn other_case(&self) -> Option<SessionName> {
+        if self.path.is_symlink() {
+            return None;
+        }
         let real = self.path.canonicalize().ok()?;
         let spelled = real.file_name()?.to_str()?.strip_suffix(self.suffix)?;
         let there: SessionName = spelled.parse().ok()?;

@@ -3192,8 +3192,12 @@ pub trait Store: Send + Sync {
     fn forget(&self, session: &Deletable) -> Result<Replaced, StoreError>;
     /// `name`'s own directory for temporary files, made if missing. It
     /// outlives the session, and only [`remove_scratch`](Self::remove_scratch)
-    /// deletes it.
+    /// deletes it. The agent can change what is there, so a link in its place
+    /// is taken away.
     fn scratch(&self, name: &SessionName) -> Result<PathBuf, StoreError>;
+    /// Keeps the conversation handed over to `name` in its scratch directory
+    /// and gives the file. A link the agent left there is replaced.
+    fn save_handoff(&self, name: &SessionName, markdown: &str) -> Result<PathBuf, StoreError>;
     /// `name`'s scratch directory if one has been made, never making one, so
     /// a read can't bring back one that removal deleted.
     fn existing_scratch(&self, name: &SessionName) -> Result<Option<PathBuf>, StoreError>;

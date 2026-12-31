@@ -272,20 +272,13 @@ fn save_handoff(
     from_label: &str,
     history: &ConversationHistory,
 ) -> Option<PathBuf> {
-    let scratch = svc
+    let saved = svc
         .store
-        .scratch(name)
+        .save_handoff(name, &handoff::markdown(from_label, history));
+    saved
         .inspect_err(|e| {
             svc.store
-                .note(&format!("{name}: no scratch directory for handoff: {e}"));
+                .note(&format!("{name}: couldn't write handoff transcript: {e}"));
         })
-        .ok()?;
-    let path = scratch.join("handoff.md");
-    let content = handoff::markdown(from_label, history);
-    if let Err(e) = std::fs::write(&path, content) {
-        svc.store
-            .note(&format!("{name}: couldn't write handoff transcript: {e}"));
-        return None;
-    }
-    Some(path)
+        .ok()
 }
