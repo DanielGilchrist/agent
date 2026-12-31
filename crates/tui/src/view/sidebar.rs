@@ -20,7 +20,7 @@ use agent_core::ports::{
 use agent_core::revision::Commit;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
@@ -28,8 +28,8 @@ use unicode_width::UnicodeWidthStr;
 use super::{
     COMMAND_GLYPH, NAME_MIN, accent, ago, at_least, bold, dim, error, fit, glyph, justify,
     line_width, name_style, nothing_listed, palette, panel, put_beside, repo_heading, scroll,
-    sidebar_count, sidebar_focused, sidebar_title, spinner, success, truncate_end, truncate_start,
-    warning, with_others_open,
+    selected_tab, selected_tab_elsewhere, sidebar_count, sidebar_focused, sidebar_title, spinner,
+    success, truncate_end, truncate_start, unselected_tab, warning, with_others_open,
 };
 use crate::branches::{self, Standing};
 use crate::cause::Cause;
@@ -2676,6 +2676,7 @@ fn tab_spans<T: Copy + PartialEq, const N: usize>(
     prefix: &'static str,
     tabs: [(T, &str); N],
     active: T,
+    selected: Style,
     width: usize,
 ) -> Vec<Span<'static>> {
     let all =
@@ -2685,24 +2686,24 @@ fn tab_spans<T: Copy + PartialEq, const N: usize>(
             .into_iter()
             .find(|(t, _)| *t == active)
             .map_or_else(String::new, |(_, n)| n.to_string());
-        return vec![Span::raw(prefix), Span::styled(label, bold())];
+        return vec![Span::raw(prefix), Span::styled(label, selected)];
     }
     let mut title = vec![Span::raw(prefix)];
     for (i, (tab, name)) in tabs.into_iter().enumerate() {
         if i > 0 {
-            title.push(Span::styled(" · ", dim()));
+            title.push(Span::styled(" · ", unselected_tab()));
         }
         let style = if tab == active {
-            bold()
+            selected
         } else {
-            Style::new().fg(Color::Reset)
+            unselected_tab()
         };
         title.push(Span::styled(name.to_string(), style));
     }
     title
 }
 
-fn activity_tabs(tab: ActivityTab, width: usize) -> Vec<Span<'static>> {
+fn activity_tabs(tab: ActivityTab, selected: Style, width: usize) -> Vec<Span<'static>> {
     tab_spans(
         "[2] ",
         [
@@ -2710,14 +2711,14 @@ fn activity_tabs(tab: ActivityTab, width: usize) -> Vec<Span<'static>> {
             (ActivityTab::Commands, "Commands"),
         ],
         tab,
+        selected,
         width,
     )
 }
 
-/// `[3]` then its tabs as [1]'s title has them: the active one BOLD, a DIM
-/// `·` between. They all show while they fit `width`, else only the active
+/// `[3]` then its tabs as [1]'s title has them. They all show while they fit `width`, else only the active
 /// one, so moving the cursor never changes the form.
-fn changes_tabs(tab: ChangesTab, width: usize) -> Vec<Span<'static>> {
+fn changes_tabs(tab: ChangesTab, selected: Style, width: usize) -> Vec<Span<'static>> {
     tab_spans(
         "[3] ",
         [
@@ -2726,17 +2727,23 @@ fn changes_tabs(tab: ChangesTab, width: usize) -> Vec<Span<'static>> {
             (ChangesTab::Commits, "Commits"),
         ],
         tab,
+        selected,
         width,
     )
 }
 
 /// The tabs, then the active one's lines added and removed and how many of its
 /// files are shared, cut to `width`.
-fn counted_tabs(tab: ChangesTab, counted: Option<Counted>, width: usize) -> Vec<Span<'static>> {
+fn counted_tabs(
+    tab: ChangesTab,
+    counted: Option<Counted>,
+    selected: Style,
+    width: usize,
+) -> Vec<Span<'static>> {
     let (added, removed) = counted.map_or_else(Default::default, |c| {
         counts_text(c.diff.added, c.diff.removed)
     });
-    let mut title = changes_tabs(tab, width);
+    let mut title = changes_tabs(tab, selected, width);
     for (count, colour) in [(added, palette().success), (removed, palette().error)] {
         if !count.is_empty() {
             title.push(Span::raw(" "));
@@ -2865,15 +2872,15 @@ pub(super) fn status_line(m: &Model, entry: &Entry, width: usize) -> Vec<Span<'s
 /// the name and time show.
 const GIST_MIN: usize = 14;
 
-fn changes_title_spans(changes: ChangesTitle, width: usize) -> Vec<Span<'static>> {
+fn changes_title_spans(changes: ChangesTitle, selected: Style, width: usize) -> Vec<Span<'static>> {
     match changes {
-        ChangesTitle::NoRepo => vec![Span::raw("[3] "), Span::styled("Files", bold())],
-        ChangesTitle::Tabs { tab, counted } => counted_tabs(tab, counted, width),
+        ChangesTitle::NoRepo => vec![Span::raw("[3] "), Span::styled("Files", selected)],
+        ChangesTitle::Tabs { tab, counted } => counted_tabs(tab, counted, selected, width),
         ChangesTitle::Drill { label, diff } => {
             let mut spans = vec![
                 Span::raw("[3] "),
-                Span::styled("← ", dim()),
-                Span::styled(label, bold()),
+                Span::styled("← ", unselected_tab()),
+                Span::styled(label, selected),
             ];
             if let Some(diff) = diff {
                 let (added, removed) = counts_text(diff.added, diff.removed);
@@ -2894,10 +2901,17 @@ fn changes_title_spans(changes: ChangesTitle, width: usize) -> Vec<Span<'static>
 pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, area: Rect, border: Style, out: &mut Drawn) {
     let nav = sidebar_focused(m);
     let style_of = |focused: bool| if focused { border } else { dim() };
+    let tab_of = |focused: bool| {
+        if nav && focused {
+            selected_tab()
+        } else {
+            selected_tab_elsewhere()
+        }
+    };
     let agents = matches!(m.panel, Focused::Agents);
     let agent = matches!(m.panel.list(), Listed::Agent { .. });
     let files = matches!(m.panel.list(), Listed::Changes { .. });
-    let title = sidebar_title(m, usize::from(area.width).saturating_sub(4));
+    let title = sidebar_title(m, tab_of(agents), usize::from(area.width).saturating_sub(4));
     let corner = sidebar_count(
         m,
         style_of(agents),
@@ -2930,14 +2944,14 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, area: Rect, border: Style, 
     frame.render_widget(Paragraph::new(laid.list.lines).block(list), laid.list.area);
     if let Some(Panel { area, lines }) = laid.agent {
         let width = usize::from(area.width).saturating_sub(4);
-        let title = activity_tabs(m.activity_tab, width);
+        let title = activity_tabs(m.activity_tab, tab_of(agent), width);
         let corner = laid.agent_count.corner(style_of(agent));
         let block = panel(title, corner, style_of(agent), nav && agent);
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
     if let Some((Panel { area, lines }, changes)) = laid.changes {
         let width = usize::from(area.width).saturating_sub(4);
-        let title = changes_title_spans(changes, width);
+        let title = changes_title_spans(changes, tab_of(files), width);
         let corner = laid.changes_count.corner(style_of(files));
         let block = panel(title, corner, style_of(files), nav && files);
         frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -3340,7 +3354,7 @@ mod tests {
 
     #[test]
     fn changes_title_shows_all_three_tabs_while_they_fit_and_only_the_active_one_below_that() {
-        let title = |tab, width| text(&Line::from(changes_tabs(tab, width)));
+        let title = |tab, width| text(&Line::from(changes_tabs(tab, bold(), width)));
         assert_eq!(
             title(ChangesTab::Files, 40),
             "[3] Files · Branches · Commits"
@@ -3353,7 +3367,7 @@ mod tests {
         assert_eq!(title(ChangesTab::Branches, 29), "[3] Branches");
         assert_eq!(title(ChangesTab::Commits, 29), "[3] Commits");
         let bold_of = |tab| {
-            changes_tabs(tab, 40)
+            changes_tabs(tab, bold(), 40)
                 .into_iter()
                 .filter(|s| s.style.add_modifier.contains(Modifier::BOLD))
                 .map(|s| s.content.to_string())
@@ -4047,6 +4061,72 @@ mod tests {
         }
     }
 
+    /// The selected tab of each panel, and one that isn't selected.
+    const TITLES: [(&str, &str, &str); 3] = [
+        ("[1]", "Agents", "Pinned"),
+        ("[2]", "Activity", "Commands"),
+        ("[3]", "Files", "Branches"),
+    ];
+
+    #[test]
+    fn only_the_selected_tab_of_the_panel_with_the_keys_has_the_accent() {
+        use crate::model::Origin;
+        use crate::palette::Secondary;
+        use ratatui::style::Color;
+        let dims = [Secondary::Faint, Secondary::Colour(Color::Rgb(1, 2, 3))];
+        for dim in dims {
+            let mut m = fleet(8);
+            m.palette.dim = dim;
+            m.show_view(Tab::Overview);
+            m.set_cursor(Cursor::Entry(name("obs-layout-4")));
+            for (focus, at) in [
+                (Focused::Agents, Some("[1]")),
+                (Focused::activity(), Some("[2]")),
+                (Focused::Changes { file: 0 }, Some("[3]")),
+                (Focused::Main(Origin::Changes { file: 0 }, None), None),
+            ] {
+                m.panel = focus;
+                let terminal = render(&mut m, (200, 50));
+                let look = |panel: &str, word: &str| {
+                    let rows = screen(&terminal);
+                    let (y, row) = rows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, row)| row.contains(panel))
+                        .unwrap_or_else(|| panic!("{panel} in\n{}", rows.join("\n")));
+                    let at = row.find(word).unwrap_or_else(|| panic!("{word} in {row}"));
+                    let x = row[..at].width();
+                    let cell = &terminal.backend().buffer()[(
+                        u16::try_from(x).expect("fits"),
+                        u16::try_from(y).expect("fits"),
+                    )];
+                    (cell.fg, cell.modifier)
+                };
+                for (panel, selected, other) in TITLES {
+                    let expected = if at == Some(panel) {
+                        m.palette.accent
+                    } else {
+                        Color::Reset
+                    };
+                    assert_eq!(
+                        look(panel, selected),
+                        (expected, Modifier::BOLD),
+                        "{selected} with the keys in {at:?}, {dim:?}"
+                    );
+                    let secondary = match dim {
+                        Secondary::Faint => (Color::Reset, Modifier::DIM),
+                        Secondary::Colour(colour) => (colour, Modifier::empty()),
+                    };
+                    assert_eq!(
+                        look(panel, other),
+                        secondary,
+                        "{other} with the keys in {at:?}, {dim:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_title_strip_follows_the_width_not_the_selection() {
         let mut m = fleet(8);
@@ -4055,27 +4135,36 @@ mod tests {
             |spans: &[Span<'_>]| spans.iter().map(|s| s.content.as_ref()).collect::<String>();
         assert_eq!(m.needs_you().len(), 3);
         assert_eq!(
-            text(&super::super::sidebar_title(&m, 40)),
+            text(&super::super::sidebar_title(&m, bold(), 40)),
             "[1] helpcentre0"
         );
         assert_eq!(
-            text(&super::super::sidebar_title(&m, 41)),
+            text(&super::super::sidebar_title(&m, bold(), 41)),
             "[1] Inbox 3 · Agents · helpcent… · Pinned"
         );
         assert_eq!(
-            text(&super::super::sidebar_title(&m, 43)),
+            text(&super::super::sidebar_title(&m, bold(), 43)),
             "[1] Inbox 3 · Agents · helpcentre0 · Pinned"
         );
         m.show_view(Tab::Overview);
-        assert_eq!(text(&super::super::sidebar_title(&m, 40)), "[1] Agents");
+        assert_eq!(
+            text(&super::super::sidebar_title(&m, bold(), 40)),
+            "[1] Agents"
+        );
         m.show_view(Tab::Pinned);
-        assert_eq!(text(&super::super::sidebar_title(&m, 40)), "[1] Pinned");
+        assert_eq!(
+            text(&super::super::sidebar_title(&m, bold(), 40)),
+            "[1] Pinned"
+        );
         m.show_view(Tab::NeedsYou);
-        assert_eq!(text(&super::super::sidebar_title(&m, 40)), "[1] Inbox 3");
+        assert_eq!(
+            text(&super::super::sidebar_title(&m, bold(), 40)),
+            "[1] Inbox 3"
+        );
         for width in [40, 41, 43] {
-            let before = text(&super::super::sidebar_title(&m, width)).contains('·');
+            let before = text(&super::super::sidebar_title(&m, bold(), width)).contains('·');
             m.set_cursor(Cursor::Entry(name("agent-tui1")));
-            let after = text(&super::super::sidebar_title(&m, width)).contains('·');
+            let after = text(&super::super::sidebar_title(&m, bold(), width)).contains('·');
             assert_eq!(before, after, "{width} wide");
         }
     }
@@ -13162,6 +13251,7 @@ mod tests {
                         },
                         _ => panic!("expected drill title"),
                     },
+                    bold(),
                     40
                 ))),
                 "[3] ← stack-tip"
@@ -13192,11 +13282,19 @@ mod tests {
             use std::time::Duration;
 
             assert_eq!(
-                text(&Line::from(activity_tabs(ActivityTab::Activity, 40))),
+                text(&Line::from(activity_tabs(
+                    ActivityTab::Activity,
+                    bold(),
+                    40
+                ))),
                 "[2] Activity · Commands"
             );
             assert_eq!(
-                text(&Line::from(activity_tabs(ActivityTab::Commands, 18))),
+                text(&Line::from(activity_tabs(
+                    ActivityTab::Commands,
+                    bold(),
+                    18
+                ))),
                 "[2] Commands"
             );
 
@@ -13272,6 +13370,7 @@ mod tests {
                         tab: ChangesTab::Branches,
                         counted: None,
                     },
+                    bold(),
                     40
                 ))),
                 "[3] Files · Branches · Commits"
@@ -13282,12 +13381,17 @@ mod tests {
                         tab: ChangesTab::Commits,
                         counted: None,
                     },
+                    bold(),
                     24
                 ))),
                 "[3] Commits"
             );
             assert_eq!(
-                text(&Line::from(changes_title_spans(ChangesTitle::NoRepo, 40))),
+                text(&Line::from(changes_title_spans(
+                    ChangesTitle::NoRepo,
+                    bold(),
+                    40
+                ))),
                 "[3] Files"
             );
         }

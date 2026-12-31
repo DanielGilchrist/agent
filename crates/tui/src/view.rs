@@ -552,16 +552,33 @@ fn repo_heading(repo: &Repo) -> Cow<'_, str> {
     })
 }
 
+/// The selected tab of the panel that has the keys.
+fn selected_tab() -> Style {
+    accent().patch(bold())
+}
+
+/// The selected tab of any other panel. Its title is drawn over a DIM border,
+/// so the dimming is taken off.
+fn selected_tab_elsewhere() -> Style {
+    bold().fg(Color::Reset).remove_modifier(Modifier::DIM)
+}
+
+/// Starts from the default colour, since a title is drawn over its border,
+/// which has the accent in the panel that has the keys.
+fn unselected_tab() -> Style {
+    Style::new().fg(Color::Reset).patch(dim())
+}
+
 /// `Inbox`, `Agents`, `Pinned` and the three ` · ` between the four tabs.
 fn fixed_tabs() -> usize {
     "Inbox".len() + says("Agents").width() + "Pinned".len() + 3 * " · ".width()
 }
 
-/// `[1]` then the tabs, lazygit-style: the active one BOLD, the others
-/// plain with a DIM `·` between. The form follows the width alone, so
+/// `[1]` then the tabs: the active one as `selected`, the others DIM with a
+/// `·` between. The form follows the width alone, so
 /// moving the cursor never flips it: below the least width
 /// that holds every tab only the active one shows, and above it the repo name yields to fit.
-fn sidebar_title(m: &Model, width: usize) -> Vec<Span<'static>> {
+fn sidebar_title(m: &Model, selected: Style, width: usize) -> Vec<Span<'static>> {
     let Some(_) = m.snapshot() else {
         return vec![Span::raw("[1] "), Span::styled("Loading…", dim())];
     };
@@ -580,7 +597,7 @@ fn sidebar_title(m: &Model, width: usize) -> Vec<Span<'static>> {
         let mut title = vec![Span::raw("[1]")];
         if let Some(active) = name(m.view.tab(), width.saturating_sub(4)) {
             title.push(Span::raw(" "));
-            title.push(Span::styled(active, bold()));
+            title.push(Span::styled(active, selected));
         }
         return title;
     }
@@ -591,14 +608,12 @@ fn sidebar_title(m: &Model, width: usize) -> Vec<Span<'static>> {
     };
     for (i, tab) in Tab::ALL.into_iter().enumerate() {
         if i > 0 {
-            tabs.push(Span::styled(" · ", dim()));
+            tabs.push(Span::styled(" · ", unselected_tab()));
         }
-        // An explicit default colour keeps the inactive tabs out of the
-        // focused panel's accent, which would read them as one title.
         let style = if tab == m.view.tab() {
-            bold()
+            selected
         } else {
-            Style::new().fg(Color::Reset)
+            unselected_tab()
         };
         let room = width.saturating_sub(4 + fixed + counted).max(1);
         tabs.extend(name(tab, room).map(|n| Span::styled(n, style)));

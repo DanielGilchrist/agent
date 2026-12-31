@@ -29,7 +29,7 @@ Three panels are stacked on the left and one fills the right.
 
 - The left panels are lists that pick what [0] shows. Anything long to read goes in [0].
 - The left panels keep balanced default proportions when their items fit, so switching focus doesn't jump empty or short panels. When the focused panel's list overflows its default height, it expands only as much as needed (up to a cap), borrowing spare space from shorter unfocused panels first. Entering [0] keeps the panel it came from expanded. For an agent with no repo, [3] stays at one line so [1] and [2] take the room.
-- The panel that has the keys has the accent border. All are dim while an overlay is open.
+- The panel that has the keys has the accent border, and its selected tab is bold in the accent. The selected tab of any other panel is bold in the default colour, and tabs that aren't selected are dim. All borders are dim while an overlay is open.
 - A panel with nothing to list stays, with one line saying why.
 - A group in [1] that doesn't fit folds until the cursor enters it. One collapsed with `-` stays collapsed until `=` expands it, across restarts of the TUI, and only the row the cursor is on shows in it.
 - The agent's terminal keeps its size whatever [0] shows. Only the window size and the full width keys resize it.
