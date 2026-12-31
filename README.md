@@ -252,7 +252,7 @@ success = "green"
 Each is `#rrggbb`, `default` or one of your terminal's colours, like `cyan` or `bright-cyan`. `dim` can also be `faint`. Setting `NO_COLOR` turns colour off.
 
 ### Forge
-Pull request, CI check and review thread lookups run through `gh` when available. To turn them off completely
+Pull requests, CI checks and review threads are looked up in the background through `gh`, when you have it. To turn that off
 ```toml
 [forge]
 enabled = false
