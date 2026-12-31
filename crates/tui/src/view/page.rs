@@ -27,7 +27,7 @@ use super::{
     accent, age, ago, bold, dim, error, fit, justify, line_width, repo_heading, spinner, success,
     truncate_end, truncate_start, warning, with_others_open, wrap,
 };
-use crate::branches::{BranchRow, MergedParent, OwnedBranch, Unbased, Work};
+use crate::branches::{BranchTree, MergedParent, MissingBranch, OwnedBranch, Unbased, Work};
 use crate::cause::Cause;
 use crate::document::{
     BranchKey, CommitKey, DiffKey, Doc, FolderDocs, FolderKey, Hover, Key, Laid, Placed, Resolved,
@@ -138,6 +138,7 @@ pub(super) fn page(m: &Model, area: Rect, width: usize, border: Style) -> Option
         Hover::RangeDiff(key) => range_diff_body(m, key, columns, budget),
         Hover::RangeBranch(key) => range_branch_body(m, key, columns),
         Hover::Unbased(_, branch, why) => unbased_body(branch, why),
+        Hover::Missing(_, missing) => missing_body(missing),
         Hover::Activity(name) => activity_body(m, name, columns, height)?,
         Hover::Subagent(name, id) => log_body(m, name, id, columns, budget),
         Hover::Command(name, id) => command_body(m, name, id, columns, budget)?,
@@ -490,6 +491,14 @@ fn unbased_body(branch: &BranchName, why: &Unbased) -> Body {
     Body::built(title, vec![nothing_to_compare()])
 }
 
+fn missing_body(missing: &MissingBranch) -> Body {
+    let title = vec![
+        Span::raw("[0] "),
+        Span::styled(missing.name.to_string(), bold()),
+    ];
+    Body::built(title, vec![Line::styled(format!(" {missing}"), dim())])
+}
+
 fn nothing_to_compare() -> Line<'static> {
     Line::styled(" nothing to compare with", dim())
 }
@@ -728,7 +737,7 @@ fn branch_body(m: &Model, key: &BranchKey, columns: usize) -> Body {
 #[derive(Default)]
 struct BranchHeader<'a> {
     pr: Option<&'a BranchPullRequest>,
-    /// None when it isn't listed, or the header is of a whole stack.
+    /// None when it isn't listed.
     branch: Option<OwnedBranch>,
     stack: Vec<(OwnedBranch, Option<&'a BranchPullRequest>)>,
     checks: Option<&'a ChecksLoad>,
@@ -737,17 +746,12 @@ struct BranchHeader<'a> {
 fn stack_branches<'a>(
     m: &'a Model,
     repo: &agent_core::paths::RepoRoot,
-    rows: &[BranchRow],
+    tree: &BranchTree,
 ) -> Vec<(OwnedBranch, Option<&'a BranchPullRequest>)> {
-    let branches: Vec<(OwnedBranch, Option<&'a BranchPullRequest>)> = rows
-        .iter()
-        .filter_map(|row| match row {
-            BranchRow::Branch(b) => {
-                let pr = m.pulls.for_branch(repo, &b.name);
-                Some((b.clone(), pr))
-            }
-            BranchRow::Stack { .. } => None,
-        })
+    let branches: Vec<(OwnedBranch, Option<&'a BranchPullRequest>)> = tree
+        .branches()
+        .into_iter()
+        .map(|b| (b.clone(), m.pulls.for_branch(repo, &b.name)))
         .collect();
     if branches.len() > 1 {
         branches
@@ -763,17 +767,14 @@ fn branch_header_for_head<'a>(m: &'a Model, key: &BranchKey) -> BranchHeader<'a>
     let Some(root) = repo.key().root() else {
         return BranchHeader::default();
     };
-    let rows = m.branch_rows(entry);
-    let owned = rows.iter().find_map(|row| match row {
-        BranchRow::Branch(b) if b.is_head => Some(b.clone()),
-        _ => None,
-    });
+    let tree = m.branch_tree(entry);
+    let owned = tree.and_then(BranchTree::head).cloned();
     let pr = owned
         .as_ref()
         .map(|b| &b.name)
         .or_else(|| entry.head().and_then(Head::branch))
         .and_then(|b| m.pulls.for_branch(root, b));
-    let stack = stack_branches(m, root, &rows);
+    let stack = tree.map_or(Vec::new(), |tree| stack_branches(m, root, tree));
     let checks = pr.and_then(|p| m.pull_checks.get(&p.pr));
     BranchHeader {
         pr,
@@ -787,25 +788,19 @@ fn branch_header_for_range<'a>(
     m: &'a Model,
     hover: &crate::document::RangeBranchKey,
 ) -> BranchHeader<'a> {
-    let rows = m
+    let tree = m
         .snapshot()
         .and_then(|s| s.entry(&hover.agent))
-        .map(|(_, entry)| m.branch_rows(entry))
-        .unwrap_or_default();
-    let stack = stack_branches(m, &hover.repo, &rows);
-    let is_stack = rows
-        .iter()
-        .any(|row| matches!(row, BranchRow::Stack { range, .. } if *range == hover.range));
-    if is_stack {
+        .and_then(|(_, entry)| m.branch_tree(entry));
+    let stack = tree.map_or(Vec::new(), |tree| stack_branches(m, &hover.repo, tree));
+    let whole = tree.and_then(|t| t.whole_stack(&hover.range.head));
+    if whole.as_ref() == Some(&hover.range) {
         return BranchHeader {
             stack,
             ..BranchHeader::default()
         };
     }
-    let owned = rows.iter().find_map(|row| match row {
-        BranchRow::Branch(b) if b.name == hover.range.head => Some(b.clone()),
-        _ => None,
-    });
+    let owned = tree.and_then(|t| t.find(&hover.range.head)).cloned();
     let pr = owned
         .as_ref()
         .and_then(|b| m.pulls.for_branch(&hover.repo, &b.name))
@@ -829,7 +824,7 @@ fn pr_state_span(state: PullRequestState) -> Span<'static> {
         PullRequestState::Open(Maturity::Ready) => Span::styled("  open", success()),
         PullRequestState::Open(Maturity::Draft) => Span::styled("  draft", dim()),
         PullRequestState::Merged(_) => Span::styled("  merged", dim()),
-        PullRequestState::Closed => Span::styled("  closed", dim()),
+        PullRequestState::Closed(_) => Span::styled("  closed", dim()),
     }
 }
 
@@ -1106,7 +1101,7 @@ fn stack_pr_spans(pr: &BranchPullRequest) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(format!("  #{}", pr.pr.number), dim())];
     match pr.state {
         PullRequestState::Merged(_) => spans.push(Span::styled(" merged", dim())),
-        PullRequestState::Closed => spans.push(Span::styled(" closed", dim())),
+        PullRequestState::Closed(_) => spans.push(Span::styled(" closed", dim())),
         PullRequestState::Open(maturity) => {
             match maturity {
                 Maturity::Draft => spans.push(Span::styled(" draft", dim())),
@@ -1151,7 +1146,7 @@ fn append_stack_section(
         let row_idx = rows.len();
         let rail = if b.is_head {
             Span::styled("● ", accent())
-        } else if Work::of(*pr) == Work::Finished {
+        } else if b.work == Work::Finished {
             Span::styled("· ", dim())
         } else {
             Span::styled("○ ", dim())
@@ -2004,15 +1999,15 @@ mod tests {
     fn owned(name: &str, pulls: &[BranchPullRequest]) -> OwnedBranch {
         let head = name.parse().expect("parses");
         let refs = crate::fixtures::refs([name]);
-        let rows = crate::branches::build_rows(
+        let tree = BranchTree::build(
             Some(&head),
             &[],
             &refs,
             &std::collections::HashSet::new(),
             pulls,
         );
-        match rows.as_slice() {
-            [BranchRow::Branch(branch)] => branch.clone(),
+        match tree.branches().as_slice() {
+            [branch] => OwnedBranch::clone(branch),
             other => panic!("{other:?}"),
         }
     }
@@ -2256,12 +2251,12 @@ mod tests {
             (state(HeadSince::Moved), " ○ develop"),
             (state(HeadSince::Unmoved), " · develop"),
             (state(HeadSince::Gone), " · develop"),
-            (PullRequestState::Closed, " · develop"),
+            (PullRequestState::Closed(HeadSince::Unmoved), " · develop"),
         ] {
             let pr = test_pr(1, "develop", "main", state, None, None, "Release");
             let branch = OwnedBranch {
                 is_head: false,
-                ..owned("develop", &[])
+                ..owned("develop", std::slice::from_ref(&pr))
             };
             let header = BranchHeader {
                 stack: vec![(branch, Some(&pr))],

@@ -772,7 +772,7 @@ fn pull_spans(p: &BranchPullRequest, number: Style) -> Vec<Span<'static>> {
         PullRequestState::Open(agent_core::ports::Maturity::Ready) => None,
         PullRequestState::Open(agent_core::ports::Maturity::Draft) => Some(" draft"),
         PullRequestState::Merged(_) => Some(" merged"),
-        PullRequestState::Closed => Some(" closed"),
+        PullRequestState::Closed(_) => Some(" closed"),
     };
     std::iter::once(Span::styled(format!(" #{}", p.pr.number), number))
         .chain(state.map(|s| Span::styled(s, dim())))

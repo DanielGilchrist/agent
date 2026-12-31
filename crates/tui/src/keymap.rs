@@ -139,8 +139,19 @@ pub struct Situation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchTarget {
     None,
-    Stack,
-    Branch { is_head: bool, has_pr: bool },
+    /// The row the finished ones fold into.
+    Finished(Fold),
+    /// One that isn't the agent's.
+    Missing {
+        has_pr: bool,
+        stack: Option<Fold>,
+    },
+    Branch {
+        is_head: bool,
+        has_pr: bool,
+        /// Whether the stack or the finished branches it is in are folded.
+        within: Option<Fold>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -358,12 +369,47 @@ impl Situation {
     fn branch_has_pr(&self) -> bool {
         matches!(
             self.branch_target,
-            BranchTarget::Branch { has_pr: true, .. }
+            BranchTarget::Branch { has_pr: true, .. } | BranchTarget::Missing { has_pr: true, .. }
         )
     }
 
     fn changes_lists_files(&self) -> bool {
         self.changes_drilled || self.changes_tab == ChangesTab::Files
+    }
+
+    fn lists_branches(&self) -> bool {
+        self.lists_changes() && !self.changes_drilled && self.changes_tab == ChangesTab::Branches
+    }
+
+    /// What `⏎` does in [3] when it lists branches or commits.
+    fn drill_label(&self) -> Option<&'static str> {
+        match self.branch_target {
+            BranchTarget::Finished(Fold::Open) if self.lists_branches() => Some("collapse"),
+            BranchTarget::Finished(Fold::Closed)
+            | BranchTarget::Branch {
+                within: Some(Fold::Closed),
+                ..
+            }
+            | BranchTarget::Missing {
+                stack: Some(Fold::Closed),
+                ..
+            } if self.lists_branches() => Some("expand"),
+            BranchTarget::None
+            | BranchTarget::Finished(_)
+            | BranchTarget::Missing { .. }
+            | BranchTarget::Branch { .. } => (self.diff() || self.branch()).then_some("files"),
+        }
+    }
+
+    /// What `-` and `=` act on in [3] Branches.
+    fn branch_fold(&self) -> Option<Fold> {
+        match self.branch_target {
+            BranchTarget::Finished(fold) => Some(fold),
+            BranchTarget::Missing { stack: fold, .. }
+            | BranchTarget::Branch { within: fold, .. } => fold,
+            BranchTarget::None => None,
+        }
+        .filter(|_| self.lists_branches())
     }
 
     fn open_url_label(&self) -> Option<&'static str> {
@@ -513,14 +559,7 @@ impl Situation {
                 Tab::Pinned => "tab: pinned",
             },
             marked: m.marks().map(|marks| marks.count()),
-            branch_target: match m.selected_branch_row() {
-                None => BranchTarget::None,
-                Some(crate::branches::BranchRow::Stack { .. }) => BranchTarget::Stack,
-                Some(crate::branches::BranchRow::Branch(b)) => BranchTarget::Branch {
-                    is_head: b.is_head,
-                    has_pr: m.selected_branch_pr().is_some(),
-                },
-            },
+            branch_target: Self::branch_target(m),
         }
     }
 
@@ -555,7 +594,40 @@ impl Situation {
             Some(Hover::Activity(_)) => Reading::Activity(ActivityDoc::Hooks),
             Some(Hover::Subagent(..)) => Reading::Subagent,
             Some(Hover::Command(..)) => Reading::Command,
-            Some(Hover::Repo(_) | Hover::Unbased(..)) => Reading::Repo,
+            Some(Hover::Repo(_) | Hover::Unbased(..) | Hover::Missing(..)) => Reading::Repo,
+        }
+    }
+
+    fn branch_target(m: &Model) -> BranchTarget {
+        use crate::branches::{BranchRow, Rung};
+
+        let within = m.branch_fold().map(|(_, fold)| fold);
+        let has_pr = m.selected_branch_pr().is_some();
+        match m.selected_branch_row() {
+            None => BranchTarget::None,
+            Some(BranchRow::Finished { fold, .. }) => BranchTarget::Finished(fold),
+            Some(
+                BranchRow::Missing(..)
+                | BranchRow::Stack {
+                    lowest: Rung::Missing(_),
+                    ..
+                },
+            ) => BranchTarget::Missing {
+                has_pr,
+                stack: within,
+            },
+            Some(
+                BranchRow::Trunk(b)
+                | BranchRow::Branch(b, _)
+                | BranchRow::Stack {
+                    lowest: Rung::Owned(b),
+                    ..
+                },
+            ) => BranchTarget::Branch {
+                is_head: b.is_head,
+                has_pr,
+                within,
+            },
         }
     }
 
@@ -883,10 +955,10 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["⏎"],
         LISTS,
-        RankBy(|s| s.hover().then_some(9)),
+        RankBy(|s| (s.hover() || s.drill_label().is_some()).then_some(9)),
         By(|s| {
             if s.ctx == Ctx::Changes && !s.changes_lists_files() {
-                return s.hover().then_some("files");
+                return s.drill_label();
             }
             match s.folder() {
                 Some(Fold::Open) if s.ctx == Ctx::Changes => Some("collapse"),
@@ -894,9 +966,15 @@ pub const BINDINGS: &[Binding] = &[
                 _ => s.hover().then_some("open"),
             }
         }),
-        "Open the item under the cursor in [0] and move the keys there: the activity, a subagent's transcript, or a diff. In [3] Branches or Commits, ⏎ drills into that target's changed files (Esc pops back) and 0 focuses [0]. On a folder in [3] it collapses or expands the folder, and 0 opens its file list.",
-    )
-    .with(&["0"]),
+        "Open the item under the cursor in [0] and move the keys there: the activity, a subagent's transcript, or a diff. In [3] Branches or Commits it drills into that target's changed files, and Esc pops back. On a folder in [3], a folded stack or the finished branches it expands or collapses them.",
+    ),
+    Binding::new(
+        &["0"],
+        LISTS,
+        Hidden,
+        By(|s| s.hover().then_some("open in [0]")),
+        "Move the keys to [0], which shows what is under the cursor: a folder's files, a branch or a commit too.",
+    ),
     Binding::new(
         &["⏎"],
         Ctxs::of(&[Ctx::Peek]),
@@ -969,6 +1047,20 @@ pub const BINDINGS: &[Binding] = &[
                 .then_some("fold all / unfold all")
         }),
         "Collapse every folder in [3], or expand them all.",
+    ),
+    Binding::new(
+        &["-"],
+        Ctxs::of(&[Ctx::Changes]),
+        Hidden,
+        By(|s| (s.branch_fold() == Some(Fold::Open)).then_some("collapse")),
+        "Collapse the stack you are in to its lowest branch, which says how many are on top of it, how many of them all need work (!) and how many have checks running (~). Among the finished branches it collapses those.",
+    ),
+    Binding::new(
+        &["="],
+        Ctxs::of(&[Ctx::Changes]),
+        Hidden,
+        By(|s| (s.branch_fold() == Some(Fold::Closed)).then_some("expand")),
+        "Expand the collapsed stack or the finished branches.",
     ),
     Binding::new(
         &["y"],
@@ -1128,7 +1220,7 @@ pub const BINDINGS: &[Binding] = &[
         Ctxs::of(&[Ctx::Changes]),
         RankBy(|s| (s.lists_changes() && !s.changes_drilled).then_some(4)),
         By(|s| (s.lists_changes() && !s.changes_drilled).then_some(s.next_changes_tab)),
-        "Cycle [3]'s tabs: Files (uncommitted working-tree files), Branches (owned branches, stacks and PR status) and Commits (commits on the selected branch or stack).",
+        "Cycle [3]'s tabs: Files (uncommitted working-tree files), Branches (owned branches as they were started from each other, with PR status) and Commits (commits on the selected branch).",
     ),
     Binding::new(
         &["[", "]"],
@@ -1603,6 +1695,7 @@ mod tests {
             branch_target: BranchTarget::Branch {
                 is_head: true,
                 has_pr: true,
+                within: None,
             },
         }
     }

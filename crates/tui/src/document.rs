@@ -14,7 +14,7 @@ use agent_core::ports::{BranchLog, Change, Compared, DiffBase, FileDiff};
 use agent_core::revision::{BranchRange, Commit, CommitSha, DiffRange};
 use ratatui::text::Line;
 
-use crate::branches::Unbased;
+use crate::branches::{MissingBranch, Unbased};
 use crate::cause::Cause;
 use crate::review::LineInfo;
 use crate::track::FactsEpoch;
@@ -254,6 +254,8 @@ pub enum Hover {
     RangeBranch(RangeBranchKey),
     /// A branch with nothing to compare it with.
     Unbased(SessionName, BranchName, Unbased),
+    /// A branch another is on, which isn't the agent's.
+    Missing(SessionName, MissingBranch),
     /// [2]'s activity row.
     Activity(SessionName),
     /// A subagent row in [2].
@@ -293,7 +295,10 @@ impl Hover {
                 key.change.path.clone(),
             ),
             Self::RangeBranch(key) => Item::RangeBranch(key.agent.clone(), key.range.clone()),
-            Self::Unbased(name, branch, _) => Item::Unbased(name.clone(), branch.clone()),
+            Self::Unbased(name, branch, _)
+            | Self::Missing(name, MissingBranch { name: branch, .. }) => {
+                Item::Unbased(name.clone(), branch.clone())
+            }
             Self::Activity(name) => Item::Activity(name.clone()),
             Self::Subagent(name, id) => Item::Subagent(name.clone(), id.clone()),
             Self::Command(name, id) => Item::Command(name.clone(), id.clone()),
@@ -311,6 +316,7 @@ impl Hover {
             Self::RangeDiff(key) => Some(Key::RangeDiff(key.clone())),
             Self::RangeBranch(key) => Some(Key::RangeBranch(key.clone())),
             Self::Unbased(..)
+            | Self::Missing(..)
             | Self::Activity(_)
             | Self::Subagent(..)
             | Self::Command(..)

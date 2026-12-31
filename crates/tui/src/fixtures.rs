@@ -1120,6 +1120,18 @@ pub fn set_refs(m: &mut Model, root: &agent_core::paths::RepoRoot, refs: crate::
     let mut load = crate::model::RefsLoad::asked(m.snapshots);
     load.answered(Ok(refs));
     m.repo_refs.insert(root.clone(), load);
+    m.refresh_branches();
+}
+
+/// Puts the cursor of [3] Branches on `branch`, which is listed.
+pub fn point_at_branch(m: &mut Model, branch: &str) {
+    m.refresh_branches();
+    let list = m.branch_list(m.selected_entry().expect("an agent"));
+    let row = list
+        .rows
+        .iter()
+        .position(|row| row.name().is_some_and(|b| b.as_str() == branch));
+    m.set_branch_row(row.expect("listed"));
 }
 
 pub fn origin_main() -> agent_core::revision::BranchBase {

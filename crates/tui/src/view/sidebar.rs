@@ -12,7 +12,8 @@ use std::time::SystemTime;
 
 use agent_core::activity::{Activity, Liveness, Subagent, Talk, TaskId};
 use agent_core::model::{Called, Entry, EntryKind, Head, Repo, RepoKey, Snapshot};
-use agent_core::names::SessionName;
+use agent_core::names::{BranchName, SessionName};
+use agent_core::paths::RepoRoot;
 use agent_core::ports::{
     ChecksRollup, Compared, DiffStat, Edit, FileState, Maturity, PullRequestState, ReviewDecision,
     WorktreeFacts,
@@ -31,7 +32,7 @@ use super::{
     selected_tab, selected_tab_elsewhere, sidebar_count, sidebar_focused, sidebar_title, spinner,
     success, truncate_end, truncate_start, unselected_tab, warning, with_others_open,
 };
-use crate::branches::{self, Standing};
+use crate::branches::{self, Arm, Away, BranchRow, Heading, OwnedBranch, Room, Standing};
 use crate::cause::Cause;
 use crate::model::{
     ActivityHit, ActivityRow, ActivityTab, AgentStatus, BranchView, ChangesDrill, ChangesTab,
@@ -676,10 +677,7 @@ impl<'m> Deck<'m> {
             repo_heading(repo).into_owned(),
             if selected { bold() } else { Style::new() },
         );
-        let arrow = match fold {
-            Fold::Open => "▾ ",
-            Fold::Closed => "▸ ",
-        };
+        let arrow = fold.arrow();
         let mut right = glyph_counts(&[&waiting[..], &settled[..]].concat());
         if self
             .content
@@ -918,16 +916,20 @@ fn time_in_state(status: &AgentStatus, now: SystemTime) -> Vec<Span<'static>> {
 
 /// Each nonzero count after its glyph, two spaces apart: `◆ 1  ● 2`.
 fn glyph_counts(counts: &[(usize, &'static str, Style)]) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    for (n, glyph, style) in counts {
-        if *n > 0 {
-            if !spans.is_empty() {
-                spans.push(Span::raw("  "));
-            }
-            spans.push(Span::styled(format!("{glyph} {n}"), *style));
+    let counted = counts.iter().filter(|(n, ..)| *n > 0);
+    apart(counted.map(|(n, glyph, style)| Span::styled(format!("{glyph} {n}"), *style)))
+}
+
+/// `spans` with two spaces between them.
+fn apart(spans: impl IntoIterator<Item = Span<'static>>) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    for span in spans {
+        if !out.is_empty() {
+            out.push(Span::raw("  "));
         }
+        out.push(span);
     }
-    spans
+    out
 }
 
 /// A collapsed repo's agents by what their glyph would say: those that need
@@ -1358,7 +1360,7 @@ impl PrStatus {
                 branches::Work::Finished => Self::Merged,
                 branches::Work::Open => Self::MovedOn,
             },
-            PullRequestState::Closed => Self::Closed,
+            PullRequestState::Closed(_) => Self::Closed,
             PullRequestState::Open(maturity) => {
                 if pr.checks == Some(ChecksRollup::Failing) {
                     Self::Failing
@@ -1409,25 +1411,21 @@ impl PrStatus {
         }
     }
 
-    fn branch_right(self, n: u64, form: Form) -> Vec<Span<'static>> {
-        let narrow = form == Form::Short;
-        let (word, style, num_style) = match self {
-            Self::Merged => ("merged", dim(), dim().add_modifier(Modifier::CROSSED_OUT)),
-            Self::MovedOn => ("merged", dim(), dim()),
-            Self::Closed => ("closed", dim(), dim().add_modifier(Modifier::CROSSED_OUT)),
-            Self::Failing => ("fail", error().add_modifier(Modifier::BOLD), dim()),
-            Self::ChangesRequested => (if narrow { "chg" } else { "changes" }, error(), dim()),
-            Self::Restack => ("restack", warning().add_modifier(Modifier::BOLD), dim()),
-            Self::Pending => (if narrow { "pend" } else { "pending" }, warning(), dim()),
-            Self::Approved => (if narrow { "appr" } else { "approved" }, success(), dim()),
-            Self::Passing => ("pass", success(), dim()),
-            Self::Draft => ("draft", dim(), dim()),
-            Self::Open => ("open", dim(), dim()),
-        };
-        vec![
-            Span::styled(format!("#{n} "), num_style),
-            Span::styled(word, style),
-        ]
+    /// As it is beside its branch, where a word says how it ended.
+    fn branch_mark(self, n: u64) -> Span<'static> {
+        match self {
+            Self::Merged => Span::styled(format!("#{n} merged"), dim()),
+            Self::Closed => Span::styled(format!("#{n} closed"), dim()),
+            Self::MovedOn
+            | Self::Failing
+            | Self::ChangesRequested
+            | Self::Restack
+            | Self::Pending
+            | Self::Approved
+            | Self::Passing
+            | Self::Draft
+            | Self::Open => self.badge_span(n),
+        }
     }
 }
 
@@ -1442,20 +1440,13 @@ fn pr_badge_spans(m: &Model, entry: &Entry) -> Vec<Span<'static>> {
     else {
         return Vec::new();
     };
-    if m.repo_refs(root).is_none() {
+    let Some(tree) = m.branch_tree(entry) else {
         let head = entry.head().and_then(agent_core::model::Head::branch);
         let pr = head.and_then(|branch| m.pulls.for_branch(root, branch));
         let badge = pr.map(|pr| PrStatus::of(pr, None).badge_span(pr.pr.number));
         return badge.into_iter().collect();
-    }
-    let branches: Vec<_> = m
-        .branch_rows(entry)
-        .into_iter()
-        .filter_map(|row| match row {
-            crate::branches::BranchRow::Branch(b) => Some(b),
-            crate::branches::BranchRow::Stack { .. } => None,
-        })
-        .collect();
+    };
+    let branches = tree.branches();
     let best = branches
         .iter()
         .filter_map(|b| {
@@ -1782,7 +1773,7 @@ fn changes_content_rows(m: &Model, entry: &Entry) -> usize {
     }
     match m.changes_tab() {
         ChangesTab::Files => m.change_list().len().max(1),
-        ChangesTab::Branches => m.branch_rows(entry).len().max(1),
+        ChangesTab::Branches => m.branch_list_in(entry, Room::Any).height().max(1),
         ChangesTab::Commits => m.branch_commits(entry).map_or(1, |c| c.len().max(1)),
     }
 }
@@ -2140,43 +2131,93 @@ fn lower_panels(
     }
 }
 
-fn branch_pr_right(
-    pr: &agent_core::ports::BranchPullRequest,
-    standing: &Standing,
-    form: Form,
-) -> Vec<Span<'static>> {
-    PrStatus::of(pr, Some(standing)).branch_right(pr.pr.number, form)
+/// What to look at first in what is checked out, beside its name when there
+/// is room.
+fn checked_out_facts(m: &Model, entry: &Entry) -> Option<Span<'static>> {
+    let Some(Ok(facts)) = m.facts(entry.name()) else {
+        return None;
+    };
+    if facts.dirty() > 0 {
+        Some(Span::styled(format!("dirty {}", facts.dirty()), warning()))
+    } else if facts.ahead > 0 {
+        Some(Span::styled(format!("ahead {}", facts.ahead), dim()))
+    } else {
+        None
+    }
 }
 
-fn branch_local_right(
+fn branch_mark(m: &Model, root: Option<&RepoRoot>, branch: &BranchName) -> Option<Span<'static>> {
+    let root = root?;
+    let Some(pr) = m.pulls.for_branch(root, branch) else {
+        let none = m.pulls.has_none_for(root, branch);
+        return none.then(|| Span::styled("no PR", dim()));
+    };
+    Some(PrStatus::of(pr, None).branch_mark(pr.pr.number))
+}
+
+/// What is drawn before a name for its `arms`, at most `most` of them. When
+/// there are more, those nearest the trunk stay and its own does.
+fn hanging(arms: &[Arm], most: usize) -> String {
+    let drawn: Vec<&str> = arms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, arm)| match (arm, i + 1 == arms.len()) {
+            (Arm::Straight, _) => None,
+            (Arm::Listed, _) => Some("  "),
+            (Arm::Split, true) => Some("├─ "),
+            (Arm::Split, false) => Some("│  "),
+            (Arm::LastSplit, true) => Some("└─ "),
+            (Arm::LastSplit, false) => Some("   "),
+        })
+        .collect();
+    let (outer, own) = drawn.split_at(drawn.len().saturating_sub(1));
+    outer.iter().take(most - 1).chain(own).copied().collect()
+}
+
+/// How many of a folded stack's branches need work, then how many have
+/// checks running. A `✓` when every pull request in it passes.
+fn stack_right<'a>(
     m: &Model,
-    entry: &Entry,
-    branch: &crate::branches::OwnedBranch,
+    root: Option<&RepoRoot>,
+    branches: impl Iterator<Item = &'a OwnedBranch>,
 ) -> Vec<Span<'static>> {
-    if branch.is_head {
-        let Some(Ok(facts)) = m.facts(entry.name()) else {
-            return Vec::new();
-        };
-        if facts.dirty() > 0 {
-            vec![Span::styled(format!("dirty {}", facts.dirty()), warning())]
-        } else if facts.ahead > 0 {
-            vec![Span::styled(format!("ahead {}", facts.ahead), dim())]
-        } else {
-            vec![Span::styled("synced", dim())]
-        }
-    } else {
-        match branch.standing.base() {
-            Err(why) => vec![Span::styled(why.to_string(), dim())],
-            Ok(_) => Vec::new(),
+    let (mut needs_work, mut running, mut other, mut passing) = (0, 0, 0, 0);
+    for branch in branches.filter(|b| b.work == branches::Work::Open) {
+        let pr = root.and_then(|r| m.pulls.for_branch(r, &branch.name));
+        match pr.map(|pr| PrStatus::of(pr, None)) {
+            _ if branch.lost().is_some() => needs_work += 1,
+            Some(PrStatus::Failing | PrStatus::ChangesRequested) => needs_work += 1,
+            Some(PrStatus::Pending) => running += 1,
+            Some(PrStatus::Approved | PrStatus::Passing) => passing += 1,
+            Some(
+                PrStatus::Merged
+                | PrStatus::MovedOn
+                | PrStatus::Closed
+                | PrStatus::Restack
+                | PrStatus::Draft
+                | PrStatus::Open,
+            )
+            | None => other += 1,
         }
     }
+    let mut marks = Vec::new();
+    if needs_work > 0 {
+        marks.push(Span::styled(format!("{needs_work}!"), error()));
+    }
+    if running > 0 {
+        marks.push(Span::styled(format!("{running}~"), warning()));
+    }
+    if marks.is_empty() && other == 0 && passing > 0 {
+        marks.push(Span::styled("✓", success()));
+    }
+    marks
 }
 
 fn branch_row_line(
     deck: &Deck<'_>,
-    root: Option<&agent_core::paths::RepoRoot>,
+    root: Option<&RepoRoot>,
     entry: &Entry,
-    row: &crate::branches::BranchRow,
+    row: &BranchRow,
     selected: bool,
     focused_nav: bool,
 ) -> Line<'static> {
@@ -2186,36 +2227,80 @@ fn branch_row_line(
         (true, false) => Span::styled(GUTTER, dim()),
         (false, _) => Span::raw(" "),
     };
-    let mut line = match row {
-        crate::branches::BranchRow::Stack { open_count, .. } => {
-            let style = if selected { bold() } else { dim() };
-            let label = truncate_end(&format!("stack ({open_count} open)"), deck.content);
-            Line::from(vec![Span::styled(label, style)])
+    // A third of the row at most, so a name keeps some of it however deep
+    // the splits go.
+    let hanging = |arms: &[Arm]| hanging(arms, (deck.content / 9).max(1));
+    let mut more = String::new();
+    let (name, work, lines, right) = match row {
+        BranchRow::Trunk(b) => (&b.name, b.work, String::new(), Vec::new()),
+        BranchRow::Branch(b, arms) => {
+            let lost = b.lost().map(|l| Span::styled(l.word(), warning()));
+            let right = lost.into_iter().chain(branch_mark(m, root, &b.name));
+            (&b.name, b.work, hanging(arms), right.collect())
         }
-        crate::branches::BranchRow::Branch(b) => {
-            let pr = root.and_then(|r| m.pulls.for_branch(r, &b.name));
-            let finished = branches::Work::of(pr) == branches::Work::Finished;
-            let rail = if b.is_head {
-                Span::raw("● ")
-            } else if finished {
-                Span::styled("· ", dim())
-            } else {
-                Span::styled("○ ", dim())
+        BranchRow::Missing(missing, arms) => {
+            let mark = match missing.why {
+                Away::Unfetched => Some(Span::styled("not fetched", dim())),
+                Away::Merged | Away::Closed | Away::OnOrigin | Away::Elsewhere => {
+                    branch_mark(m, root, &missing.name)
+                }
             };
-            let name_style = match (finished, selected) {
-                (true, true) => dim().add_modifier(Modifier::BOLD),
-                (true, false) => dim(),
-                (false, true) => bold(),
-                (false, false) => Style::new(),
+            let right = mark.into_iter().collect();
+            let work = branches::Work::Finished;
+            (&missing.name, work, hanging(arms), right)
+        }
+        BranchRow::Stack { lowest, above, arm } => {
+            let all = lowest.owned().into_iter().chain(above);
+            let lines = match arm {
+                Arm::Split => "├▸ ",
+                Arm::LastSplit => "└▸ ",
+                Arm::Straight | Arm::Listed => "▸ ",
             };
-            let left = vec![rail, Span::styled(b.name.as_str().to_string(), name_style)];
-            let right = match pr {
-                Some(pr) => branch_pr_right(pr, &b.standing, deck.form),
-                None => branch_local_right(m, entry, b),
-            };
-            justify(left, right, deck.content)
+            more = format!(" +{}", above.len());
+            let right = stack_right(m, root, all);
+            let work = lowest.owned().map_or(branches::Work::Finished, |b| b.work);
+            (lowest.name(), work, lines.to_string(), right)
+        }
+        BranchRow::Finished { count, fold } => {
+            let style = if selected { bold() } else { dim() };
+            let said = truncate_end(
+                &format!("{count} finished"),
+                deck.content.saturating_sub(fold.arrow().width()),
+            );
+            return Line::from(vec![
+                gutter,
+                Span::styled(fold.arrow(), dim()),
+                Span::styled(said, style),
+            ]);
         }
     };
+    let name_style = match (work, selected) {
+        (branches::Work::Finished, true) => dim().add_modifier(Modifier::BOLD),
+        (branches::Work::Finished, false) => dim(),
+        (branches::Work::Open, true) => bold(),
+        (branches::Work::Open, false) => Style::new(),
+    };
+    let is_head = row.branch().is_some_and(|b| b.is_head);
+    let checked_out = if is_head {
+        Span::styled("* ", accent())
+    } else {
+        Span::raw("  ")
+    };
+    let name = name.as_str();
+    let beside = checked_out.width() + lines.width() + more.width() + 1;
+    let room = |right: &[Span<'_>]| deck.content.saturating_sub(beside + line_width(right));
+    let facts = checked_out_facts(m, entry).filter(|_| is_head);
+    let right = facts
+        .map(|facts| apart(std::iter::once(facts).chain(right.iter().cloned())))
+        .filter(|with| name.width() <= room(with))
+        .unwrap_or_else(|| apart(right));
+    let left = vec![
+        checked_out,
+        Span::styled(lines, dim()),
+        Span::styled(truncate_end(name, room(&right)), name_style),
+        Span::styled(more, dim()),
+    ];
+    let mut line = justify(left, right, deck.content);
     line.spans.insert(0, gutter);
     line
 }
@@ -2262,7 +2347,10 @@ fn commits_panel(
         let why = match (m.branch_log_error(entry), m.branch_view(entry)) {
             (Some(cause), _) => format!("git: {}", gist_of(&cause.says(m)).0),
             (None, BranchView::Unbased(_, why)) => why.to_string(),
-            (None, BranchView::Head | BranchView::Range(_)) => "reading commits…".to_string(),
+            (None, BranchView::Missing(missing)) => missing.to_string(),
+            (None, BranchView::Head | BranchView::Range(_) | BranchView::Finished) => {
+                "reading commits…".to_string()
+            }
         };
         return ChangesPanel {
             panel: Panel {
@@ -2336,8 +2424,9 @@ fn branches_tab_panel(
     title: ChangesTitle,
 ) -> ChangesPanel {
     let m = deck.m;
-    let branch_list = m.branch_rows(entry);
-    if branch_list.is_empty() {
+    let inside = usize::from(area.height).saturating_sub(2);
+    let list = m.branch_list_in(entry, Room::Rows(inside));
+    if list.rows.is_empty() {
         let unread = repo.key().root().filter(|root| m.repo_refs(root).is_none());
         let why = match (entry.kind(), unread) {
             (EntryKind::Orphan { .. }, _) => "no checkout".to_string(),
@@ -2363,27 +2452,36 @@ fn branches_tab_panel(
                 .then_some(Focused::Changes { file: 0 }),
         };
     }
-    let inside = usize::from(area.height).saturating_sub(2);
     let nav = sidebar_focused(m);
-    let (focused, selected_idx, focus) = match m.panel.list() {
-        Listed::Changes { file } => {
-            let clamped = file.min(branch_list.len() - 1);
-            (true, clamped, Some(Focused::Changes { file: clamped }))
-        }
-        _ => (false, m.selected_branch_index(entry, &branch_list), None),
-    };
+    let focused = matches!(m.panel.list(), Listed::Changes { .. });
     let root = repo.key().root();
-    let all: Vec<Line<'static>> = branch_list
-        .iter()
-        .enumerate()
-        .map(|(i, row)| branch_row_line(deck, root, entry, row, i == selected_idx, focused && nav))
-        .collect();
+    let heading = list.heading.as_ref().map(|heading| {
+        let said = match heading {
+            Heading::Trunk(name) => name.as_str(),
+            Heading::NoTrunk => "no default branch",
+        };
+        let said = truncate_end(said, deck.content.saturating_sub(2));
+        Line::styled(format!("   {said}"), dim())
+    });
+    let above = usize::from(heading.is_some());
+    let branch_lines = list.rows.iter().enumerate();
+    let all: Vec<Line<'static>> =
+        heading
+            .into_iter()
+            .chain(branch_lines.map(|(i, row)| {
+                branch_row_line(deck, root, entry, row, i == list.at, focused && nav)
+            }))
+            .collect();
     let total = all.len();
-    let window_cursor = (focused || selected_idx >= inside).then_some(selected_idx);
+    let cursor = above + list.at;
+    let window_cursor = (focused || cursor + 1 >= inside).then_some(cursor);
     let (first, listed) = window(total, inside, window_cursor);
     let top = area.y + 1;
     let rows = (0..listed)
-        .map(|i| (top + u16::try_from(i).unwrap_or(0), first + i))
+        .filter_map(|i| {
+            let row = (first + i).checked_sub(above)?;
+            Some((top + u16::try_from(i).unwrap_or(0), row))
+        })
         .collect();
     let lines = match window_cursor {
         Some(_) => all.into_iter().skip(first).take(inside).collect(),
@@ -2401,9 +2499,9 @@ fn branches_tab_panel(
     ChangesPanel {
         panel: Panel { area, lines },
         title,
-        count: Count::of(selected_idx + 1, total),
+        count: Count::of(list.at + 1, list.rows.len()),
         rows,
-        focus,
+        focus: focused.then_some(Focused::Changes { file: list.at }),
     }
 }
 
@@ -5222,7 +5320,7 @@ mod tests {
 
     #[test]
     fn a_switcher_row_says_when_its_pull_request_was_merged_or_closed_in_dim() {
-        use agent_core::ports::PullRequestState::Closed;
+        use agent_core::ports::{HeadSince, PullRequestState::Closed};
         let mut m = switcher_with_pull_requests(
             "",
             vec![
@@ -5234,7 +5332,7 @@ mod tests {
                     crate::fixtures::MERGED,
                     "done",
                 ),
-                crate::fixtures::pull_request(7, "main", true, Closed, "dropped"),
+                crate::fixtures::pull_request(7, "main", true, Closed(HeadSince::Gone), "dropped"),
             ],
         );
         m.palette = SENTINEL;
@@ -5724,7 +5822,6 @@ mod tests {
             repo: root,
             range,
             label,
-            return_row: 3,
         });
         m.panel = Focused::Changes { file: 0 };
         m.refresh_tree();
@@ -13060,17 +13157,21 @@ mod tests {
         fn a_branch_pushed_to_since_it_was_merged_isnt_drawn_as_finished() {
             use agent_core::ports::HeadSince;
 
-            for (since, rail, struck) in [
-                (HeadSince::Moved, "○ stack-base", false),
-                (HeadSince::Unmoved, "· stack-base", true),
-                (HeadSince::Gone, "· stack-base", true),
+            for (since, mark, struck) in [
+                (HeadSince::Moved, " #101 ", false),
+                (HeadSince::Unmoved, " #101 merged ", true),
+                (HeadSince::Gone, " #101 merged ", true),
             ] {
                 let state = PullRequestState::Merged(since);
                 let mut m = stacked_branch_model_on(state);
                 m.changes_tab = ChangesTab::Branches;
                 m.panel = Focused::Changes { file: 0 };
-                let shown = screen(&render(&mut m, (120, 50))).join("\n");
-                assert!(shown.contains(rail), "{since:?}:\n{shown}");
+                let shown = screen(&render(&mut m, (120, 50)));
+                let row = shown.iter().find(|row| row.contains("─ stack-base"));
+                assert!(
+                    row.is_some_and(|row| row.contains(mark)),
+                    "{since:?}: {row:?}"
+                );
 
                 let pr = badge_pr(101, "stack-base", "main", state, None);
                 let badge = PrStatus::of(&pr, None).badge_span(101);
@@ -13095,12 +13196,8 @@ mod tests {
             let (repo, entry) = m.snapshot().expect("snap").entry(&agent).expect("agent");
             let root = repo.key().root().expect("root").clone();
             let head_branch = m
-                .branch_rows(entry)
-                .into_iter()
-                .find_map(|r| match r {
-                    crate::branches::BranchRow::Branch(b) if b.is_head => Some(b.name),
-                    _ => None,
-                })
+                .branch_tree(entry)
+                .and_then(|tree| tree.head().map(|b| b.name.clone()))
                 .expect("head");
             let branches = vec![
                 "stack-base".parse().expect("b"),
@@ -13138,7 +13235,7 @@ mod tests {
         }
 
         #[test]
-        fn branches_tab_renders_stack_flat_rail_and_expands_on_focus() {
+        fn branches_tab_expands_on_focus() {
             let mut m = stacked_branch_model();
             m.changes_tab = ChangesTab::Branches;
 
@@ -13160,37 +13257,553 @@ mod tests {
                     assert_eq!(got, [expected[1], expected[2]], "{size:?} {panel:?}");
                 }
             }
+        }
 
+        /// A branch, what its pull request is onto, and that pull request. No
+        /// branch in the second place is one with no pull request.
+        type Listed<'a> = (
+            &'a str,
+            &'a str,
+            u64,
+            PullRequestState,
+            Option<ChecksRollup>,
+        );
+
+        const READY: PullRequestState = PullRequestState::Open(Maturity::Ready);
+        const DRAFT: PullRequestState = PullRequestState::Open(Maturity::Draft);
+        const CLOSED: PullRequestState =
+            PullRequestState::Closed(agent_core::ports::HeadSince::Unmoved);
+        const PASS: Option<ChecksRollup> = Some(ChecksRollup::Passing);
+        const FAIL: Option<ChecksRollup> = Some(ChecksRollup::Failing);
+        const PEND: Option<ChecksRollup> = Some(ChecksRollup::Pending);
+
+        /// [3] Branches of an agent on `head` that made all of `branches`.
+        /// Those named in `missing` have a pull request and are not here.
+        fn on_branches(head: &str, branches: &[Listed<'_>], missing: &[&str]) -> Model {
+            let mut m = fleet(4);
+            m.pulls.set_enabled(true);
+            m.show_view(Tab::Overview);
+            let agent = name("auth-refresh-2");
+            m.set_cursor(Cursor::Entry(agent.clone()));
+            let mut facts = crate::fixtures::unchanged();
+            facts.compared = Compared::Branch {
+                branch: branch_name(head),
+                base: crate::fixtures::origin_main(),
+            };
+            m.set_test_facts(&agent, Ok(facts));
+            let (repo, _) = m.selected().expect("selected");
+            let root = repo.key().root().expect("root").clone();
+            let here: Vec<&str> = branches
+                .iter()
+                .map(|b| b.0)
+                .filter(|b| !missing.contains(b))
+                .collect();
+            crate::fixtures::set_refs(&mut m, &root, crate::fixtures::refs(here.iter().copied()));
+            m.track(&agent).created_branches = here.iter().map(|b| branch_name(b)).collect();
+            let ask = crate::switcher::PullAsk {
+                repo: root.clone(),
+                branches: branches.iter().map(|b| branch_name(b.0)).collect(),
+            };
+            let now = m.clock.mono();
+            let _ = m.pulls.due([ask], now, std::time::Duration::ZERO);
+            let pulls = branches
+                .iter()
+                .filter(|b| !b.1.is_empty())
+                .map(|(branch, base, number, state, checks)| {
+                    badge_pr(*number, branch, base, *state, *checks)
+                })
+                .collect();
+            m.pulls.answered(root, now, Ok(pulls));
+            m.changes_tab = ChangesTab::Branches;
             m.panel = Focused::Changes { file: 0 };
-            let laid = laid(&mut m, (120, 45));
-            let branch_lines = texts(&laid.changes.as_ref().expect("[3] drawn").0.lines);
-            assert!(
-                branch_lines[0].contains("stack (2 open)"),
-                "{branch_lines:?}"
+            m.settle();
+            m
+        }
+
+        fn drawn_at(m: &mut Model, size: (u16, u16)) -> Vec<String> {
+            render(m, size);
+            m.settle();
+            let laid = laid(m, size);
+            let lines = &laid.changes.as_ref().expect("[3] drawn").0.lines;
+            texts(lines).iter().map(|l| l.trim_end().into()).collect()
+        }
+
+        fn drawn(m: &mut Model) -> Vec<String> {
+            drawn_at(m, (120, 48))
+        }
+
+        const SPLIT: [Listed<'_>; 6] = [
+            ("cache-key", "main", 39, READY, PASS),
+            ("cache-store", "cache-key", 41, READY, FAIL),
+            ("auth-types", "cache-store", 50, READY, PASS),
+            ("auth-login", "auth-types", 51, READY, PEND),
+            ("forecast-cache", "cache-store", 42, READY, PEND),
+            ("fix-timezone", "main", 37, READY, PASS),
+        ];
+
+        #[test]
+        fn branches_are_drawn_as_they_were_started_from_each_other() {
+            let one = [("forecast-cache", "main", 42, READY, PEND)];
+            let stack = [
+                ("cache-key", "main", 39, READY, PASS),
+                ("cache-store", "cache-key", 41, READY, FAIL),
+                ("forecast-cache", "cache-store", 42, DRAFT, None),
+            ];
+            let stacks = [
+                ("auth-types", "main", 50, READY, PASS),
+                ("auth-login", "auth-types", 51, READY, PEND),
+                ("cache-key", "main", 39, READY, None),
+                ("forecast-cache", "cache-key", 42, READY, PEND),
+                ("try-sqlite", "", 0, READY, None),
+            ];
+            let mut stack_on_a_stack = SPLIT.to_vec();
+            stack_on_a_stack.extend([
+                ("auth-tokens", "auth-types", 52, DRAFT, None),
+                ("auth-refresh", "auth-tokens", 53, DRAFT, None),
+            ]);
+            let cases: [(&str, &[Listed<'_>], &[&str]); 5] = [
+                (
+                    "one branch",
+                    &one,
+                    &["   main", "▌* └─ forecast-cache        #42~"],
+                ),
+                (
+                    "one stack",
+                    &stack,
+                    &[
+                        "   main",
+                        "   └─ cache-key             #39✓",
+                        "      cache-store           #41!",
+                        "▌*    forecast-cache       (#42)",
+                    ],
+                ),
+                (
+                    "several stacks",
+                    &stacks,
+                    &[
+                        "   main",
+                        "   ├─ cache-key              #39",
+                        "▌* │  forecast-cache        #42~",
+                        "   ├─ auth-types            #50✓",
+                        "   │  auth-login            #51~",
+                        "   └─ try-sqlite           no PR",
+                    ],
+                ),
+                (
+                    "a split",
+                    &SPLIT,
+                    &[
+                        "   main",
+                        "   ├─ cache-key             #39✓",
+                        "   │  cache-store           #41!",
+                        "   │  ├─ auth-types         #50✓",
+                        "   │  │  auth-login         #51~",
+                        "▌* │  └─ forecast-cache     #42~",
+                        "   └─ fix-timezone          #37✓",
+                    ],
+                ),
+                (
+                    "a stack on a stack",
+                    &stack_on_a_stack,
+                    &[
+                        "   main",
+                        "   ├─ cache-key             #39✓",
+                        "   │  cache-store           #41!",
+                        "   │  ├─ auth-types         #50✓",
+                        "   │  │  ├─ auth-login      #51~",
+                        "   │  │  └─ auth-tokens    (#52)",
+                        "   │  │     auth-refresh   (#53)",
+                        "▌* │  └─ forecast-cache     #42~",
+                        "   └─ fix-timezone          #37✓",
+                    ],
+                ),
+            ];
+            for (case, branches, expected) in cases {
+                let mut m = on_branches("forecast-cache", branches, &[]);
+                assert_eq!(drawn(&mut m), expected, "{case}");
+            }
+        }
+
+        #[test]
+        fn a_branch_that_lost_the_one_under_it_says_how_before_its_mark() {
+            use agent_core::ports::HeadSince;
+
+            let merged = PullRequestState::Merged;
+            for (state, missing, expected) in [
+                (merged(HeadSince::Unmoved), &[][..], "#42✓"),
+                (merged(HeadSince::Gone), &[], "move  #42✓"),
+                (CLOSED, &[], "on closed  #42✓"),
+                (CLOSED, &["low"], "can't compare  #42✓"),
+                (
+                    PullRequestState::Closed(HeadSince::Gone),
+                    &["low"],
+                    "on deleted  #42✓",
+                ),
+                (READY, &["low"], "can't compare  #42✓"),
+            ] {
+                let branches = [
+                    ("low", "main", 41, state, None),
+                    ("high", "low", 42, READY, PASS),
+                ];
+                let mut m = on_branches("high", &branches, missing);
+                let shown = drawn(&mut m);
+                let row = shown.last().expect("a row");
+                let (_, right) = row.split_once("high").expect("its name");
+                assert_eq!(right.trim(), expected, "{state:?}");
+            }
+            let ended = [
+                ("low", "main", 41, crate::fixtures::MERGED, None),
+                ("high", "low", 42, CLOSED, PASS),
+            ];
+            let rows = drawn(&mut on_branches("high", &ended, &[]));
+            assert_eq!(rows[2], "▌*    high            #42 closed");
+        }
+
+        const FINISHED: [Listed<'_>; 3] = [
+            ("retry-api", "main", 31, crate::fixtures::MERGED, None),
+            ("bump-deps", "main", 30, crate::fixtures::MERGED, None),
+            ("old-parser", "main", 29, CLOSED, None),
+        ];
+
+        #[test]
+        fn finished_branches_are_one_row_until_enter_opens_it() {
+            let mut branches = vec![("forecast-cache", "main", 42, READY, PEND)];
+            branches.extend(FINISHED);
+            let mut m = on_branches("forecast-cache", &branches, &[]);
+            let folded = [
+                "   main",
+                "▌* └─ forecast-cache        #42~",
+                " ▸ 3 finished",
+            ];
+            assert_eq!(drawn(&mut m), folded);
+            press(&mut m, KeyCode::Char('j'));
+            assert_eq!(drawn(&mut m)[2], "▌▸ 3 finished");
+            press(&mut m, KeyCode::Enter);
+            assert_eq!(
+                drawn(&mut m)[2..],
+                [
+                    "▌▾ 3 finished",
+                    "     retry-api        #31 merged",
+                    "     bump-deps        #30 merged",
+                    "     old-parser       #29 closed",
+                ]
             );
-            assert!(
-                branch_lines
-                    .iter()
-                    .any(|l| l.contains("· stack-base") && l.contains("#101 merged")),
-                "{branch_lines:?}"
+            assert!(m.changes_drill().is_none());
+            press(&mut m, KeyCode::Char('j'));
+            assert_eq!(m.selected_branch_pr().map(|pr| pr.pr.number), Some(31));
+            press(&mut m, KeyCode::Char('-'));
+            assert_eq!(drawn(&mut m)[2], "▌▸ 3 finished");
+            press(&mut m, KeyCode::Char('k'));
+            assert_eq!(drawn(&mut m), folded);
+        }
+
+        #[test]
+        fn a_stack_folds_and_expands_with_the_cursor_in_it() {
+            let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+            press(&mut m, KeyCode::Char('-'));
+            let folded = [
+                "   main",
+                "▌  ├▸ cache-key +4        1!  2~",
+                "   └─ fix-timezone          #37✓",
+            ];
+            assert_eq!(drawn(&mut m), folded);
+            press(&mut m, KeyCode::Char('j'));
+            press(&mut m, KeyCode::Char('-'));
+            assert_eq!(status(&m), Some("nothing to collapse here"));
+            press(&mut m, KeyCode::Char('k'));
+            assert_eq!(drawn(&mut m), folded, "it stays folded");
+            press(&mut m, KeyCode::Char('='));
+            assert_eq!(drawn(&mut m).len(), 7);
+            press(&mut m, KeyCode::Char('-'));
+            press(&mut m, KeyCode::Enter);
+            assert_eq!(drawn(&mut m).len(), 7);
+            assert!(m.changes_drill().is_none(), "⏎ only expands it");
+        }
+
+        #[test]
+        fn stacks_the_cursor_isnt_in_fold_when_they_dont_fit() {
+            let mut branches = SPLIT.to_vec();
+            branches.extend([
+                ("table-rows", "main", 60, READY, PASS),
+                ("table-sort", "table-rows", 61, READY, PASS),
+            ]);
+            branches.extend(FINISHED);
+            let mut m = on_branches("table-sort", &branches, &[]);
+            assert_eq!(
+                drawn_at(&mut m, (100, 22)),
+                [
+                    "   main",
+                    "   ├─ table-rows       #60✓",
+                    "▌* │  table-sort       #61✓",
+                    "   ├▸ cache-key +4   1!  2~",
+                    "   └─ fix-timezone     #37✓",
+                    " ▸ 3 finished",
+                ]
             );
-            assert!(
-                branch_lines
-                    .iter()
-                    .any(|l| l.contains("● ") && l.contains("#102 fail")),
-                "{branch_lines:?}"
-            );
-            assert!(
-                branch_lines
-                    .iter()
-                    .any(|l| l.contains("○ stack-tip") && l.contains("#103 draft")),
-                "{branch_lines:?}"
-            );
-            for line in &branch_lines {
-                for forbidden in ['≡', '»', '◌', '⊘', '↳', '↻'] {
-                    assert!(!line.contains(forbidden), "{forbidden} in {line:?}");
+        }
+
+        #[test]
+        fn the_cursor_stays_on_its_branch_when_the_rows_change() {
+            let above = [&SPLIT[..], &[("a-new-one", "cache-key", 60, READY, PASS)]].concat();
+            let mut m = on_branches("forecast-cache", &above, &["a-new-one"]);
+            crate::fixtures::point_at_branch(&mut m, "auth-login");
+            let was = m.panel.clone();
+            let (repo, _) = m.selected().expect("selected");
+            let root = repo.key().root().expect("root").clone();
+            let refs = crate::fixtures::refs(above.iter().map(|b| b.0));
+            crate::fixtures::set_refs(&mut m, &root, refs);
+            m.settle();
+            let row = m.selected_branch_row().expect("a row");
+            assert_eq!(row.name(), Some(&branch_name("auth-login")));
+            assert_ne!(m.panel, was, "a row went in above it");
+        }
+
+        #[test]
+        fn what_is_uncommitted_shows_beside_what_is_checked_out_while_its_name_fits() {
+            let long = "a-name-that-takes-the-whole-row";
+            for (branch, shows) in [("fix", true), (long, false)] {
+                let mut m = on_branches(branch, &[(branch, "main", 42, READY, PASS)], &[]);
+                let agent = name("auth-refresh-2");
+                let mut facts = facts();
+                facts.pending = facts.changed.clone();
+                facts.compared = Compared::Branch {
+                    branch: branch_name(branch),
+                    base: crate::fixtures::origin_main(),
+                };
+                m.set_test_facts(&agent, Ok(facts));
+                let shown = drawn(&mut m);
+                assert!(shown[1].ends_with("#42✓"), "{shown:?}");
+                assert_eq!(shown[1].contains("dirty"), shows, "{shown:?}");
+            }
+        }
+
+        #[test]
+        fn branch_rows_fit_at_every_size_and_cut_names_before_marks() {
+            let mut branches = SPLIT.to_vec();
+            let long = "a-very-long-branch-name-that-never-fits-in-any-panel";
+            branches.extend([
+                ("low", "main", 70, CLOSED, None),
+                (long, "low", 71, READY, FAIL),
+            ]);
+            branches.extend(FINISHED);
+            for size in SIZES.into_iter().chain([(60, 24), (120, 14)]) {
+                for on in ["forecast-cache", long, "old-parser"] {
+                    let mut m = on_branches("forecast-cache", &branches, &[]);
+                    m.track(&name("auth-refresh-2")).branch_spot =
+                        Some(crate::branches::BranchSpot::Branch(branch_name(on)));
+                    render(&mut m, size);
+                    let laid = laid(&mut m, size);
+                    let Some((panel, _)) = laid.changes.as_ref() else {
+                        continue;
+                    };
+                    let lines = texts(&panel.lines);
+                    assert!(lines.len() <= usize::from(panel.area.height) - 2);
+                    let selected = lines.iter().find(|l| l.starts_with('▌'));
+                    let selected = selected.unwrap_or_else(|| panic!("{size:?} {lines:?}"));
+                    for line in &lines {
+                        assert!(
+                            line.width() <= usize::from(panel.area.width) - 2,
+                            "{size:?}: {line:?}"
+                        );
+                    }
+                    if on == long {
+                        assert!(selected.contains("on closed  #71!"), "{size:?}: {selected}");
+                        assert!(selected.contains('…'), "{size:?}: {selected}");
+                    }
                 }
             }
+        }
+
+        #[test]
+        fn a_parent_that_isnt_here_has_a_row_of_its_own_that_is_never_drilled() {
+            for (state, under, lost, why) in [
+                (READY, "not fetched", "can't compare", "low not fetched"),
+                (CLOSED, "not fetched", "can't compare", "low not fetched"),
+                (
+                    crate::fixtures::MERGED,
+                    "#41 merged",
+                    "move",
+                    "low was merged and deleted",
+                ),
+                (
+                    PullRequestState::Closed(agent_core::ports::HeadSince::Gone),
+                    "#41 closed",
+                    "on deleted",
+                    "low was closed and deleted",
+                ),
+            ] {
+                let branches = [
+                    ("low", "main", 41, state, None),
+                    ("high", "low", 42, READY, PASS),
+                    ("old", "low", 40, crate::fixtures::MERGED, None),
+                ];
+                let mut m = on_branches("high", &branches, &["low"]);
+                let rows = drawn(&mut m);
+                assert!(rows[1].starts_with("   └─ low "), "{rows:?}");
+                assert!(rows[1].ends_with(under), "{rows:?}");
+                assert!(rows[2].starts_with("▌*    high "), "{rows:?}");
+                assert!(rows[2].ends_with(&format!("{lost}  #42✓")), "{rows:?}");
+                assert_eq!(rows[3], " ▸ 1 finished");
+
+                press(&mut m, KeyCode::Char('k'));
+                assert!(drawn(&mut m)[1].starts_with("▌  └─ low "));
+                let shown = screen(&render(&mut m, (160, 48))).join("\n");
+                assert!(shown.contains(why), "{why}:\n{shown}");
+                let opened = press(&mut m, KeyCode::Char('o'));
+                assert!(opened.iter().any(|e| matches!(
+                    e,
+                    crate::update::Effect::OpenUrl(url) if url.as_str().ends_with("/pull/41")
+                )));
+                press(&mut m, KeyCode::Enter);
+                assert!(m.changes_drill().is_none());
+                assert_eq!(status(&m), Some(why));
+            }
+        }
+
+        fn status(m: &Model) -> Option<&str> {
+            m.status.as_ref().map(|s| s.text.as_str())
+        }
+
+        #[test]
+        fn the_trunk_has_no_mark_checked_out_or_not() {
+            let branches = [
+                ("main", "", 0, READY, None),
+                ("fix", "main", 42, READY, PASS),
+            ];
+            let mut m = on_branches("main", &branches, &[]);
+            assert_eq!(drawn(&mut m)[0], "▌* main");
+            let mut m = on_branches("fix", &branches, &[]);
+            assert_eq!(drawn(&mut m)[0], "   main");
+        }
+
+        #[test]
+        fn with_no_default_branch_the_tree_grows_from_the_one_the_pull_requests_are_onto() {
+            for trunk in ["main", "master"] {
+                let branches = [("fix", trunk, 42, READY, PASS)];
+                let mut m = on_branches("fix", &branches, &[]);
+                let (repo, _) = m.selected().expect("selected");
+                let root = repo.key().root().expect("root").clone();
+                let mut refs = crate::fixtures::refs(["fix", "main", "master"]);
+                refs.trunk = agent_core::ports::Trunk::Assumed;
+                crate::fixtures::set_refs(&mut m, &root, refs);
+                m.settle();
+                assert_eq!(drawn(&mut m)[0], format!("   {trunk}"));
+            }
+        }
+
+        #[test]
+        fn the_cursors_branch_shows_wherever_it_is_when_the_keys_are_elsewhere() {
+            let names: Vec<String> = (10..30).map(|i| format!("step-{i}")).collect();
+            let branches: Vec<Listed<'_>> = std::iter::once("main")
+                .chain(names.iter().map(String::as_str))
+                .zip(&names)
+                .zip(50..)
+                .map(|((base, name), number)| (name.as_str(), base, number, READY, PASS))
+                .collect();
+            for on in &names {
+                let mut m = on_branches(on, &branches, &[]);
+                m.panel = Focused::Agents;
+                let rows = drawn_at(&mut m, (120, 24));
+                assert!(rows.iter().any(|row| row.contains(on)), "{on}: {rows:?}");
+            }
+        }
+
+        #[test]
+        fn keys_that_fold_offer_and_say_only_what_is_true_of_the_row() {
+            use crate::keymap::{Situation, help};
+
+            let zeros = |m: &Model| {
+                let spelling = crate::keymap::Spelling::default();
+                let help = help(&Situation::of(m), &spelling, "");
+                let rows = help.local.iter().chain(&help.global);
+                rows.filter(|row| row.keys.split(' ').any(|key| key == "0"))
+                    .count()
+            };
+            let mut branches = vec![("fix", "main", 42, READY, PASS)];
+            branches.extend(FINISHED);
+            let mut m = on_branches("fix", &branches, &[]);
+            assert_eq!(zeros(&m), 1);
+            press(&mut m, KeyCode::Char('j'));
+            assert_eq!(zeros(&m), 0, "it does nothing on the finished row");
+            press(&mut m, KeyCode::Char('k'));
+            press(&mut m, KeyCode::Char('-'));
+            assert_eq!(status(&m), Some("nothing to collapse here"));
+
+            m.repo_refs.clear();
+            m.settle();
+            press(&mut m, KeyCode::Char('='));
+            assert_eq!(status(&m), Some("nothing to expand here"));
+        }
+
+        #[test]
+        fn enter_offers_files_only_on_a_branch_that_has_some() {
+            let branches = [
+                ("low", "main", 41, READY, None),
+                ("high", "low", 42, READY, PASS),
+                ("top", "high", 43, READY, PASS),
+            ];
+            let enter = |m: &Model| {
+                let sit = crate::keymap::Situation::of(m);
+                crate::keymap::footer(&sit, &crate::keymap::Spelling::default())
+                    .into_iter()
+                    .find(|h| h.keys == "⏎")
+                    .map(|h| h.label.into_owned())
+            };
+            let mut m = on_branches("top", &branches, &["low"]);
+            for (branch, offered) in [("low", None), ("high", None), ("top", Some("files"))] {
+                m.changes_tab = ChangesTab::Branches;
+                crate::fixtures::point_at_branch(&mut m, branch);
+                assert_eq!(enter(&m).as_deref(), offered, "{branch}");
+                press(&mut m, KeyCode::Char(']'));
+                assert_eq!(m.changes_tab(), ChangesTab::Commits);
+                assert_eq!(enter(&m), None, "{branch}'s commits aren't read");
+            }
+        }
+
+        #[test]
+        fn branches_on_one_that_isnt_the_agents_fold_into_its_dim_row() {
+            let branches = ["a", "b", "c"].map(|b| (b, "develop", 41, READY, PASS));
+            let mut m = on_branches("b", &branches, &[]);
+            press(&mut m, KeyCode::Char('-'));
+            assert_eq!(
+                drawn(&mut m),
+                ["   main", "▌  └▸ develop +3              3!"]
+            );
+            let laid = laid(&mut m, (120, 48));
+            let lines = &laid.changes.as_ref().expect("[3] drawn").0.lines;
+            let named = lines[1].spans.iter().find(|s| s.content == "develop");
+            let bold_dim = dim().add_modifier(Modifier::BOLD);
+            assert_eq!(named.map(|s| s.style), Some(bold_dim));
+            let sit = crate::keymap::Situation::of(&m);
+            let hints = crate::keymap::footer(&sit, &crate::keymap::Spelling::default());
+            assert!(hints.iter().any(|h| h.keys == "⏎" && h.label == "expand"));
+            press(&mut m, KeyCode::Enter);
+            assert_eq!(drawn(&mut m).len(), 5);
+        }
+
+        #[test]
+        fn a_name_keeps_some_of_its_row_however_deep_the_splits_go() {
+            let names: Vec<String> = (10..18).map(|i| format!("step-{i}")).collect();
+            let sides: Vec<String> = (10..18).map(|i| format!("side-{i}")).collect();
+            let mut branches: Vec<Listed<'_>> = Vec::new();
+            for (i, (name, side)) in names.iter().zip(&sides).enumerate() {
+                let base = i.checked_sub(1).map_or("main", |under| &names[under]);
+                branches.push((name, base, 50, READY, PASS));
+                branches.push((side, base, 70, READY, PASS));
+            }
+            let mut m = on_branches("step-17", &branches, &[]);
+            let rows = drawn_at(&mut m, (80, 24));
+            let row = rows.iter().find(|row| row.starts_with('▌')).expect("a row");
+            assert!(row.contains("step-"), "{rows:?}");
+        }
+
+        #[test]
+        fn no_pull_request_is_only_said_once_the_forge_was_asked() {
+            let branches = [("fix", "", 0, READY, None)];
+            let mut m = on_branches("fix", &branches, &[]);
+            assert!(drawn(&mut m)[1].ends_with("no PR"));
+            m.pulls.set_enabled(false);
+            assert_eq!(drawn(&mut m)[1], "▌* └─ fix");
         }
 
         #[test]
@@ -13217,7 +13830,7 @@ mod tests {
             assert!(matches!(m.panel, Focused::Changes { .. }));
 
             press(&mut m, KeyCode::Char('G'));
-            assert_eq!(m.panel, Focused::Changes { file: 3 });
+            assert_eq!(m.panel, Focused::Changes { file: 2 });
             assert!(matches!(
                 m.hover(),
                 Some(crate::document::Hover::RangeBranch(_))
@@ -13256,10 +13869,10 @@ mod tests {
                 ))),
                 "[3] ← stack-tip"
             );
-            // Esc pops back to Branches at row 3.
+            // Esc pops back to Branches at row 2.
             press(&mut m, KeyCode::Esc);
             assert!(m.changes_drill().is_none());
-            assert_eq!(m.panel, Focused::Changes { file: 3 });
+            assert_eq!(m.panel, Focused::Changes { file: 2 });
         }
 
         #[test]
@@ -13405,9 +14018,9 @@ mod tests {
             let mut m = stacked_branch_model();
             m.changes_tab = ChangesTab::Branches;
             press(&mut m, KeyCode::Char('3'));
-            // Select the last branch row (stack-tip, index 3) before switching to Commits.
+            // Select the last branch row (stack-tip, index 2) before switching to Commits.
             press(&mut m, KeyCode::Char('G'));
-            assert_eq!(m.panel, Focused::Changes { file: 3 });
+            assert_eq!(m.panel, Focused::Changes { file: 2 });
 
             // Switch to Commits tab with ']'; emits ReadDocument for the selected range log.
             let switch_effects = press(&mut m, KeyCode::Char(']'));
@@ -13499,10 +14112,10 @@ mod tests {
             press(&mut m, KeyCode::Esc);
             assert_eq!(m.panel, Focused::Changes { file: 1 });
 
-            // Switching back to Branches preserves the previously selected branch (row 3).
+            // Switching back to Branches preserves the previously selected branch (row 2).
             press(&mut m, KeyCode::Char('['));
             assert_eq!(m.changes_tab(), ChangesTab::Branches);
-            assert_eq!(m.panel, Focused::Changes { file: 3 });
+            assert_eq!(m.panel, Focused::Changes { file: 2 });
         }
     }
 }

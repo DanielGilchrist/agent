@@ -2,6 +2,7 @@ use agent_core::brand::{Symbol, brand, symbol};
 use std::collections::{HashMap, HashSet, hash_map};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_core::actions::Actions;
@@ -32,7 +33,9 @@ use agent_core::sentence::Sentence;
 use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal, truncate_end};
 use ratatui::layout::Rect;
 
-use crate::branches::Unbased;
+use crate::branches::{
+    BranchList, BranchRow, BranchSpot, BranchTree, Foldable, MissingBranch, Room, Rung, Unbased,
+};
 use crate::cause::Cause;
 use crate::document::{
     BranchKey, CommitKey, DiffKey, Documents, FolderKey, Hover, Key, RangeBranchKey, RangeDiffKey,
@@ -46,7 +49,9 @@ use crate::output::OutputWatch;
 use crate::palette::Palette;
 use crate::picker::RepoPicker;
 use crate::touched::{self, Roots, TouchedFile};
-use crate::track::{CachedTree, Compose, FactsEpoch, FactsRead, Starting, TreeSource};
+use crate::track::{
+    BranchesFrom, CachedBranches, CachedTree, Compose, FactsEpoch, FactsRead, Starting, TreeSource,
+};
 pub use crate::track::{Inspected, Tracked, Watched};
 use crate::tree::{self, ChangesView, Node, TreeRow};
 use crate::typed::Message;
@@ -330,18 +335,13 @@ impl ChangesTab {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangesDrill {
     /// What is checked out, uncommitted files included.
-    Head {
-        agent: SessionName,
-        label: String,
-        return_row: usize,
-    },
-    /// A branch or stack that isn't.
+    Head { agent: SessionName, label: String },
+    /// A branch that isn't.
     Range {
         agent: SessionName,
         repo: RepoRoot,
         range: BranchRange,
         label: String,
-        return_row: usize,
     },
     Commit {
         agent: SessionName,
@@ -364,14 +364,6 @@ impl ChangesDrill {
         match self {
             Self::Head { label, .. } | Self::Range { label, .. } => label,
             Self::Commit { sha, .. } => sha.short(),
-        }
-    }
-
-    pub fn return_row(&self) -> usize {
-        match self {
-            Self::Head { return_row, .. }
-            | Self::Range { return_row, .. }
-            | Self::Commit { return_row, .. } => *return_row,
         }
     }
 
@@ -860,6 +852,22 @@ pub enum Row {
 pub enum Fold {
     Open,
     Closed,
+}
+
+impl Fold {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Open => Self::Closed,
+            Self::Closed => Self::Open,
+        }
+    }
+
+    pub fn arrow(self) -> &'static str {
+        match self {
+            Self::Open => "▾ ",
+            Self::Closed => "▸ ",
+        }
+    }
 }
 
 /// How an entry row sits in the list.
@@ -2883,7 +2891,7 @@ pub struct RefsLoad {
 enum RefsRead {
     Never(RefsAsk),
     Read {
-        refs: RepoRefs,
+        refs: Arc<RepoRefs>,
         again: Option<RefsAsk>,
     },
 }
@@ -2929,9 +2937,11 @@ impl RefsLoad {
     pub fn answered(&mut self, result: Result<RepoRefs, Cause>) -> Option<RefsNews> {
         match result {
             Ok(refs) => {
-                let changed = self.refs() != Some(&refs);
+                let known = self.refs().filter(|known| ***known == refs).cloned();
+                let news = known.is_none().then_some(RefsNews::Changed);
+                let refs = known.unwrap_or_else(|| Arc::new(refs));
                 self.read = RefsRead::Read { refs, again: None };
-                changed.then_some(RefsNews::Changed)
+                news
             }
             Err(why) => {
                 let known = self.trouble() == Some(&why);
@@ -2941,7 +2951,7 @@ impl RefsLoad {
         }
     }
 
-    pub fn refs(&self) -> Option<&RepoRefs> {
+    pub fn refs(&self) -> Option<&Arc<RepoRefs>> {
         match &self.read {
             RefsRead::Never(_) => None,
             RefsRead::Read { refs, .. } => Some(refs),
@@ -2980,6 +2990,10 @@ pub enum BranchView {
     Range(RangeBranchKey),
     /// Another branch, with nothing to compare it with.
     Unbased(BranchName, Unbased),
+    /// One that a branch of the agent's is on and that isn't its own.
+    Missing(MissingBranch),
+    /// The row the finished branches are folded into.
+    Finished,
 }
 
 impl Model {
@@ -3065,90 +3079,95 @@ impl Model {
     }
 
     pub fn repo_refs(&self, root: &RepoRoot) -> Option<&RepoRefs> {
-        self.repo_refs.get(root)?.refs()
+        self.repo_refs.get(root)?.refs().map(Arc::as_ref)
     }
 
-    /// None until the repo's refs are read.
-    pub fn branch_rows(&self, entry: &Entry) -> Vec<crate::branches::BranchRow> {
-        let Some((repo, _)) = self.snapshot().and_then(|s| s.entry(entry.name())) else {
-            return Vec::new();
+    /// The rows of [3] Branches as they were last drawn.
+    pub fn branch_list(&self, entry: &Entry) -> BranchList {
+        let room = match self.areas.changes_panel.height {
+            0 => Room::Any,
+            height => Room::Rows(usize::from(height).saturating_sub(2)),
         };
-        let Some(root) = repo.key().root() else {
-            return Vec::new();
-        };
-        let Some(refs) = self.repo_refs(root) else {
-            return Vec::new();
-        };
-        let head = entry
-            .head()
-            .and_then(agent_core::model::Head::branch)
-            .or_else(|| {
-                self.facts(entry.name())
-                    .and_then(Result::ok)
-                    .and_then(|f| match &f.compared {
-                        agent_core::ports::Compared::Branch { branch, .. }
-                        | agent_core::ports::Compared::Trunk { branch, .. }
-                        | agent_core::ports::Compared::NoBase {
-                            checkout: agent_core::ports::Checkout::Branch(branch),
-                        } => Some(branch),
-                        agent_core::ports::Compared::Detached { .. }
-                        | agent_core::ports::Compared::NoBase {
-                            checkout: agent_core::ports::Checkout::Detached(_),
-                        } => None,
-                    })
-            });
-        let created: &[BranchName] = self
-            .tracked(entry.name())
-            .map_or(&[], |t| &t.created_branches);
-        let other_heads: HashSet<BranchName> = repo
-            .entries()
-            .iter()
-            .filter(|e| e.name() != entry.name())
-            .filter_map(|e| e.head().and_then(agent_core::model::Head::branch).cloned())
-            .collect();
-        let repo_pulls = self.pulls.all_for_repo(root);
-        crate::branches::build_rows(head, created, refs, &other_heads, repo_pulls)
+        self.branch_list_in(entry, room)
     }
 
-    pub fn selected_branch_index(
-        &self,
-        entry: &Entry,
-        rows: &[crate::branches::BranchRow],
-    ) -> usize {
-        let Some(last) = rows.len().checked_sub(1) else {
-            return 0;
-        };
-        if self.changes_drill.is_none()
-            && self.changes_tab == ChangesTab::Branches
-            && self.selected_entry().map(Entry::name) == Some(entry.name())
-            && let Listed::Changes { file } = self.panel.list()
-        {
-            return file.min(last);
+    pub fn branch_list_in(&self, entry: &Entry, room: Room) -> BranchList {
+        self.tracked(entry.name())
+            .and_then(|t| Some((t, &t.branches.as_ref()?.tree)))
+            .map_or_else(BranchList::default, |(t, tree)| {
+                tree.list(&t.branch_folds, t.branch_spot.as_ref(), room)
+            })
+    }
+
+    /// As it was when the model last settled. None until the repo's refs
+    /// are read.
+    pub fn branch_tree(&self, entry: &Entry) -> Option<&BranchTree> {
+        Some(&self.tracked(entry.name())?.branches.as_ref()?.tree)
+    }
+
+    /// Builds the tree of each agent whose repo's refs or pull requests, or
+    /// whose own branches, changed since it was.
+    pub(crate) fn refresh_branches(&mut self) {
+        let mut changed = Vec::new();
+        for (repo, entry) in self.snapshot().iter().flat_map(|s| s.entries()) {
+            let cached = self.tracked(entry.name()).and_then(|t| t.branches.as_ref());
+            let Some(from) = self.branches_from(repo, entry) else {
+                if cached.is_some() {
+                    changed.push((entry.name().clone(), None));
+                }
+                continue;
+            };
+            if cached.is_some_and(|c| c.from == from) {
+                continue;
+            }
+            let others = repo.entries().iter().filter(|e| e.name() != entry.name());
+            let other_heads = others.filter_map(|e| e.head()?.branch().cloned()).collect();
+            let tree = BranchTree::build(
+                from.head.as_ref(),
+                &from.created,
+                &from.refs,
+                &other_heads,
+                &from.pulls,
+            );
+            changed.push((entry.name().clone(), Some(CachedBranches { from, tree })));
         }
-        self.saved_branch_index(entry, rows)
+        for (name, branches) in changed {
+            self.track(&name).branches = branches;
+        }
     }
 
-    fn saved_branch_index(&self, entry: &Entry, rows: &[crate::branches::BranchRow]) -> usize {
-        let Some(last) = rows.len().checked_sub(1) else {
-            return 0;
+    fn branches_from(&self, repo: &Repo, entry: &Entry) -> Option<BranchesFrom> {
+        use agent_core::ports::{Checkout, Compared};
+
+        let root = repo.key().root()?;
+        let compared = || {
+            let facts = self.facts(entry.name())?.ok()?;
+            match &facts.compared {
+                Compared::Branch { branch, .. }
+                | Compared::Trunk { branch, .. }
+                | Compared::NoBase {
+                    checkout: Checkout::Branch(branch),
+                } => Some(branch),
+                Compared::Detached { .. }
+                | Compared::NoBase {
+                    checkout: Checkout::Detached(_),
+                } => None,
+            }
         };
-        if let Some(idx) = self
-            .agents
-            .get(entry.name())
-            .and_then(|t| t.branch_row_selected)
-        {
-            return idx.min(last);
-        }
-        rows.iter()
-            .position(|r| matches!(r, crate::branches::BranchRow::Branch(b) if b.is_head))
-            .unwrap_or(0)
+        let head = entry.head().and_then(agent_core::model::Head::branch);
+        let tracked = self.tracked(entry.name());
+        Some(BranchesFrom {
+            snapshots: self.snapshots,
+            head: head.or_else(compared).cloned(),
+            created: tracked.map_or_else(Vec::new, |t| t.created_branches.clone()),
+            refs: self.repo_refs.get(root)?.refs()?.clone(),
+            pulls: self.pulls.all_for_repo(root),
+        })
     }
 
     pub fn branch_view(&self, entry: &Entry) -> BranchView {
-        let rows = self.branch_rows(entry);
-        let idx = self.selected_branch_index(entry, &rows);
         self.repo_root(entry)
-            .zip(rows.get(idx))
+            .zip(self.branch_list(entry).selected())
             .map_or(BranchView::Head, |(root, row)| {
                 self.view_of(entry, root, row)
             })
@@ -3158,61 +3177,91 @@ impl Model {
         self.snapshot()?.entry(entry.name())?.0.key().root()
     }
 
-    fn view_of(
-        &self,
-        entry: &Entry,
-        root: &RepoRoot,
-        row: &crate::branches::BranchRow,
-    ) -> BranchView {
-        let key = |range: BranchRange, label, pr| {
-            BranchView::Range(RangeBranchKey {
+    fn view_of(&self, entry: &Entry, root: &RepoRoot, row: &BranchRow) -> BranchView {
+        let b = match row {
+            BranchRow::Trunk(b)
+            | BranchRow::Branch(b, _)
+            | BranchRow::Stack {
+                lowest: Rung::Owned(b),
+                ..
+            } => b,
+            BranchRow::Missing(missing, _)
+            | BranchRow::Stack {
+                lowest: Rung::Missing(missing),
+                ..
+            } => return BranchView::Missing(missing.clone()),
+            BranchRow::Finished { .. } => return BranchView::Finished,
+        };
+        if b.is_head {
+            return BranchView::Head;
+        }
+        match b.standing.base() {
+            Ok(base) => BranchView::Range(RangeBranchKey {
                 agent: entry.name().clone(),
                 repo: root.clone(),
-                range,
-                label,
-                pr,
-            })
-        };
-        match row {
-            crate::branches::BranchRow::Branch(b) if b.is_head => BranchView::Head,
-            crate::branches::BranchRow::Stack { open_count, range } => {
-                key(range.clone(), format!("stack ({open_count})"), None)
-            }
-            crate::branches::BranchRow::Branch(b) => match b.standing.base() {
-                Ok(base) => key(
-                    BranchRange {
-                        base: base.clone(),
-                        head: b.name.clone(),
-                    },
-                    b.name.to_string(),
-                    self.pulls.for_branch(root, &b.name).map(|p| p.pr.clone()),
-                ),
-                Err(why) => BranchView::Unbased(b.name.clone(), why.clone()),
-            },
+                range: BranchRange {
+                    base: base.clone(),
+                    head: b.name.clone(),
+                },
+                label: b.name.to_string(),
+                pr: self.pulls.for_branch(root, &b.name).map(|p| p.pr.clone()),
+            }),
+            Err(why) => BranchView::Unbased(b.name.clone(), why.clone()),
         }
     }
 
-    pub fn selected_branch_row(&self) -> Option<crate::branches::BranchRow> {
-        let entry = self.selected_entry()?;
-        let rows = self.branch_rows(entry);
-        let idx = self.selected_branch_index(entry, &rows);
-        rows.into_iter().nth(idx)
+    pub fn selected_branch_row(&self) -> Option<BranchRow> {
+        self.branch_list(self.selected_entry()?).selected().cloned()
+    }
+
+    /// What `-` and `=` act on under the cursor, and whether it is folded.
+    /// None where there is nothing to fold.
+    pub fn branch_fold(&self) -> Option<(Foldable, Fold)> {
+        let row = self.selected_branch_row()?;
+        let fold = match &row {
+            BranchRow::Finished { fold, .. } => *fold,
+            BranchRow::Stack { .. } => Fold::Closed,
+            BranchRow::Trunk(_) | BranchRow::Branch(..) | BranchRow::Missing(..) => Fold::Open,
+        };
+        let tree = self.branch_tree(self.selected_entry()?)?;
+        Some((tree.foldable(&row.spot())?, fold))
+    }
+
+    /// Folding leaves the cursor on the row they fold into.
+    pub fn fold_branches(&mut self, what: Foldable, to: Fold) {
+        let Some(name) = self.selected_entry().map(|e| e.name().clone()) else {
+            return;
+        };
+        let tracked = self.track(&name);
+        let folded = match what {
+            Foldable::Stack(lowest) => {
+                match to {
+                    Fold::Closed => tracked.branch_folds.stacks.insert(lowest.clone()),
+                    Fold::Open => tracked.branch_folds.stacks.remove(&lowest),
+                };
+                BranchSpot::Branch(lowest)
+            }
+            Foldable::Finished => {
+                tracked.branch_folds.finished = to;
+                BranchSpot::Finished
+            }
+        };
+        if to == Fold::Closed {
+            tracked.branch_spot = Some(folded);
+        }
+        self.sync_branch_row();
     }
 
     pub fn selected_branch_pr(&self) -> Option<&agent_core::ports::BranchPullRequest> {
         let (repo, _) = self.selected().and_then(|(r, e)| Some((r, e?)))?;
         let root = repo.key().root()?;
-        match self.selected_branch_row()? {
-            crate::branches::BranchRow::Branch(b) => self.pulls.for_branch(root, &b.name),
-            crate::branches::BranchRow::Stack { .. } => None,
-        }
+        let row = self.selected_branch_row()?;
+        self.pulls.for_branch(root, row.name()?)
     }
 
     pub fn branch_is_head(&self) -> bool {
-        matches!(
-            self.selected_branch_row(),
-            Some(crate::branches::BranchRow::Branch(b)) if b.is_head
-        )
+        self.selected_branch_row()
+            .is_some_and(|row| row.branch().is_some_and(|b| b.is_head))
     }
 
     /// True when `[3]` is showing a file tree (`Files` tab or drilled into a
@@ -3637,7 +3686,10 @@ impl Model {
                 } else {
                     match self.changes_tab {
                         ChangesTab::Files => {}
-                        ChangesTab::Branches => self.set_branch_row(next),
+                        ChangesTab::Branches => {
+                            let at = self.selected_entry().map_or(0, |e| self.branch_list(e).at);
+                            self.set_branch_row(at.saturating_add_signed(delta));
+                        }
                         ChangesTab::Commits => self.set_commit_row(next),
                     }
                 }
@@ -3667,15 +3719,11 @@ impl Model {
             return;
         }
         let next_tab = self.changes_tab.cycle(direction);
-        let branch_row = (next_tab == ChangesTab::Branches).then(|| {
-            self.selected_entry()
-                .map_or(0, |e| self.saved_branch_index(e, &self.branch_rows(e)))
-        });
         self.changes_tab = next_tab;
         self.opened = None;
-        match branch_row {
-            Some(row) => self.set_branch_row(row),
-            None => {
+        match next_tab {
+            ChangesTab::Branches => self.sync_branch_row(),
+            ChangesTab::Files | ChangesTab::Commits => {
                 if let Panel::Changes { file } = &mut self.panel {
                     *file = 0;
                 }
@@ -3697,7 +3745,7 @@ impl Model {
         let root = self.repo_root(&entry)?;
         let drill = match self.changes_tab {
             ChangesTab::Files => return None,
-            ChangesTab::Branches => self.build_branch_drill(&entry, root, file)?,
+            ChangesTab::Branches => self.build_branch_drill(&entry)?,
             ChangesTab::Commits => self.build_commit_drill(&entry, root, file)?,
         };
         let fetch = drill
@@ -3711,33 +3759,22 @@ impl Model {
     }
 
     /// `None` for a branch with nothing to compare it with.
-    fn build_branch_drill(
-        &self,
-        entry: &Entry,
-        root: &RepoRoot,
-        file: usize,
-    ) -> Option<ChangesDrill> {
-        let rows = self.branch_rows(entry);
-        let return_row = file.min(rows.len().checked_sub(1)?);
-        let row = rows.get(return_row)?;
-        if let crate::branches::BranchRow::Branch(b) = row
-            && b.is_head
-        {
-            return Some(ChangesDrill::Head {
-                agent: entry.name().clone(),
-                label: b.name.to_string(),
-                return_row,
-            });
-        }
-        match self.view_of(entry, root, row) {
+    fn build_branch_drill(&self, entry: &Entry) -> Option<ChangesDrill> {
+        match self.branch_view(entry) {
+            BranchView::Head => {
+                let list = self.branch_list(entry);
+                Some(ChangesDrill::Head {
+                    agent: entry.name().clone(),
+                    label: list.selected()?.branch()?.name.to_string(),
+                })
+            }
             BranchView::Range(key) => Some(ChangesDrill::Range {
                 agent: key.agent,
                 repo: key.repo,
                 range: key.range,
                 label: key.label,
-                return_row,
             }),
-            BranchView::Head | BranchView::Unbased(..) => None,
+            BranchView::Unbased(..) | BranchView::Missing(_) | BranchView::Finished => None,
         }
     }
 
@@ -3764,28 +3801,31 @@ impl Model {
             return false;
         };
         self.opened = None;
-        if self.changes_tab == ChangesTab::Branches {
-            self.set_branch_row(drill.return_row());
-        } else {
-            self.set_changes_file(drill.return_row());
+        match drill {
+            ChangesDrill::Head { .. } | ChangesDrill::Range { .. } => self.sync_branch_row(),
+            ChangesDrill::Commit { return_row, .. } => self.set_changes_file(return_row),
         }
         true
     }
 
+    /// Puts [3]'s cursor on the row its branch has now.
     pub fn sync_branch_row(&mut self) {
-        if self.changes_drill.is_some() || self.changes_tab != ChangesTab::Branches {
+        if self.changes_drill.is_some()
+            || self.changes_tab != ChangesTab::Branches
+            || !matches!(self.panel.list(), Listed::Changes { .. })
+        {
             return;
         }
-        let Some(entry) = self.selected_entry().cloned() else {
+        let Some(entry) = self.selected_entry() else {
             return;
         };
-        let rows = self.branch_rows(&entry);
-        let len = rows.len();
-        let row = self.selected_branch_index(&entry, &rows);
-        if len > 0 {
-            self.track(entry.name()).branch_row_selected = Some(row);
+        let name = entry.name().clone();
+        let list = self.branch_list(entry);
+        if let Some(row) = list.selected() {
+            let tracked = self.track(&name);
+            tracked.branch_spot.get_or_insert_with(|| row.spot());
         }
-        self.set_changes_file(row);
+        self.set_changes_file(list.at);
     }
 
     pub fn set_branch_row(&mut self, row: usize) {
@@ -3793,12 +3833,12 @@ impl Model {
             return;
         };
         let name = entry.name().clone();
-        let len = self.branch_rows(entry).len();
-        let clamped = row.min(len.saturating_sub(1));
-        if len > 0 {
-            self.track(&name).branch_row_selected = Some(clamped);
+        let list = self.branch_list(entry);
+        let last = list.rows.len().saturating_sub(1);
+        if let Some(row) = list.rows.get(row.min(last)) {
+            self.track(&name).branch_spot = Some(row.spot());
         }
-        self.set_changes_file(clamped);
+        self.sync_branch_row();
     }
 
     pub fn set_commit_row(&mut self, row: usize) {
@@ -3815,8 +3855,8 @@ impl Model {
         let name = entry.name().clone();
         match self.branch_view(entry) {
             BranchView::Range(key) => return Some((Key::RangeBranch(key), checkout)),
-            BranchView::Unbased(..) => return None,
-            BranchView::Head => {}
+            BranchView::Unbased(..) | BranchView::Missing(_) => return None,
+            BranchView::Head | BranchView::Finished => {}
         }
         let epoch = self.tracked(&name)?.facts.as_ref()?.epoch;
         let Some(Ok(facts)) = self.facts(&name) else {
@@ -3885,7 +3925,7 @@ impl Model {
                         ChangesTab::Branches => {
                             let last = self
                                 .selected_entry()
-                                .map_or(0, |e| self.branch_rows(e).len().saturating_sub(1));
+                                .map_or(0, |e| self.branch_list(e).rows.len().saturating_sub(1));
                             let next = match edge {
                                 Edge::First => 0,
                                 Edge::Last => last,
@@ -3918,7 +3958,7 @@ impl Model {
             ChangesTab::Files => self.change_list().len(),
             ChangesTab::Branches => self
                 .selected_entry()
-                .map_or(0, |e| self.branch_rows(e).len()),
+                .map_or(0, |e| self.branch_list(e).rows.len()),
             ChangesTab::Commits => self
                 .selected_entry()
                 .and_then(|e| self.branch_commits(e))
@@ -3928,16 +3968,16 @@ impl Model {
 
     /// The folders and files [3] lists under the readiness row: the tree
     /// built when the model last settled, or built now if it hasn't.
-    pub fn change_list(&self) -> std::sync::Arc<Vec<TreeRow>> {
+    pub fn change_list(&self) -> Arc<Vec<TreeRow>> {
         let Some(name) = self.selected_entry().map(Entry::name) else {
-            return std::sync::Arc::new(Vec::new());
+            return Arc::new(Vec::new());
         };
         let Some(tracked) = self.agents.get(name) else {
-            return std::sync::Arc::new(Vec::new());
+            return Arc::new(Vec::new());
         };
         match &tracked.tree {
             Some(cached) if self.tree_fresh(name) => cached.rows.clone(),
-            _ => std::sync::Arc::new(tree::build(
+            _ => Arc::new(tree::build(
                 self.changes(),
                 self.changes_view,
                 &tracked.collapsed,
@@ -4511,8 +4551,8 @@ impl Model {
             self.changes_drill = Some(ChangesDrill::Head {
                 agent: name.clone(),
                 label,
-                return_row: 0,
             });
+            self.track(&name).branch_spot = None;
         } else {
             return Err(Missing::File(file.to_path_buf()));
         }
@@ -4739,6 +4779,10 @@ impl Model {
                     BranchView::Unbased(branch, why) => {
                         return Some((Hover::Unbased(name, branch, why), checkout));
                     }
+                    BranchView::Missing(missing) => {
+                        return Some((Hover::Missing(name, missing), checkout));
+                    }
+                    BranchView::Finished => return None,
                     BranchView::Head => {}
                 }
                 let epoch = self.tracked(&name)?.facts.as_ref()?.epoch;
@@ -4838,6 +4882,7 @@ impl Model {
             Hover::RangeDiff(key) => Key::RangeDiff(key),
             Hover::RangeBranch(key) => Key::RangeBranch(key),
             Hover::Unbased(..)
+            | Hover::Missing(..)
             | Hover::Activity(_)
             | Hover::Subagent(..)
             | Hover::Command(..)
@@ -4879,7 +4924,7 @@ impl Model {
     pub fn shows_document(&self) -> bool {
         !matches!(
             self.hover(),
-            None | Some(Hover::Repo(_) | Hover::Unbased(..))
+            None | Some(Hover::Repo(_) | Hover::Unbased(..) | Hover::Missing(..))
         )
     }
 
@@ -4982,6 +5027,7 @@ impl Model {
     /// built.
     pub fn settle(&mut self) {
         self.admit_arrivals();
+        self.refresh_branches();
         if let Some(drill) = &self.changes_drill
             && self
                 .selected_entry()
@@ -5000,6 +5046,7 @@ impl Model {
         {
             self.panel.forget_back();
         }
+        self.sync_branch_row();
         self.docs.settle(hover.as_ref(), self.clock.mono());
         self.refresh_tree();
         self.activity_files = match &hover {
@@ -5026,7 +5073,7 @@ impl Model {
             view: self.changes_view,
             source: self.tree_source(),
             collapsed: tracked.collapsed.clone(),
-            rows: std::sync::Arc::new(tree::build(
+            rows: Arc::new(tree::build(
                 self.changes(),
                 self.changes_view,
                 &tracked.collapsed,
