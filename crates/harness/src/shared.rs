@@ -1,12 +1,21 @@
 use std::ffi::OsString;
-use std::io;
-use std::path::Path;
-use std::time::Duration;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use agent_core::names::Prompt;
-use agent_core::ports::{Excerpt, ReadTo, Summary, TranscriptStamp};
+use agent_core::activity::{
+    AgentId, CommandListing, Common, MainEvent, Reported, SubagentEvent, TranscriptRef,
+};
+use agent_core::names::{Prompt, SessionName};
+use agent_core::ports::{Choice, Excerpt, Question, ReadTo, Summary, TranscriptStamp};
 use agent_core::process::{output_within, quiet};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use crate::{LONG, SNIPPET};
 
 pub(crate) const SAID: usize = 1200;
 pub(crate) const INPUT: usize = 1000;
@@ -35,6 +44,227 @@ impl SafeId {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// An id or name a harness gave a tool call or a subagent. An empty one
+/// would match every other empty one, so a payload carrying one is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NonEmpty(String);
+
+impl NonEmpty {
+    pub(crate) fn parse(raw: String) -> Option<Self> {
+        (!raw.is_empty()).then_some(Self(raw))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<NonEmpty> for String {
+    fn from(text: NonEmpty) -> Self {
+        text.0
+    }
+}
+
+impl<'de> Deserialize<'de> for NonEmpty {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(String::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("empty id"))
+    }
+}
+
+/// `event` as told by the agent itself, or by its subagent when there is one.
+pub(crate) fn reported(subagent: Option<AgentId>, event: Common) -> Reported {
+    match subagent {
+        Some(id) => Reported::subagent(id, event),
+        None => Reported::main(event),
+    }
+}
+
+/// The end of the agent's turn as `event`, or of its subagent when there is one.
+pub(crate) fn stopped(subagent: Option<AgentId>, event: MainEvent) -> Reported {
+    match subagent {
+        Some(id) => Reported::subagent(id, SubagentEvent::Stopped),
+        None => Reported::main(event),
+    }
+}
+
+/// A turn that ended with `said`, from a harness that lists no commands.
+pub(crate) fn finished(said: Option<&str>) -> MainEvent {
+    MainEvent::Finished {
+        summary: said
+            .map(str::trim)
+            .filter(|said| !said.is_empty())
+            .map(|said| clip(said, LONG)),
+        running: Vec::new(),
+        commands: CommandListing::Unknown,
+    }
+}
+
+/// What a harness said went wrong, which can be nothing.
+pub(crate) fn failure(said: &str) -> String {
+    if said.trim().is_empty() {
+        "error".into()
+    } else {
+        clip(said, LONG)
+    }
+}
+
+pub(crate) fn permission_question(
+    action: &str,
+    resources: &[String],
+    message: Option<&str>,
+) -> String {
+    if let Some(msg) = message.map(str::trim).filter(|s| !s.is_empty()) {
+        return clip(msg, SNIPPET);
+    }
+    match resources {
+        [first] => clip(&format!("{action} {first}"), SNIPPET),
+        [first, rest @ ..] => clip(&format!("{action} {first} (+{} more)", rest.len()), SNIPPET),
+        [] if !action.is_empty() => clip(action, SNIPPET),
+        [] => "permission requested".into(),
+    }
+}
+
+/// The shell command of a hook whose harness reads an answer from its
+/// output, so what `report` prints is dropped for an empty one.
+pub(crate) fn hook_command(report: &Path, session: &str) -> String {
+    let report = report.to_string_lossy();
+    let report = shell_words::quote(&report);
+    let session = shell_words::quote(session);
+    format!("{report} event {session} >/dev/null 2>&1; printf '{{}}'")
+}
+
+pub(crate) fn lost_note(session: &SessionName, at: &TranscriptRef) -> String {
+    format!(
+        "{session}: its conversation at {} can't be resumed, so it starts a new one",
+        at.as_str()
+    )
+}
+
+/// The first of `keys` that holds text, or nothing when that text is blank.
+pub(crate) fn text_arg(
+    args: Option<&Map<String, Value>>,
+    keys: &[&str],
+    max: usize,
+) -> Option<String> {
+    let args = args?;
+    keys.iter()
+        .find_map(|key| args.get(*key).and_then(Value::as_str))
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| clip(text, max))
+}
+
+fn questions_of(args: Option<&Map<String, Value>>) -> &[Value] {
+    args.and_then(|args| args.get("questions"))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+pub(crate) fn first_question(args: Option<&Map<String, Value>>) -> Option<String> {
+    let text = questions_of(args).first()?.get("question")?.as_str()?;
+    (!text.trim().is_empty()).then(|| clip(text, SUMMARY))
+}
+
+pub(crate) fn parse_questions(args: Option<&Map<String, Value>>) -> Vec<Question> {
+    let text = |value: &Value, key: &str| {
+        let text = value.get(key).and_then(Value::as_str);
+        text.unwrap_or_default().to_owned()
+    };
+    questions_of(args)
+        .iter()
+        .take(4)
+        .filter_map(|item| {
+            Some(Question {
+                header: text(item, "header"),
+                text: item.get("question")?.as_str()?.to_owned(),
+                options: item
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .take(8)
+                    .filter_map(|option| {
+                        let label = option.as_str().or_else(|| option.get("label")?.as_str())?;
+                        Some(Choice {
+                            label: label.to_owned(),
+                            description: text(option, "description"),
+                        })
+                    })
+                    .collect(),
+                multi: ["multiple", "is_multi_select"]
+                    .iter()
+                    .any(|key| item.get(*key).and_then(Value::as_bool) == Some(true)),
+            })
+        })
+        .collect()
+}
+
+/// The file `path` leads to, which a link can name before it exists.
+fn behind_links(path: &Path) -> io::Result<PathBuf> {
+    match path.canonicalize() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match std::fs::read_link(path) {
+            Ok(to) => behind_links(&path.parent().unwrap_or(path).join(to)),
+            Err(_) => Ok(path.to_path_buf()),
+        },
+        found => found,
+    }
+}
+
+/// A crash, or another launch at the same time, never leaves part of a file.
+/// A link stays one, and the file it leads to keeps its permissions.
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let path = behind_links(path)?;
+    let tmp = path.with_file_name(format!(".{}.tmp", Uuid::new_v4()));
+    File::create_new(&tmp)
+        .and_then(|mut file| {
+            if let Ok(replaced) = path.metadata() {
+                file.set_permissions(replaced.permissions())?;
+            }
+            file.write_all(contents)
+        })
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+pub(crate) fn elapsed(start: Option<SystemTime>, end: Option<SystemTime>) -> Option<Duration> {
+    end?.duration_since(start?).ok()
+}
+
+/// A year, month and day of the Gregorian calendar with an hour, minute and
+/// second, in UTC. One that doesn't exist, or is before 1970, is no time.
+pub(crate) fn utc_time(
+    (year, month, day): (i64, i64, i64),
+    (hour, minute, second): (u64, u64, u64),
+) -> Option<SystemTime> {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1970..=9999).contains(&year)
+        || !(1..=days_in_month).contains(&day)
+        || hour >= 24
+        || minute >= 60
+        || second >= 60
+    {
+        return None;
+    }
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = u64::try_from(era * 146_097 + doe - 719_468).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(
+        days * 86_400 + hour * 3600 + minute * 60 + second,
+    ))
 }
 
 pub(crate) fn bracketed_paste(prompt: &Prompt) -> Vec<u8> {
@@ -103,12 +333,13 @@ pub(crate) fn db_read_to(db: &Path) -> Option<ReadTo> {
 /// rather than `-readonly` so WAL-mode databases can coordinate `-shm` without
 /// failing with `SQLITE_CANTOPEN (14)`. Returns `Ok(None)` when the database
 /// file does not exist; propagates process/SQLite errors.
-pub(crate) fn sqlite_query_text(db: &Path, sql: &str) -> io::Result<Option<String>> {
+fn sqlite_query(db: &Path, format: &[&str], sql: &str) -> io::Result<Option<String>> {
     if !db.is_file() {
         return Ok(None);
     }
     let mut cmd = quiet("sqlite3");
-    cmd.args(["-cmd", ".timeout 2000", "-cmd", "PRAGMA query_only = ON;"])
+    cmd.args(format)
+        .args(["-cmd", ".timeout 2000", "-cmd", "PRAGMA query_only = ON;"])
         .arg(db)
         .arg(sql);
     let out = output_within(&mut cmd, SQLITE_TIMEOUT).map_err(io::Error::other)?;
@@ -122,40 +353,25 @@ pub(crate) fn sqlite_query_text(db: &Path, sql: &str) -> io::Result<Option<Strin
     Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
-/// Runs a read-only SQLite query returning JSON rows with a busy timeout.
-/// Returns `Ok(None)` when the database file does not exist; returns
-/// `Ok(Some(Vec::new()))` when the query matches zero rows.
+/// What a read-only query prints. `Ok(None)` when there is no database file.
+pub(crate) fn sqlite_query_text(db: &Path, sql: &str) -> io::Result<Option<String>> {
+    sqlite_query(db, &[], sql)
+}
+
+/// The rows of a read-only query, which can be none. `Ok(None)` when there is
+/// no database file.
 pub(crate) fn sqlite_query_json<T: DeserializeOwned>(
     db: &Path,
     sql: &str,
 ) -> io::Result<Option<Vec<T>>> {
-    if !db.is_file() {
+    let Some(text) = sqlite_query(db, &["-json"], sql)? else {
         return Ok(None);
-    }
-    let mut cmd = quiet("sqlite3");
-    cmd.args([
-        "-json",
-        "-cmd",
-        ".timeout 2000",
-        "-cmd",
-        "PRAGMA query_only = ON;",
-    ])
-    .arg(db)
-    .arg(sql);
-    let out = output_within(&mut cmd, SQLITE_TIMEOUT).map_err(io::Error::other)?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(io::Error::other(format!(
-            "sqlite3 failed: {}",
-            stderr.trim()
-        )));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    };
+    let rows = text.trim();
+    if rows.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    serde_json::from_str(trimmed)
+    serde_json::from_str(rows)
         .map(Some)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
@@ -163,17 +379,16 @@ pub(crate) fn sqlite_query_json<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::create_db;
 
     #[test]
     fn sqlite_queries_read_wal_databases_without_existing_shm_and_refuse_writes() {
         let temp = tempfile::tempdir().expect("temp dir");
         let db = temp.path().join("wal.db");
-        let status = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg("PRAGMA journal_mode=WAL; CREATE TABLE t (v text); INSERT INTO t VALUES ('ok');")
-            .status()
-            .expect("sqlite3 runs");
-        assert!(status.success());
+        create_db(
+            &db,
+            "PRAGMA journal_mode=WAL; CREATE TABLE t (v text); INSERT INTO t VALUES ('ok');",
+        );
         let _ = std::fs::remove_file(temp.path().join("wal.db-shm"));
 
         assert_eq!(
@@ -184,5 +399,48 @@ mod tests {
             Some("ok")
         );
         assert!(sqlite_query_text(&db, "INSERT INTO t VALUES ('no');").is_err());
+    }
+
+    #[test]
+    fn a_file_is_written_where_a_link_leads_before_there_is_one() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (link, file) = (temp.path().join("link"), temp.path().join("file"));
+        std::os::unix::fs::symlink("file", &link).expect("links");
+        write_atomic(&link, b"new").expect("writes");
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&file).expect("reads"), b"new");
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_is_refused_and_left() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink("link", &link).expect("links");
+        assert!(write_atomic(&link, b"new").is_err());
+        assert!(link.is_symlink());
+    }
+
+    #[test]
+    fn a_date_or_time_that_does_not_exist_is_no_time() {
+        for (date, time) in [
+            ((2026, 2, 29), (0, 0, 0)),
+            ((2100, 2, 29), (0, 0, 0)),
+            ((2026, 4, 31), (0, 0, 0)),
+            ((2026, 12, 32), (0, 0, 0)),
+            ((2026, 1, 0), (0, 0, 0)),
+            ((2026, 0, 1), (0, 0, 0)),
+            ((2026, 13, 1), (0, 0, 0)),
+            ((1969, 12, 31), (0, 0, 0)),
+            ((i64::MAX, 1, 1), (0, 0, 0)),
+            ((i64::MIN, 1, 1), (0, 0, 0)),
+            ((2026, 1, 1), (24, 0, 0)),
+            ((2026, 1, 1), (0, 60, 0)),
+            ((2026, 1, 1), (0, 0, 60)),
+            ((2026, 1, 1), (u64::MAX, 0, 0)),
+        ] {
+            assert_eq!(utc_time(date, time), None, "{date:?} {time:?}");
+        }
+        let leap = SystemTime::UNIX_EPOCH + Duration::from_secs(951_868_799);
+        assert_eq!(utc_time((2000, 2, 29), (23, 59, 59)), Some(leap));
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,13 +16,14 @@ use agent_core::ports::{
 };
 use agent_core::process::{LaunchSpec, output_within, quiet};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::output::{Refusal, tail_regular};
 use crate::settings::{Word, expand_dirs};
 use crate::shared::{
-    SafeId, bracketed_paste, clip, db_read_to, sqlite_query_json, sqlite_query_text,
+    SafeId, bracketed_paste, clip, db_read_to, failure, first_question, hook_command, lost_note,
+    reported, sqlite_query_json, sqlite_query_text, write_atomic,
 };
 use crate::{LONG, SNIPPET};
 
@@ -192,7 +193,7 @@ impl Agy {
         let agents_dir = hook_dir.join(".agents");
         std::fs::create_dir_all(&agents_dir)?;
         let content = hooks_json(report, session);
-        std::fs::write(agents_dir.join("hooks.json"), content)?;
+        write_atomic(&agents_dir.join("hooks.json"), content.as_bytes())?;
         Ok(hook_dir)
     }
 
@@ -263,13 +264,9 @@ fn percent_decode_path(raw: &str) -> PathBuf {
 }
 
 fn hooks_json(report: &Path, session: &str) -> String {
-    let report_text = report.to_string_lossy();
-    let report = shell_words::quote(&report_text);
-    let session = shell_words::quote(session);
-    let command = format!("{report} event {session} >/dev/null 2>&1; printf '{{}}'");
     let handler = json!({
         "type": "command",
-        "command": command,
+        "command": hook_command(report, session),
         "timeout": 10,
     });
     let grouped = json!([
@@ -334,10 +331,10 @@ struct RawEvent {
 struct RawToolCall {
     id: Option<String>,
     name: Option<String>,
-    args: Option<BTreeMap<String, Value>>,
+    args: Option<Map<String, Value>>,
 }
 
-fn tool_target(args: Option<&BTreeMap<String, Value>>) -> Option<String> {
+fn tool_target(args: Option<&Map<String, Value>>) -> Option<String> {
     let args = args?;
     for key in transcript::FALLBACK_TARGET_KEYS {
         if let Some(value) = args.get(*key).and_then(Value::as_str)
@@ -391,7 +388,7 @@ fn agy_event(payload: &str) -> Option<Reported> {
             let tool = call.name?;
             let common = if tool == "ask_question" {
                 Common::Asked {
-                    question: transcript::first_question(call.args.as_ref())
+                    question: first_question(call.args.as_ref())
                         .unwrap_or_else(|| "has a question".into()),
                     about: About::Tool(id),
                 }
@@ -402,19 +399,12 @@ fn agy_event(payload: &str) -> Option<Reported> {
                     tool,
                 }
             };
-            match subagent {
-                Some(agent) => Reported::subagent(agent, common),
-                None => Reported::main(common),
-            }
+            reported(subagent, common)
         }
         "PostToolUse" => {
             let call = event.tool_call?;
             let id = ToolId::new(call.id?);
-            let common = Common::ToolFinished { id };
-            match subagent {
-                Some(agent) => Reported::subagent(agent, common),
-                None => Reported::main(common),
-            }
+            reported(subagent, Common::ToolFinished { id })
         }
         "Stop" => {
             if let Some(agent) = subagent {
@@ -424,12 +414,8 @@ fn agy_event(payload: &str) -> Option<Reported> {
                 let error = event.error.as_deref().unwrap_or("").trim();
                 let main = match reason {
                     "USER_CANCELED" => MainEvent::Interrupted,
-                    "ERROR" => MainEvent::Failed(if error.is_empty() {
-                        "error".into()
-                    } else {
-                        clip(error, LONG)
-                    }),
-                    _ if !error.is_empty() => MainEvent::Failed(clip(error, LONG)),
+                    "ERROR" => MainEvent::Failed(failure(error)),
+                    _ if !error.is_empty() => MainEvent::Failed(failure(error)),
                     _ => MainEvent::Finished {
                         summary: event
                             .transcript_path
@@ -542,11 +528,7 @@ impl Harness for Agy {
                     }
                 } else {
                     if current.current.talk == Talk::Spoken {
-                        spec = spec.noting(format!(
-                            "{}: its conversation at {} can't be resumed, so it starts a new one",
-                            ctx.session,
-                            current.current.at.as_str()
-                        ));
+                        spec = spec.noting(lost_note(ctx.session, &current.current.at));
                     }
                     let placeholder = Uuid::new_v4();
                     Current {
@@ -758,6 +740,7 @@ impl Harness for Agy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::create_db;
     use agent_core::activity::Event;
     use agent_core::names::SessionName;
 
@@ -1068,17 +1051,14 @@ mod tests {
         let agy = Agy::with_program(temp.path(), "agy".into(), AgySettings::default());
         let id = Uuid::new_v4();
         let db = agy.summaries_db();
-        std::fs::create_dir_all(db.parent().expect("parent")).expect("dir");
-        let status = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg(format!(
+        create_db(
+            &db,
+            &format!(
                 "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT ''); \
                  INSERT INTO conversation_summaries (conversation_id, title) VALUES ('{}', 'Fix auth redirect');",
                 id.hyphenated()
-            ))
-            .status()
-            .expect("sqlite3 runs");
-        assert!(status.success());
+            ),
+        );
         let transcript = agy.transcript_path(id);
         let at = TranscriptRef::new(transcript.to_string_lossy());
         let read = agy.title(&at, None).expect("reads").expect("some");
@@ -1190,12 +1170,11 @@ mod tests {
             std::fs::write(&p, "{}\n").expect("writes");
         }
         let db = agy.summaries_db();
-        std::fs::create_dir_all(db.parent().expect("parent")).expect("dir");
         let uris =
             serde_json::to_string(&vec![format!("file://{}", work_canon.display())]).expect("json");
-        let status = std::process::Command::new("sqlite3")
-            .arg(&db)
-            .arg(format!(
+        create_db(
+            &db,
+            &format!(
                 "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, workspace_uris text NOT NULL, non_top_level numeric NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL); \
                  INSERT INTO conversation_summaries VALUES ('{}', '{}', 0, '2026-12-28 10:00:00+00:00'); \
                  INSERT INTO conversation_summaries VALUES ('{}', '{}', 0, '2026-12-28 11:00:00+00:00');",
@@ -1203,10 +1182,8 @@ mod tests {
                 uris.replace('\'', "''"),
                 newer.hyphenated(),
                 uris.replace('\'', "''"),
-            ))
-            .status()
-            .expect("sqlite3 runs");
-        assert!(status.success());
+            ),
+        );
 
         // With `newer` claimed by another agent, resumes `older`.
         let mut others = BTreeSet::new();
@@ -1253,5 +1230,81 @@ mod tests {
             })
             .expect("prompted launch");
         assert_eq!(prompted.startup(), agent_core::ports::Startup::Reports);
+    }
+
+    #[test]
+    fn a_second_prompt_with_no_answer_yet_is_still_going() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("transcript_full.jsonl");
+        let prompt = r#"{"type":"USER_INPUT","content":"go"}"#;
+        let answer = r#"{"type":"PLANNER_RESPONSE","content":"done"}"#;
+        let outcome = |lines: &[&str]| {
+            std::fs::write(&path, lines.join("\n")).expect("writes");
+            transcript::read_subagent(&path)
+                .expect("reads")
+                .expect("some")
+                .outcome
+        };
+        let finished = agent_core::ports::Outcome::Finished {
+            report: Some("done".into()),
+        };
+        assert_eq!(outcome(&[prompt, answer]), finished);
+        assert_eq!(
+            outcome(&[prompt, answer, prompt]),
+            agent_core::ports::Outcome::Running
+        );
+        assert_eq!(outcome(&[prompt, answer, prompt, answer]), finished);
+    }
+
+    #[test]
+    fn hooks_being_read_stay_whole_when_they_are_written_again() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let write = |session| {
+            Agy::write_hooks_dir(temp.path(), Path::new("/bin/agent"), session).expect("writes")
+        };
+        let file = write("first").join(".agents/hooks.json");
+        let reading = std::fs::File::open(&file).expect("opens");
+        write("second");
+        assert_eq!(
+            io::read_to_string(reading).expect("reads"),
+            hooks_json(Path::new("/bin/agent"), "first")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            hooks_json(Path::new("/bin/agent"), "second")
+        );
+    }
+
+    #[test]
+    fn a_result_goes_to_a_call_of_its_own_turn() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("transcript_full.jsonl");
+        let prompt = r#"{"type":"USER_INPUT","content":"go"}"#;
+        let call = r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"}}]}"#;
+        let result = r#"{"type":"GENERIC","content":"ok"}"#;
+        let answer = r#"{"type":"PLANNER_RESPONSE","content":"done"}"#;
+        std::fs::write(
+            &path,
+            [prompt, call, prompt, call, result, answer].join("\n"),
+        )
+        .expect("writes");
+        let log = transcript::read_subagent(&path)
+            .expect("reads")
+            .expect("some");
+        assert_eq!(
+            log.outcome,
+            agent_core::ports::Outcome::Finished {
+                report: Some("done".into())
+            }
+        );
+        let outputs: Vec<&str> = log
+            .log
+            .iter()
+            .filter_map(|entry| match entry {
+                agent_core::ports::LogEntry::Called(call) => Some(call.output.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outputs, ["", "ok"]);
     }
 }

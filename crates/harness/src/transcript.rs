@@ -12,6 +12,8 @@ use agent_core::ports::{
 };
 use serde_json::Value;
 
+use crate::shared::utc_time;
+
 /// How much of what a subagent said a log entry keeps.
 const SAID: usize = 1200;
 /// Log entries kept per subagent, the newest.
@@ -683,14 +685,8 @@ pub(crate) fn parse_time(stamp: &str) -> Option<SystemTime> {
     let mut t = clock.split(':').map(str::parse::<u64>);
     let (hour, minute, second) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
     let millis: u64 = format!("{fraction:0<3}")[..3].parse().ok()?;
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let yoe = year.rem_euclid(400);
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = u64::try_from(era * 146_097 + doe - 719_468).ok()?;
-    let secs = days * 86_400 + hour * 3600 + minute * 60 + second;
-    Some(SystemTime::UNIX_EPOCH + Duration::from_millis(secs * 1000 + millis))
+    let whole = utc_time((year, month, day), (hour, minute, second))?;
+    Some(whole + Duration::from_millis(millis))
 }
 
 #[cfg(test)]

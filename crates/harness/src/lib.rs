@@ -29,6 +29,7 @@ use crate::grok::{Grok, GrokSettings, GrokSettingsError, grok_id};
 use crate::opencode::{OpenCode, OpenCodeSettings, OpenCodeSettingsError, opencode_id};
 use crate::output::{Located, Locations, OUTPUT_BYTES, OutputFile, Refusal, TaskFiles};
 use crate::settings::{ClaudeSettings, SettingsError};
+use crate::shared::{NonEmpty, lost_note, reported};
 use crate::stopping::{Patience, Processes};
 
 mod activity;
@@ -38,6 +39,7 @@ mod conversation;
 #[cfg(test)]
 mod fixtures;
 mod grok;
+mod log;
 mod opencode;
 mod output;
 mod settings;
@@ -810,11 +812,7 @@ impl Harness for Claude {
             Left::Unused(id) => ("--session-id", new(id)),
             Left::Nothing => ("--session-id", new(SessionId::unused())),
             Left::Lost(at) => {
-                notes.push(format!(
-                    "{}: its conversation at {} can't be resumed, so it starts a new one",
-                    ctx.session,
-                    at.as_str()
-                ));
+                notes.push(lost_note(ctx.session, &at));
                 ("--session-id", new(SessionId::unused()))
             }
         };
@@ -1649,20 +1647,6 @@ const PROBE_BYTES: u64 = 64 * 1024;
 /// background subagent finishing.
 const NOTIFICATION_PREFIXES: &[&str] = &["<agent-message", "<task-notification"];
 
-/// An id or name Claude Code gave a tool call or a subagent. An empty one
-/// would match every other empty one, so a payload carrying one is refused.
-struct NonEmpty(String);
-
-impl<'de> Deserialize<'de> for NonEmpty {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        if text.is_empty() {
-            return Err(serde::de::Error::custom("empty id"));
-        }
-        Ok(Self(text))
-    }
-}
-
 /// A background task's id. One with nothing visible in it can't be told
 /// from another or shown, so a task carrying one is skipped.
 struct VisibleId(String);
@@ -1900,7 +1884,7 @@ fn claude_event(payload: &str) -> Option<Reported> {
         transcript_path,
         hook,
     } = serde_json::from_str(payload).ok()?;
-    let agent = agent_id.map(|id| AgentId::new(id.0));
+    let agent = agent_id.map(AgentId::new);
     let transcript = transcript_path
         .text()
         .filter(|path| !path.is_empty())
@@ -1925,27 +1909,27 @@ fn claude_event(payload: &str) -> Option<Reported> {
             tool_use_id,
             tool_name,
             tool_input,
-        } => pre_tool_use(ToolId::new(tool_use_id.0), tool_name.0, &tool_input),
+        } => pre_tool_use(ToolId::new(tool_use_id), tool_name.into(), &tool_input),
         Hook::PostToolUse {
             tool_use_id,
             tool_input,
             tool_response,
-        } => post_tool_use(ToolId::new(tool_use_id.0), &tool_input, tool_response.get()),
+        } => post_tool_use(ToolId::new(tool_use_id), &tool_input, tool_response.get()),
         Hook::PostToolUseFailure { tool_use_id }
         | Hook::PermissionDenied {
             tool_use_id: Some(tool_use_id),
         } => Routed::Common(Common::ToolFinished {
-            id: ToolId::new(tool_use_id.0),
+            id: ToolId::new(tool_use_id),
         }),
         Hook::PermissionDenied { tool_use_id: None } => Routed::Common(Common::Declined),
         // Its question already arrived with its PreToolUse.
-        Hook::PermissionRequest { tool_name, .. } if tool_name.0 == "AskUserQuestion" => {
+        Hook::PermissionRequest { tool_name, .. } if tool_name.as_str() == "AskUserQuestion" => {
             return None;
         }
         Hook::PermissionRequest {
             tool_name,
             tool_input,
-        } => permission_request(tool_name.0, &tool_input),
+        } => permission_request(tool_name.into(), &tool_input),
         Hook::Notification { message } => Routed::Common(Common::Asked {
             question: snippet(message.as_deref().unwrap_or("has a question")),
             about: About::Unknown,
@@ -1979,9 +1963,8 @@ fn claude_event(payload: &str) -> Option<Reported> {
         (Routed::Launched(id, event), _) | (Routed::Subagent(event), Some(id)) => {
             Reported::subagent(id, event)
         }
-        (Routed::Common(event), Some(id)) => Reported::subagent(id, event),
+        (Routed::Common(event), agent) => reported(agent, event),
         (Routed::Main(event), None) => Reported::main(event),
-        (Routed::Common(event), None) => Reported::main(event),
         (Routed::Main(_), Some(_)) | (Routed::Subagent(_), None) => return None,
     };
     Some(reported.at_transcript(transcript))
@@ -2022,7 +2005,7 @@ fn post_tool_use(
         .and_then(|i| i.subagent_type.text())
         .unwrap_or(DEFAULT_SUBAGENT_KIND);
     Routed::Launched(
-        AgentId::new(launched.0.clone()),
+        AgentId::new(launched.clone()),
         SubagentEvent::Launched {
             tool,
             kind: kind.to_string(),
