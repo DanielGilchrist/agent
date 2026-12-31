@@ -4,8 +4,7 @@ use agent_core::ops::{Fleet, Restart, RestartApproval, StopPolicy};
 use super::{Effect, Job, let_go_of, waiting_on};
 use crate::cause::Cause;
 use crate::model::{
-    Batch, Confirm, Finish, FleetAsk, Model, Overlay, Planning, Reach, RestartAsk, Ticket,
-    Unrestartable,
+    Confirm, Finish, FleetAsk, Model, Overlay, Planning, Reach, RestartAsk, Ticket, Unrestartable,
 };
 use agent_core::model::Unstartable;
 
@@ -58,8 +57,7 @@ pub(super) fn request_restarts(m: &mut Model) -> Vec<Effect> {
         ticket,
         planning: Planning::Restarts,
     };
-    let mut busy = m.restarts.as_ref().map_or_else(Vec::new, Batch::names);
-    busy.extend(m.moves.names().cloned());
+    let busy = m.in_flight.names().cloned().collect();
     vec![Effect::Job(Job::PlanRestarts { ticket, busy })]
 }
 
@@ -156,28 +154,21 @@ pub(super) fn on_restart_key(
 }
 
 /// Hands approved restarts to the restart thread. Cards read restarting from
-/// now until each answers. An agent already restarting isn't handed over
-/// twice.
+/// now until each answers. One with anything underway isn't handed over.
 pub(super) fn begin(m: &mut Model, mut restarts: Vec<Restart>) -> Vec<Effect> {
-    restarts.retain(|go| !m.restarting(&go.name()));
+    restarts.retain(|go| m.in_flight.restart(go.name()).is_ok());
     if restarts.is_empty() {
         return Vec::new();
     }
-    let names: Vec<SessionName> = restarts.iter().map(Restart::name).collect();
-    for name in &names {
-        let_go_of(m, name);
+    for go in &restarts {
+        let_go_of(m, &go.name());
     }
-    m.restarts.get_or_insert_with(Default::default).add(names);
     m.status = None;
     vec![Effect::Restart(restarts)]
 }
 
 pub(super) fn on_restarted(m: &mut Model, name: &SessionName, finish: Finish) -> Vec<Effect> {
-    let Some(batch) = &mut m.restarts else {
-        return Vec::new();
-    };
-    batch.answer(name, finish);
-    if let Some(done) = m.restarts.take_if(|batch| batch.is_done()) {
+    if let Some(done) = m.in_flight.restarted(name, finish) {
         m.status = Some(done.summary(m.clock.mono(), m));
     }
     if m.selected_entry().is_some_and(|e| e.name() == name) {

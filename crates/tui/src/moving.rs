@@ -218,13 +218,4 @@ impl Moves {
         let at = self.0.iter().position(|moving| moving.ticket == ticket)?;
         Some(self.0.remove(at))
     }
-
-    /// What to say while quitting waits for them.
-    pub fn finishing(&self) -> Option<String> {
-        match self.0.as_slice() {
-            [] => None,
-            [only] => Some(format!("finishing move of {}", only.called.ongoing())),
-            [_, _, ..] => Some(format!("finishing {} moves…", self.0.len())),
-        }
-    }
 }

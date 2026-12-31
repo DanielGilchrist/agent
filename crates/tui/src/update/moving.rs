@@ -25,13 +25,8 @@ pub(super) fn open(m: &mut Model) {
         title: about.typed.clone(),
     };
     let name = entry.name().clone();
-    if m.removals.as_ref().is_some_and(|r| r.removing(&name)) {
-        let called = m.called(&name);
-        return m.info(format!("{called} is being removed"));
-    }
-    match m.reach(entry) {
-        Reach::Busy(underway) => return m.say_busy(&name, underway),
-        Reach::Own | Reach::Other { .. } => {}
+    if let Reach::Busy(underway) = m.reach(entry) {
+        return m.say_busy(&name, underway);
     }
     m.overlay = Overlay::Move(Box::new(MoveBox::new(m, from)));
 }
@@ -99,15 +94,20 @@ pub(super) fn on_key(m: &mut Model, mut open: Box<MoveBox>, key: &KeyEvent) -> V
             KeyCode::Enter => {
                 let ticket = m.ticket();
                 let name = open.from.name();
-                let_go_of(m, &name);
-                m.status = None;
-                m.moves.add(Moving {
+                let moving = Moving {
                     called: m.called(&name),
-                    from: name,
+                    from: name.clone(),
                     to: plan.session().clone(),
                     ticket,
-                });
-                return vec![Effect::Move(Move { plan, ticket })];
+                };
+                if let Err((busy, underway)) = m.in_flight.start_move(moving) {
+                    let why = Cause::message(m.busy(&busy, underway));
+                    open.stage = Stage::Typing { refused: Some(why) };
+                } else {
+                    let_go_of(m, &name);
+                    m.status = None;
+                    return vec![Effect::Move(Move { plan, ticket })];
+                }
             }
             _ => open.stage = Stage::Planned(plan),
         },
@@ -133,7 +133,7 @@ pub(super) fn on_planned(
 }
 
 pub(super) fn on_moved(m: &mut Model, ticket: Ticket, result: Result<Moved, Cause>) -> Vec<Effect> {
-    let Some(moving) = m.moves.answer(ticket) else {
+    let Some(moving) = m.in_flight.moved(ticket) else {
         return Vec::new();
     };
     m.follow

@@ -386,7 +386,7 @@ fn r_with_marks_plans_each_then_confirms_once_and_restarts_them_all() {
         .collect();
     assert_eq!(restarted, ["auth-refresh-2", "payroll-fix-3"]);
     assert!(
-        m.restarting(&name("payroll-fix-3")),
+        m.underway(&name("payroll-fix-3")).is_some(),
         "the restart machinery R uses carries them"
     );
     assert_eq!(marked(&m), Vec::<String>::new());
@@ -682,11 +682,12 @@ fn what_a_removal_leaves_says_which_agent_it_is_about_when_several_were_removed(
     use agent_core::ops::BackgroundFate;
     let said_after = |agents: &[&str]| {
         let mut m = crate::fixtures::fleet_beside(1, agents);
-        let mut removals = crate::marks::Removals::default();
         for agent in agents {
-            removals.add(name(agent), m.called(&name(agent)), Mark::Marked);
+            let (name, called) = (name(agent), m.called(&name(agent)));
+            m.in_flight
+                .remove(name, called, Mark::Marked)
+                .expect("idle");
         }
-        m.removals = Some(removals);
         for agent in agents {
             let why = crate::cause::Cause::message("pruning worktrees: git broke".into());
             let (background, warnings) = match *agent {

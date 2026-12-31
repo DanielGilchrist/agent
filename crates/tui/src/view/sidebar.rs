@@ -35,11 +35,12 @@ use super::{
 };
 use crate::branches::{self, Away, BranchRow, BranchTree, Heading, OwnedBranch, Room};
 use crate::cause::Cause;
+use crate::in_flight::Underway;
 use crate::model::{
     ActivityHit, ActivityRow, ActivityTab, AgentStatus, BranchView, ChangesAt, ChangesDrill,
     ChangesTab, Commands, Cursor, Doing, Drawn, Extent, Failure, FirstLine, Fold, ListScroll,
     Listed, Mention, Model, Panel as Focused, Placement, Presence, Pulse, Row, Spot, Target,
-    Underway, WorkRoom,
+    WorkRoom,
 };
 use crate::pulls::{self, Reason};
 use crate::track::RangeRead;
@@ -5813,15 +5814,17 @@ mod tests {
 
     fn unsaid_restarting() -> Model {
         let mut m = unsaid();
-        let mut batch = crate::model::Batch::default();
-        batch.add([name(UNSAID)]);
-        m.restarts = Some(batch);
+        restarting_unsaid(&mut m);
         m
+    }
+
+    fn restarting_unsaid(m: &mut Model) {
+        m.in_flight.restart(name(UNSAID)).expect("idle");
     }
 
     #[test]
     fn no_key_says_the_name_of_an_agent_that_has_a_title() {
-        let states: [(&str, Build); 8] = [
+        let states: [(&str, Build); 9] = [
             ("unreported", unsaid),
             ("idle", || unsaid_doing(reported(State::Idle, 60))),
             ("working", || {
@@ -5834,6 +5837,11 @@ mod tests {
                 crate::fixtures::exited_with_no_repo(UNSAID, "pull stats")
             }),
             ("restarting", unsaid_restarting),
+            ("being removed", || {
+                let mut m = unsaid();
+                removing_unsaid(&mut m);
+                m
+            }),
             ("asking elsewhere", || {
                 let mut m = unsaid_doing(crate::fixtures::asking("Bash", 60));
                 let activities = m.activities.get_or_insert_default();
@@ -6153,9 +6161,10 @@ mod tests {
 
     fn removing_unsaid(m: &mut Model) {
         let called = m.called(&name(UNSAID));
-        let mut removals = crate::marks::Removals::default();
-        removals.add(name(UNSAID), called, crate::marks::Mark::Unmarked);
-        m.removals = Some(removals);
+        let removal = m
+            .in_flight
+            .remove(name(UNSAID), called, crate::marks::Mark::Unmarked);
+        removal.expect("idle");
     }
 
     #[test]
@@ -6173,16 +6182,22 @@ mod tests {
             ("host in an error", |_, _| {
                 Msg::Done(Err(Cause::of(&Error::Host(HostError::Live(name(UNSAID))))))
             }),
-            ("restart", |_, why| Msg::Restarted {
-                name: name(UNSAID),
-                finish: Finish::Failed(why()),
+            ("restart", |m, why| {
+                restarting_unsaid(m);
+                Msg::Restarted {
+                    name: name(UNSAID),
+                    finish: Finish::Failed(why()),
+                }
             }),
-            ("restarted", |_, _| Msg::Restarted {
-                name: name(UNSAID),
-                finish: Finish::Restarted {
-                    end: End::Started,
-                    label: "claude",
-                },
+            ("restarted", |m, _| {
+                restarting_unsaid(m);
+                Msg::Restarted {
+                    name: name(UNSAID),
+                    finish: Finish::Restarted {
+                        end: End::Started,
+                        label: "claude",
+                    },
+                }
             }),
             ("closed", |_, why| Msg::ClosedElsewhere {
                 name: name(UNSAID),
@@ -6238,7 +6253,7 @@ mod tests {
             }),
         ];
         for (context, failure) in failures {
-            let mut m = unsaid_restarting();
+            let mut m = unsaid();
             m.track(&name(UNSAID));
             let answer = failure(&mut m, why);
             crate::update::update(&mut m, answer);
@@ -7123,12 +7138,13 @@ mod tests {
         let footer = |m: &mut Model| screen(&render(m, (200, 50))).pop().expect("a footer");
         assert!(footer(&mut m).contains("m unpin") || footer(&mut m).contains("m pin"));
         let ticket = m.ticket();
-        m.moves.add(crate::moving::Moving {
+        let moving = crate::moving::Moving {
             from: name("stats"),
             to: name("ideas"),
             called: crate::model::Mention::Title("stats".into()),
             ticket,
-        });
+        };
+        m.in_flight.start_move(moving).expect("idle");
         let shown = footer(&mut m);
         assert!(
             !shown.contains("m unpin") && !shown.contains("m pin"),
@@ -7543,12 +7559,13 @@ mod tests {
     fn marked_agents_that_werent_removed_are_counted_and_named_in_the_status_bar() {
         use crate::worker::{Gone, Msg};
         let mut m = crate::fixtures::fleet_beside(1, &["alpha", "beta", "gamma"]);
-        let mut removals = crate::marks::Removals::default();
         let agents = ["alpha", "gamma", "beta"].map(name);
         for agent in &agents {
-            removals.add(agent.clone(), m.called(agent), crate::marks::Mark::Marked);
+            let called = m.called(agent);
+            m.in_flight
+                .remove(agent.clone(), called, crate::marks::Mark::Marked)
+                .expect("idle");
         }
-        m.removals = Some(removals);
         for agent in agents {
             let result = if agent == name("gamma") {
                 Ok(Gone {
