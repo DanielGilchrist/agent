@@ -1099,6 +1099,7 @@ pub fn pull_request(
         review: None,
         title: title.into(),
         url: link(&format!("https://github.com/acme/api/pull/{number}")),
+        stack: None,
     }
 }
 
@@ -1132,8 +1133,7 @@ pub fn read_range(
 ) {
     let (repo, _) = m.snapshot().and_then(|s| s.entry(agent)).expect("listed");
     let tips = m.tips(repo.key().root().expect("a repo"), &range);
-    let result = Ok(files);
-    let read = crate::track::RangeRead { tips, result };
+    let read = crate::track::RangeRead::Read { tips, files };
     m.track(agent).range_changes.insert(range, read);
 }
 

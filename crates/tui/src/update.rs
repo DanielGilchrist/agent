@@ -23,8 +23,8 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
-    ActivityDetail, CheckState, ClientId, Edit, FileState, Listing, LocalBranch, Log, Observation,
-    Probe, PullChecks, ReadTo, TitleRead, TranscriptStamp, Unlisted,
+    ActivityDetail, Change, CheckState, ClientId, Edit, FileState, Listing, LocalBranch, Log,
+    Observation, Probe, PullChecks, ReadTo, TitleRead, TranscriptStamp, Unlisted,
 };
 use agent_core::revision::{Commit, DiffRange};
 use agent_core::several::Several;
@@ -37,7 +37,7 @@ use ratatui::layout::Position;
 
 use crate::branches::{BranchRow, Unbased, Work};
 use crate::cause::Cause;
-use crate::document::{Documents, Hover, Key};
+use crate::document::{Documents, ERROR_TTL, Hover, Key};
 use crate::folders::{FieldPress, FolderRead, NoFolders, PathField, choosing, stepped};
 use crate::keymap::Situation;
 use crate::keyspec::Sendable;
@@ -418,7 +418,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             range,
             tips,
             result,
-        } => no_effect(|| on_range_changes(m, &name, range, RangeRead { tips, result })),
+        } => no_effect(|| on_range_changes(m, &name, &range, tips, result)),
         Msg::Elsewhere { ticket, found } => on_elsewhere(m, ticket, found),
         Msg::Focus(focus) => on_focus(m, focus),
         Msg::Inspected {
@@ -2682,6 +2682,9 @@ fn open_comment(m: &mut Model) {
 /// Keys for [0] while it reads the branch: a cursor over its commits and
 /// uncommitted files, `⏎` into one's diff and `e` on a file.
 fn branch_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
+    if let (Some(crate::document::Hover::WholeStack(_)), KeyCode::Char('o')) = (m.hover(), code) {
+        return Some(open_branch_pr(m));
+    }
     if !matches!(
         m.hover(),
         Some(
@@ -3319,7 +3322,12 @@ fn open_branch_url(m: &mut Model) -> Vec<Effect> {
     open_branch_pr(m)
 }
 
+/// The stack's page while [0] shows the whole stack and the forge has one.
 fn open_branch_pr(m: &mut Model) -> Vec<Effect> {
+    if let Some(stack) = m.stack_link().cloned() {
+        m.info("opening the stack");
+        return vec![Effect::OpenUrl(stack)];
+    }
     let Some(pr) = m.selected_branch_pr() else {
         m.info("no pull request for this branch");
         return Vec::new();
@@ -3344,9 +3352,9 @@ fn is_deleted_in_worktree(state: FileState) -> bool {
 
 fn edit_drilled_item(m: &mut Model) -> Option<Vec<Effect>> {
     let drill = m.changes_drill.as_ref()?;
-    if let ChangesDrill::Range { label, .. } = drill {
-        let label = label.clone();
-        m.info(format!("check out {label} to edit its files"));
+    if let ChangesDrill::Range { range, .. } = drill {
+        let head = range.head.clone();
+        m.info(format!("check out {head} to edit its files"));
         return Some(Vec::new());
     }
     if let Some(folder) = m.folder_under_cursor() {
@@ -3377,6 +3385,17 @@ fn edit_drilled_item(m: &mut Model) -> Option<Vec<Effect>> {
     })])
 }
 
+fn switch_shows(m: &mut Model) {
+    let Some(entry) = m.selected_entry() else {
+        return;
+    };
+    let name = entry.name().clone();
+    match m.other_shows() {
+        Ok(shows) => m.track(&name).branch_shows = shows,
+        Err(why) => m.info(why.to_string()),
+    }
+}
+
 fn changes_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
     if !m.changes_lists_files() {
         return match code {
@@ -3392,8 +3411,13 @@ fn changes_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
                 }
                 Some(Vec::new())
             }
+            KeyCode::Char('S') if m.changes_tab == ChangesTab::Branches => {
+                switch_shows(m);
+                Some(Vec::new())
+            }
             KeyCode::Enter => {
                 if m.changes_tab == ChangesTab::Branches
+                    && !matches!(m.hover(), Some(Hover::WholeStack(_)))
                     && let Some(BranchRow::Stack { .. } | BranchRow::Finished { .. }) =
                         m.selected_branch_row()
                     && let Some((what, fold)) = m.branch_fold()
@@ -5145,35 +5169,71 @@ fn on_pull_checks(
     m.docs.invalidate_layout();
 }
 
-fn on_range_changes(m: &mut Model, name: &SessionName, range: DiffRange, read: RangeRead) {
-    if m.snapshot().is_some_and(|s| s.entry(name).is_some()) {
-        let tracked = m.track(name);
-        tracked.range_changes.insert(range, read);
-        tracked.tree = None;
-    }
+fn on_range_changes(
+    m: &mut Model,
+    name: &SessionName,
+    range: &DiffRange,
+    tips: Tips,
+    result: Result<Vec<Change>, Cause>,
+) {
+    let at = m.clock.mono();
+    let Some(tracked) = m.agents.get_mut(name) else {
+        return;
+    };
+    let Some(read) = tracked.range_changes.get_mut(range) else {
+        return;
+    };
+    let RangeRead::Asking { last, .. } = read else {
+        return;
+    };
+    *read = match result {
+        Ok(files) => RangeRead::Read { tips, files },
+        Err(why) => RangeRead::Failed {
+            at,
+            last: last.take(),
+            why,
+        },
+    };
+    tracked.tree = None;
 }
 
-fn request_range_changes_for(m: &Model, repo: RepoRoot, range: DiffRange) -> Option<Effect> {
-    let entry = m.selected_entry()?;
+fn request_range_changes_for(m: &mut Model, repo: RepoRoot, range: DiffRange) -> Option<Effect> {
+    let name = m.selected_entry()?.name().clone();
     let tips = m.tips(&repo, &range);
-    let read = m
-        .tracked(entry.name())
-        .and_then(|t| t.range_changes.get(&range));
-    if read.is_some_and(|read| read.tips == tips) {
-        return None;
-    }
+    let now = m.clock.mono();
+    let reads = &mut m.track(&name).range_changes;
+    let (last, why) = match reads.remove(&range) {
+        None => (None, None),
+        Some(RangeRead::Read { tips: at, files }) if at != tips => (Some(files), None),
+        Some(RangeRead::Failed { at, last, why })
+            if now.saturating_duration_since(at) >= ERROR_TTL =>
+        {
+            (last, Some(why))
+        }
+        Some(read) => {
+            reads.insert(range, read);
+            return None;
+        }
+    };
+    reads.insert(range.clone(), RangeRead::Asking { last, why });
     Some(Effect::ReadRangeChanges {
-        name: entry.name().clone(),
+        name,
         repo,
         range,
         tips,
     })
 }
 
-fn request_range_changes(m: &Model) -> Option<Effect> {
-    let drill = m.changes_drill.as_ref()?;
-    let (repo, range) = drill.diff_range()?;
-    request_range_changes_for(m, repo.clone(), range)
+fn request_range_changes(m: &mut Model) -> Option<Effect> {
+    let (repo, range) = match (&m.changes_drill, m.hover()) {
+        (Some(drill), _) => {
+            let (repo, range) = drill.diff_range()?;
+            (repo.clone(), range)
+        }
+        (None, Some(Hover::WholeStack(key))) => (key.repo, DiffRange::Branch(key.stack.range)),
+        (None, _) => return None,
+    };
+    request_range_changes_for(m, repo, range)
 }
 
 fn request_branch_log(m: &mut Model) -> Option<Effect> {
@@ -5189,17 +5249,22 @@ fn request_branch_log(m: &mut Model) -> Option<Effect> {
     })
 }
 
-/// The open pull request of the hovered branch.
-fn hovered_pull(m: &Model) -> Option<(RepoRoot, PullRequest)> {
+/// The open pull requests of the hovered branch, or of those in the hovered
+/// stack.
+fn hovered_pulls(m: &Model) -> Option<(RepoRoot, Vec<PullRequest>)> {
     use crate::document::Hover;
 
     if !m.pulls.is_enabled() {
         return None;
     }
-    let (name, branch) = match m.hover()? {
-        Hover::RangeBranch(key) => (key.agent, key.range.head),
-        Hover::Branch(key) => (key.name, key.compared.branch()?.clone()),
-        Hover::Unbased(name, branch, _) => (name, branch),
+    let (name, branches) = match m.hover()? {
+        Hover::WholeStack(key) => {
+            let branches = key.stack.branches().map(|b| b.name.clone()).collect();
+            (key.agent, branches)
+        }
+        Hover::RangeBranch(key) => (key.agent, vec![key.range.head]),
+        Hover::Branch(key) => (key.name, vec![key.compared.branch()?.clone()]),
+        Hover::Unbased(name, branch, _) => (name, vec![branch]),
         Hover::Diff(_)
         | Hover::Folder(_)
         | Hover::Commit(_)
@@ -5213,9 +5278,10 @@ fn hovered_pull(m: &Model) -> Option<(RepoRoot, PullRequest)> {
     };
     let (repo, _) = m.snapshot()?.entry(&name)?;
     let repo = repo.key().root()?.clone();
-    let pull = m.pulls.for_branch(&repo, &branch)?;
-    let pr = pull.state.is_open().then(|| pull.pr.clone())?;
-    m.pulls.unlisted(&repo).is_none().then_some((repo, pr))
+    let pulls = branches.iter().filter_map(|b| m.pulls.for_branch(&repo, b));
+    let open = pulls.filter(|pull| pull.state.is_open());
+    let open = open.map(|pull| pull.pr.clone()).collect();
+    m.pulls.unlisted(&repo).is_none().then_some((repo, open))
 }
 
 fn has_pending(pc: &PullChecks) -> bool {
@@ -5223,13 +5289,22 @@ fn has_pending(pc: &PullChecks) -> bool {
     checks.any(|c| c.state == CheckState::Pending)
 }
 
-/// Requests individual CI checks when the hovered branch has a PR not yet in
+/// Requests individual CI checks for each hovered PR that isn't yet in
 /// `m.pull_checks`, or whose previous load failed, in part or whole, or had
 /// pending checks and has gone stale.
-fn request_pull_checks(m: &mut Model) -> Option<Effect> {
-    let (repo, pr) = hovered_pull(m)?;
+fn request_pull_checks(m: &mut Model) -> Vec<Effect> {
+    let Some((repo, mut pulls)) = hovered_pulls(m) else {
+        return Vec::new();
+    };
+    pulls.retain(|pr| needs_checks(m, pr));
+    let asks = pulls.into_iter();
+    asks.map(|pr| ask_pull_checks(m, repo.clone(), pr))
+        .collect()
+}
+
+fn needs_checks(m: &Model, pr: &PullRequest) -> bool {
     let now = m.clock.mono();
-    let needs_fetch = match m.pull_checks.get(&pr) {
+    match m.pull_checks.get(pr) {
         None => true,
         Some(ChecksLoad::Asking { .. }) => false,
         Some(ChecksLoad::Failed { at, .. }) => {
@@ -5241,8 +5316,7 @@ fn request_pull_checks(m: &mut Model) -> Option<Effect> {
             (failed && age >= PULL_CHECKS_ERROR_TTL)
                 || (age >= PULL_CHECKS_PENDING_TTL && has_pending(checks))
         }
-    };
-    needs_fetch.then(|| ask_pull_checks(m, repo, pr))
+    }
 }
 
 fn ask_pull_checks(m: &mut Model, repo: RepoRoot, pr: PullRequest) -> Effect {
@@ -5334,7 +5408,7 @@ fn on_pull_requests(
     let before = m.pulls.all_for_repo(repo);
     let answered = result.is_ok();
     let failed = m.pulls.answered(repo.clone(), m.clock.mono(), result);
-    let hovered = hovered_pull(m).map(|(_, pr)| pr);
+    let hovered = hovered_pulls(m).map_or_else(Vec::new, |(_, pulls)| pulls);
     let mut asks = Vec::new();
     for pr in m.pulls.all_for_repo(repo).iter().filter(|_| answered) {
         let was = before.iter().find(|b| b.pr == pr.pr);
@@ -5345,7 +5419,7 @@ fn on_pull_requests(
         if !changed && !pending {
             continue;
         }
-        if hovered.as_ref() == Some(&pr.pr) {
+        if hovered.contains(&pr.pr) {
             asks.push(ask_pull_checks(m, repo.clone(), pr.pr.clone()));
         } else {
             m.pull_checks.remove(&pr.pr);
@@ -10615,6 +10689,7 @@ mod tests {
             review: None,
             title: format!("PR {number}"),
             url: crate::fixtures::link(&format!("https://github.com/acme/api/pull/{number}")),
+            stack: None,
         };
         let _ = m.pulls.due(
             [crate::switcher::PullAsk {
@@ -10834,9 +10909,9 @@ mod tests {
             m.pull_checks.insert(pr, ChecksLoad::Read { at, checks });
             let early = m.clock.after(PULL_CHECKS_ERROR_TTL / 2);
             m.clock = early;
-            assert!(request_pull_checks(&mut m).is_none(), "{rest:?}");
+            assert!(request_pull_checks(&mut m).is_empty(), "{rest:?}");
             m.clock = m.clock.after(PULL_CHECKS_ERROR_TTL);
-            assert_eq!(request_pull_checks(&mut m).is_some(), again, "{rest:?}");
+            assert_eq!(!request_pull_checks(&mut m).is_empty(), again, "{rest:?}");
         }
     }
 
@@ -10980,7 +11055,7 @@ mod tests {
             agent.created_branches = vec![child.clone()];
             agent.branch_spot = Some(BranchSpot::Branch(child));
             m.settle();
-            assert_eq!(request_pull_checks(&mut m).is_some(), asked, "{state:?}");
+            assert_eq!(!request_pull_checks(&mut m).is_empty(), asked, "{state:?}");
         }
     }
 
@@ -11217,7 +11292,7 @@ mod tests {
         assert!(shown.contains("mid vs low"), "{shown}");
         assert!(shown.contains("/pull/2"), "{shown}");
         assert!(!shown.contains("/pull/3"), "{shown}");
-        let asked = hovered_pull(&m).map(|(_, pr)| pr.number);
+        let asked = hovered_pulls(&m).map(|(_, pulls)| pulls[0].number);
         assert_eq!(asked, Some(2));
     }
 
@@ -11452,7 +11527,7 @@ mod tests {
         update(&mut m, key(KeyCode::Enter));
         assert!(matches!(
             m.changes_drill(),
-            Some(ChangesDrill::Range { label, .. }) if label == "feature-child"
+            Some(drill @ ChangesDrill::Range { .. }) if drill.label() == "feature-child"
         ));
         assert_eq!(m.panel, Panel::Changes { file: 0 });
         assert!(matches!(
@@ -11659,7 +11734,7 @@ mod tests {
         assert!(list_pull_requests(&mut m, Duration::ZERO).is_empty());
         m.changes_tab = ChangesTab::Branches;
         update(&mut m, key(KeyCode::Char('3')));
-        assert!(request_pull_checks(&mut m).is_none());
+        assert!(request_pull_checks(&mut m).is_empty());
         assert!(m.selected_branch_pr().is_none());
     }
 
@@ -11686,6 +11761,7 @@ mod tests {
             review: None,
             title: format!("PR {number}"),
             url: crate::fixtures::link(&format!("https://github.com/acme/api/pull/{number}")),
+            stack: None,
         }
     }
 

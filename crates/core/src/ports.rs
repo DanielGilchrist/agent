@@ -907,6 +907,8 @@ pub struct BranchPullRequest {
     pub review: Option<ReviewDecision>,
     pub title: String,
     pub url: WebLink,
+    /// The forge's page for the stack it is in.
+    pub stack: Option<WebLink>,
 }
 
 impl BranchPullRequest {

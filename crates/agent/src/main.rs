@@ -539,7 +539,7 @@ fn backend(attachment: Attachment, colours: Option<Colours>) -> Result<Backend> 
     let own = host.own_session(&|name| std::env::var(name).ok());
     Ok(Backend {
         vcs: Box::new(Git),
-        forge: Box::new(GitHub),
+        forge: Box::new(GitHub::default()),
         host: Box::new(host),
         harnesses: Box::new(Registry::new(&paths::home()?, config.harnesses)?),
         store: Box::new(store),

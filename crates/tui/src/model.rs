@@ -17,6 +17,7 @@ use agent_core::model::{
 };
 use agent_core::names::{
     AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName, Title,
+    WebLink,
 };
 use agent_core::ops::{
     Approved, End, Fleet, Hazardous, Kill, RemovalPlan, Restart, RestartApproval, RestartPlan,
@@ -34,11 +35,13 @@ use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal, truncate
 use ratatui::layout::Rect;
 
 use crate::branches::{
-    BranchList, BranchRow, BranchSpot, BranchTree, Foldable, MissingBranch, Room, Rung, Unbased,
+    BranchList, BranchRow, BranchSpot, BranchTree, Foldable, MissingBranch, NoStack, Room, Rung,
+    Shows, Unbased,
 };
 use crate::cause::Cause;
 use crate::document::{
     BranchKey, CommitKey, DiffKey, Documents, FolderKey, Hover, Key, RangeBranchKey, RangeDiffKey,
+    StackKey,
 };
 use crate::folders::{PathField, place_of};
 use crate::keyspec::Sendable;
@@ -332,17 +335,24 @@ impl ChangesTab {
     }
 }
 
+/// What the range `[3]` has drilled into is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeOf {
+    Branch,
+    WholeStack,
+}
+
 /// When `[3]` has drilled into a branch, stack, or commit's changed file tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangesDrill {
     /// What is checked out, uncommitted files included.
     Head { agent: SessionName, label: String },
-    /// A branch that isn't.
+    /// A branch that isn't, or a whole stack.
     Range {
         agent: SessionName,
         repo: RepoRoot,
         range: BranchRange,
-        label: String,
+        of: RangeOf,
     },
     Commit {
         agent: SessionName,
@@ -363,7 +373,11 @@ impl ChangesDrill {
 
     pub fn label(&self) -> &str {
         match self {
-            Self::Head { label, .. } | Self::Range { label, .. } => label,
+            Self::Head { label, .. } => label,
+            Self::Range { range, of, .. } => match of {
+                RangeOf::Branch => range.head.as_str(),
+                RangeOf::WholeStack => "whole stack",
+            },
             Self::Commit { sha, .. } => sha.short(),
         }
     }
@@ -3054,7 +3068,7 @@ impl RefsLoad {
 pub enum BranchView {
     /// What is checked out.
     Head,
-    /// Another branch, or a stack.
+    /// Another branch.
     Range(RangeBranchKey),
     /// Another branch, with nothing to compare it with.
     Unbased(BranchName, Unbased),
@@ -3251,6 +3265,64 @@ impl Model {
             })
     }
 
+    /// The branch the cursor of [3] Branches is on, and the tree it is in.
+    fn pointed_branch(&self, entry: &Entry) -> Option<(&BranchTree, BranchName)> {
+        let name = self.branch_list(entry).selected()?.name()?.clone();
+        Some((self.branch_tree(entry)?, name))
+    }
+
+    /// The whole stack, while [0] and `⏎` are about that and not the
+    /// selected branch.
+    fn shown_stack(&self, entry: &Entry) -> Option<StackKey> {
+        let Shows::WholeStack { through } = &self.tracked(entry.name())?.branch_shows else {
+            return None;
+        };
+        let (tree, name) = self.pointed_branch(entry)?;
+        let stack = tree
+            .same_stack(through, &name)
+            .then(|| tree.whole_stack(&name))?;
+        Some(StackKey {
+            agent: entry.name().clone(),
+            repo: self.repo_root(entry)?.clone(),
+            stack: stack.ok()?,
+        })
+    }
+
+    /// What `S` has [0] and `⏎` go to, or why nothing.
+    pub fn other_shows(&self) -> Result<Shows, NoStack> {
+        let entry = self.selected_entry().ok_or(NoStack::Single)?;
+        if self.shown_stack(entry).is_some() {
+            return Ok(Shows::Branch);
+        }
+        let (tree, through) = self.pointed_branch(entry).ok_or(NoStack::Single)?;
+        tree.whole_stack(&through)?;
+        Ok(Shows::WholeStack { through })
+    }
+
+    /// The forge's page for the stack the selected branch is in, while [0]
+    /// shows the whole stack.
+    pub fn stack_link(&self) -> Option<&WebLink> {
+        let Hover::WholeStack(_) = self.hover()? else {
+            return None;
+        };
+        self.selected_branch_pr()?.stack.as_ref()
+    }
+
+    fn follow_stack(&mut self) {
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
+        let name = entry.name().clone();
+        let Some(Shows::WholeStack { through }) = self.tracked(&name).map(|t| &t.branch_shows)
+        else {
+            return;
+        };
+        let pointed = self.pointed_branch(entry);
+        let within = pointed.filter(|(tree, branch)| tree.same_stack(through, branch));
+        let shows = within.map_or(Shows::Branch, |(_, through)| Shows::WholeStack { through });
+        self.track(&name).branch_shows = shows;
+    }
+
     fn repo_root(&self, entry: &Entry) -> Option<&RepoRoot> {
         self.snapshot()?.entry(entry.name())?.0.key().root()
     }
@@ -3284,7 +3356,6 @@ impl Model {
                     repo: root.clone(),
                     tips: self.tips(root, &DiffRange::Branch(range.clone())),
                     range,
-                    label: b.name.to_string(),
                 })
             }
             Err(why) => BranchView::Unbased(b.name.clone(), why.clone()),
@@ -3726,11 +3797,9 @@ impl Model {
                     self.tracked(entry.name())?
                         .range_changes
                         .get(&range)?
-                        .result
-                        .as_ref()
-                        .ok()
+                        .files()
                 })
-                .map_or(&[], Vec::as_slice),
+                .unwrap_or_default(),
             None if self.changes_tab == ChangesTab::Files => match self.facts(entry.name()) {
                 Some(Ok(facts)) => &facts.pending,
                 Some(Err(_)) | None => &[],
@@ -3842,6 +3911,14 @@ impl Model {
 
     /// `None` for a branch with nothing to compare it with.
     fn build_branch_drill(&self, entry: &Entry) -> Option<ChangesDrill> {
+        if let Some(key) = self.shown_stack(entry) {
+            return Some(ChangesDrill::Range {
+                agent: key.agent,
+                repo: key.repo,
+                range: key.stack.range,
+                of: RangeOf::WholeStack,
+            });
+        }
         match self.branch_view(entry) {
             BranchView::Head => {
                 let list = self.branch_list(entry);
@@ -3854,7 +3931,7 @@ impl Model {
                 agent: key.agent,
                 repo: key.repo,
                 range: key.range,
-                label: key.label,
+                of: RangeOf::Branch,
             }),
             BranchView::Unbased(..) | BranchView::Missing(_) | BranchView::Finished => None,
         }
@@ -4886,6 +4963,9 @@ impl Model {
                 Some((hover, checkout))
             }
             ChangesTab::Branches => {
+                if let Some(key) = self.shown_stack(entry) {
+                    return Some((Hover::WholeStack(Box::new(key)), checkout));
+                }
                 match self.branch_view(entry) {
                     BranchView::Range(key) => return Some((Hover::RangeBranch(key), checkout)),
                     BranchView::Unbased(branch, why) => {
@@ -4995,7 +5075,8 @@ impl Model {
             Hover::Commit(key) => Key::Commit(key),
             Hover::RangeDiff(key) => Key::RangeDiff(key),
             Hover::RangeBranch(key) => Key::RangeBranch(key),
-            Hover::Unbased(..)
+            Hover::WholeStack(_)
+            | Hover::Unbased(..)
             | Hover::Missing(..)
             | Hover::Finished(_)
             | Hover::Activity(_)
@@ -5143,6 +5224,7 @@ impl Model {
     pub fn settle(&mut self) {
         self.admit_arrivals();
         self.refresh_branches();
+        self.follow_stack();
         if let Some(drill) = &self.changes_drill
             && self
                 .selected_entry()

@@ -11,7 +11,7 @@ use agent_core::ports::{
     Edit, FileDiff, FileState, Lines, Maturity, PullCheck, PullChecks, PullRequestState,
     ReviewThread,
 };
-use agent_core::revision::BranchBase;
+use agent_core::revision::{BranchBase, DiffRange};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -29,11 +29,11 @@ use super::{
     accent, age, ago, bold, dim, error, fit, justify, line_width, repo_heading, spinner, success,
     truncate_end, truncate_start, warning, with_others_open, wrap,
 };
-use crate::branches::{Lost, MissingBranch, Unbased};
+use crate::branches::{Lost, MissingBranch, OwnedBranch, Unbased};
 use crate::cause::Cause;
 use crate::document::{
     BranchKey, CommitKey, DiffKey, Doc, FolderDocs, FolderKey, Hover, Key, Laid, Loaded, Placed,
-    Resolved,
+    RangeBranchKey, Resolved, StackKey,
 };
 use crate::log::first_printable_line;
 use crate::model::{
@@ -42,6 +42,7 @@ use crate::model::{
 use crate::output::{OutputWatch, Wrapped};
 use crate::pulls::{Reason, reasons};
 use crate::review::{self, DiffView, LineInfo};
+use crate::track::RangeRead;
 
 /// [0]'s title, what its top border says on the right, its bottom-right
 /// corner and its rows.
@@ -141,6 +142,7 @@ pub(super) fn page(m: &Model, area: Rect, width: usize, border: Style) -> Option
         Hover::Commit(key) => commit_body(m, key, columns),
         Hover::RangeDiff(key) => range_diff_body(m, key, columns, budget),
         Hover::RangeBranch(key) => range_branch_body(m, key, columns),
+        Hover::WholeStack(key) => whole_stack_body(m, key, columns),
         Hover::Unbased(name, branch, _) => unbased_body(m, name, branch, columns),
         Hover::Missing(_, missing) => missing_body(missing),
         Hover::Finished(name) => finished_body(m, name, columns)?,
@@ -487,29 +489,119 @@ fn commits_body(
     }
 }
 
-fn range_branch_body(m: &Model, hover: &crate::document::RangeBranchKey, columns: usize) -> Body {
+fn range_branch_body(m: &Model, hover: &RangeBranchKey, columns: usize) -> Body {
     let range = &hover.range;
     let read = match shown_doc(m).map(|(_, loaded)| loaded.as_ref()) {
         Some(Ok(Doc::Branch(log))) => log.base.as_ref(),
         Some(_) | None => None,
     };
     let base = read.unwrap_or(&range.base);
-    let entry = m.snapshot().and_then(|s| s.entry(&hover.agent));
-    let tree = entry.and_then(|(_, entry)| m.branch_tree(entry));
-    let whole = tree.and_then(|tree| tree.whole_stack(&range.head));
-    let header = if whole.as_ref() == Some(range) {
-        BranchHeader::default()
-    } else {
-        branch_header(m, &hover.agent, Some(&range.head))
-    };
-    let about = format!(
-        "{} vs {}",
-        hover.label,
-        base_name(base, range.head.as_str())
-    );
+    let header = branch_header(m, &hover.agent, Some(&range.head));
+    let about = format!("{} vs {}", range.head, base_name(base, range.head.as_str()));
     commits_body(m, [BRANCH_TAB, &about], columns, |log| {
         branch_rows(&header, log, Some(base), 0, columns)
     })
+}
+
+/// The open branches of a stack with what is wrong in words, then the files
+/// they changed together.
+fn whole_stack_body(m: &Model, key: &StackKey, columns: usize) -> Body {
+    let range = &key.stack.range;
+    let count = key.stack.branches().count();
+    let base = base_name(&range.base, range.head.as_str());
+    let title = vec![
+        Span::raw("[0] "),
+        Span::styled("Whole stack", bold()),
+        Span::styled(format!(" · {count} branches vs {base}"), dim()),
+    ];
+    let mut rows = Vec::new();
+    for branch in key.stack.branches() {
+        let mark: Vec<_> = branch_mark(m, Some(&key.repo), &branch.name)
+            .into_iter()
+            .collect();
+        let room = columns.saturating_sub(5 + line_width(&mark));
+        let name = truncate_end(branch.name.as_str(), room);
+        let (star, style) = if branch.is_head {
+            (" * ", bold())
+        } else {
+            ("   ", Style::new())
+        };
+        let mut row = vec![
+            Span::styled(star, accent()),
+            Span::styled(name, style),
+            Span::raw("  "),
+        ];
+        row.extend(mark);
+        rows.push(Line::from(row));
+        let said = stacked_says(&branch_header(m, &key.agent, Some(&branch.name)), branch);
+        let wrapped = said
+            .iter()
+            .flat_map(|said| wrap(said, columns.saturating_sub(5)));
+        rows.extend(wrapped.map(|said| Line::raw(format!("     {said}"))));
+        rows.push(Line::raw(""));
+    }
+    let range = DiffRange::Branch(range.clone());
+    let read = m
+        .tracked(&key.agent)
+        .and_then(|t| t.range_changes.get(&range));
+    let files = read.and_then(RangeRead::files);
+    let why = read.and_then(RangeRead::why);
+    rows.extend(files.map_or_default(|files| combined_rows(count, files, columns)));
+    rows.extend(why.map(|why| failure_row(&why.first_line(m), columns.saturating_sub(1))));
+    Body {
+        loading: files.is_none() && why.is_none(),
+        ..Body::built(title, rows)
+    }
+}
+
+/// Why `branch` has its mark, as its own page says it.
+fn stacked_says(header: &BranchHeader<'_>, branch: &OwnedBranch) -> Vec<String> {
+    let compared = branch.standing.base().ok().map(BranchBase::branch);
+    let mut said = header
+        .lost
+        .map_or_else(Vec::new, |lost| lost.said(compared));
+    said.extend(header.unsaid.map(|why| nothing_to_compare(Some(why))));
+    match header.pull {
+        Pull::Open(pr, load) => {
+            let draft = pr.state == PullRequestState::Open(Maturity::Draft);
+            let reasons = reasons(pr, load).into_iter().map(reason_words);
+            let reasons = draft
+                .then(|| "draft".to_string())
+                .into_iter()
+                .chain(reasons);
+            said.push(reasons.collect::<Vec<_>>().join(", "));
+            said.extend(load.and_then(ChecksLoad::why).cloned());
+        }
+        Pull::None => said.push("no pull request".to_string()),
+        Pull::Unknown | Pull::Ended(_) => {}
+    }
+    said.retain(|said| !said.is_empty());
+    said
+}
+
+fn combined_rows(branches: usize, files: &[Change], columns: usize) -> Vec<Line<'static>> {
+    let who = match branches {
+        2 => "both".to_string(),
+        3 => "all three".to_string(),
+        n => format!("all {n}"),
+    };
+    let mut rows = vec![Line::styled(format!(" What {who} changed together"), dim())];
+    let counts = files.iter().map(|file| count_spans(file.count()));
+    let counts: Vec<_> = counts.collect();
+    let widest = counts.iter().map(|count| line_width(count)).max();
+    let room = columns.saturating_sub(5 + widest.unwrap_or(0));
+    let paths = files.iter().map(|f| f.path.to_string_lossy());
+    let paths: Vec<_> = paths.map(|path| truncate_start(&path, room)).collect();
+    let across = paths.iter().map(|path| path.width()).max().unwrap_or(0);
+    for (path, count) in paths.into_iter().zip(counts) {
+        let pad = " ".repeat(across - path.width());
+        let mut row = vec![Span::raw(format!("   {path}{pad}  "))];
+        row.extend(count);
+        rows.push(Line::from(row));
+    }
+    let s = if files.len() == 1 { "" } else { "s" };
+    rows.push(Line::styled(format!(" {} file{s}", files.len()), dim()));
+    rows
 }
 
 fn unbased_body(m: &Model, name: &SessionName, branch: &BranchName, columns: usize) -> Body {
@@ -520,7 +612,7 @@ fn unbased_body(m: &Model, name: &SessionName, branch: &BranchName, columns: usi
     ];
     let header = branch_header(m, name, Some(branch));
     let (mut rows, items) = header_rows(&header, None, columns);
-    rows.extend(header.unsaid.map(|why| nothing_to_compare(Some(why))));
+    rows.extend(header.unsaid.map(|why| compare_row(Some(why))));
     Body {
         rows: Rows::Doc(Some(Laid::unread(columns, (rows, items)))),
         diff: true,
@@ -553,9 +645,13 @@ fn missing_body(missing: &MissingBranch) -> Body {
     Body::built(title, vec![Line::styled(format!(" {missing}"), dim())])
 }
 
-fn nothing_to_compare(why: Option<&Unbased>) -> Line<'static> {
+fn nothing_to_compare(why: Option<&Unbased>) -> String {
     let why = why.map_or_else(String::new, |why| format!(", {why}"));
-    Line::styled(format!(" nothing to compare with{why}"), dim())
+    format!("nothing to compare with{why}")
+}
+
+fn compare_row(why: Option<&Unbased>) -> Line<'static> {
+    Line::styled(format!(" {}", nothing_to_compare(why)), dim())
 }
 
 /// A folder: a compact list of the files changed under it with their
@@ -1049,24 +1145,36 @@ fn sentences(lost: &Lost, compared: Option<&BranchName>, columns: usize) -> Vec<
 }
 
 fn reason_row(reason: Reason) -> Line<'static> {
+    let (glyph, style) = match reason {
+        Reason::Failing(_) | Reason::ChangesRequested => (" ! ", error()),
+        Reason::ThreadsOpen(_) | Reason::ReviewRequired => (" · ", dim()),
+        Reason::Running(_) => (" ~ ", warning()),
+        Reason::Passing(_) | Reason::Approved => (" ✓ ", success()),
+    };
+    Line::from(vec![
+        Span::styled(glyph, style),
+        Span::raw(reason_words(reason)),
+    ])
+}
+
+fn reason_words(reason: Reason) -> String {
     let checks = |count: Option<NonZeroUsize>, word| match count.map(NonZeroUsize::get) {
         None => format!("checks {word}"),
         Some(1) => format!("1 check {word}"),
         Some(n) => format!("{n} checks {word}"),
     };
-    let (glyph, style, said) = match reason {
-        Reason::Failing(count) => (" ! ", error(), checks(count, "failing")),
-        Reason::ChangesRequested => (" ! ", error(), "changes requested".to_string()),
+    match reason {
+        Reason::Failing(count) => checks(count, "failing"),
+        Reason::ChangesRequested => "changes requested".to_string(),
         Reason::ThreadsOpen(count) => {
             let s = if count.get() == 1 { "" } else { "s" };
-            (" · ", dim(), format!("{count} thread{s} open"))
+            format!("{count} thread{s} open")
         }
-        Reason::Running(count) => (" ~ ", warning(), checks(count, "running")),
-        Reason::Passing(count) => (" ✓ ", success(), checks(count, "passing")),
-        Reason::Approved => (" ✓ ", success(), "approved".to_string()),
-        Reason::ReviewRequired => (" · ", dim(), "review required".to_string()),
-    };
-    Line::from(vec![Span::styled(glyph, style), Span::raw(said)])
+        Reason::Running(count) => checks(count, "running"),
+        Reason::Passing(count) => checks(count, "passing"),
+        Reason::Approved => "approved".to_string(),
+        Reason::ReviewRequired => "review required".to_string(),
+    }
 }
 
 fn header_rows(
@@ -1154,7 +1262,7 @@ fn branch_rows(
     if log.commits.is_empty() && log.uncommitted.is_empty() {
         rows.push(match &base {
             Some(base) => Line::styled(format!(" nothing ahead of {base}"), dim()),
-            None => nothing_to_compare(None),
+            None => compare_row(None),
         });
     }
     if !log.commits.is_empty() {
@@ -1879,6 +1987,7 @@ mod tests {
             review,
             title: title.into(),
             url: crate::fixtures::link(&format!("https://github.com/acme/demo/pull/{number}")),
+            stack: None,
         }
     }
 

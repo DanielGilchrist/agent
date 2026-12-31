@@ -14,7 +14,7 @@ use agent_core::ports::{BranchLog, Change, Compared, DiffBase, FileDiff};
 use agent_core::revision::{BranchRange, Commit, CommitSha, DiffRange};
 use ratatui::text::Line;
 
-use crate::branches::{MissingBranch, Unbased};
+use crate::branches::{MissingBranch, Unbased, WholeStack};
 use crate::cause::Cause;
 use crate::model::Tips;
 use crate::review::LineInfo;
@@ -30,7 +30,7 @@ const CACHE: usize = 32;
 /// And at most this much text, so a few huge diffs can't hold the memory.
 const BUDGET: usize = 8 * 1024 * 1024;
 /// A read that failed is asked again after this long.
-const ERROR_TTL: Duration = Duration::from_secs(5);
+pub const ERROR_TTL: Duration = Duration::from_secs(5);
 
 /// A changed file's diff: whose it is, which file, and the numstat line it
 /// was read at, so a file that changed again is a different document.
@@ -143,14 +143,20 @@ pub struct RangeDiffKey {
     pub change: Change,
 }
 
-/// A branch log in a git ref range (`base..head`) for a non-HEAD branch or stack.
+/// A git ref range (`base..head`) of a non-HEAD branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeBranchKey {
     pub agent: SessionName,
     pub repo: RepoRoot,
     pub range: BranchRange,
     pub tips: Tips,
-    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackKey {
+    pub agent: SessionName,
+    pub repo: RepoRoot,
+    pub stack: WholeStack,
 }
 
 /// A document read off the UI thread.
@@ -254,6 +260,8 @@ pub enum Hover {
     RangeDiff(RangeDiffKey),
     /// A branch log in a git ref range.
     RangeBranch(RangeBranchKey),
+    /// The whole stack the branch is in.
+    WholeStack(Box<StackKey>),
     /// A branch with nothing to compare it with.
     Unbased(SessionName, BranchName, Unbased),
     /// A branch another is on, which isn't the agent's.
@@ -279,6 +287,7 @@ enum Item {
     Commit(SessionName, CommitSha),
     RangeFile(SessionName, DiffRange, PathBuf),
     RangeBranch(SessionName, BranchRange),
+    WholeStack(SessionName, BranchRange),
     Unbased(SessionName, BranchName),
     Finished(SessionName),
     Activity(SessionName),
@@ -300,6 +309,7 @@ impl Hover {
                 key.change.path.clone(),
             ),
             Self::RangeBranch(key) => Item::RangeBranch(key.agent.clone(), key.range.clone()),
+            Self::WholeStack(key) => Item::WholeStack(key.agent.clone(), key.stack.range.clone()),
             Self::Unbased(name, branch, _)
             | Self::Missing(name, MissingBranch { name: branch, .. }) => {
                 Item::Unbased(name.clone(), branch.clone())
@@ -329,7 +339,8 @@ impl Hover {
             Self::Commit(key) => Some(Key::Commit(key.clone())),
             Self::RangeDiff(key) => Some(Key::RangeDiff(key.clone())),
             Self::RangeBranch(key) => Some(Key::RangeBranch(key.clone())),
-            Self::Unbased(..)
+            Self::WholeStack(_)
+            | Self::Unbased(..)
             | Self::Missing(..)
             | Self::Finished(_)
             | Self::Activity(_)

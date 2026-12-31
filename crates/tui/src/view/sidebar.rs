@@ -2642,9 +2642,9 @@ fn drill_panel(
         return match m
             .tracked(entry.name())
             .and_then(|t| t.range_changes.get(&range))
-            .map(|read| &read.result)
+            .map(|read| (read.files(), read.why()))
         {
-            Some(Ok(range_files)) if !range_files.is_empty() => {
+            Some((Some(range_files), _)) if !range_files.is_empty() => {
                 let list = m.change_list();
                 let title = ChangesTitle::Drill {
                     label,
@@ -2652,9 +2652,11 @@ fn drill_panel(
                 };
                 changes_list_panel(m, &list, &HashMap::new(), deck.content, area, title)
             }
-            Some(Ok(_)) => empty_panel("no changes".to_string(), None),
-            Some(Err(cause)) => empty_panel(format!("git: {}", gist_of(&cause.says(m)).0), None),
-            None => empty_panel("reading git…".to_string(), None),
+            Some((_, Some(cause))) => {
+                empty_panel(format!("git: {}", gist_of(&cause.says(m)).0), None)
+            }
+            Some((Some(_), None)) => empty_panel("no changes".to_string(), None),
+            Some((None, None)) | None => empty_panel("reading git…".to_string(), None),
         };
     }
     match m.facts(entry.name()) {
@@ -5633,6 +5635,7 @@ mod tests {
             review,
             title: format!("PR {num}"),
             url: crate::fixtures::link(&format!("https://github.com/acme/demo/pull/{num}")),
+            stack: None,
         }
     }
 
@@ -5689,6 +5692,7 @@ mod tests {
 
         let mut m = fleet(4);
         m.palette = palette;
+        m.pulls.set_enabled(true);
         let agent = name("rate-limit-1");
         m.set_cursor(Cursor::Entry(agent.clone()));
         crate::fixtures::run_commands(
@@ -5704,12 +5708,7 @@ mod tests {
             .expect("repo root")
             .clone();
         let bn = |s: &str| s.parse::<BranchName>().expect("valid");
-        let head_branch = m
-            .snapshot()
-            .and_then(|s| s.entry(&agent))
-            .and_then(|(_, e)| e.head().and_then(Head::branch))
-            .cloned()
-            .unwrap_or_else(|| bn("rate-limit-1"));
+        let head_branch = bn("feature");
         let base_br = bn("stack-base");
         let child_br = bn("stack-child");
         let refs = crate::fixtures::refs(["stack-base", head_branch.as_str(), "stack-child"]);
@@ -5812,9 +5811,20 @@ mod tests {
         }
         surfaces.push(m);
 
+        let (mut m, agent, ..) = palette_branch_base(palette);
+        m.changes_tab = ChangesTab::Branches;
+        m.panel = Focused::Changes { file: 0 };
+        m.settle();
+        press(&mut m, KeyCode::Char('S'));
+        let Some(crate::document::Hover::WholeStack(key)) = m.hover() else {
+            panic!("its head is on a stack");
+        };
+        let files = vec![crate::fixtures::modified("src/child.rs")];
+        crate::fixtures::read_range(&mut m, &agent, DiffRange::Branch(key.stack.range), files);
+        surfaces.push(m);
+
         let (mut m, agent, root, head_branch, child_br) = palette_branch_base(palette);
         m.changes_tab = ChangesTab::Branches;
-        let label = child_br.to_string();
         let range = BranchRange {
             base: BranchBase::from(&local_branch(head_branch.as_str(), "a1")),
             head: child_br,
@@ -5836,7 +5846,7 @@ mod tests {
             agent,
             repo: root,
             range,
-            label,
+            of: crate::model::RangeOf::Branch,
         });
         m.panel = Focused::Changes { file: 0 };
         m.refresh_tree();
@@ -13039,6 +13049,7 @@ mod tests {
                 url: crate::fixtures::link(&format!(
                     "https://github.com/acme/badge-repo/pull/{num}"
                 )),
+                stack: None,
             }
         }
 
@@ -13831,11 +13842,15 @@ mod tests {
 
         /// What the footer says `s` does.
         fn offered(m: &Model) -> Option<String> {
+            hinted(m, "s")
+        }
+
+        fn hinted(m: &Model, key: &str) -> Option<String> {
             let sit = crate::keymap::Situation::of(m);
             let hints = crate::keymap::footer(&sit, &crate::keymap::Spelling::default());
-            let of_s: Vec<_> = hints.into_iter().filter(|h| h.keys == "s").collect();
-            assert!(of_s.len() < 2, "one hint for one key");
-            of_s.into_iter().next().map(|h| h.label.into_owned())
+            let of_key: Vec<_> = hints.into_iter().filter(|h| h.keys == key).collect();
+            assert!(of_key.len() < 2, "one hint for one key");
+            of_key.into_iter().next().map(|h| h.label.into_owned())
         }
 
         /// The quote and the text in the box of the selected agent.
@@ -14166,6 +14181,351 @@ mod tests {
             assert!(drawn(&mut m)[1].ends_with("#42!"));
             let page = page_of(&mut m, "fix", (140, 40)).join("\n");
             assert!(page.contains(" ! 1 check failing"), "{page}");
+        }
+
+        use crate::update::Effect;
+
+        fn tick(m: &mut Model) -> Vec<Effect> {
+            let now = m.clock;
+            crate::update::tick_at(m, now)
+        }
+
+        fn title(m: &mut Model) -> String {
+            page_as_it_is(m, (160, 48)).remove(0)
+        }
+
+        fn pulls_change(m: &mut Model, change: impl Fn(&mut agent_core::ports::BranchPullRequest)) {
+            let (repo, _) = m.selected().expect("selected");
+            let root = repo.key().root().expect("root").clone();
+            let mut pulls = m.pulls.all_for_repo(&root).to_vec();
+            pulls.iter_mut().for_each(change);
+            let ask = crate::switcher::PullAsk {
+                repo: root.clone(),
+                branches: pulls.iter().map(|pr| pr.head.branch.clone()).collect(),
+            };
+            let zero = std::time::Duration::ZERO;
+            let _ = m.pulls.due([ask], m.clock.mono(), zero);
+            let _ = m.pulls.answered(root, m.clock.mono(), Ok(pulls));
+            m.settle();
+        }
+
+        const LOST_STACK: [Listed<'_>; 4] = [
+            ("low", "main", 40, crate::fixtures::MERGED, None),
+            ("one", "low", 41, READY, FAIL),
+            ("two", "one", 42, DRAFT, None),
+            ("three", "two", 43, READY, PEND),
+        ];
+
+        #[test]
+        fn the_whole_stack_lists_what_is_wrong_with_each_branch_then_every_file() {
+            let mut m = on_branches("three", &LOST_STACK, &["low"]);
+            crate::fixtures::point_at_branch(&mut m, "two");
+            press(&mut m, KeyCode::Char('S'));
+            assert_eq!(
+                page_as_it_is(&mut m, (160, 48)).last().map(String::as_str),
+                Some("     checks running"),
+                "the files aren't read yet"
+            );
+            let range = agent_core::revision::BranchRange {
+                base: crate::fixtures::origin_main(),
+                head: branch_name("three"),
+            };
+            crate::fixtures::read_range(
+                &mut m,
+                &name("auth-refresh-2"),
+                agent_core::revision::DiffRange::Branch(range),
+                ["src/key.rs", "src/forecast.rs"]
+                    .map(crate::fixtures::modified)
+                    .into(),
+            );
+            let wide = page_as_it_is(&mut m, (160, 48));
+            assert!(
+                wide[0].contains("[0] Whole stack · 3 branches vs main"),
+                "{wide:?}"
+            );
+            assert_eq!(
+                wide[1..],
+                [
+                    "   one  #41!",
+                    "     low was merged into main and deleted.",
+                    "     This branch has to move onto main.",
+                    "     checks failing",
+                    "",
+                    "   two  (#42)",
+                    "     draft",
+                    "",
+                    " * three  #43~",
+                    "     checks running",
+                    "",
+                    " What all three changed together",
+                    "   src/key.rs       +2 −1",
+                    "   src/forecast.rs  +2 −1",
+                    " 2 files",
+                ]
+            );
+            let small = page_as_it_is(&mut m, (80, 24));
+            assert!(small[0].contains("[0] Whole stack"), "{small:?}");
+            for row in [
+                "   one  #41!",
+                "     draft",
+                " * three  #43~",
+                "   src/key.rs       +2 −1",
+            ] {
+                assert!(small.iter().any(|r| r == row), "{row}: {small:?}");
+            }
+        }
+
+        #[test]
+        fn s_shows_the_stack_of_the_branch_the_cursor_goes_to_until_it_leaves_that_stack() {
+            let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+            for (branch, stack) in [
+                ("cache-store", "Whole stack · 2 branches"),
+                ("forecast-cache", "Whole stack · 3 branches"),
+                ("auth-types", "Whole stack · 4 branches"),
+            ] {
+                crate::fixtures::point_at_branch(&mut m, branch);
+                m.settle();
+                if branch == "cache-store" {
+                    assert!(title(&mut m).contains("Branch · cache-store"));
+                    assert_eq!(hinted(&m, "S").as_deref(), Some("whole stack"));
+                    press(&mut m, KeyCode::Char('S'));
+                }
+                assert!(title(&mut m).contains(stack), "{branch}");
+                assert_eq!(hinted(&m, "S").as_deref(), Some("branch"));
+            }
+            crate::fixtures::point_at_branch(&mut m, "fix-timezone");
+            m.settle();
+            assert!(title(&mut m).contains("Branch · fix-timezone"));
+            assert_eq!(hinted(&m, "S"), None);
+            press(&mut m, KeyCode::Char('S'));
+            assert_eq!(status(&m), Some("no stack here"));
+
+            crate::fixtures::point_at_branch(&mut m, "cache-store");
+            m.settle();
+            assert!(
+                title(&mut m).contains("Branch · cache-store"),
+                "it was left"
+            );
+            press(&mut m, KeyCode::Char('S'));
+            press(&mut m, KeyCode::Char('S'));
+            assert!(title(&mut m).contains("Branch · cache-store"));
+        }
+
+        #[test]
+        fn the_whole_stack_comes_back_after_a_branch_that_splits_right_away() {
+            let branches = [
+                ("a", "main", 1, READY, PASS),
+                ("b", "a", 2, READY, PASS),
+                ("c", "a", 3, READY, PASS),
+            ];
+            let mut m = on_branches("b", &branches, &[]);
+            press(&mut m, KeyCode::Char('S'));
+            for (branch, shown) in [
+                ("b", "Whole stack · 2 branches"),
+                ("a", "Branch · a"),
+                ("c", "Whole stack · 2 branches"),
+            ] {
+                crate::fixtures::point_at_branch(&mut m, branch);
+                m.settle();
+                assert!(title(&mut m).contains(shown), "{branch}");
+            }
+        }
+
+        #[test]
+        fn a_branch_on_a_deleted_one_says_when_the_next_one_down_isnt_here() {
+            let branches = [
+                ("low", "main", 40, READY, PASS),
+                ("away", "low", 41, READY, PASS),
+                ("gone", "away", 42, crate::fixtures::MERGED, None),
+                ("top", "gone", 43, READY, PASS),
+            ];
+            let mut m = on_branches("top", &branches, &["away", "gone"]);
+            press(&mut m, KeyCode::Char('S'));
+            let page = page_as_it_is(&mut m, (160, 48));
+            assert!(page[0].contains("Whole stack"), "{page:?}");
+            let said = "     nothing to compare with, away not fetched";
+            assert!(page.iter().any(|row| row == said), "{page:?}");
+        }
+
+        #[test]
+        fn a_stack_with_nothing_to_compare_it_with_says_why_it_isnt_shown() {
+            let mut branches = LOST_STACK;
+            branches[0].3 = READY;
+            let mut m = on_branches("three", &branches, &["low"]);
+            assert_eq!(hinted(&m, "S"), None);
+            press(&mut m, KeyCode::Char('S'));
+            assert_eq!(status(&m), Some("low not fetched"));
+        }
+
+        #[test]
+        fn a_branch_that_leaves_the_stack_leaves_its_page_and_two_make_a_stack() {
+            let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+            press(&mut m, KeyCode::Char('S'));
+            assert!(title(&mut m).contains("3 branches vs main"));
+            let onto_main = |number| {
+                move |pr: &mut agent_core::ports::BranchPullRequest| {
+                    if pr.pr.number == number {
+                        pr.base = Some(branch_name("main"));
+                    }
+                }
+            };
+            pulls_change(&mut m, onto_main(41));
+            assert!(title(&mut m).contains("2 branches vs main"));
+            pulls_change(&mut m, onto_main(42));
+            assert!(title(&mut m).contains("Branch · forecast-cache"));
+            assert_eq!(hinted(&m, "S"), None);
+        }
+
+        #[test]
+        fn enter_opens_the_files_of_the_whole_stack_and_esc_comes_back_to_it() {
+            for fold in [false, true] {
+                let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+                crate::fixtures::point_at_branch(&mut m, "cache-store");
+                if fold {
+                    press(&mut m, KeyCode::Char('-'));
+                }
+                let spot = m.selected_branch_row();
+                press(&mut m, KeyCode::Char('S'));
+                let shown = title(&mut m);
+                assert_eq!(hinted(&m, "⏎").as_deref(), Some("files"));
+                let reads = |effects: &[Effect]| {
+                    effects.iter().any(|e| {
+                        matches!(e, Effect::ReadRangeChanges { range, .. }
+                            if range.to_string() == "origin/main..cache-store")
+                    })
+                };
+                assert!(reads(&tick(&mut m)), "for the page");
+                assert!(!reads(&press(&mut m, KeyCode::Enter)), "asked already");
+                let drill = m.changes_drill().expect("drilled");
+                assert_eq!(drill.label(), "whole stack");
+                press(&mut m, KeyCode::Esc);
+                assert_eq!(title(&mut m), shown);
+                assert_eq!(m.selected_branch_row(), spot);
+            }
+        }
+
+        type FilesRead = Result<Vec<agent_core::ports::Change>, crate::cause::Cause>;
+
+        /// The reads of a range's files in `effects`, as what answers them.
+        fn range_asks(effects: Vec<Effect>) -> Vec<impl Fn(FilesRead) -> crate::worker::Msg> {
+            let asks = effects.into_iter().filter_map(|e| match e {
+                Effect::ReadRangeChanges {
+                    name, range, tips, ..
+                } => Some(move |result| crate::worker::Msg::RangeChanges {
+                    name: name.clone(),
+                    range: range.clone(),
+                    tips: tips.clone(),
+                    result,
+                }),
+                _ => None,
+            });
+            asks.collect()
+        }
+
+        fn move_branch(m: &mut Model, branch: &str) {
+            let (repo, _) = m.selected().expect("selected");
+            let root = repo.key().root().expect("root").clone();
+            let mut refs = m.repo_refs(&root).expect("read").clone();
+            let local = refs.branches.local.iter_mut();
+            for found in local.filter(|b| b.name().as_str() == branch) {
+                *found = agent_core::testing::local_branch(branch, "b2");
+            }
+            crate::fixtures::set_refs(m, &root, refs);
+            m.settle();
+        }
+
+        #[test]
+        fn the_files_of_a_range_are_asked_for_once_until_that_is_answered() {
+            let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+            press(&mut m, KeyCode::Char('S'));
+            let asked = range_asks(tick(&mut m));
+            assert_eq!(asked.len(), 1);
+            assert_eq!(range_asks(tick(&mut m)).len(), 0);
+            move_branch(&mut m, "forecast-cache");
+            assert_eq!(range_asks(tick(&mut m)).len(), 0, "one at a time");
+            let _ = crate::update::update(&mut m, asked[0](Ok(Vec::new())));
+            assert_eq!(range_asks(tick(&mut m)).len(), 1, "it moved since");
+        }
+
+        #[test]
+        fn files_that_couldnt_be_read_are_asked_for_again_later_and_the_last_ones_stay() {
+            let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+            press(&mut m, KeyCode::Char('S'));
+            let asked = range_asks(tick(&mut m));
+            let files = vec![crate::fixtures::modified("src/key.rs")];
+            let _ = crate::update::update(&mut m, asked[0](Ok(files)));
+            move_branch(&mut m, "forecast-cache");
+            let mut asked = range_asks(tick(&mut m));
+            for _ in 0..2 {
+                assert_eq!(asked.len(), 1);
+                let failed = crate::cause::Cause::message("git timed out".into());
+                let _ = crate::update::update(&mut m, asked[0](Err(failed)));
+                assert_eq!(range_asks(tick(&mut m)).len(), 0, "not at once");
+                let later = m.clock.after(crate::document::ERROR_TTL);
+                asked = range_asks(crate::update::tick_at(&mut m, later));
+                let page = page_as_it_is(&mut m, (160, 48)).join("\n");
+                assert!(page.contains("src/key.rs"), "{page}");
+                assert!(page.contains("git timed out"), "{page}");
+            }
+            press(&mut m, KeyCode::Enter);
+            assert_eq!(m.changes().len(), 1);
+        }
+
+        #[test]
+        fn o_opens_the_stacks_page_only_while_it_shows_and_the_forge_has_one() {
+            let opened = |m: &mut Model| {
+                let effects = press(m, KeyCode::Char('o'));
+                effects.into_iter().find_map(|e| match e {
+                    Effect::OpenUrl(url) => Some(url.to_string()),
+                    _ => None,
+                })
+            };
+            let pull = "https://github.com/acme/badge-repo/pull/42";
+            let stack = "https://github.com/acme/badge-repo/stack/7";
+            for (stacked, page, hint) in [
+                (vec![], pull, "open PR"),
+                (vec![39, 41, 42], stack, "open stack"),
+                (vec![39, 41], pull, "open PR"),
+            ] {
+                let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+                pulls_change(&mut m, |pr| {
+                    pr.stack = stacked
+                        .contains(&pr.pr.number)
+                        .then(|| crate::fixtures::link(stack));
+                });
+                assert_eq!(opened(&mut m).as_deref(), Some(pull), "the branch shows");
+                press(&mut m, KeyCode::Char('S'));
+                for to in ['3', '0'] {
+                    press(&mut m, KeyCode::Char(to));
+                    assert_eq!(hinted(&m, "o").as_deref(), Some(hint), "{stacked:?}");
+                    assert_eq!(opened(&mut m).as_deref(), Some(page), "{stacked:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn the_checks_of_every_branch_in_the_stack_are_read_for_its_page() {
+            let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+            press(&mut m, KeyCode::Char('S'));
+            m.pull_checks.clear();
+            let effects = tick(&mut m);
+            let asked = effects.iter().filter_map(|e| match e {
+                Effect::ReadPullChecks { pr, .. } => Some(pr.number),
+                _ => None,
+            });
+            assert_eq!(asked.collect::<Vec<_>>(), [39, 41, 42]);
+        }
+
+        #[test]
+        fn commits_are_the_selected_branchs_while_the_whole_stack_shows() {
+            let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+            crate::fixtures::point_at_branch(&mut m, "cache-store");
+            let log = |m: &Model| m.branch_log_key(m.selected_entry()?).map(|(key, _)| key);
+            let of_branch = log(&m);
+            assert!(of_branch.is_some());
+            press(&mut m, KeyCode::Char('S'));
+            assert!(title(&mut m).contains("Whole stack"));
+            assert_eq!(log(&m), of_branch);
         }
 
         #[test]
