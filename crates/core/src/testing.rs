@@ -1370,6 +1370,14 @@ impl Store for MemStore {
         Ok(Self::scratch_path(name))
     }
 
+    fn save_handoff(
+        &self,
+        name: &SessionName,
+        _markdown: &str,
+    ) -> Result<std::path::PathBuf, StoreError> {
+        Ok(self.scratch(name)?.join("handoff.md"))
+    }
+
     fn existing_scratch(
         &self,
         name: &SessionName,

@@ -93,6 +93,15 @@ impl FsStore {
         Slot::new(&self.dir.join("records"), name, ".json")
     }
 
+    /// Takes away a link an agent left in place of a scratch directory.
+    fn unlink(&self, scratch: &Path) -> Result<(), StoreError> {
+        if scratch.is_symlink() {
+            std::fs::remove_file(scratch).map_err(io_err(scratch))?;
+            self.log(&format!("removed a link in place of {}", scratch.display()));
+        }
+        Ok(())
+    }
+
     /// `.` and `..` are session names too, and would name the scratch root
     /// or the state directory itself, so they have no scratch directory.
     fn scratch_slot(&self, name: &SessionName) -> Result<Slot, StoreError> {
@@ -541,12 +550,19 @@ impl Store for FsStore {
         let _lock = self.lock()?;
         let slot = self.scratch_slot(name)?;
         let path = slot.path()?;
+        self.unlink(path)?;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(path)
             .map_err(io_err(path))?;
         Ok(path.to_path_buf())
+    }
+
+    fn save_handoff(&self, name: &SessionName, markdown: &str) -> Result<PathBuf, StoreError> {
+        let path = self.scratch(name)?.join("handoff.md");
+        write_atomic(&path, markdown.as_bytes())?;
+        Ok(path)
     }
 
     fn existing_scratch(&self, name: &SessionName) -> Result<Option<PathBuf>, StoreError> {
@@ -565,7 +581,10 @@ impl Store for FsStore {
         let to = self.scratch_slot(to)?;
         let to = to.path()?;
         match self.existing_scratch(from.name())? {
-            Some(path) => std::fs::rename(&path, to).map_err(io_err(to)),
+            Some(path) => {
+                self.unlink(to)?;
+                std::fs::rename(&path, to).map_err(io_err(to))
+            }
             None => Ok(()),
         }
     }
@@ -1037,6 +1056,47 @@ mod tests {
         store
             .remove_scratch(&own)
             .expect("nothing left is nothing to delete");
+    }
+
+    #[test]
+    fn a_link_an_agent_left_in_or_for_its_scratch_directory_is_never_followed() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let store = FsStore::new(dir.path().join("state"));
+        let mine = dir.path().join("mine");
+        std::fs::create_dir(&mine).expect("makes");
+        std::fs::write(mine.join("handoff.md"), "mine").expect("writes");
+        let agent = name("a");
+        let scratch = store.scratch(&agent).expect("succeeds");
+        let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).expect("links");
+
+        link(&mine.join("handoff.md"), &scratch.join("handoff.md"));
+        let saved = store.save_handoff(&agent, "talk").expect("succeeds");
+        assert_eq!(saved, scratch.join("handoff.md"));
+        assert!(!saved.is_symlink());
+        assert_eq!(std::fs::read_to_string(&saved).expect("reads"), "talk");
+
+        for to in [mine.as_path(), Path::new("nowhere")] {
+            std::fs::remove_dir_all(&scratch).expect("removes");
+            link(to, &scratch);
+            assert_eq!(store.scratch(&agent).expect("succeeds"), scratch);
+            assert!(!scratch.is_symlink());
+            store.save_handoff(&agent, "talk").expect("succeeds");
+        }
+
+        let other = mine.join("A");
+        std::fs::create_dir(&other).expect("makes");
+        std::fs::remove_dir_all(&scratch).expect("removes");
+        link(&other, &scratch);
+        assert_eq!(store.other_case(&agent), None);
+        assert_eq!(store.scratch(&agent).expect("succeeds"), scratch);
+
+        let left = dir.path().join("state/scratch/b");
+        link(&mine, &left);
+        let from = Deletable::for_testing(agent, None);
+        store.move_scratch(&from, &name("b")).expect("succeeds");
+        assert!(left.is_dir() && !left.is_symlink());
+        let kept = std::fs::read_to_string(mine.join("handoff.md"));
+        assert_eq!(kept.expect("reads"), "mine");
     }
 
     #[test]
