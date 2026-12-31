@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use agent_core::ports::{Change, Log, LogEntry, WorktreeFacts};
+use agent_core::revision::BranchBase;
 
 /// Where an agent's checkout is, so a path a harness names (absolute, maybe
 /// through a symlink or with `..`) can be told from one git names (relative
@@ -67,6 +68,12 @@ pub enum Baseline {
     #[default]
     Unknown,
     Taken {
+        /// What `changed` was read against.
+        base: Option<BranchBase>,
+        /// What had moved when that was another base.
+        moved: BTreeSet<PathBuf>,
+        /// What had moved when a branch was last read.
+        so_far: BTreeSet<PathBuf>,
         pending: HashMap<PathBuf, Change>,
         changed: HashMap<PathBuf, Change>,
     },
@@ -83,6 +90,9 @@ impl Baseline {
     pub fn of(facts: Option<&WorktreeFacts>) -> Self {
         match facts {
             Some(facts) => Self::Taken {
+                base: facts.compared.base().cloned(),
+                moved: BTreeSet::new(),
+                so_far: BTreeSet::new(),
                 pending: by_path(&facts.pending),
                 changed: by_path(&facts.changed),
             },
@@ -90,10 +100,44 @@ impl Baseline {
         }
     }
 
+    /// Facts read against different bases can't be told apart, so when `now`
+    /// has another, what had moved by the last ones is kept and what is
+    /// different since the fork counts from `now`. A commit that is checked
+    /// out, as in a paused rebase, isn't followed.
+    pub fn follow(&mut self, now: &WorktreeFacts) {
+        if now.compared.branch().is_none() {
+            return;
+        }
+        if let Self::Taken {
+            base,
+            moved,
+            so_far,
+            changed,
+            ..
+        } = self
+            && base.as_ref() != now.compared.base()
+        {
+            moved.append(so_far);
+            *base = now.compared.base().cloned();
+            *changed = by_path(&now.changed);
+        }
+        let paths = self.moved(now).into_iter().map(Path::to_path_buf).collect();
+        if let Self::Taken { so_far, .. } = self {
+            *so_far = paths;
+        }
+    }
+
     /// The paths whose entry in `facts` is new or different from the one
-    /// the activity began with.
-    fn moved<'a>(&self, facts: &'a WorktreeFacts) -> Vec<&'a Path> {
-        let Self::Taken { pending, changed } = self else {
+    /// the activity began with. Only uncommitted ones count while no branch
+    /// is checked out.
+    fn moved<'a>(&'a self, facts: &'a WorktreeFacts) -> Vec<&'a Path> {
+        let Self::Taken {
+            moved,
+            pending,
+            changed,
+            ..
+        } = self
+        else {
             return Vec::new();
         };
         let new = |now: &'a [Change], then: &HashMap<PathBuf, Change>| {
@@ -103,7 +147,10 @@ impl Baseline {
                 .collect::<Vec<_>>()
         };
         let mut paths = new(&facts.pending, pending);
-        paths.extend(new(&facts.changed, changed));
+        if facts.compared.branch().is_some() {
+            paths.extend(new(&facts.changed, changed));
+        }
+        paths.extend(moved.iter().map(PathBuf::as_path));
         paths
     }
 }

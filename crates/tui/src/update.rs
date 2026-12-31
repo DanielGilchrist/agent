@@ -23,8 +23,8 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
-    ActivityDetail, Change, CheckState, ClientId, Edit, FileState, Listing, LocalBranch, Log,
-    Observation, Probe, PullChecks, ReadTo, TitleRead, TranscriptStamp, Unlisted,
+    ActivityDetail, CheckState, ClientId, Edit, FileState, Listing, LocalBranch, Log, Observation,
+    Probe, PullChecks, ReadTo, TitleRead, TranscriptStamp, Unlisted,
 };
 use agent_core::revision::{Commit, DiffRange};
 use agent_core::several::Several;
@@ -49,9 +49,9 @@ use crate::model::{
     FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing, Launchable, Listed,
     LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState, Need, NewAgent, Overlay,
     Pane, Panel, Peek, Phase, Planning, PromptEdit, Query, Reach, Recipient, RefsLoad, RefsNews,
-    Reply, ReplyTo, RepoInput, RepoRefs, RepoRows, Screen, StatusKind, Submission, TerminalFocus,
-    Ticket, Underway, Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom, Written,
-    elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
+    Reply, ReplyTo, RepoInput, RepoRefs, RepoRows, Screen, Stacking, StatusKind, Submission,
+    TerminalFocus, Ticket, Tips, Underway, Unreachable, View, WARNING_TTL, Watch, WatchView,
+    WorkRoom, Written, elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
 };
 pub(crate) use marks::{Untypeable, untypeable};
 
@@ -61,7 +61,7 @@ use crate::switcher::{
 };
 use crate::touched::Baseline;
 use crate::track::{
-    Compose, Content, Found, ImagePaste, Probed, Seen, Starting, TitleReading, Titled,
+    Compose, Content, Found, ImagePaste, Probed, RangeRead, Seen, Starting, TitleReading, Titled,
 };
 use crate::tree::ChangesView;
 use crate::typed::{Columns, Message};
@@ -163,6 +163,7 @@ pub enum Effect {
         checkout: Checkout,
         /// How many events the agent has reported.
         events: Option<u64>,
+        stacking: Stacking,
     },
     /// Read a diff or a branch log in a checkout.
     ReadDocument {
@@ -238,6 +239,7 @@ pub enum Effect {
         name: SessionName,
         repo: RepoRoot,
         range: DiffRange,
+        tips: Tips,
     },
     /// Open a URL in the user's browser off the UI thread.
     OpenUrl(WebLink),
@@ -409,20 +411,22 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         Msg::RepoRefs { repo, result } => no_effect(|| on_repo_refs(m, &repo, result)),
         Msg::LinkOpened { link, result } => no_effect(|| on_link_opened(m, &link, result)),
         Msg::PullChecks { pr, ticket, result } => {
-            no_effect(|| on_pull_checks(m, pr, ticket, result))
+            no_effect(|| on_pull_checks(m, &pr, ticket, result))
         }
         Msg::RangeChanges {
             name,
             range,
+            tips,
             result,
-        } => no_effect(|| on_range_changes(m, &name, range, result)),
+        } => no_effect(|| on_range_changes(m, &name, range, RangeRead { tips, result })),
         Msg::Elsewhere { ticket, found } => on_elsewhere(m, ticket, found),
         Msg::Focus(focus) => on_focus(m, focus),
         Msg::Inspected {
             name,
+            stacking,
             read,
             created,
-        } => on_inspected(m, &name, read, created),
+        } => on_inspected(m, &name, &stacking, read, created),
         Msg::Document { key, result } => no_effect(|| m.docs.loaded(&key, result, m.clock.mono())),
         Msg::Activity { name, detail } => no_effect(|| on_activity(m, &name, detail)),
         Msg::CommandOutput(read) => no_effect(|| on_command_output(m, read)),
@@ -459,19 +463,24 @@ fn on_focus(m: &mut Model, focus: TerminalFocus) -> Vec<Effect> {
 }
 
 /// Git facts about an agent's checkout were read, unless it is no longer
-/// asked about. The branches it made are kept when they couldn't be read,
-/// which is said once, unless [3] says the checkout couldn't be read at all.
+/// asked about. Those asked for before what it is stacked on changed are
+/// dropped, since a newer ask is on its way. The branches it made are kept
+/// when they couldn't be read, which is said once, unless [3] says the
+/// checkout couldn't be read at all.
 fn on_inspected(
     m: &mut Model,
     name: &SessionName,
+    stacking: &Stacking,
     read: Result<Inspected, Cause>,
     created: Result<Vec<BranchName>, Cause>,
 ) -> Vec<Effect> {
-    if m.tracked(name).is_none_or(|t| t.inspection.is_none()) {
+    let Some(asked) = m.tracked(name).and_then(|t| t.inspection.as_ref()) else {
         return Vec::new();
-    }
+    };
     let readable = read.is_ok();
-    m.set_facts(name, read);
+    if *stacking == asked.stacking {
+        m.set_facts(name, read);
+    }
     match created {
         Ok(created) => {
             let tracked = m.track(name);
@@ -1939,7 +1948,7 @@ fn read_document(m: &mut Model) -> Option<Effect> {
     let reuse = match &due {
         Key::Folder(folder) => {
             m.docs
-                .cached_diffs(&folder.name, folder.base, folder.epoch, &folder.files)
+                .cached_diffs(&folder.name, &folder.base, folder.epoch, &folder.files)
         }
         Key::Diff(_)
         | Key::Branch(_)
@@ -2156,8 +2165,9 @@ fn forget_gone(m: &mut Model) {
     m.docs.forget(|name| known.contains(name));
 }
 
-/// Asks for git facts about every agent with a checkout: soon after it
-/// reports something or a change no hook reports is suspected, and every
+/// Asks for git facts about every agent with a checkout: at once when what
+/// it has checked out or is stacked on changed, soon after it reports
+/// something or a change no hook reports is suspected, and every
 /// [`SLOW_REFRESH`] regardless, since the user's own edits fire no hook. A
 /// checkout git can't read is only retried at the slow pace.
 fn inspect(m: &mut Model) -> Vec<Effect> {
@@ -2172,28 +2182,35 @@ fn inspect(m: &mut Model) -> Vec<Effect> {
             let failing = matches!(m.facts(entry.name()), Some(Err(_)));
             let tracked = m.tracked(entry.name());
             let unreported = tracked.map_or_default(|t| t.unreported);
-            let due = tracked.and_then(|t| t.inspection).is_none_or(|last| {
-                let moved_on = last.events != events || last.unreported != unreported;
-                now >= last.at + SLOW_REFRESH
-                    || (!failing && moved_on && now >= last.at + REINSPECT_AFTER)
-            });
+            let stacking = m.stacking(entry);
+            let due = tracked
+                .and_then(|t| t.inspection.as_ref())
+                .is_none_or(|last| {
+                    let moved_on = last.events != events || last.unreported != unreported;
+                    last.stacking != stacking
+                        || now >= last.at + SLOW_REFRESH
+                        || (!failing && moved_on && now >= last.at + REINSPECT_AFTER)
+                });
             if !due {
                 return None;
             }
-            Some((entry.name().clone(), entry.checkout()?, events, unreported))
+            let checkout = entry.checkout()?;
+            Some((entry.name().clone(), checkout, events, unreported, stacking))
         })
         .collect();
     due.into_iter()
-        .map(|(name, checkout, events, unreported)| {
+        .map(|(name, checkout, events, unreported, stacking)| {
             m.track(&name).inspection = Some(Inspection {
                 events,
                 unreported,
                 at: now,
+                stacking: stacking.clone(),
             });
             Effect::Inspect {
                 name,
                 checkout,
                 events,
+                stacking,
             }
         })
         .collect()
@@ -5097,48 +5114,59 @@ const PULL_CHECKS_ERROR_TTL: Duration = Duration::from_secs(15);
 
 fn on_pull_checks(
     m: &mut Model,
-    pr: PullRequest,
+    pr: &PullRequest,
     ticket: Ticket,
     result: Result<PullChecks, Cause>,
 ) {
-    let load = m.pull_checks.get(&pr);
-    if !matches!(load, Some(ChecksLoad::Asking { ticket: asked, .. }) if *asked == ticket) {
+    let at = m.clock.mono();
+    let result = result.map_err(|why| why.first_line(m));
+    let Some(load) = m.pull_checks.get_mut(pr) else {
+        return;
+    };
+    let ChecksLoad::Asking {
+        ticket: asked,
+        last,
+        ..
+    } = load
+    else {
+        return;
+    };
+    if *asked != ticket {
         return;
     }
-    m.pull_checks.insert(
-        pr,
-        ChecksLoad::Loaded {
-            at: m.clock.mono(),
-            result,
+    *load = match result {
+        Ok(checks) => ChecksLoad::Read { at, checks },
+        Err(why) => ChecksLoad::Failed {
+            at,
+            last: last.take(),
+            why,
         },
-    );
+    };
     m.docs.invalidate_layout();
 }
 
-fn on_range_changes(
-    m: &mut Model,
-    name: &SessionName,
-    range: DiffRange,
-    result: Result<Vec<Change>, Cause>,
-) {
+fn on_range_changes(m: &mut Model, name: &SessionName, range: DiffRange, read: RangeRead) {
     if m.snapshot().is_some_and(|s| s.entry(name).is_some()) {
         let tracked = m.track(name);
-        tracked.range_changes.insert(range, result);
+        tracked.range_changes.insert(range, read);
         tracked.tree = None;
     }
 }
 
 fn request_range_changes_for(m: &Model, repo: RepoRoot, range: DiffRange) -> Option<Effect> {
     let entry = m.selected_entry()?;
-    if m.tracked(entry.name())
-        .is_some_and(|t| t.range_changes.contains_key(&range))
-    {
+    let tips = m.tips(&repo, &range);
+    let read = m
+        .tracked(entry.name())
+        .and_then(|t| t.range_changes.get(&range));
+    if read.is_some_and(|read| read.tips == tips) {
         return None;
     }
     Some(Effect::ReadRangeChanges {
         name: entry.name().clone(),
         repo,
         range,
+        tips,
     })
 }
 
@@ -5161,7 +5189,7 @@ fn request_branch_log(m: &mut Model) -> Option<Effect> {
     })
 }
 
-/// The pull request of the hovered branch.
+/// The open pull request of the hovered branch.
 fn hovered_pull(m: &Model) -> Option<(RepoRoot, PullRequest)> {
     use crate::document::Hover;
 
@@ -5169,9 +5197,9 @@ fn hovered_pull(m: &Model) -> Option<(RepoRoot, PullRequest)> {
         return None;
     }
     let (name, branch) = match m.hover()? {
-        Hover::RangeBranch(key) => (key.agent, Some(key.range.head)),
-        Hover::Branch(key) => (key.name, None),
-        Hover::Unbased(name, branch, _) => (name, Some(branch)),
+        Hover::RangeBranch(key) => (key.agent, key.range.head),
+        Hover::Branch(key) => (key.name, key.compared.branch()?.clone()),
+        Hover::Unbased(name, branch, _) => (name, branch),
         Hover::Diff(_)
         | Hover::Folder(_)
         | Hover::Commit(_)
@@ -5183,10 +5211,10 @@ fn hovered_pull(m: &Model) -> Option<(RepoRoot, PullRequest)> {
         | Hover::Command(..)
         | Hover::Repo(_) => return None,
     };
-    let (repo, entry) = m.snapshot()?.entry(&name)?;
+    let (repo, _) = m.snapshot()?.entry(&name)?;
     let repo = repo.key().root()?.clone();
-    let branch = branch.as_ref().or_else(|| entry.head()?.branch())?;
-    let pr = m.pulls.for_branch(&repo, branch)?.pr.clone();
+    let pull = m.pulls.for_branch(&repo, &branch)?;
+    let pr = pull.state.is_open().then(|| pull.pr.clone())?;
     m.pulls.unlisted(&repo).is_none().then_some((repo, pr))
 }
 
@@ -5204,24 +5232,26 @@ fn request_pull_checks(m: &mut Model) -> Option<Effect> {
     let needs_fetch = match m.pull_checks.get(&pr) {
         None => true,
         Some(ChecksLoad::Asking { .. }) => false,
-        Some(ChecksLoad::Loaded { at, result }) => match result {
-            Err(_) => now.saturating_duration_since(*at) >= PULL_CHECKS_ERROR_TTL,
-            Ok(pc) => {
-                let age = now.saturating_duration_since(*at);
-                let failed = pc.threads.failure().is_some();
-                (failed && age >= PULL_CHECKS_ERROR_TTL)
-                    || (age >= PULL_CHECKS_PENDING_TTL && has_pending(pc))
-            }
-        },
+        Some(ChecksLoad::Failed { at, .. }) => {
+            now.saturating_duration_since(*at) >= PULL_CHECKS_ERROR_TTL
+        }
+        Some(ChecksLoad::Read { at, checks }) => {
+            let age = now.saturating_duration_since(*at);
+            let failed = checks.threads.failure().is_some();
+            (failed && age >= PULL_CHECKS_ERROR_TTL)
+                || (age >= PULL_CHECKS_PENDING_TTL && has_pending(checks))
+        }
     };
     needs_fetch.then(|| ask_pull_checks(m, repo, pr))
 }
 
 fn ask_pull_checks(m: &mut Model, repo: RepoRoot, pr: PullRequest) -> Effect {
     let ticket = m.ticket();
-    let last = m.pull_checks.get(&pr).and_then(ChecksLoad::read).cloned();
+    let load = m.pull_checks.get(&pr);
+    let last = load.and_then(ChecksLoad::read).cloned();
+    let why = load.and_then(ChecksLoad::why).cloned();
     m.pull_checks
-        .insert(pr.clone(), ChecksLoad::Asking { ticket, last });
+        .insert(pr.clone(), ChecksLoad::Asking { ticket, last, why });
     m.docs.invalidate_layout();
     Effect::ReadPullChecks { repo, pr, ticket }
 }
@@ -5311,8 +5341,7 @@ fn on_pull_requests(
         let changed =
             was.is_some_and(|was| (&was.head_sha, was.checks) != (&pr.head_sha, pr.checks));
         let load = m.pull_checks.get(&pr.pr);
-        let pending =
-            matches!(load, Some(ChecksLoad::Loaded { result: Ok(pc), .. }) if has_pending(pc));
+        let pending = matches!(load, Some(ChecksLoad::Read { checks, .. }) if has_pending(checks));
         if !changed && !pending {
             continue;
         }
@@ -6760,7 +6789,7 @@ mod tests {
         assert_eq!(base(&m), DiffBase::Head);
         update(&mut m, key(KeyCode::Char(']')));
         update(&mut m, key(KeyCode::Enter));
-        assert_eq!(base(&m), DiffBase::Fork);
+        assert_eq!(base(&m), DiffBase::Fork(crate::fixtures::origin_main()));
     }
 
     #[test]
@@ -6925,6 +6954,7 @@ mod tests {
                 m,
                 Msg::Inspected {
                     name: name("fix"),
+                    stacking: Stacking::default(),
                     read: Ok(Inspected::of(agent_core::ports::WorktreeFacts {
                         pending: changed.clone(),
                         changed,
@@ -6938,6 +6968,7 @@ mod tests {
             events: None,
             unreported: crate::model::Unreported::default(),
             at: m.clock.mono(),
+            stacking: crate::model::Stacking::default(),
         });
         refreshed(&mut m, &["a.rs", "aa/z.rs", "b.rs", "c.rs"]);
         assert_eq!(on(&m), Some("c.rs".into()), "rows above came and went");
@@ -8874,11 +8905,13 @@ mod tests {
             events: None,
             unreported: crate::model::Unreported::default(),
             at: m.clock.mono(),
+            stacking: crate::model::Stacking::default(),
         });
         update(
             &mut m,
             Msg::Inspected {
                 name: name("fix"),
+                stacking: Stacking::default(),
                 read: Err(Cause::message("not a git repository".into())),
                 created: Ok(Vec::new()),
             },
@@ -10135,6 +10168,7 @@ mod tests {
             &mut m,
             Msg::Inspected {
                 name: stranger.clone(),
+                stacking: Stacking::default(),
                 read: Ok(Inspected::of(facts)),
                 created: Ok(Vec::new()),
             },
@@ -10598,19 +10632,21 @@ mod tests {
                 make_pr(42, &child_br, "feature"),
             ]),
         );
-        m.track(&agent).range_changes.insert(
+        crate::fixtures::read_range(
+            &mut m,
+            &agent,
             DiffRange::Branch(BranchRange {
                 base: BranchBase::from(&local_branch("feature", "a1")),
                 head: "feature-child".parse().expect("valid"),
             }),
-            Ok(vec![Change::tracked(
+            vec![Change::tracked(
                 "src/child.rs",
                 Lines::Counted {
                     added: 5,
                     removed: 1,
                 },
                 TrackedState::Committed,
-            )]),
+            )],
         );
         m
     }
@@ -10628,6 +10664,7 @@ mod tests {
             events: None,
             unreported: crate::model::Unreported::default(),
             at: m.clock.mono(),
+            stacking: crate::model::Stacking::default(),
         });
         let failed = || Cause::message("git timed out".into());
         for created in [Ok(vec![made.clone()]), Err(failed())] {
@@ -10635,6 +10672,7 @@ mod tests {
                 &mut m,
                 Msg::Inspected {
                     name: agent.clone(),
+                    stacking: Stacking::default(),
                     read: Ok(Inspected::of(crate::fixtures::unchanged())),
                     created,
                 },
@@ -10695,6 +10733,50 @@ mod tests {
     }
 
     #[test]
+    fn a_range_is_read_again_once_the_tip_of_its_head_its_base_or_the_trunk_moves() {
+        let mut m = stacked_branch_fixture();
+        let root = m
+            .selected()
+            .and_then(|(r, _)| r.key().root().cloned())
+            .expect("repo root");
+        m.changes_tab = ChangesTab::Branches;
+        m.panel = Panel::Changes { file: 0 };
+        crate::fixtures::point_at_branch(&mut m, "feature-child");
+        let files_asked = |m: &mut Model| {
+            let mut effects = tick_at(m, m.clock).into_iter();
+            effects.find_map(|e| match e {
+                Effect::ReadRangeChanges { range, tips, .. } => Some((range, tips)),
+                _ => None,
+            })
+        };
+        let mut refs = m.repo_refs(&root).cloned().expect("refs");
+        let main = remote_branch("main", "c3");
+        for moved in 0..3 {
+            let log = m.hovered_document().expect("a log").0;
+            update(&mut m, key(KeyCode::Enter));
+            let diff = m.hovered_document().expect("a diff").0;
+            assert_eq!(files_asked(&mut m), None, "{moved}: nothing moved");
+            match moved {
+                0 => refs.branches.local[0] = local_branch("feature", "b2"),
+                1 => refs.branches.local[1] = local_branch("feature-child", "b2"),
+                _ => refs.trunk = agent_core::ports::Trunk::OnOrigin(main.clone()),
+            }
+            crate::fixtures::set_refs(&mut m, &root, refs.clone());
+            let (range, tips) = files_asked(&mut m).expect("asked again");
+            assert_ne!(m.hovered_document().expect("a diff").0, diff, "{moved}");
+            update(&mut m, key(KeyCode::Esc));
+            assert_ne!(m.hovered_document().expect("a log").0, log, "{moved}");
+            let answer = Msg::RangeChanges {
+                name: name("obs-layout-4"),
+                range,
+                tips,
+                result: Ok(vec![crate::fixtures::modified("src/child.rs")]),
+            };
+            update(&mut m, answer);
+        }
+    }
+
+    #[test]
     fn refs_are_asked_for_once_a_snapshot_and_not_while_an_ask_is_unanswered() {
         let mut m = stacked_branch_fixture();
         let root = m
@@ -10744,12 +10826,12 @@ mod tests {
                 malformed: 0,
                 rest: rest.clone(),
             };
-            let result = Ok(PullChecks {
+            let checks = PullChecks {
                 checks: Checks::default(),
                 threads,
-            });
+            };
             let at = m.clock.mono();
-            m.pull_checks.insert(pr, ChecksLoad::Loaded { at, result });
+            m.pull_checks.insert(pr, ChecksLoad::Read { at, checks });
             let early = m.clock.after(PULL_CHECKS_ERROR_TTL / 2);
             m.clock = early;
             assert!(request_pull_checks(&mut m).is_none(), "{rest:?}");
@@ -10779,13 +10861,21 @@ mod tests {
         change: impl Fn(&mut agent_core::ports::BranchPullRequest),
     ) -> Vec<Effect> {
         let mut found = m.pulls.all_for_repo(root).to_vec();
+        found.iter_mut().for_each(change);
+        answer_pulls(m, root, found)
+    }
+
+    fn answer_pulls(
+        m: &mut Model,
+        root: &RepoRoot,
+        pulls: Vec<agent_core::ports::BranchPullRequest>,
+    ) -> Vec<Effect> {
         let ask = crate::switcher::PullAsk {
             repo: root.clone(),
-            branches: found.iter().map(|p| p.head.branch.clone()).collect(),
+            branches: pulls.iter().map(|p| p.head.branch.clone()).collect(),
         };
         let _ = m.pulls.due([ask], m.clock.mono(), Duration::ZERO);
-        found.iter_mut().for_each(change);
-        on_pull_requests(m, root, Ok(found))
+        on_pull_requests(m, root, Ok(pulls))
     }
 
     #[test]
@@ -10813,9 +10903,9 @@ mod tests {
             let (repo, _) = m.selected().expect("selected");
             let root = repo.key().root().expect("repo root").clone();
             let pr = m.pulls.all_for_repo(&root)[0].pr.clone();
-            let (at, result) = (m.clock.mono(), Ok(checks_of(state)));
+            let (at, checks) = (m.clock.mono(), checks_of(state));
             m.pull_checks
-                .insert(pr.clone(), ChecksLoad::Loaded { at, result });
+                .insert(pr.clone(), ChecksLoad::Read { at, checks });
             list_again(&mut m, &root, change);
             let has = m.pull_checks.contains_key(&pr);
             assert_eq!(has, kept, "{what} changed, {state:?}");
@@ -10851,6 +10941,50 @@ mod tests {
     }
 
     #[test]
+    fn checks_that_were_read_stay_when_reading_them_again_fails() {
+        let mut m = stacked_branch_fixture();
+        let (repo, _) = m.selected().expect("selected");
+        let root = repo.key().root().expect("repo root").clone();
+        let pr = m.pulls.all_for_repo(&root)[0].pr.clone();
+        let failed = || Err(Cause::message("gh timed out".into()));
+        for result in [Ok(checks_of(CheckState::Failing)), failed(), failed()] {
+            let Effect::ReadPullChecks { pr, ticket, .. } =
+                ask_pull_checks(&mut m, root.clone(), pr.clone())
+            else {
+                panic!("the checks are read");
+            };
+            let pr_read = pr.clone();
+            update(&mut m, Msg::PullChecks { pr, ticket, result });
+            let read = m.pull_checks.get(&pr_read).and_then(ChecksLoad::read);
+            assert_eq!(read, Some(&checks_of(CheckState::Failing)));
+        }
+    }
+
+    #[test]
+    fn only_an_open_pull_request_is_asked_for_its_checks() {
+        use crate::branches::BranchSpot;
+        use agent_core::ports::{HeadSince, Maturity, PullRequestState};
+        for (state, asked) in [
+            (PullRequestState::Open(Maturity::Draft), true),
+            (PullRequestState::Merged(HeadSince::Unmoved), false),
+            (PullRequestState::Closed(HeadSince::Unmoved), false),
+        ] {
+            let mut m = stacked_branch_fixture();
+            m.changes_tab = ChangesTab::Branches;
+            m.panel = Panel::Changes { file: 0 };
+            let (repo, _) = m.selected().expect("selected");
+            let root = repo.key().root().expect("repo root").clone();
+            list_again(&mut m, &root, |pr| pr.state = state);
+            let child: BranchName = "feature-child".parse().expect("valid");
+            let agent = m.track(&name("obs-layout-4"));
+            agent.created_branches = vec![child.clone()];
+            agent.branch_spot = Some(BranchSpot::Branch(child));
+            m.settle();
+            assert_eq!(request_pull_checks(&mut m).is_some(), asked, "{state:?}");
+        }
+    }
+
+    #[test]
     fn checks_asked_for_again_stay_shown_and_the_cursor_stays_on_its_check() {
         use agent_core::ports::ChecksRollup;
 
@@ -10867,8 +11001,8 @@ mod tests {
         let (repo, _) = m.selected().expect("selected");
         let root = repo.key().root().expect("repo root").clone();
         let pr = m.selected_branch_pr().expect("a pull request").pr.clone();
-        let (at, result) = (m.clock.mono(), Ok(checks_of(CheckState::Pending)));
-        m.pull_checks.insert(pr, ChecksLoad::Loaded { at, result });
+        let (at, checks) = (m.clock.mono(), checks_of(CheckState::Pending));
+        m.pull_checks.insert(pr, ChecksLoad::Read { at, checks });
         let on_check = |m: &mut Model| {
             let backend = ratatui::backend::TestBackend::new(120, 40);
             let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
@@ -10928,6 +11062,178 @@ mod tests {
         assert_eq!(answered(&mut m, failed()), Some(said));
     }
 
+    /// `auth` has `top` checked out, a stack of `low`, `mid` and `top`.
+    fn on_a_stack() -> (Model, RepoRoot) {
+        let mut m = crate::fixtures::on_branches();
+        checks_out(&mut m, "top");
+        let root = root("/src/api");
+        let refs = crate::fixtures::refs(["low", "mid", "top"]);
+        crate::fixtures::set_refs(&mut m, &root, refs);
+        pulls_are(&mut m, &root, "mid", false);
+        (m, root)
+    }
+
+    fn checks_out(m: &mut Model, branch: &str) {
+        let snapshot = crate::fixtures::branches_with_auth_on(branch);
+        update(m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+    }
+
+    /// The pull request of `top` is onto `base`, and whether that of `mid`
+    /// was `closed` and its branch deleted.
+    fn pulls_are(m: &mut Model, repo: &RepoRoot, base: &str, closed: bool) {
+        use agent_core::ports::{HeadSince, Maturity, PullRequestState};
+        let open = PullRequestState::Open(Maturity::Ready);
+        let mid = if closed {
+            PullRequestState::Closed(HeadSince::Gone)
+        } else {
+            open
+        };
+        let pulls = [
+            (1, "low", "main", open),
+            (2, "mid", "low", mid),
+            (3, "top", base, open),
+        ]
+        .map(|(number, head, base, state)| {
+            make_test_pr(number, head.parse().expect("valid"), base, state)
+        });
+        answer_pulls(m, repo, pulls.into());
+    }
+
+    fn asks_facts_with(m: &mut Model) -> Option<crate::model::Stacking> {
+        tick(m).into_iter().find_map(|e| match e {
+            Effect::Inspect { name, stacking, .. } if name.as_str() == "auth" => Some(stacking),
+            _ => None,
+        })
+    }
+
+    fn ranges(stacking: &crate::model::Stacking) -> Vec<String> {
+        let bases = stacking.bases.iter();
+        bases
+            .map(|(head, base)| format!("{base}..{head}"))
+            .collect()
+    }
+
+    /// Answers with facts of `branch` against `base`, and says what the
+    /// facts are against then.
+    fn facts_read(
+        m: &mut Model,
+        stacking: &crate::model::Stacking,
+        branch: &str,
+        base: BranchBase,
+    ) -> String {
+        let compared = agent_core::ports::Compared::Branch {
+            branch: branch.parse().expect("valid"),
+            base,
+        };
+        let facts = agent_core::ports::WorktreeFacts::unchanged(compared);
+        update(
+            m,
+            Msg::Inspected {
+                name: name("auth"),
+                stacking: stacking.clone(),
+                read: Ok(Inspected::of(facts)),
+                created: Ok(Vec::new()),
+            },
+        );
+        let facts = m.facts(&crate::fixtures::name("auth")).expect("read");
+        let compared = &facts.expect("readable").compared;
+        let base = compared.base().expect("compared");
+        format!("{}..{base}", compared.head())
+    }
+
+    #[test]
+    fn facts_are_first_asked_for_with_what_every_branch_is_stacked_on_and_once() {
+        let (mut m, _) = on_a_stack();
+        let asked = asks_facts_with(&mut m).expect("asked");
+        assert_eq!(ranges(&asked), ["low..mid", "mid..top"]);
+        let used = facts_read(&mut m, &asked, "top", crate::fixtures::origin_main());
+        assert_eq!(used, "top..origin/main", "mid went before git was read");
+        assert_eq!(asks_facts_with(&mut m), None);
+    }
+
+    #[test]
+    fn facts_are_asked_for_again_when_what_a_branch_is_stacked_on_changes() {
+        for (base, closed, expected) in [
+            ("low", false, &["low..mid", "low..top"][..]),
+            ("main", false, &[]),
+            ("mid", true, &["low..mid", "low..top"]),
+        ] {
+            let (mut m, root) = on_a_stack();
+            let before = asks_facts_with(&mut m).expect("asked");
+            let mid = || BranchBase::from(&local_branch("mid", "a1"));
+            facts_read(&mut m, &before, "top", mid());
+            pulls_are(&mut m, &root, base, closed);
+            let asked = asks_facts_with(&mut m).expect("asked again at once");
+            assert_eq!(ranges(&asked), expected, "{base}");
+            let old = facts_read(&mut m, &before, "top", crate::fixtures::origin_main());
+            assert_eq!(old, "top..mid", "an answer to the older ask is dropped");
+            let low = BranchBase::from(&local_branch("low", "a1"));
+            assert_eq!(facts_read(&mut m, &asked, "top", low), "top..low");
+            assert_eq!(asks_facts_with(&mut m), None);
+        }
+    }
+
+    #[test]
+    fn an_older_ask_that_failed_leaves_the_facts_that_were_read() {
+        let (mut m, root) = on_a_stack();
+        let before = asks_facts_with(&mut m).expect("asked");
+        let mid = BranchBase::from(&local_branch("mid", "a1"));
+        facts_read(&mut m, &before, "top", mid);
+        pulls_are(&mut m, &root, "low", false);
+        asks_facts_with(&mut m).expect("asked again");
+        update(
+            &mut m,
+            Msg::Inspected {
+                name: name("auth"),
+                stacking: before,
+                read: Err(Cause::message("git timed out".into())),
+                created: Ok(Vec::new()),
+            },
+        );
+        assert!(matches!(m.facts(&name("auth")), Some(Ok(_))));
+    }
+
+    #[test]
+    fn a_page_is_about_the_branch_its_commits_are_of_until_a_snapshot_says_another_is_checked_out()
+    {
+        let (mut m, _) = on_a_stack();
+        m.set_cursor(Cursor::Entry(name("auth")));
+        m.changes_tab = ChangesTab::Branches;
+        m.panel = Panel::Changes { file: 0 };
+        let asked = asks_facts_with(&mut m).expect("asked");
+        let low = BranchBase::from(&local_branch("low", "a1"));
+        facts_read(&mut m, &asked, "mid", low);
+        m.settle();
+        let page = m.hovered_document().expect("its page").0;
+        let rested = m.clock.after(crate::document::REST);
+        let _ = tick_at(&mut m, rested);
+        let log = crate::document::Doc::Branch(agent_core::ports::BranchLog::default());
+        m.docs.loaded(&page, Ok(log), m.clock.mono());
+        resized(&mut m, ratatui::layout::Rect::new(0, 0, 140, 40));
+        let backend = ratatui::backend::TestBackend::new(140, 40);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        crate::view::paint(&mut terminal, &mut m, &[]).expect("draws");
+        let shown = terminal.backend().to_string();
+        assert!(shown.contains("mid vs low"), "{shown}");
+        assert!(shown.contains("/pull/2"), "{shown}");
+        assert!(!shown.contains("/pull/3"), "{shown}");
+        let asked = hovered_pull(&m).map(|(_, pr)| pr.number);
+        assert_eq!(asked, Some(2));
+    }
+
+    #[test]
+    fn a_branch_checked_out_while_git_was_read_is_read_against_its_own_base() {
+        let (mut m, _) = on_a_stack();
+        let asked = asks_facts_with(&mut m).expect("asked");
+        let low = || BranchBase::from(&local_branch("low", "a1"));
+        assert_eq!(facts_read(&mut m, &asked, "mid", low()), "mid..low");
+        assert_eq!(asks_facts_with(&mut m), None, "no snapshot says so yet");
+        checks_out(&mut m, "mid");
+        let again = asks_facts_with(&mut m).expect("asked at once");
+        assert_eq!(facts_read(&mut m, &again, "mid", low()), "mid..low");
+        assert_eq!(asks_facts_with(&mut m), None);
+    }
+
     #[test]
     fn why_the_branches_an_agent_made_cant_be_read_is_said_once() {
         let mut m = stacked_branch_fixture();
@@ -10936,6 +11242,7 @@ mod tests {
             events: None,
             unreported: crate::model::Unreported::default(),
             at: m.clock.mono(),
+            stacking: crate::model::Stacking::default(),
         });
         let failed = || Cause::message("git timed out".into());
         let answered = |m: &mut Model, read: Result<Inspected, Cause>| {
@@ -10944,6 +11251,7 @@ mod tests {
                 m,
                 Msg::Inspected {
                     name: agent.clone(),
+                    stacking: Stacking::default(),
                     read,
                     created: Err(failed()),
                 },
@@ -10970,13 +11278,7 @@ mod tests {
         let child: BranchName = "feature-child".parse().expect("valid");
         let open = agent_core::ports::PullRequestState::Open(agent_core::ports::Maturity::Ready);
         let pull = make_test_pr(42, child.clone(), "elsewhere", open);
-        let now = m.clock.mono();
-        let ask = crate::switcher::PullAsk {
-            repo: root.clone(),
-            branches: BTreeSet::from([child.clone()]),
-        };
-        let _ = m.pulls.due([ask], now, Duration::ZERO);
-        m.pulls.answered(root.clone(), now, Ok(vec![pull]));
+        answer_pulls(&mut m, &root, vec![pull]);
         m.track(&agent).created_branches = vec![child.clone()];
         m.changes_tab = ChangesTab::Branches;
         m.panel = Panel::Changes { file: 0 };
@@ -11110,6 +11412,7 @@ mod tests {
         m.docs.loaded(
             &branch_key,
             Ok(crate::document::Doc::Branch(agent_core::ports::BranchLog {
+                base: None,
                 commits: vec![commit("abc1234", "Fix")],
                 uncommitted: Vec::new(),
             })),
@@ -11189,6 +11492,7 @@ mod tests {
         m.docs.loaded(
             &branch_key,
             Ok(crate::document::Doc::Branch(agent_core::ports::BranchLog {
+                base: None,
                 commits: vec![
                     commit("b8f2928", "Add OAuth login"),
                     commit("1111111", "Initial setup"),
@@ -11200,16 +11504,18 @@ mod tests {
         m.settle();
         update(&mut m, key(KeyCode::Char('j')));
         assert_eq!(m.panel, Panel::Changes { file: 1 });
-        m.track(&agent).range_changes.insert(
+        crate::fixtures::read_range(
+            &mut m,
+            &agent,
             DiffRange::Commit(sha("1111111")),
-            Ok(vec![Change::tracked(
+            vec![Change::tracked(
                 "src/deleted.rs",
                 Lines::Counted {
                     added: 3,
                     removed: 0,
                 },
                 TrackedState::Unstaged(agent_core::ports::Edit::Deleted),
-            )]),
+            )],
         );
         update(&mut m, key(KeyCode::Enter));
         assert!(matches!(
@@ -11426,9 +11732,9 @@ mod tests {
         );
         m.pull_checks.insert(
             pr41,
-            ChecksLoad::Loaded {
+            ChecksLoad::Read {
                 at: m.clock.mono(),
-                result: Ok(PullChecks {
+                checks: PullChecks {
                     checks: Checks {
                         left_out: 0,
                         read: vec![PullCheck {
@@ -11448,7 +11754,7 @@ mod tests {
                         )),
                         resolved: false,
                     }]),
-                }),
+                },
             },
         );
         m.size = ratatui::layout::Rect::new(0, 0, 120, 40);
@@ -11460,6 +11766,7 @@ mod tests {
         m.docs.loaded(
             &branch_key,
             Ok(crate::document::Doc::Branch(agent_core::ports::BranchLog {
+                base: None,
                 commits: vec![commit("abc1234", "Fix")],
                 uncommitted: Vec::new(),
             })),
@@ -12377,6 +12684,7 @@ mod tests {
                 events: None,
                 unreported: crate::model::Unreported::default(),
                 at: now.mono(),
+                stacking: crate::model::Stacking::default(),
             });
             tracked.company = crate::fixtures::in_nvim();
             tracked.launched(now.wall());
@@ -13823,6 +14131,119 @@ mod tests {
             prompted(&mut m, &agent, finished(), 2);
             m.settle();
             assert_eq!(paths(m.listed(&agent)), ["sed.rs"]);
+        }
+
+        #[test]
+        fn a_new_base_keeps_the_files_that_were_touched_and_adds_none_of_its_own() {
+            let (mut m, agent) = begun();
+            let mut read = |parent: &str, pending: &[&str], changed: &[&str]| {
+                let listed = |paths: &[&str]| paths.iter().copied().map(modified).collect();
+                let facts = agent_core::ports::WorktreeFacts {
+                    compared: agent_core::ports::Compared::Branch {
+                        branch: "top".parse().expect("parses"),
+                        base: (&local_branch(parent, "a1")).into(),
+                    },
+                    ..facts(listed(pending), listed(changed))
+                };
+                m.set_test_facts(&agent, Ok(facts));
+                m.settle();
+                let touched = paths(m.touched(&agent));
+                touched.into_iter().map(String::from).collect::<Vec<_>>()
+            };
+            read("main", &["old.rs"], &["old.rs"]);
+            read("main", &["old.rs", "new.rs"], &["old.rs", "new.rs"]);
+            let committed = read("main", &["old.rs"], &["old.rs", "new.rs"]);
+            assert_eq!(committed, ["new.rs"]);
+            let on_mid = ["old.rs", "new.rs", "mid.rs"];
+            assert_eq!(read("mid", &["old.rs"], &on_mid), ["new.rs"]);
+            let more = ["old.rs", "new.rs", "mid.rs", "more.rs"];
+            assert_eq!(read("mid", &["old.rs"], &more), ["more.rs", "new.rs"]);
+        }
+
+        fn on_top_of(
+            compared: agent_core::ports::Compared,
+            changed: &[&str],
+        ) -> agent_core::ports::WorktreeFacts {
+            agent_core::ports::WorktreeFacts {
+                compared,
+                ..facts(
+                    vec![modified("old.rs")],
+                    changed.iter().copied().map(modified).collect(),
+                )
+            }
+        }
+
+        fn stacked_on(parent: &str) -> agent_core::ports::Compared {
+            agent_core::ports::Compared::Branch {
+                branch: "top".parse().expect("parses"),
+                base: (&local_branch(parent, "a1")).into(),
+            }
+        }
+
+        #[test]
+        fn a_paused_rebase_touches_nothing_while_it_lasts_or_once_it_is_done() {
+            let (mut m, agent) = begun();
+            let detached = agent_core::ports::Compared::Detached {
+                sha: "a1".into(),
+                base: crate::fixtures::origin_main(),
+            };
+            let paused = on_top_of(detached, &["mid.rs", "top.rs"]);
+            let on_trunk = agent_core::ports::Compared::Branch {
+                branch: "top".parse().expect("parses"),
+                base: crate::fixtures::origin_main(),
+            };
+            for compared in [on_trunk, stacked_on("mid")] {
+                let done = on_top_of(compared, &["top.rs"]);
+                for began in [&done, &paused] {
+                    m.track(&agent).baseline = Baseline::of(Some(began));
+                    for read in [&paused, &done] {
+                        m.set_test_facts(&agent, Ok(read.clone()));
+                        m.settle();
+                        assert_eq!(paths(m.touched(&agent)), [""; 0]);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_new_base_after_a_failed_read_or_a_paused_rebase_keeps_what_was_touched() {
+            let detached = agent_core::ports::Compared::Detached {
+                sha: "a1".into(),
+                base: crate::fixtures::origin_main(),
+            };
+            for between in [
+                Err(Cause::message("git timed out".into())),
+                Ok(on_top_of(detached, &["mid.rs", "new.rs"])),
+            ] {
+                let (mut m, agent) = begun();
+                let began = on_top_of(stacked_on("main"), &[]);
+                m.track(&agent).baseline = Baseline::of(Some(&began));
+                for read in [
+                    Ok(on_top_of(stacked_on("main"), &["new.rs"])),
+                    between,
+                    Ok(on_top_of(stacked_on("mid"), &["mid.rs", "new.rs"])),
+                ] {
+                    m.set_test_facts(&agent, read);
+                    m.settle();
+                }
+                assert_eq!(paths(m.touched(&agent)), ["new.rs"]);
+            }
+        }
+
+        #[test]
+        fn what_is_committed_to_a_branch_made_since_a_detached_start_was_touched() {
+            let (mut m, agent) = begun();
+            let base = crate::fixtures::origin_main();
+            let sha = "a1".into();
+            let began = on_top_of(agent_core::ports::Compared::Detached { sha, base }, &[]);
+            m.track(&agent).baseline = Baseline::of(Some(&began));
+            let compared = agent_core::ports::Compared::Branch {
+                branch: "top".parse().expect("parses"),
+                base: crate::fixtures::origin_main(),
+            };
+            m.set_test_facts(&agent, Ok(on_top_of(compared, &["gen.rs"])));
+            m.settle();
+            assert_eq!(paths(m.touched(&agent)), ["gen.rs"]);
         }
 
         #[test]

@@ -17,7 +17,7 @@ use agent_core::revision::DiffRange;
 use crate::branches::{BranchFolds, BranchSpot, BranchTree, Request};
 use crate::cause::Cause;
 use crate::log::{Nav, Quote};
-use crate::model::{CheckHealth, Company, Inspection, RepoRefs, Ticket, Unreported};
+use crate::model::{CheckHealth, Company, Inspection, RepoRefs, Ticket, Tips, Unreported};
 use crate::output::OutputWatch;
 use crate::touched::Baseline;
 use crate::tree::{ChangesView, TreeRow};
@@ -228,7 +228,14 @@ pub struct Tracked {
     /// What [3]'s cursor was last put on among its branches.
     pub branch_spot: Option<BranchSpot>,
     pub branch_folds: BranchFolds,
-    pub range_changes: HashMap<DiffRange, Result<Vec<agent_core::ports::Change>, Cause>>,
+    pub range_changes: HashMap<DiffRange, RangeRead>,
+}
+
+/// The files of a range, and where its branches were when they were asked
+/// for.
+pub struct RangeRead {
+    pub tips: Tips,
+    pub result: Result<Vec<agent_core::ports::Change>, Cause>,
 }
 
 /// An agent's branches, and what they were built from.

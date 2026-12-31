@@ -1,5 +1,5 @@
 use agent_core::brand::{Symbol, brand, symbol};
-use std::collections::{HashMap, HashSet, hash_map};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,11 +24,11 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path_from};
 use agent_core::ports::{
-    ActivityDetail, Branches, CallKind, Change, ClientId, FileState, HarnessId, Observation, Place,
-    Progress, PullChecks, Trunk, Uncommitted, WorktreeFacts,
+    ActivityDetail, Branches, CallKind, Change, ClientId, DiffBase, FileState, HarnessId,
+    Observation, Place, Progress, PullChecks, Trunk, Uncommitted, WorktreeFacts,
 };
 use agent_core::predecessor::Predecessor;
-use agent_core::revision::{BranchRange, Commit, CommitSha, DiffRange};
+use agent_core::revision::{BaseRef, BranchBase, BranchRange, Commit, CommitSha, DiffRange};
 use agent_core::sentence::Sentence;
 use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal, truncate_end};
 use ratatui::layout::Rect;
@@ -1404,11 +1404,22 @@ pub enum AgentStatus {
 
 /// When an agent's git facts were asked for, how many events it had
 /// reported then, and how many changes no hook reports had been suspected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inspection {
     pub events: Option<u64>,
     pub unreported: Unreported,
     pub at: Instant,
+    pub stacking: Stacking,
+}
+
+/// What an agent's facts are asked for with. The bases facts were read
+/// against can be others, so this is what tells whether to ask again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stacking {
+    pub head: Option<BranchName>,
+    /// Of each of its branches that is read against another than the default,
+    /// since any may be checked out by the time git is read.
+    pub bases: BTreeMap<BranchName, BranchBase>,
 }
 
 /// How many times an agent's checkout may have changed with no hook to say
@@ -2869,19 +2880,35 @@ pub enum ChecksLoad {
     Asking {
         ticket: Ticket,
         last: Option<PullChecks>,
+        /// Why the ask before failed, until this one is answered.
+        why: Option<String>,
     },
-    Loaded {
+    Read {
         at: Instant,
-        result: Result<PullChecks, Cause>,
+        checks: PullChecks,
+    },
+    Failed {
+        at: Instant,
+        last: Option<PullChecks>,
+        why: String,
     },
 }
 
 impl ChecksLoad {
-    /// What was read last, also while it is asked for again.
+    /// What was read last, also while it is asked for again or when that
+    /// failed.
     pub fn read(&self) -> Option<&PullChecks> {
         match self {
-            Self::Asking { last, .. } => last.as_ref(),
-            Self::Loaded { result, .. } => result.as_ref().ok(),
+            Self::Asking { last, .. } | Self::Failed { last, .. } => last.as_ref(),
+            Self::Read { checks, .. } => Some(checks),
+        }
+    }
+
+    pub fn why(&self) -> Option<&String> {
+        match self {
+            Self::Asking { why, .. } => why.as_ref(),
+            Self::Failed { why, .. } => Some(why),
+            Self::Read { .. } => None,
         }
     }
 }
@@ -2890,6 +2917,33 @@ impl ChecksLoad {
 pub struct RepoRefs {
     pub trunk: Trunk,
     pub branches: Branches,
+}
+
+/// Where a range's head and base and the trunk were, which is all that
+/// decides what reading it gives. None for a commit's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tips([Option<CommitSha>; 3]);
+
+impl RepoRefs {
+    fn tips(&self, range: &BranchRange) -> Tips {
+        let local = |name: &BranchName| {
+            let found = self.branches.local.iter().find(|b| b.name() == name);
+            found.map(|b| b.tip().clone())
+        };
+        let on_origin = |name: &BranchName| {
+            let found = self.branches.on_origin.iter().find(|b| b.name() == name);
+            found.map(|b| b.tip().clone())
+        };
+        let base = match range.base.at() {
+            BaseRef::Local(name) => local(name),
+            BaseRef::OnOrigin(name) => on_origin(name),
+        };
+        let trunk = match &self.trunk {
+            Trunk::OnOrigin(default) => Some(default.tip().clone()),
+            Trunk::Assumed => None,
+        };
+        Tips([local(&range.head), base, trunk])
+    }
 }
 
 /// A repo's refs, from when they are first asked for. What was read stays
@@ -3096,6 +3150,15 @@ impl Model {
         self.repo_refs.get(root)?.refs().map(Arc::as_ref)
     }
 
+    pub fn tips(&self, root: &RepoRoot, range: &DiffRange) -> Tips {
+        match range {
+            DiffRange::Branch(range) => {
+                self.repo_refs(root).map_or_default(|refs| refs.tips(range))
+            }
+            DiffRange::Commit(_) => Tips::default(),
+        }
+    }
+
     /// The rows of [3] Branches as they were last drawn.
     pub fn branch_list(&self, entry: &Entry) -> BranchList {
         let room = match self.areas.changes_panel.height {
@@ -3117,6 +3180,22 @@ impl Model {
     /// are read.
     pub fn branch_tree(&self, entry: &Entry) -> Option<&BranchTree> {
         Some(&self.tracked(entry.name())?.branches.as_ref()?.tree)
+    }
+
+    pub fn stacking(&self, entry: &Entry) -> Stacking {
+        let known = self.tracked(entry.name()).and_then(|t| t.branches.as_ref());
+        Stacking {
+            head: entry.head().and_then(|head| head.branch()).cloned(),
+            bases: known.map_or_default(|known| {
+                let default = match &known.from.refs.trunk {
+                    Trunk::OnOrigin(default) => Some(default.into()),
+                    Trunk::Assumed => None,
+                };
+                let mut bases = known.tree.bases();
+                bases.retain(|_, base| Some(&*base) != default.as_ref());
+                bases
+            }),
+        }
     }
 
     /// Builds the tree of each agent whose repo's refs or pull requests, or
@@ -3151,23 +3230,8 @@ impl Model {
     }
 
     fn branches_from(&self, repo: &Repo, entry: &Entry) -> Option<BranchesFrom> {
-        use agent_core::ports::{Checkout, Compared};
-
         let root = repo.key().root()?;
-        let compared = || {
-            let facts = self.facts(entry.name())?.ok()?;
-            match &facts.compared {
-                Compared::Branch { branch, .. }
-                | Compared::Trunk { branch, .. }
-                | Compared::NoBase {
-                    checkout: Checkout::Branch(branch),
-                } => Some(branch),
-                Compared::Detached { .. }
-                | Compared::NoBase {
-                    checkout: Checkout::Detached(_),
-                } => None,
-            }
-        };
+        let compared = || self.facts(entry.name())?.ok()?.compared.branch();
         let head = entry.head().and_then(agent_core::model::Head::branch);
         let tracked = self.tracked(entry.name());
         Some(BranchesFrom {
@@ -3183,7 +3247,7 @@ impl Model {
         self.repo_root(entry)
             .zip(self.branch_list(entry).selected())
             .map_or(BranchView::Head, |(root, row)| {
-                Self::view_of(entry, root, row)
+                self.view_of(entry, root, row)
             })
     }
 
@@ -3191,7 +3255,7 @@ impl Model {
         self.snapshot()?.entry(entry.name())?.0.key().root()
     }
 
-    fn view_of(entry: &Entry, root: &RepoRoot, row: &BranchRow) -> BranchView {
+    fn view_of(&self, entry: &Entry, root: &RepoRoot, row: &BranchRow) -> BranchView {
         let b = match row {
             BranchRow::Trunk(b)
             | BranchRow::Branch(b, _)
@@ -3210,15 +3274,19 @@ impl Model {
             return BranchView::Head;
         }
         match b.standing.base() {
-            Ok(base) => BranchView::Range(RangeBranchKey {
-                agent: entry.name().clone(),
-                repo: root.clone(),
-                range: BranchRange {
+            Ok(base) => {
+                let range = BranchRange {
                     base: base.clone(),
                     head: b.name.clone(),
-                },
-                label: b.name.to_string(),
-            }),
+                };
+                BranchView::Range(RangeBranchKey {
+                    agent: entry.name().clone(),
+                    repo: root.clone(),
+                    tips: self.tips(root, &DiffRange::Branch(range.clone())),
+                    range,
+                    label: b.name.to_string(),
+                })
+            }
             Err(why) => BranchView::Unbased(b.name.clone(), why.clone()),
         }
     }
@@ -3658,6 +3726,7 @@ impl Model {
                     self.tracked(entry.name())?
                         .range_changes
                         .get(&range)?
+                        .result
                         .as_ref()
                         .ok()
                 })
@@ -4434,6 +4503,7 @@ impl Model {
                 let mut existing = tree::folders(&read.facts.changed);
                 existing.extend(tree::folders(&read.facts.pending));
                 tracked.collapsed.retain(|p| existing.contains(p));
+                tracked.baseline.follow(&read.facts);
             }
             Err(_) => tracked.collapsed.clear(),
         }
@@ -4801,12 +4871,12 @@ impl Model {
                     (Some(change), _) => Hover::Diff(DiffKey {
                         name,
                         change: change.clone(),
-                        base: agent_core::ports::DiffBase::Head,
+                        base: DiffBase::Head,
                         epoch,
                     }),
                     (None, Some(path)) => Hover::Folder(FolderKey {
                         files: self.folder_files(&path),
-                        base: agent_core::ports::DiffBase::Head,
+                        base: DiffBase::Head,
                         name,
                         path,
                         epoch,
@@ -4870,7 +4940,7 @@ impl Model {
                     path: path.clone(),
                     state: *state,
                 }),
-                base: agent_core::ports::DiffBase::Head,
+                base: DiffBase::Head,
                 epoch,
             }),
         })
@@ -4883,16 +4953,17 @@ impl Model {
         match drill {
             ChangesDrill::Head { .. } => {
                 let epoch = self.tracked(name)?.facts.as_ref()?.epoch;
+                let base = DiffBase::from(&self.facts(name)?.ok()?.compared);
                 match (change, folder) {
                     (Some(change), _) => Some(Hover::Diff(DiffKey {
                         name: name.clone(),
                         change,
-                        base: agent_core::ports::DiffBase::Fork,
+                        base,
                         epoch,
                     })),
                     (None, Some(path)) => Some(Hover::Folder(FolderKey {
                         files: self.folder_files(&path),
-                        base: agent_core::ports::DiffBase::Fork,
+                        base,
                         name: name.clone(),
                         path,
                         epoch,
@@ -4905,6 +4976,7 @@ impl Model {
                 Some(Hover::RangeDiff(RangeDiffKey {
                     agent: name.clone(),
                     repo: repo.clone(),
+                    tips: self.tips(repo, &range),
                     range,
                     change: change?,
                 }))

@@ -129,6 +129,12 @@ impl Lost {
     pub fn said(&self, compared: Option<&BranchName>) -> Vec<String> {
         let what = self.what();
         match (&self.how, compared) {
+            (How::Merged { .. }, Some(base)) if *base != self.on => {
+                vec![format!(
+                    "{what}. The pull request still goes into {}.",
+                    self.on
+                )]
+            }
             (How::Merged { .. }, _) => {
                 vec![format!("{what}. This branch is still on top of it.")]
             }
@@ -714,7 +720,7 @@ impl<'a> Stacks<'a> {
                 lost: None,
             };
         };
-        let base = match self.down(parent, Fate::is_gone) {
+        let base = match self.down(branch, Fate::is_gone) {
             Ok(next) => self.found(next),
             Err(named) => self.trunk(named),
         };
@@ -735,7 +741,7 @@ impl<'a> Stacks<'a> {
         let open = self.pulls.get(branch).is_some_and(|pr| pr.state.is_open());
         let into = self.onto(parent).cloned();
         let onto = || {
-            let next = self.down(parent, |fate| fate.is_gone() || fate == Fate::Closed);
+            let next = self.down(branch, |fate| fate.is_gone() || fate == Fate::Closed);
             next.map_or_else(|named| self.trunk_name(named), Some)
                 .cloned()
         };
@@ -776,15 +782,15 @@ impl<'a> Stacks<'a> {
         })
     }
 
-    /// The first of `from` and those under it that isn't `past`, else what
-    /// the lowest of them calls the trunk.
+    /// The first of those under `branch` that isn't `past`, else what the
+    /// lowest of them calls the trunk. A round ends at `branch`.
     fn down(
         &self,
-        from: &'a BranchName,
+        branch: &BranchName,
         past: impl Fn(Fate) -> bool,
     ) -> Result<&'a BranchName, Option<&'a BranchName>> {
-        let mut lowest = from;
-        for next in std::iter::once(from).chain(self.under(from)) {
+        let mut lowest = branch;
+        for next in self.under(branch).take_while(|next| *next != branch) {
             if !past(self.fate(next)) {
                 return Ok(next);
             }
@@ -892,6 +898,13 @@ impl BranchTree {
 
     pub fn find(&self, name: &BranchName) -> Option<&OwnedBranch> {
         self.branches().into_iter().find(|b| b.name == *name)
+    }
+
+    pub fn bases(&self) -> BTreeMap<BranchName, BranchBase> {
+        let branches = self.branches().into_iter();
+        branches
+            .filter_map(|b| Some((b.name.clone(), b.standing.base.clone().ok()?)))
+            .collect()
     }
 
     pub fn head(&self) -> Option<&OwnedBranch> {
@@ -1735,6 +1748,34 @@ mod tests {
             names.sort_unstable();
             assert_eq!(names, ["a", "b", "c", "d"], "{head}");
         }
+    }
+
+    #[test]
+    fn a_branch_moved_off_a_merged_one_isnt_said_to_be_on_top_of_it() {
+        let merged = PullRequestState::Merged(HeadSince::Unmoved);
+        let pulls = [pr(1, "mid", "main", merged), pr(2, "top", "mid", OPEN)];
+        let listed = listed("top", &["top", "mid"], &pulls);
+        let lost = listed.iter().find_map(|b| b.standing.lost());
+        let said = |base: &str| lost.expect("merged").said(Some(&br(base)));
+        assert_eq!(
+            said("mid"),
+            ["mid was merged into main. This branch is still on top of it."]
+        );
+        assert_eq!(
+            said("main"),
+            ["mid was merged into main. The pull request still goes into mid."]
+        );
+    }
+
+    #[test]
+    fn a_branch_in_a_round_is_never_read_against_itself() {
+        let gone = PullRequestState::Merged(HeadSince::Gone);
+        let pulls = [pr(1, "mid", "top", gone), pr(2, "top", "mid", OPEN)];
+        let top = &listed("top", &["top"], &pulls)[0];
+        assert_eq!(top.standing.base(), Ok(&origin("main")));
+        let request = top.standing.lost().and_then(|lost| lost.request(&top.name));
+        let asked = request.expect("has to move").text.as_str().to_string();
+        assert_eq!(asked, "Move top onto main.");
     }
 
     /// Two stacks, a branch of its own and three finished ones.

@@ -36,12 +36,12 @@ pub struct RepoWorktrees {
     pub linked: Vec<Worktree>,
 }
 
-/// A worktree's work since it forked from the default branch.
+/// A worktree's work since it forked from what it is compared with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeFacts {
     /// Commits on top of the fork point.
     pub ahead: usize,
-    /// Commits on the default branch since the fork point.
+    /// Commits on the base since the fork point.
     pub behind: usize,
     /// Committed, uncommitted and untracked changes since the fork point.
     pub changed: Vec<Change>,
@@ -93,7 +93,7 @@ impl From<Option<RemoteBranch>> for Trunk {
     }
 }
 
-/// Where a checkout stands against origin's default branch.
+/// What a checkout's work was read against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Compared {
     /// The local branch the base is a remote copy of: `main` on `origin/main`.
@@ -109,21 +109,20 @@ pub enum Compared {
         sha: String,
         base: BranchBase,
     },
-    /// No default branch to compare with.
+    /// Nothing to compare with.
     NoBase {
         checkout: Checkout,
     },
 }
 
 impl Compared {
-    pub fn of(checkout: Checkout, default: Option<&RemoteBranch>) -> Self {
-        let Some(default) = default else {
+    pub fn of(checkout: Checkout, base: Option<BranchBase>) -> Self {
+        let Some(base) = base else {
             return Self::NoBase { checkout };
         };
-        let base = BranchBase::from(default);
         match checkout {
             Checkout::Detached(sha) => Self::Detached { sha, base },
-            Checkout::Branch(branch) if branch == *default.name() => Self::Trunk { branch, base },
+            Checkout::Branch(branch) if branch == *base.branch() => Self::Trunk { branch, base },
             Checkout::Branch(branch) => Self::Branch { branch, base },
         }
     }
@@ -134,6 +133,20 @@ impl Compared {
             Self::Trunk { branch, .. } | Self::Branch { branch, .. } => branch.as_str(),
             Self::Detached { sha, .. } => sha,
             Self::NoBase { checkout } => checkout.head(),
+        }
+    }
+
+    pub fn branch(&self) -> Option<&BranchName> {
+        match self {
+            Self::Trunk { branch, .. }
+            | Self::Branch { branch, .. }
+            | Self::NoBase {
+                checkout: Checkout::Branch(branch),
+            } => Some(branch),
+            Self::Detached { .. }
+            | Self::NoBase {
+                checkout: Checkout::Detached(_),
+            } => None,
         }
     }
 
@@ -338,10 +351,12 @@ pub enum FileDiff {
     Binary { bytes: Option<u64> },
 }
 
-/// What a worktree has done since it forked from the default branch, for
+/// What a worktree or a branch has done since it forked from `base`, for
 /// reading: its commits and its uncommitted files.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BranchLog {
+    /// None when there is nothing to compare with.
+    pub base: Option<BranchBase>,
     /// The commits on top of the fork point, newest first.
     pub commits: Vec<Commit>,
     /// Modified, staged and untracked files.
@@ -421,12 +436,20 @@ impl DiffStat {
 }
 
 /// What a file's diff is read against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffBase {
     /// The last commit: what is uncommitted.
     Head,
-    /// The fork point: committed and uncommitted together.
-    Fork,
+    /// The fork point from this: committed and uncommitted together.
+    Fork(BranchBase),
+}
+
+impl From<&Compared> for DiffBase {
+    /// The last commit when nothing was compared with, as in
+    /// [`WorktreeFacts::changed`].
+    fn from(compared: &Compared) -> Self {
+        compared.base().cloned().map_or(Self::Head, Self::Fork)
+    }
 }
 
 /// A branch a [`Vcs`] found in the repo's local refs, and the commit it was
@@ -602,12 +625,24 @@ pub trait Vcs: Send + Sync {
         branch: &BranchName,
     ) -> Result<BranchAge, CommandError>;
     fn trunk(&self, repo: &RepoRoot) -> Result<Trunk, CommandError>;
-    /// What a worktree has done since it forked from the default branch,
-    /// without taking locks the agent working in it might need.
-    fn facts(&self, checkout: &model::Checkout) -> Result<WorktreeFacts, CommandError>;
-    /// The worktree's commits since it forked, and its uncommitted files.
-    /// Slow on a big repo: call it off the UI thread.
-    fn branch_log(&self, checkout: &model::Checkout) -> Result<BranchLog, CommandError>;
+    /// What a worktree has done since it forked, without taking locks the
+    /// agent working in it might need. The base is what `stacked` has for the
+    /// branch that is checked out, or origin's default branch when it has
+    /// none, that is gone, or the default is nearer, as in
+    /// [`Vcs::range_log`]. [`WorktreeFacts::compared`] says which, and is
+    /// what the log and the diffs of the same page are read against.
+    fn facts(
+        &self,
+        checkout: &model::Checkout,
+        stacked: &BTreeMap<BranchName, BranchBase>,
+    ) -> Result<WorktreeFacts, CommandError>;
+    /// The commits `compared` has on top of its base, and the worktree's
+    /// uncommitted files. Slow on a big repo: call it off the UI thread.
+    fn branch_log(
+        &self,
+        checkout: &model::Checkout,
+        compared: &Compared,
+    ) -> Result<BranchLog, CommandError>;
     /// The files commit `sha` changed, each with its diff against its
     /// first parent. Slow on big commits: call it off the UI thread.
     fn commit_diff(
@@ -615,15 +650,13 @@ pub trait Vcs: Send + Sync {
         checkout: &model::Checkout,
         sha: &CommitSha,
     ) -> Result<Vec<(Change, FileDiff)>, CommandError>;
-    /// `change`'s file against `base`: the last commit, or the fork point
-    /// from the default branch (committed and uncommitted together). A new
-    /// untracked file is shown whole. Slow on big diffs: call it off the UI
-    /// thread.
+    /// `change`'s file against `base`. A new untracked file is shown whole.
+    /// Slow on big diffs: call it off the UI thread.
     fn file_diff(
         &self,
         checkout: &model::Checkout,
         change: &Change,
-        base: DiffBase,
+        base: &DiffBase,
     ) -> Result<FileDiff, CommandError>;
     /// Slow on a big range: call it off the UI thread.
     fn range_changes(
@@ -637,8 +670,11 @@ pub trait Vcs: Send + Sync {
         range: &DiffRange,
         change: &Change,
     ) -> Result<FileDiff, CommandError>;
-    /// The commits of `range`, newest first.
-    fn range_log(&self, repo: &RepoRoot, range: &BranchRange) -> Result<Vec<Commit>, CommandError>;
+    /// The commits of `range`, newest first. They and the files of the range
+    /// are read against origin's default branch when the head was moved onto
+    /// it off the range's own base, or shares nothing with that.
+    /// [`BranchLog::base`] says which.
+    fn range_log(&self, repo: &RepoRoot, range: &BranchRange) -> Result<BranchLog, CommandError>;
 }
 
 /// What to fetch from origin, and the remote-tracking branch it lands in.
@@ -3169,24 +3205,23 @@ mod tests {
 
     #[test]
     fn a_checkout_is_compared_to_the_base_it_tracks_or_to_nothing() {
-        let origin_main = crate::testing::remote_branch("main", "a1");
-        let base = || BranchBase::from(&origin_main);
+        let base = || BranchBase::from(&crate::testing::remote_branch("main", "a1"));
         assert_eq!(
-            Compared::of(Checkout::Branch(branch("main")), Some(&origin_main)),
+            Compared::of(Checkout::Branch(branch("main")), Some(base())),
             Compared::Trunk {
                 branch: branch("main"),
                 base: base()
             }
         );
         assert_eq!(
-            Compared::of(Checkout::Branch(branch("fix")), Some(&origin_main)),
+            Compared::of(Checkout::Branch(branch("fix")), Some(base())),
             Compared::Branch {
                 branch: branch("fix"),
                 base: base()
             }
         );
         assert_eq!(
-            Compared::of(Checkout::Detached("abc1234".into()), Some(&origin_main)),
+            Compared::of(Checkout::Detached("abc1234".into()), Some(base())),
             Compared::Detached {
                 sha: "abc1234".into(),
                 base: base()

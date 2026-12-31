@@ -16,6 +16,7 @@ use ratatui::text::Line;
 
 use crate::branches::{MissingBranch, Unbased};
 use crate::cause::Cause;
+use crate::model::Tips;
 use crate::review::LineInfo;
 use crate::track::FactsEpoch;
 
@@ -138,6 +139,7 @@ pub struct RangeDiffKey {
     pub agent: SessionName,
     pub repo: RepoRoot,
     pub range: DiffRange,
+    pub tips: Tips,
     pub change: Change,
 }
 
@@ -147,6 +149,7 @@ pub struct RangeBranchKey {
     pub agent: SessionName,
     pub repo: RepoRoot,
     pub range: BranchRange,
+    pub tips: Tips,
     pub label: String,
 }
 
@@ -538,7 +541,7 @@ impl Documents {
     pub fn cached_diffs(
         &self,
         name: &SessionName,
-        base: DiffBase,
+        base: &DiffBase,
         epoch: FactsEpoch,
         files: &[Change],
     ) -> Vec<(PathBuf, FileDiff)> {
@@ -546,7 +549,7 @@ impl Documents {
             .iter()
             .filter_map(|e| match (&e.key, e.loaded.as_ref()) {
                 (Key::Diff(key), Ok(Doc::Diff(diff)))
-                    if key.name == *name && key.base == base && key.epoch == epoch =>
+                    if key.name == *name && key.base == *base && key.epoch == epoch =>
                 {
                     files
                         .iter()
@@ -739,6 +742,10 @@ mod tests {
     use super::*;
     use agent_core::ports::{Checkout, Lines, TrackedState};
 
+    fn fork() -> DiffBase {
+        DiffBase::Fork(crate::fixtures::origin_main())
+    }
+
     fn key(path: &str, added: usize) -> DiffKey {
         DiffKey {
             name: "fix".parse().expect("parses"),
@@ -747,7 +754,7 @@ mod tests {
                 Lines::Counted { added, removed: 0 },
                 TrackedState::Committed,
             ),
-            base: DiffBase::Fork,
+            base: fork(),
             epoch: FactsEpoch::ORIGIN,
         }
     }
@@ -1066,16 +1073,16 @@ mod tests {
         let files = [change("d/a")];
         let name = k.name.clone();
         assert_eq!(
-            docs.cached_diffs(&name, DiffBase::Fork, FactsEpoch::ORIGIN, &files)
+            docs.cached_diffs(&name, &fork(), FactsEpoch::ORIGIN, &files)
                 .len(),
             1
         );
         assert_eq!(
-            docs.cached_diffs(&name, DiffBase::Head, FactsEpoch::ORIGIN, &files),
+            docs.cached_diffs(&name, &DiffBase::Head, FactsEpoch::ORIGIN, &files),
             []
         );
         assert_eq!(
-            docs.cached_diffs(&name, DiffBase::Fork, FactsEpoch::ORIGIN.next(), &files),
+            docs.cached_diffs(&name, &fork(), FactsEpoch::ORIGIN.next(), &files),
             []
         );
         let changed = [Change::tracked(
@@ -1087,7 +1094,7 @@ mod tests {
             TrackedState::Committed,
         )];
         assert_eq!(
-            docs.cached_diffs(&name, DiffBase::Fork, FactsEpoch::ORIGIN, &changed),
+            docs.cached_diffs(&name, &fork(), FactsEpoch::ORIGIN, &changed),
             []
         );
     }
