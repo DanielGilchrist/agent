@@ -1,14 +1,11 @@
 use super::*;
+use crate::fixtures::open_pull_request;
 use agent_core::ports::{BranchPullRequest, Heard};
 
 const AUTH_PR: &str = "https://github.com/acme/api/pull/69181";
 
 fn fleet() -> Model {
     crate::fixtures::on_branches()
-}
-
-fn open(number: u64, branch: &str, cross_repository: bool, title: &str) -> BranchPullRequest {
-    crate::fixtures::open_pull_request(number, branch, cross_repository, title)
 }
 
 fn listed(m: &mut Model, repo: &str, found: Vec<BranchPullRequest>) {
@@ -30,8 +27,8 @@ fn indexed() -> Model {
         &mut m,
         "/src/api",
         vec![
-            open(69181, "fix-login", false, "Refresh tokens on 401"),
-            open(7, "main", true, "Docs from a fork"),
+            open_pull_request(69181, "fix-login", false, "Refresh tokens on 401"),
+            open_pull_request(7, "main", true, "Docs from a fork"),
         ],
     );
     listed(&mut m, "/src/web", Vec::new());
@@ -352,7 +349,7 @@ fn a_late_answer_for_a_repo_not_being_asked_about_is_dropped() {
     listed(
         &mut m,
         "/src/web",
-        vec![open(1, "fix-login", false, "stray")],
+        vec![open_pull_request(1, "fix-login", false, "stray")],
     );
     assert_eq!(names(&m, "stray"), Vec::<String>::new());
 }
@@ -426,7 +423,7 @@ fn a_repo_is_asked_again_when_its_agents_branches_change_but_not_while_asking() 
     listed(
         &mut m,
         "/src/api",
-        vec![open(69200, "fix-logout", false, "Log out")],
+        vec![open_pull_request(69200, "fix-logout", false, "Log out")],
     );
     assert_eq!(names(&m, "#69200"), ["auth"]);
     assert_eq!(asked(&tick(&mut m)), Vec::<String>::new());
@@ -476,7 +473,7 @@ fn what_was_answered_of_a_failed_list_is_kept_and_the_rest_isnt_taken_as_having_
     };
     let mut m = indexed();
     assert!(api_ask(&tick_after(&mut m, PULLS_REFRESH)).is_some());
-    let sent = open(12, "chore/invoices", false, "Send invoices");
+    let sent = open_pull_request(12, "chore/invoices", false, "Send invoices");
     answer(&mut m, &[&invoices, &fork], vec![sent]);
     let number = |branch| m.pulls.for_branch(&api, branch).map(|p| p.pr.number);
     assert_eq!(number(&invoices), Some(12), "answered now");

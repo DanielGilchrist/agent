@@ -7003,12 +7003,7 @@ mod tests {
                 },
             );
         };
-        m.track(&name("fix")).inspection = Some(Inspection {
-            events: None,
-            unreported: crate::model::Unreported::default(),
-            at: m.clock.mono(),
-            stacking: crate::model::Stacking::default(),
-        });
+        m.track(&name("fix")).inspection = Some(crate::fixtures::inspection(m.clock.mono()));
         refreshed(&mut m, &["a.rs", "aa/z.rs", "b.rs", "c.rs"]);
         assert_eq!(on(&m), Some("c.rs".into()), "rows above came and went");
         refreshed(&mut m, &["a.rs", "b.rs"]);
@@ -8941,12 +8936,7 @@ mod tests {
     fn actions_needing_a_checkout_git_cannot_read_are_refused() {
         let mut m = model(&[]);
         with_actions(&mut m);
-        m.track(&name("fix")).inspection = Some(Inspection {
-            events: None,
-            unreported: crate::model::Unreported::default(),
-            at: m.clock.mono(),
-            stacking: crate::model::Stacking::default(),
-        });
+        m.track(&name("fix")).inspection = Some(crate::fixtures::inspection(m.clock.mono()));
         update(
             &mut m,
             Msg::Inspected {
@@ -10623,50 +10613,17 @@ mod tests {
     }
 
     fn stacked_branch_fixture() -> Model {
-        use agent_core::names::{BranchName, PullRequest};
-        use agent_core::ports::{
-            BranchPullRequest, Change, Lines, Maturity, PullRequestHead, PullRequestState,
-            TrackedState,
-        };
+        use agent_core::ports::{Change, Lines, TrackedState};
+
         let mut m = crate::fixtures::fleet(10);
         let agent = name("obs-layout-4");
         m.set_cursor(Cursor::Entry(agent.clone()));
-        let root = m
-            .selected()
-            .and_then(|(r, _)| r.key().root().cloned())
-            .expect("repo root");
-        let base_br: BranchName = "feature".parse().expect("valid");
-        let child_br: BranchName = "feature-child".parse().expect("valid");
-        let refs = crate::fixtures::refs(["feature", "feature-child"]);
-        crate::fixtures::set_refs(&mut m, &root, refs);
-        let make_pr = |number, branch: &BranchName, base: &str| BranchPullRequest {
-            pr: PullRequest {
-                owner: "acme".into(),
-                repo: "api".into(),
-                number,
-            },
-            head: PullRequestHead {
-                branch: branch.clone(),
-                cross_repository: false,
-            },
-            head_sha: agent_core::testing::sha("a1"),
-            base: Some(base.parse().expect("valid")),
-            state: PullRequestState::Open(Maturity::Ready),
-            checks: None,
-            review: None,
-            title: format!("PR {number}"),
-            url: crate::fixtures::link(&format!("https://github.com/acme/api/pull/{number}")),
-            stack: None,
-        };
-        crate::fixtures::answer_pulls(
-            &mut m,
-            &root,
-            [base_br.clone(), child_br.clone()],
-            vec![
-                make_pr(41, &base_br, "main"),
-                make_pr(42, &child_br, "feature"),
-            ],
-        );
+        let root = crate::fixtures::root(&m);
+        let pulls = vec![
+            crate::fixtures::stacked_pr(41, "feature", "main"),
+            crate::fixtures::stacked_pr(42, "feature-child", "feature"),
+        ];
+        crate::fixtures::list_pulls(&mut m, &root, pulls);
         crate::fixtures::read_range(
             &mut m,
             &agent,
@@ -10690,17 +10647,9 @@ mod tests {
     fn a_failed_read_keeps_the_branches_that_were_known() {
         let mut m = stacked_branch_fixture();
         let agent = name("obs-layout-4");
-        let root = m
-            .selected()
-            .and_then(|(r, _)| r.key().root().cloned())
-            .expect("repo root");
+        let root = crate::fixtures::root(&m);
         let made: BranchName = "made-here".parse().expect("valid");
-        m.track(&agent).inspection = Some(Inspection {
-            events: None,
-            unreported: crate::model::Unreported::default(),
-            at: m.clock.mono(),
-            stacking: crate::model::Stacking::default(),
-        });
+        m.track(&agent).inspection = Some(crate::fixtures::inspection(m.clock.mono()));
         let failed = || Cause::message("git timed out".into());
         for created in [Ok(vec![made.clone()]), Err(failed())] {
             update(
@@ -10769,10 +10718,7 @@ mod tests {
     #[test]
     fn a_range_is_read_again_once_the_tip_of_its_head_its_base_or_the_trunk_moves() {
         let mut m = stacked_branch_fixture();
-        let root = m
-            .selected()
-            .and_then(|(r, _)| r.key().root().cloned())
-            .expect("repo root");
+        let root = crate::fixtures::root(&m);
         m.show_tab(ChangesTab::Branches);
         m.enter_changes();
         crate::fixtures::point_at_branch(&mut m, "feature-child");
@@ -10813,10 +10759,7 @@ mod tests {
     #[test]
     fn refs_are_asked_for_once_a_snapshot_and_not_while_an_ask_is_unanswered() {
         let mut m = stacked_branch_fixture();
-        let root = m
-            .selected()
-            .and_then(|(r, _)| r.key().root().cloned())
-            .expect("repo root");
+        let root = crate::fixtures::root(&m);
         let known = m.repo_refs(&root).cloned().expect("refs");
         assert!(!asks_for_refs(&mut m, &root), "read since the snapshot");
         assert!(asks_for_refs_with_a_snapshot(&mut m, &root));
@@ -10919,8 +10862,7 @@ mod tests {
     /// `feature-child` under the cursor in [3], which has just got there.
     fn on_child() -> (Model, RepoRoot, PullRequest) {
         let mut m = stacked_branch_fixture();
-        let (repo, _) = m.selected().expect("selected");
-        let root = repo.key().root().expect("repo root").clone();
+        let root = crate::fixtures::root(&m);
         m.show_tab(ChangesTab::Branches);
         m.enter_changes();
         crate::fixtures::point_at_branch(&mut m, "feature-child");
@@ -10993,7 +10935,7 @@ mod tests {
         let onto = ["main", "s1", "s2", "s3", "main"];
         let open = PullRequestState::Open(Maturity::Ready);
         let pull = |((number, branch), base): ((u64, &str), &str)| {
-            make_test_pr(number, branch.parse().expect("valid"), base, open)
+            make_test_pr(number, branch, base, open)
         };
         answer_pulls(
             &mut m,
@@ -11046,12 +10988,7 @@ mod tests {
     fn checks_of(state: CheckState) -> PullChecks {
         PullChecks {
             checks: agent_core::ports::Checks::Listed {
-                read: vec![agent_core::ports::PullCheck {
-                    name: "unit-tests".into(),
-                    state,
-                    url: None,
-                    summary: None,
-                }],
+                read: vec![crate::fixtures::check("unit-tests", state, None, None)],
                 left_out: 0,
             },
             threads: agent_core::ports::Partial::default(),
@@ -11096,8 +11033,7 @@ mod tests {
             ("nothing", CheckState::Pending, same, false),
         ] {
             let mut m = stacked_branch_fixture();
-            let (repo, _) = m.selected().expect("selected");
-            let root = repo.key().root().expect("repo root").clone();
+            let root = crate::fixtures::root(&m);
             let pr = m.pulls.all_for_repo(&root)[0].pr.clone();
             crate::fixtures::read_checks(&mut m, &pr, checks_of(state));
             list_again(&mut m, &root, change);
@@ -11192,8 +11128,7 @@ mod tests {
             let mut m = stacked_branch_fixture();
             m.show_tab(ChangesTab::Branches);
             m.enter_changes();
-            let (repo, _) = m.selected().expect("selected");
-            let root = repo.key().root().expect("repo root").clone();
+            let root = crate::fixtures::root(&m);
             list_again(&mut m, &root, |pr| pr.state = state);
             let child: BranchName = "feature-child".parse().expect("valid");
             let agent = m.track(&name("obs-layout-4"));
@@ -11210,11 +11145,9 @@ mod tests {
         use agent_core::ports::ChecksRollup;
 
         let (mut m, root, pr) = on_child();
-        let page = m.hovered_document().expect("its page").0;
         let rested = m.clock.after(crate::document::REST);
         let _ = tick_at(&mut m, rested);
-        let log = crate::document::Doc::Branch(agent_core::ports::BranchLog::default());
-        m.docs.loaded(&page, Ok(log), m.clock.mono());
+        crate::fixtures::read_log(&mut m, Vec::new());
         crate::fixtures::read_checks(&mut m, &pr, checks_of(CheckState::Pending));
         let on_check = |m: &mut Model| {
             let backend = ratatui::backend::TestBackend::new(120, 40);
@@ -11247,10 +11180,7 @@ mod tests {
     #[test]
     fn branches_that_cant_be_read_are_said_once_and_again_after_they_were_read() {
         let mut m = stacked_branch_fixture();
-        let root = m
-            .selected()
-            .and_then(|(r, _)| r.key().root().cloned())
-            .expect("repo root");
+        let root = crate::fixtures::root(&m);
         let known = m.repo_refs(&root).cloned().expect("refs");
         let answered = |m: &mut Model, result: Result<RepoRefs, Cause>| {
             m.status = None;
@@ -11306,9 +11236,7 @@ mod tests {
             (2, "mid", "low", mid),
             (3, "top", base, open),
         ]
-        .map(|(number, head, base, state)| {
-            make_test_pr(number, head.parse().expect("valid"), base, state)
-        });
+        .map(|(number, head, base, state)| make_test_pr(number, head, base, state));
         answer_pulls(m, repo, pulls.into());
     }
 
@@ -11417,16 +11345,10 @@ mod tests {
         let low = BranchBase::from(&local_branch("low", "a1"));
         facts_read(&mut m, &asked, "mid", low);
         m.settle();
-        let page = m.hovered_document().expect("its page").0;
         let rested = m.clock.after(crate::document::REST);
         let _ = tick_at(&mut m, rested);
-        let log = crate::document::Doc::Branch(agent_core::ports::BranchLog::default());
-        m.docs.loaded(&page, Ok(log), m.clock.mono());
-        resized(&mut m, ratatui::layout::Rect::new(0, 0, 140, 40));
-        let backend = ratatui::backend::TestBackend::new(140, 40);
-        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
-        crate::view::paint(&mut terminal, &mut m, &[]).expect("draws");
-        let shown = terminal.backend().to_string();
+        crate::fixtures::read_log(&mut m, Vec::new());
+        let shown = crate::fixtures::painted(&mut m, (140, 40));
         assert!(shown.contains("mid vs low"), "{shown}");
         assert!(shown.contains("/pull/2"), "{shown}");
         assert!(!shown.contains("/pull/3"), "{shown}");
@@ -11451,12 +11373,7 @@ mod tests {
     fn why_the_branches_an_agent_made_cant_be_read_is_said_once() {
         let mut m = stacked_branch_fixture();
         let agent = name("obs-layout-4");
-        m.track(&agent).inspection = Some(Inspection {
-            events: None,
-            unreported: crate::model::Unreported::default(),
-            at: m.clock.mono(),
-            stacking: crate::model::Stacking::default(),
-        });
+        m.track(&agent).inspection = Some(crate::fixtures::inspection(m.clock.mono()));
         let failed = || Cause::message("git timed out".into());
         let answered = |m: &mut Model, read: Result<Inspected, Cause>| {
             m.status = None;
@@ -11484,13 +11401,10 @@ mod tests {
     fn unfetched_parent_fixture() -> (Model, RepoRoot) {
         let mut m = stacked_branch_fixture();
         let agent = name("obs-layout-4");
-        let root = m
-            .selected()
-            .and_then(|(r, _)| r.key().root().cloned())
-            .expect("repo root");
+        let root = crate::fixtures::root(&m);
         let child: BranchName = "feature-child".parse().expect("valid");
         let open = agent_core::ports::PullRequestState::Open(agent_core::ports::Maturity::Ready);
-        let pull = make_test_pr(42, child.clone(), "elsewhere", open);
+        let pull = make_test_pr(42, child.as_str(), "elsewhere", open);
         answer_pulls(&mut m, &root, vec![pull]);
         m.track(&agent).created_branches = vec![child.clone()];
         m.show_tab(ChangesTab::Branches);
@@ -11503,12 +11417,7 @@ mod tests {
     fn a_branch_whose_parent_isnt_fetched_says_which_and_reads_nothing() {
         let (mut m, _) = unfetched_parent_fixture();
         assert!(m.hovered_document().is_none());
-        let area = ratatui::layout::Rect::new(0, 0, 120, 40);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).expect("terminal");
-        resized(&mut m, area);
-        crate::view::paint(&mut terminal, &mut m, &[]).expect("draws");
-        let shown = format!("{:?}", terminal.backend().buffer());
+        let shown = crate::fixtures::painted(&mut m, (120, 40));
         assert!(shown.contains("elsewhere isn't fetched"), "{shown}");
         update(&mut m, key(KeyCode::Enter));
         assert_eq!(
@@ -11535,10 +11444,7 @@ mod tests {
     #[test]
     fn refs_that_were_never_read_are_asked_for_again_with_the_next_snapshot() {
         let mut m = stacked_branch_fixture();
-        let root = m
-            .selected()
-            .and_then(|(r, _)| r.key().root().cloned())
-            .expect("repo root");
+        let root = crate::fixtures::root(&m);
         m.repo_refs.clear();
         assert!(asks_for_refs(&mut m, &root));
         on_repo_refs(&mut m, &root, Err(Cause::message("git timed out".into())));
@@ -11575,10 +11481,7 @@ mod tests {
     fn a_branch_with_nothing_to_compare_with_says_so_and_reads_nothing() {
         let mut m = stacked_branch_fixture();
         let agent = name("obs-layout-4");
-        let root = m
-            .selected()
-            .and_then(|(r, _)| r.key().root().cloned())
-            .expect("repo root");
+        let root = crate::fixtures::root(&m);
         let refs = edited_refs(&crate::fixtures::refs(["loose"]), |b| b.on_origin.clear());
         crate::fixtures::set_refs(&mut m, &root, refs);
         m.track(&agent).facts = None;
@@ -11592,12 +11495,7 @@ mod tests {
         ));
         assert!(m.hovered_document().is_none());
 
-        let area = ratatui::layout::Rect::new(0, 0, 120, 40);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).expect("terminal");
-        resized(&mut m, area);
-        crate::view::paint(&mut terminal, &mut m, &[]).expect("draws");
-        let shown = format!("{:?}", terminal.backend().buffer());
+        let shown = crate::fixtures::painted(&mut m, (120, 40));
         assert!(shown.contains("nothing to compare with"), "{shown}");
 
         update(&mut m, key(KeyCode::Enter));
@@ -11609,7 +11507,7 @@ mod tests {
     }
 
     #[test]
-    fn non_head_range_changes_and_review_rev_and_enter_never_opens_url() {
+    fn only_o_opens_a_pull_request_and_enter_drills_into_the_branch() {
         let mut m = stacked_branch_fixture();
 
         // On HEAD branch document: Enter on Link must NOT emit OpenUrl; explicit `o` does.
@@ -11617,25 +11515,18 @@ mod tests {
         m.show_tab(ChangesTab::Branches);
         update(&mut m, key(KeyCode::Char('3')));
         assert!(matches!(m.hover(), Some(crate::document::Hover::Branch(_))));
-        let branch_key = m.hovered_document().expect("branch doc").0;
         let rested = m.clock.after(crate::document::REST);
         let _ = tick_at(&mut m, rested);
-        m.docs.loaded(
-            &branch_key,
-            Ok(crate::document::Doc::Branch(agent_core::ports::BranchLog {
-                base: None,
-                commits: vec![commit("abc1234", "Fix")],
-                uncommitted: Vec::new(),
-            })),
-            m.clock.mono(),
-        );
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).expect("terminal");
-        resized(&mut m, ratatui::layout::Rect::new(0, 0, 120, 40));
-        crate::view::paint(&mut terminal, &mut m, &[]).expect("draws");
+        crate::fixtures::read_log(&mut m, vec![commit("abc1234", "Fix")]);
+        crate::fixtures::painted(&mut m, (120, 40));
         // `0` focuses [0] Branch Inspector.
-        update(&mut m, key(KeyCode::Char('0')));
+        let on_zero = update(&mut m, key(KeyCode::Char('0')));
+        assert!(on_zero.iter().all(|e| !matches!(e, Effect::OpenUrl(_))));
         assert!(m.main_focused());
+        assert!(matches!(
+            m.panel,
+            crate::model::Panel::Main(crate::model::Origin::Changes, None)
+        ));
         assert_eq!(
             m.docs.lines().first().map(|l| &l.kind),
             Some(&crate::review::LineKind::Link(crate::fixtures::link(
@@ -11660,7 +11551,19 @@ mod tests {
         assert!(!m.main_focused());
         crate::fixtures::point_at_branch(&mut m, "feature-child");
         assert!(!m.branch_is_head());
-        update(&mut m, key(KeyCode::Enter));
+        assert!(matches!(
+            m.hover(),
+            Some(crate::document::Hover::RangeBranch(_))
+        ));
+        let on_o = update(&mut m, key(KeyCode::Char('o')));
+        assert!(
+            on_o.iter().any(
+                |e| matches!(e, Effect::OpenUrl(u) if u.as_str() == "https://github.com/acme/api/pull/42")
+            ),
+            "o opens the selected branch's PR from [3]"
+        );
+        let on_enter = update(&mut m, key(KeyCode::Enter));
+        assert!(on_enter.iter().all(|e| !matches!(e, Effect::OpenUrl(_))));
         assert!(matches!(
             m.place().drill(),
             Some(drill @ ChangesDrill::Range { .. }) if m.drill_label(drill) == "feature-child"
@@ -11747,10 +11650,7 @@ mod tests {
         use agent_core::ports::{Maturity, PullRequestState};
 
         let mut m = stacked_branch_fixture();
-        let root = m
-            .selected()
-            .and_then(|(r, _)| r.key().root().cloned())
-            .expect("repo root");
+        let root = crate::fixtures::root(&m);
         crate::fixtures::set_refs(
             &mut m,
             &root,
@@ -11768,34 +11668,26 @@ mod tests {
         };
         asked(Vec::new());
         let mut found = vec![
-            make_test_pr(37, br("errors"), "types", open),
-            make_test_pr(5, br("old"), "older", crate::fixtures::MERGED),
-            make_test_pr(45, br("late"), "early", open),
-            make_test_pr(44, br("early"), "store", crate::fixtures::MERGED),
+            make_test_pr(37, "errors", "types", open),
+            make_test_pr(5, "old", "older", crate::fixtures::MERGED),
+            make_test_pr(45, "late", "early", open),
+            make_test_pr(44, "early", "store", crate::fixtures::MERGED),
         ];
         let first = asked(found.clone()).expect("types is news");
         assert!(first.contains(&br("types")));
         assert!(!first.contains(&br("older")), "nothing open is on it");
         assert!(first.contains(&br("store")), "an open one is on early");
-        found.push(make_test_pr(
-            35,
-            br("types"),
-            "api",
-            crate::fixtures::MERGED,
-        ));
+        found.push(make_test_pr(35, "types", "api", crate::fixtures::MERGED));
         let second = asked(found.clone()).expect("so is api");
         assert!(second.contains(&br("api")));
-        found.push(make_test_pr(30, br("api"), "main", crate::fixtures::MERGED));
+        found.push(make_test_pr(30, "api", "main", crate::fixtures::MERGED));
         assert_eq!(asked(found), None);
     }
 
     #[test]
     fn branches_listed_in_another_order_are_no_news() {
         let mut m = stacked_branch_fixture();
-        let root = m
-            .selected()
-            .and_then(|(r, _)| r.key().root().cloned())
-            .expect("repo root");
+        let root = crate::fixtures::root(&m);
         let mut names: Vec<String> = (10..80).map(|i| format!("b-{i}")).collect();
         let mut asked = |names: &[String]| {
             let refs = crate::fixtures::refs(names.iter().map(String::as_str));
@@ -11823,61 +11715,39 @@ mod tests {
 
     fn make_test_pr(
         number: u64,
-        branch: agent_core::names::BranchName,
+        branch: &str,
         base: &str,
         state: agent_core::ports::PullRequestState,
     ) -> agent_core::ports::BranchPullRequest {
         agent_core::ports::BranchPullRequest {
-            pr: agent_core::names::PullRequest {
-                owner: "acme".into(),
-                repo: "api".into(),
-                number,
-            },
-            head: agent_core::ports::PullRequestHead {
-                branch,
-                cross_repository: false,
-            },
-            head_sha: agent_core::testing::sha("a1"),
-            base: Some(base.parse().expect("valid")),
             state,
-            checks: None,
-            review: None,
-            title: format!("PR {number}"),
-            url: crate::fixtures::link(&format!("https://github.com/acme/api/pull/{number}")),
-            stack: None,
+            ..crate::fixtures::stacked_pr(number, branch, base)
         }
     }
 
     fn branch_inspector_with_checks_and_threads() -> (Model, SessionName) {
         use agent_core::names::BranchName;
         use agent_core::ports::{
-            CheckState, Checks, Maturity, Partial, PullCheck, PullChecks, PullRequestState,
-            ReviewThread,
+            CheckState, Checks, Maturity, Partial, PullChecks, PullRequestState,
         };
 
         let mut m = stacked_branch_fixture();
         let agent = name("obs-layout-4");
-        let root = m
-            .selected()
-            .and_then(|(r, _)| r.key().root().cloned())
-            .expect("repo root");
+        let root = crate::fixtures::root(&m);
         let parent_br: BranchName = "parent-base".parse().expect("valid");
         let feature_br: BranchName = "feature".parse().expect("valid");
-        let refs = crate::fixtures::refs(["parent-base", "feature"]);
-        crate::fixtures::set_refs(&mut m, &root, refs);
         let pr41_obj = make_test_pr(
             41,
-            feature_br.clone(),
+            feature_br.as_str(),
             "parent-base",
             PullRequestState::Open(Maturity::Ready),
         );
         let pr41 = pr41_obj.pr.clone();
-        crate::fixtures::answer_pulls(
+        crate::fixtures::list_pulls(
             &mut m,
             &root,
-            [parent_br.clone(), feature_br],
             vec![
-                make_test_pr(40, parent_br, "main", crate::fixtures::MERGED),
+                make_test_pr(40, parent_br.as_str(), "main", crate::fixtures::MERGED),
                 pr41_obj,
             ],
         );
@@ -11887,44 +11757,31 @@ mod tests {
             PullChecks {
                 checks: Checks::Listed {
                     left_out: 0,
-                    read: vec![PullCheck {
-                        name: "unit-tests".into(),
-                        state: CheckState::Failing,
-                        url: Some(crate::fixtures::link("https://ci.example/runs/41")),
-                        summary: Some("2 failed".into()),
-                    }],
+                    read: vec![crate::fixtures::check(
+                        "unit-tests",
+                        CheckState::Failing,
+                        Some(crate::fixtures::link("https://ci.example/runs/41")),
+                        Some("2 failed"),
+                    )],
                 },
-                threads: Partial::whole(vec![ReviewThread {
-                    path: Some(PathBuf::from("src/auth.rs")),
-                    line: Some(12),
-                    author: "alice".into(),
-                    body: "Handle expired tokens".into(),
-                    url: Some(crate::fixtures::link(
+                threads: Partial::whole(vec![crate::fixtures::thread(
+                    "src/auth.rs",
+                    12,
+                    "alice",
+                    "Handle expired tokens",
+                    Some(crate::fixtures::link(
                         "https://github.com/acme/api/pull/41#discussion_r1",
                     )),
-                    resolved: false,
-                }]),
+                )]),
             },
         );
         m.size = ratatui::layout::Rect::new(0, 0, 120, 40);
         m.show_tab(ChangesTab::Branches);
         update(&mut m, key(KeyCode::Char('3')));
-        let branch_key = m.hovered_document().expect("branch doc").0;
         let rested = m.clock.after(crate::document::REST);
         let _ = tick_at(&mut m, rested);
-        m.docs.loaded(
-            &branch_key,
-            Ok(crate::document::Doc::Branch(agent_core::ports::BranchLog {
-                base: None,
-                commits: vec![commit("abc1234", "Fix")],
-                uncommitted: Vec::new(),
-            })),
-            m.clock.mono(),
-        );
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).expect("terminal");
-        resized(&mut m, ratatui::layout::Rect::new(0, 0, 120, 40));
-        crate::view::paint(&mut terminal, &mut m, &[]).expect("draws");
+        crate::fixtures::read_log(&mut m, vec![commit("abc1234", "Fix")]);
+        crate::fixtures::painted(&mut m, (120, 40));
         m.focus_document();
         m.refresh_reply();
         (m, agent)
@@ -12827,12 +12684,7 @@ mod tests {
             let closed = HashSet::from(["src".into()]);
             tracked.collapsed.insert(TreeSource::Uncommitted, closed);
             tracked.draft = vec![drafted("a.rs", "+x")];
-            tracked.inspection = Some(Inspection {
-                events: None,
-                unreported: crate::model::Unreported::default(),
-                at: now.mono(),
-                stacking: crate::model::Stacking::default(),
-            });
+            tracked.inspection = Some(crate::fixtures::inspection(now.mono()));
             tracked.company = crate::fixtures::in_nvim();
             tracked.launched(now.wall());
             tracked.listed();
@@ -13951,14 +13803,6 @@ mod tests {
 
         const WHO: &str = "obs-layout-4";
 
-        fn drawn(m: &mut Model) -> String {
-            let backend = ratatui::backend::TestBackend::new(140, 48);
-            let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
-            resized(m, ratatui::layout::Rect::new(0, 0, 140, 48));
-            crate::view::paint(&mut terminal, m, &[]).expect("draws");
-            terminal.backend().to_string()
-        }
-
         /// `files` changed and uncommitted with `branch` checked out.
         fn on(branch: &str, files: &[Change]) -> WorktreeFacts {
             WorktreeFacts {
@@ -13987,12 +13831,7 @@ mod tests {
         fn facts_again(m: &mut Model, read: Result<WorktreeFacts, Cause>) {
             let at = m.clock.mono();
             let created = Ok(m.track(&name(WHO)).created_branches.clone());
-            m.track(&name(WHO)).inspection = Some(Inspection {
-                events: None,
-                unreported: crate::model::Unreported::default(),
-                at,
-                stacking: Stacking::default(),
-            });
+            m.track(&name(WHO)).inspection = Some(crate::fixtures::inspection(at));
             let answer = Msg::Inspected {
                 name: name(WHO),
                 stacking: Stacking::default(),
@@ -14000,7 +13839,7 @@ mod tests {
                 created,
             };
             update(m, answer);
-            drawn(m);
+            crate::fixtures::painted(m, (140, 48));
         }
 
         /// A snapshot lists the agent with `branch` checked out.
@@ -14021,15 +13860,14 @@ mod tests {
             let limit = agent_core::testing::NAME_LIMIT;
             let snapshot = assemble(&observation, &layout, &[], limit).0;
             update(m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
-            drawn(m);
+            crate::fixtures::painted(m, (140, 48));
         }
 
         fn refs_are(m: &mut Model, branches: &[&str]) {
-            let (repo, _) = m.selected().expect("selected");
-            let root = repo.key().root().expect("a repo").clone();
+            let root = crate::fixtures::root(m);
             let refs = crate::fixtures::refs(branches.iter().copied());
             crate::fixtures::set_refs(m, &root, refs);
-            drawn(m);
+            crate::fixtures::painted(m, (140, 48));
         }
 
         fn log_asks(m: &mut Model) -> Vec<Key> {
@@ -14066,7 +13904,7 @@ mod tests {
             assert_eq!(log_asks(&mut m).len(), 1);
             read_commits(&mut m, vec![first(), second()]);
             update(&mut m, key(KeyCode::Char('j')));
-            drawn(&mut m);
+            crate::fixtures::painted(&mut m, (140, 48));
             m
         }
 
@@ -14075,7 +13913,7 @@ mod tests {
             let mut m = on_the_second_commit();
             update(&mut m, key(KeyCode::Char('0')));
             let stays = |m: &mut Model, row: usize, what: &str| {
-                drawn(m);
+                crate::fixtures::painted(m, (140, 48));
                 assert_eq!(on_sha(m), Some(second().sha.to_string()), "{what}");
                 assert_eq!(m.changes_row(), Some(row), "{what}");
                 assert!(m.main_focused(), "{what}");
@@ -14094,7 +13932,7 @@ mod tests {
             let result = Err(failed());
             update(&mut m, Msg::Document { key, result });
             stays(&mut m, 2, "the commits couldn't be read");
-            assert!(drawn(&mut m).contains("git: git timed out"));
+            assert!(crate::fixtures::painted(&mut m, (140, 48)).contains("git: git timed out"));
             assert_eq!(log_asks(&mut m).len(), 0, "not at once");
             m.clock = m.clock.after(crate::document::ERROR_TTL);
             assert_eq!(log_asks(&mut m).len(), 1);
@@ -14112,7 +13950,7 @@ mod tests {
                 let result = Ok(Doc::Folder(crate::document::FolderDocs::default()));
                 update(&mut m, Msg::Document { key, result });
             }
-            drawn(&mut m);
+            crate::fixtures::painted(&mut m, (140, 48));
             assert_eq!(on_sha(&m), Some(second().sha.to_string()));
             assert_eq!(log_asks(&mut m).len(), 0, "they are still known");
         }
@@ -14125,7 +13963,7 @@ mod tests {
             facts_again(&mut m, Ok(on_feature(&[])));
             read_commits(&mut m, vec![commit("ccc3333", "New"), first(), second()]);
             update(&mut m, key(KeyCode::Esc));
-            drawn(&mut m);
+            crate::fixtures::painted(&mut m, (140, 48));
             assert_eq!(on_sha(&m), Some(second().sha.to_string()));
         }
 
@@ -14141,7 +13979,7 @@ mod tests {
                 let result = Ok(log(vec![commit]));
                 update(&mut m, Msg::Document { key, result });
             }
-            drawn(&mut m);
+            crate::fixtures::painted(&mut m, (140, 48));
             assert_eq!(on_sha(&m), Some(second().sha.to_string()));
             facts_again(&mut m, Ok(on_feature(&[])));
             assert_eq!(on_sha(&m), Some(first().sha.to_string()));
@@ -14195,7 +14033,7 @@ mod tests {
             let late = |m: &mut Model| {
                 let (key, result) = (older.clone(), Err(failed()));
                 update(m, Msg::Document { key, result });
-                assert!(!drawn(m).contains("git timed out"));
+                assert!(!crate::fixtures::painted(m, (140, 48)).contains("git timed out"));
             };
             late(&mut m);
             let result = Ok(log(vec![first()]));
@@ -14252,13 +14090,13 @@ mod tests {
                 };
                 facts_again(&mut m, Err(failed()));
                 stays(&m, 1);
-                let shown = drawn(&mut m);
+                let shown = crate::fixtures::painted(&mut m, (140, 48));
                 assert!(shown.contains("a.rs") && shown.contains("git: git timed out"));
 
                 let files = [modified("a.rs"), modified("aa.rs"), modified("b.rs")];
                 facts_again(&mut m, Ok(on_feature(&files)));
                 stays(&m, 2);
-                assert!(!drawn(&mut m).contains("git timed out"));
+                assert!(!crate::fixtures::painted(&mut m, (140, 48)).contains("git timed out"));
             }
         }
 
@@ -14393,11 +14231,11 @@ mod tests {
             m.show_tab(ChangesTab::Branches);
             m.settle();
             update(&mut m, key(KeyCode::Enter));
-            assert!(!drawn(&mut m).contains("← other"));
+            assert!(!crate::fixtures::painted(&mut m, (140, 48)).contains("← other"));
             facts_again(&mut m, Ok(on("other", &[])));
-            assert!(drawn(&mut m).contains("← other"));
+            assert!(crate::fixtures::painted(&mut m, (140, 48)).contains("← other"));
             facts_again(&mut m, Err(failed()));
-            assert!(drawn(&mut m).contains("← other"));
+            assert!(crate::fixtures::painted(&mut m, (140, 48)).contains("← other"));
         }
 
         #[test]
@@ -14430,14 +14268,13 @@ mod tests {
         #[test]
         fn the_file_being_read_stays_when_the_files_of_its_branch_are_read_again() {
             let mut m = stacked_branch_fixture();
-            let root = m.selected().and_then(|(r, _)| r.key().root().cloned());
-            let root = root.expect("repo root");
+            let root = crate::fixtures::root(&m);
             update(&mut m, key(KeyCode::Char('3')));
             m.show_tab(ChangesTab::Branches);
             point_at_branch(&mut m, "feature-child");
             update(&mut m, key(KeyCode::Enter));
             update(&mut m, key(KeyCode::Char('0')));
-            drawn(&mut m);
+            crate::fixtures::painted(&mut m, (140, 48));
 
             let refs = m.repo_refs(&root).expect("refs");
             let moved = local_branch("feature-child", "b2");
@@ -14456,7 +14293,7 @@ mod tests {
                 result: Ok(crate::fixtures::range_files(range, files)),
             };
             update(&mut m, answer);
-            drawn(&mut m);
+            crate::fixtures::painted(&mut m, (140, 48));
             assert!(m.main_focused());
             assert!(matches!(
                 m.hover(),

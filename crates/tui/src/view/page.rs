@@ -1904,39 +1904,16 @@ mod tests {
         review: Option<ReviewDecision>,
         title: &str,
     ) -> BranchPullRequest {
-        use agent_core::names::{BranchName, PullRequest};
-        use agent_core::ports::PullRequestHead;
-
-        let bn = |s: &str| s.parse::<BranchName>().expect("valid");
         BranchPullRequest {
-            pr: PullRequest {
-                owner: "acme".into(),
-                repo: "demo".into(),
-                number,
-            },
-            head: PullRequestHead {
-                branch: bn(branch),
-                cross_repository: false,
-            },
-            head_sha: sha("a1"),
-            base: Some(bn(base)),
             state,
             checks,
             review,
             title: title.into(),
-            url: crate::fixtures::link(&format!("https://github.com/acme/demo/pull/{number}")),
-            stack: None,
+            ..crate::fixtures::stacked_pr(number, branch, base)
         }
     }
 
-    fn test_check(name: &str, state: CheckState, summary: Option<&str>) -> PullCheck {
-        PullCheck {
-            name: name.into(),
-            state,
-            url: None,
-            summary: summary.map(str::to_owned),
-        }
-    }
+    use crate::fixtures::{check, thread};
 
     fn row_texts(rows: &[Line<'_>]) -> Vec<String> {
         rows.iter()
@@ -1952,20 +1929,21 @@ mod tests {
                 checks: Checks::Listed {
                     left_out: 2,
                     read: vec![
-                        test_check("lint", CheckState::Passing, None),
-                        test_check("fmt", CheckState::Passing, None),
-                        test_check("build", CheckState::Passing, None),
-                        test_check(
+                        check("lint", CheckState::Passing, None, None),
+                        check("fmt", CheckState::Passing, None, None),
+                        check("build", CheckState::Passing, None, None),
+                        check(
                             "deploy-preview",
                             CheckState::Pending,
+                            None,
                             Some("building image"),
                         ),
-                        PullCheck {
-                            name: "unit-tests".into(),
-                            state: CheckState::Failing,
-                            url: Some(crate::fixtures::link("https://ci.example/runs/99")),
-                            summary: Some("2 failed".into()),
-                        },
+                        check(
+                            "unit-tests",
+                            CheckState::Failing,
+                            Some(crate::fixtures::link("https://ci.example/runs/99")),
+                            Some("2 failed"),
+                        ),
                     ],
                 },
                 threads: Partial {
@@ -1975,23 +1953,18 @@ mod tests {
                         why: "gh timed out\nand more".into(),
                     },
                     read: vec![
-                        ReviewThread {
-                            path: Some(std::path::PathBuf::from("src/auth.rs")),
-                            line: Some(42),
-                            author: "alice".into(),
-                            body: "Should check token expiry here\nSecond line".into(),
-                            url: Some(crate::fixtures::link(
-                                "https://github.com/acme/demo/pull/42#discussion_r1",
+                        thread(
+                            "src/auth.rs",
+                            42,
+                            "alice",
+                            "Should check token expiry here\nSecond line",
+                            Some(crate::fixtures::link(
+                                "https://github.com/acme/api/pull/42#discussion_r1",
                             )),
-                            resolved: false,
-                        },
+                        ),
                         ReviewThread {
-                            path: Some(std::path::PathBuf::from("src/old.rs")),
-                            line: Some(10),
-                            author: "bob".into(),
-                            body: "Already fixed".into(),
-                            url: None,
                             resolved: true,
+                            ..thread("src/old.rs", 10, "bob", "Already fixed", None)
                         },
                     ],
                 },
@@ -2031,7 +2004,7 @@ mod tests {
         assert_eq!(
             shown,
             " #42  Add branch inspector  open
- https://github.com/acme/demo/pull/42
+ https://github.com/acme/api/pull/42
 
  ! 1 check failing
  ! changes requested
@@ -2065,7 +2038,7 @@ mod tests {
             review::LineKind::Thread {
                 quote: "Review (src/auth.rs:42) @alice: Should check token expiry here".into(),
                 url: Some(crate::fixtures::link(
-                    "https://github.com/acme/demo/pull/42#discussion_r1",
+                    "https://github.com/acme/api/pull/42#discussion_r1",
                 )),
             },
             review::LineKind::Commit(sha("abc1234")),
@@ -2095,8 +2068,8 @@ mod tests {
                 checks: Checks::Listed {
                     left_out: 0,
                     read: vec![
-                        test_check("lint", CheckState::Passing, None),
-                        test_check("fmt", CheckState::Neutral, None),
+                        check("lint", CheckState::Passing, None, None),
+                        check("fmt", CheckState::Neutral, None, None),
                     ],
                 },
                 threads: Partial::whole(Vec::new()),

@@ -1259,8 +1259,8 @@ fn expand_pr_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::ports::{Maturity, PullRequestHead};
-    use agent_core::testing::{edited_refs, local_branch, remote_branch, sha};
+    use agent_core::ports::Maturity;
+    use agent_core::testing::{edited_refs, local_branch, remote_branch};
 
     fn br(name: &str) -> BranchName {
         name.parse().expect("valid branch")
@@ -1346,25 +1346,8 @@ mod tests {
 
     fn pr(number: u64, head: &str, base: &str, state: PullRequestState) -> BranchPullRequest {
         BranchPullRequest {
-            pr: agent_core::names::PullRequest {
-                owner: "acme".into(),
-                repo: "api".into(),
-                number,
-            },
-            head: PullRequestHead {
-                branch: br(head),
-                cross_repository: false,
-            },
-            head_sha: sha("a1"),
-            base: Some(br(base)),
             state,
-            checks: None,
-            review: None,
-            title: format!("PR {number}"),
-            url: format!("https://github.com/acme/api/pull/{number}")
-                .parse()
-                .expect("a link"),
-            stack: None,
+            ..crate::fixtures::stacked_pr(number, head, base)
         }
     }
 
