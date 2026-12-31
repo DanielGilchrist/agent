@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -41,7 +41,7 @@ use crate::switcher::{PullAsk, Unavailable};
 const STDERR_TAIL: u64 = 64 * 1024;
 
 /// Threads reading git facts, so a slow repo holds up only its own agents.
-const INSPECTORS: usize = 2;
+const INSPECTORS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
 /// Threads reading subagent transcripts.
 const SUBAGENT_READERS: NonZeroUsize = NonZeroUsize::MIN;
@@ -54,7 +54,7 @@ const PROBERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 const TITLE_READERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
 /// Threads reading diffs and branch logs.
-const DOCUMENT_READERS: usize = 2;
+const DOCUMENT_READERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
 /// How often the refresh thread checks what agents reported through hooks.
 const ACTIVITY_POLL: Duration = Duration::from_millis(500);
@@ -536,20 +536,17 @@ fn read_scrollback(
 }
 
 pub struct Workers {
-    pub jobs: Sender<Job>,
+    pub jobs: Lane<Job>,
     /// Restarts run one at a time, in the order sent, on a thread of their
     /// own because stopping a harness can take seconds.
-    pub restarts: Sender<Restart>,
+    pub restarts: Lane<Restart>,
     /// Agents with no repo are made on a thread of their own, so a removal in
     /// progress doesn't hold one up.
-    pub makings: Sender<Making>,
+    pub makings: Lane<Making>,
     /// Agents are moved on a thread of their own, since stopping one and
     /// making its repo can take seconds.
-    pub moves: Sender<Move>,
-    maker: Option<JoinHandle<()>>,
-    mover: Option<JoinHandle<()>>,
+    pub moves: Lane<Move>,
     stopping: Arc<AtomicBool>,
-    restarter: Option<JoinHandle<()>>,
     inspector: Arc<Inspector>,
     subagents: Arc<SubagentReader>,
     activities: Arc<ActivityReader>,
@@ -561,13 +558,10 @@ pub struct Workers {
     heads: Arc<HeadLookups>,
     folders: Arc<FolderReader>,
     looker: Arc<Looker>,
-    /// The only one, so the thread ends once it is dropped.
-    catalogues: Arc<Sender<Ask>>,
-    cataloguer: Option<JoinHandle<()>>,
+    catalogues: Lane<Ask>,
     pulls: Arc<PullLists>,
     lookouts: Lookouts,
     pub refresh: Sender<()>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl Workers {
@@ -669,32 +663,49 @@ impl Workers {
 }
 
 impl Drop for Workers {
-    /// Stops taking jobs and waits for the one in flight, however the TUI
-    /// exits, so quitting can't interrupt a removal, a making or a move halfway.
-    /// Restarts still waiting are dropped, and the one in flight finishes.
-    /// Folders still waiting to be saved in the config are saved.
+    /// Runs before the lanes drop. Each then finishes what it was sent, however
+    /// the TUI exits, so quitting can't interrupt a removal, a making or a move
+    /// halfway. Restarts still waiting are dropped, and the one in flight
+    /// finishes.
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
-        let (closed, _) = mpsc::channel();
-        drop(std::mem::replace(&mut self.jobs, closed));
-        let (closed, _) = mpsc::channel();
-        drop(std::mem::replace(&mut self.restarts, closed));
-        let (closed, _) = mpsc::channel();
-        drop(std::mem::replace(&mut self.makings, closed));
-        let (closed, _) = mpsc::channel();
-        drop(std::mem::replace(&mut self.moves, closed));
-        let (closed, _) = mpsc::channel();
-        drop(std::mem::replace(&mut self.catalogues, Arc::new(closed)));
-        for thread in [
-            &mut self.worker,
-            &mut self.restarter,
-            &mut self.maker,
-            &mut self.mover,
-            &mut self.cataloguer,
-        ] {
-            if let Some(thread) = thread.take() {
-                let _ = thread.join();
-            }
+    }
+}
+
+/// A thread that is sent what to do, one at a time. Dropping it waits for the
+/// thread, which still gets what was waiting. The sender has to drop before the
+/// thread is joined, so it is the first field.
+pub struct Lane<T> {
+    sender: Arc<Sender<T>>,
+    _thread: JoinedOnDrop,
+}
+
+impl<T: Send + 'static> Lane<T> {
+    fn new(work: impl FnOnce(Receiver<T>) + Send + 'static) -> Self {
+        let (sender, sent) = mpsc::channel();
+        Self {
+            sender: Arc::new(sender),
+            _thread: JoinedOnDrop(Some(thread::spawn(move || work(sent)))),
+        }
+    }
+
+    pub fn send(&self, asked: T) -> Result<(), mpsc::SendError<T>> {
+        self.sender.send(asked)
+    }
+
+    /// For another thread to send on. It doesn't keep this one waiting for
+    /// more once the lane is dropped.
+    fn sender(&self) -> Weak<Sender<T>> {
+        Arc::downgrade(&self.sender)
+    }
+}
+
+struct JoinedOnDrop(Option<JoinHandle<()>>);
+
+impl Drop for JoinedOnDrop {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
         }
     }
 }
@@ -737,7 +748,7 @@ impl<K: Clone + Eq + std::hash::Hash, V> Queue<K, V> {
     }
 
     /// The oldest request for a key that isn't being served.
-    fn next(&self) -> (K, V) {
+    fn next(&self) -> (Taken<'_, K, V>, V) {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             let free = queue
@@ -747,7 +758,7 @@ impl<K: Clone + Eq + std::hash::Hash, V> Queue<K, V> {
             if let Some(at) = free {
                 let (key, value) = queue.waiting.remove(at);
                 queue.serving.insert(key.clone());
-                return (key, value);
+                return (Taken { key, from: self }, value);
             }
             queue = self
                 .ready
@@ -755,46 +766,81 @@ impl<K: Clone + Eq + std::hash::Hash, V> Queue<K, V> {
                 .unwrap_or_else(PoisonError::into_inner);
         }
     }
+}
 
-    fn done(&self, key: &K) {
-        self.queue
+/// A request being served. Its key is free again only once it is answered, so
+/// a newer request for the key can't be answered first and then overwritten by
+/// this one.
+struct Taken<'a, K: Clone + Eq + std::hash::Hash, V> {
+    key: K,
+    from: &'a Queue<K, V>,
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V> Taken<'_, K, V> {
+    fn answer(self, answers: Vec<Msg>, msgs: &Sender<Msg>) -> Result<(), mpsc::SendError<()>> {
+        let mut answers = answers.into_iter();
+        let sent = answers.try_for_each(|msg| msgs.send(msg).map_err(|_| mpsc::SendError(())));
+        let mut queue = self
+            .from
+            .queue
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .serving
-            .remove(key);
-        self.ready.notify_all();
+            .unwrap_or_else(PoisonError::into_inner);
+        queue.serving.remove(&self.key);
+        self.from.ready.notify_all();
+        sent
     }
+}
+
+/// Serves a queue on `threads` threads until nobody hears the answers. `read`
+/// does one request and says what came back.
+fn serve<K, V>(
+    threads: NonZeroUsize,
+    msgs: &Sender<Msg>,
+    read: impl Fn(&K, V) -> Vec<Msg> + Send + Sync + 'static,
+) -> Arc<Queue<K, V>>
+where
+    K: Clone + Eq + std::hash::Hash + Send + 'static,
+    V: Send + 'static,
+{
+    let queue = Arc::new(Queue::new());
+    let read = Arc::new(read);
+    for _ in 0..threads.get() {
+        let (queue, read, msgs) = (Arc::clone(&queue), Arc::clone(&read), msgs.clone());
+        thread::spawn(move || {
+            loop {
+                let (taken, value) = queue.next();
+                let answers = read(&taken.key, value);
+                if taken.answer(answers, &msgs).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    queue
 }
 
 /// Reads git facts on [`INSPECTORS`] threads.
 type Inspector = Queue<SessionName, (Checkout, Option<u64>)>;
 
 fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector> {
-    let inspector = Arc::new(Inspector::new());
-    for _ in 0..INSPECTORS {
-        let inspector = Arc::clone(&inspector);
-        let backend = Arc::clone(backend);
-        let msgs = msgs.clone();
-        thread::spawn(move || {
-            loop {
-                let (name, (checkout, asked_events)) = inspector.next();
-                let read = backend
-                    .vcs
-                    .facts(&checkout)
+    spawn_readers(
+        backend,
+        msgs,
+        INSPECTORS,
+        |backend, name, (checkout, asked_events)| {
+            let facts = backend.vcs.facts(&checkout);
+            vec![Msg::Inspected {
+                name: name.clone(),
+                read: facts
                     .map(|facts| Inspected {
                         facts,
                         real_root: std::fs::canonicalize(checkout.path()).ok(),
                         asked_events,
                     })
-                    .map_err(|e| Cause::of(&e));
-                inspector.done(&name);
-                if msgs.send(Msg::Inspected { name, read }).is_err() {
-                    return;
-                }
-            }
-        });
-    }
-    inspector
+                    .map_err(|e| Cause::of(&e)),
+            }]
+        },
+    )
 }
 
 /// Reads documents (diffs and branch logs) on [`DOCUMENT_READERS`] threads,
@@ -803,49 +849,40 @@ type DocumentReader =
     Queue<(SessionName, Option<PathBuf>), (Checkout, Key, Vec<(PathBuf, FileDiff)>)>;
 
 fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<DocumentReader> {
-    let reader = Arc::new(DocumentReader::new());
-    for _ in 0..DOCUMENT_READERS {
-        let reader = Arc::clone(&reader);
-        let backend = Arc::clone(backend);
-        let msgs = msgs.clone();
-        thread::spawn(move || {
-            loop {
-                let (at, (checkout, key, reuse)) = reader.next();
-                let result = match &key {
-                    Key::Diff(diff) => backend
+    spawn_readers(
+        backend,
+        msgs,
+        DOCUMENT_READERS,
+        |backend, _, (checkout, key, reuse)| {
+            let result = match &key {
+                Key::Diff(diff) => backend
+                    .vcs
+                    .file_diff(&checkout, &diff.change, diff.base)
+                    .map(Doc::Diff),
+                Key::Branch(_) => backend.vcs.branch_log(&checkout).map(Doc::Branch),
+                Key::Commit(commit) => {
+                    backend
                         .vcs
-                        .file_diff(&checkout, &diff.change, diff.base)
-                        .map(Doc::Diff),
-                    Key::Branch(_) => backend.vcs.branch_log(&checkout).map(Doc::Branch),
-                    Key::Commit(commit) => {
-                        backend
-                            .vcs
-                            .commit_diff(&checkout, &commit.sha)
-                            .map(|files| {
-                                let changes: Vec<_> =
-                                    files.iter().map(|(c, _)| c.clone()).collect();
-                                let diffs = files.into_iter().map(|(c, d)| (c.path, d)).collect();
-                                Doc::Folder(assemble(&changes, diffs, |_| {
-                                    Err(Cause::message("not read".into()))
-                                }))
-                            })
-                    }
-                    Key::Folder(folder) => Ok(Doc::Folder(assemble(&folder.files, reuse, |c| {
-                        backend
-                            .vcs
-                            .file_diff(&checkout, c, folder.base)
-                            .map_err(|e| Cause::of(&e))
-                    }))),
+                        .commit_diff(&checkout, &commit.sha)
+                        .map(|files| {
+                            let changes: Vec<_> = files.iter().map(|(c, _)| c.clone()).collect();
+                            let diffs = files.into_iter().map(|(c, d)| (c.path, d)).collect();
+                            Doc::Folder(assemble(&changes, diffs, |_| {
+                                Err(Cause::message("not read".into()))
+                            }))
+                        })
                 }
-                .map_err(|e| Cause::of(&e));
-                reader.done(&at);
-                if msgs.send(Msg::Document { key, result }).is_err() {
-                    return;
-                }
+                Key::Folder(folder) => Ok(Doc::Folder(assemble(&folder.files, reuse, |c| {
+                    backend
+                        .vcs
+                        .file_diff(&checkout, c, folder.base)
+                        .map_err(|e| Cause::of(&e))
+                }))),
             }
-        });
-    }
-    reader
+            .map_err(|e| Cause::of(&e));
+            vec![Msg::Document { key, result }]
+        },
+    )
 }
 
 /// Reads subagent transcripts.
@@ -854,10 +891,7 @@ type SubagentReader = Queue<(SessionName, AgentId), PathBuf>;
 /// Reads agents' current activities.
 type ActivityReader = Queue<SessionName, PathBuf>;
 
-/// Serves a queue of reads on `threads` threads. `read` does one and says
-/// what came back. The answer goes out before the key is free again, so a
-/// newer read of the same key can't be answered first and then overwritten
-/// by this one.
+/// Serves reads of what the `backend` reaches.
 fn spawn_readers<K, V>(
     backend: &Arc<Backend>,
     msgs: &Sender<Msg>,
@@ -868,25 +902,8 @@ where
     K: Clone + Eq + std::hash::Hash + Send + 'static,
     V: Send + 'static,
 {
-    let reader = Arc::new(Queue::<K, V>::new());
-    for _ in 0..threads.get() {
-        let reader = Arc::clone(&reader);
-        let backend = Arc::clone(backend);
-        let msgs = msgs.clone();
-        thread::spawn(move || {
-            loop {
-                let (key, value) = reader.next();
-                let alive = read(&backend, &key, value)
-                    .into_iter()
-                    .all(|msg| msgs.send(msg).is_ok());
-                reader.done(&key);
-                if !alive {
-                    return;
-                }
-            }
-        });
-    }
-    reader
+    let backend = Arc::clone(backend);
+    serve(threads, msgs, move |key, value| read(&backend, key, value))
 }
 
 fn spawn_subagent_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<SubagentReader> {
@@ -1000,7 +1017,7 @@ fn read_title(
 type Namer = Queue<(), (Prompt, HarnessId, PromptEdit)>;
 
 fn spawn_namer(
-    ask: impl Fn(&Prompt, &HarnessId) -> Option<AgentName> + Send + 'static,
+    ask: impl Fn(&Prompt, &HarnessId) -> Option<AgentName> + Send + Sync + 'static,
     msgs: &Sender<Msg>,
 ) -> Arc<Namer> {
     spawn_one_at_a_time(
@@ -1081,32 +1098,27 @@ type Looker = Queue<(), PathBuf>;
 /// answer when it can, so a folder that hangs holds up no other.
 const LOOK_HEAD: Duration = Duration::from_millis(250);
 
+/// A look sends its own answer, since the next can begin before it is done.
 fn spawn_looker(
     look: impl Fn(&Path) -> Result<SourceKind, Cause> + Send + Sync + 'static,
     msgs: &Sender<Msg>,
 ) -> Arc<Looker> {
-    let looker = Arc::new(Looker::new());
-    let queue = Arc::clone(&looker);
     let look = Arc::new(look);
-    let msgs = msgs.clone();
     let being_read = BeingRead::default();
-    thread::spawn(move || {
-        loop {
-            let ((), path) = queue.next();
-            if let Some(claim) = being_read.claim(&path) {
-                let (look, msgs) = (Arc::clone(&look), msgs.clone());
-                let _ = bounded("looking at a path", LOOK_HEAD, move || {
-                    let kind = look(&path);
-                    // Before the answer goes, so an ask that finds the path
-                    // held is always answered by it.
-                    drop(claim);
-                    let _ = msgs.send(Msg::LookedAt { path, kind });
-                });
-            }
-            queue.done(&());
+    let late = msgs.clone();
+    serve(NonZeroUsize::MIN, msgs, move |(), path: PathBuf| {
+        if let Some(claim) = being_read.claim(&path) {
+            let (look, late) = (Arc::clone(&look), late.clone());
+            let _ = bounded("looking at a path", LOOK_HEAD, move || {
+                let kind = look(&path);
+                // Before the answer goes, so an ask that finds the path
+                // held is always answered by it.
+                drop(claim);
+                let _ = late.send(Msg::LookedAt { path, kind });
+            });
         }
-    });
-    looker
+        Vec::new()
+    })
 }
 
 /// A path inside a repo stands for that repo. A folder of repos doesn't when
@@ -1173,23 +1185,12 @@ fn spawn_pull_listers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<PullLis
 /// Answers requests on one thread of its own. A request still waiting when
 /// a newer one comes is dropped, so only the latest is answered.
 fn spawn_one_at_a_time<V: Send + 'static>(
-    answer: impl Fn(V) -> Msg + Send + 'static,
+    answer: impl Fn(V) -> Msg + Send + Sync + 'static,
     msgs: &Sender<Msg>,
 ) -> Arc<Queue<(), V>> {
-    let queue = Arc::new(Queue::new());
-    let serving = Arc::clone(&queue);
-    let msgs = msgs.clone();
-    thread::spawn(move || {
-        loop {
-            let ((), request) = serving.next();
-            let msg = answer(request);
-            serving.done(&());
-            if msgs.send(msg).is_err() {
-                return;
-            }
-        }
-    });
-    queue
+    serve(NonZeroUsize::MIN, msgs, move |(), request| {
+        vec![answer(request)]
+    })
 }
 
 type Lookout = Queue<(), Look>;
@@ -1256,21 +1257,12 @@ fn spawn_lookouts(scan: &Scan, msgs: &Sender<Msg>) -> Lookouts {
 }
 
 fn spawn_lookout(scan: &Scan, msgs: &Sender<Msg>) -> Arc<Lookout> {
-    let lookout = Arc::new(Lookout::new());
-    let queue = Arc::clone(&lookout);
     let scan = Arc::clone(scan);
-    let msgs = msgs.clone();
-    thread::spawn(move || {
-        loop {
-            let ((), Look { own, ticket, .. }) = queue.next();
-            let found = scan(own);
-            queue.done(&());
-            if msgs.send(Msg::Elsewhere { ticket, found }).is_err() {
-                return;
-            }
-        }
-    });
-    lookout
+    let look = move |Look { own, ticket, .. }| Msg::Elsewhere {
+        ticket,
+        found: scan(own),
+    };
+    spawn_one_at_a_time(look, msgs)
 }
 
 pub fn spawn(
@@ -1329,26 +1321,21 @@ pub fn spawn(
         spawn_looker(move |path| look_at(&backend, home.as_deref(), path), &msgs)
     };
     let pulls = spawn_pull_listers(&backend, &msgs);
-    let (restarts, restarts_rx) = mpsc::channel::<Restart>();
-    let restarter = spawn_restarter(
+    let restarts = spawn_restarter(
         Arc::clone(&backend),
         Arc::clone(&snapshots),
         msgs.clone(),
-        restarts_rx,
         &stopping,
     );
-    let (makings, maker) = spawn_in_order(&backend, &snapshots, &msgs, make);
-    let (moves, mover) = spawn_in_order(&backend, &snapshots, &msgs, carry_out);
-    let (jobs, worker) = spawn_job_queue(backend, msgs, refresh.clone());
+    let makings = spawn_in_order(&backend, &snapshots, &msgs, make);
+    let moves = spawn_in_order(&backend, &snapshots, &msgs, carry_out);
+    let jobs = spawn_job_queue(backend, msgs, refresh.clone());
     Workers {
         jobs,
         restarts,
         makings,
         moves,
-        maker: Some(maker),
-        mover: Some(mover),
         stopping,
-        restarter: Some(restarter),
         inspector,
         subagents,
         activities,
@@ -1361,11 +1348,9 @@ pub fn spawn(
         folders,
         looker,
         catalogues: cataloguer.asks,
-        cataloguer: Some(cataloguer.thread),
         pulls,
         lookouts,
         refresh,
-        worker: Some(worker),
     }
 }
 
@@ -1378,10 +1363,7 @@ fn spawn_refresher(
     cataloguer: &Cataloguer,
     msgs: Sender<Msg>,
 ) -> Sender<()> {
-    let (asks, latest) = (
-        Arc::downgrade(&cataloguer.asks),
-        Arc::clone(&cataloguer.latest),
-    );
+    let (asks, latest) = (cataloguer.asks.sender(), Arc::clone(&cataloguer.latest));
     let (refresh, refresh_rx) = mpsc::channel::<()>();
     thread::spawn(move || {
         let mut heard = HashMap::new();
@@ -1423,10 +1405,9 @@ enum Ask {
 }
 
 struct Cataloguer {
-    asks: Arc<Sender<Ask>>,
+    asks: Lane<Ask>,
     /// The last catalogue read.
     latest: Arc<Mutex<Option<Arc<Catalogue>>>>,
-    thread: JoinHandle<()>,
 }
 
 /// Searches one source after the other, each on a thread of its own for up to
@@ -1515,7 +1496,6 @@ fn spawn_cataloguer(
     stopping: Arc<AtomicBool>,
     msgs: Sender<Msg>,
 ) -> Cataloguer {
-    let (asks, asked) = mpsc::channel();
     let latest = Arc::new(Mutex::new(None));
     let kept = Arc::clone(&latest);
     let searches = Searches {
@@ -1523,7 +1503,7 @@ fn spawn_cataloguer(
         being_read: BeingRead::default(),
         found: Arc::default(),
     };
-    let thread = thread::spawn(move || {
+    let asks = Lane::new(move |asked: Receiver<Ask>| {
         let mut offered: Option<(Vec<Searched>, Vec<String>)> = None;
         while let Ok(first) = asked.recv() {
             for ask in std::iter::once(first).chain(asked.try_iter()) {
@@ -1558,23 +1538,14 @@ fn spawn_cataloguer(
             }
         }
     });
-    Cataloguer {
-        asks: Arc::new(asks),
-        latest,
-        thread,
-    }
+    Cataloguer { asks, latest }
 }
 
 /// The one queue every [`Job`] goes through: they run one at a time in the
 /// order sent, so what the user did first reaches an agent first.
-fn spawn_job_queue(
-    backend: Arc<Backend>,
-    msgs: Sender<Msg>,
-    after: Sender<()>,
-) -> (Sender<Job>, JoinHandle<()>) {
-    let (jobs, rx) = mpsc::channel::<Job>();
-    let worker = thread::spawn(move || {
-        for job in rx {
+fn spawn_job_queue(backend: Arc<Backend>, msgs: Sender<Msg>, after: Sender<()>) -> Lane<Job> {
+    Lane::new(move |jobs: Receiver<Job>| {
+        for job in jobs {
             let mutates = job.mutates();
             if let Some(msg) = run(&backend, job, &msgs)
                 && msgs.send(msg).is_err()
@@ -1585,27 +1556,22 @@ fn spawn_job_queue(
                 let _ = after.send(());
             }
         }
-    });
-    (jobs, worker)
+    })
 }
 
-/// A thread that does what it is sent one at a time, also what was still
-/// waiting when its sender dropped.
 fn spawn_in_order<T: Send + 'static>(
     backend: &Arc<Backend>,
     snapshots: &Arc<Snapshots>,
     msgs: &Sender<Msg>,
     each: fn(&Backend, &Snapshots, T, &Sender<Msg>),
-) -> (Sender<T>, JoinHandle<()>) {
-    let (sent, rx) = mpsc::channel();
+) -> Lane<T> {
     let (backend, snapshots) = (Arc::clone(backend), Arc::clone(snapshots));
     let msgs = msgs.clone();
-    let thread = thread::spawn(move || {
-        for asked in rx {
+    Lane::new(move |sent| {
+        for asked in sent {
             each(&backend, &snapshots, asked, &msgs);
         }
-    });
-    (sent, thread)
+    })
 }
 
 /// The snapshot goes first, so the row it is said to be in is there. A move
@@ -1668,11 +1634,10 @@ fn spawn_restarter(
     backend: Arc<Backend>,
     snapshots: Arc<Snapshots>,
     msgs: Sender<Msg>,
-    restarts: mpsc::Receiver<Restart>,
     stopping: &Arc<AtomicBool>,
-) -> JoinHandle<()> {
+) -> Lane<Restart> {
     let stopping = Arc::clone(stopping);
-    thread::spawn(move || {
+    Lane::new(move |restarts: Receiver<Restart>| {
         for go in restarts {
             if stopping.load(Ordering::SeqCst) {
                 return;
@@ -2174,6 +2139,7 @@ mod tests {
     use agent_core::discover::SearchedFolder;
 
     use super::*;
+    use crate::document::CommitKey;
     use crate::fixtures::PATIENCE;
 
     fn ticket_of(reply: &Msg) -> Ticket {
@@ -2369,7 +2335,7 @@ mod tests {
         let (backend, _) = backend_in(dir.path(), SharedHost(Arc::clone(&host)));
         let (msgs, replies) = mpsc::channel();
         let (refresh, _) = mpsc::channel();
-        let (jobs, worker) = spawn_job_queue(backend, msgs, refresh);
+        let jobs = spawn_job_queue(backend, msgs, refresh);
         let to: SessionName = "fix".parse().expect("parses");
         let mut m = crate::fixtures::fleet(1);
         jobs.send(Job::PasteImage { to: to.clone() }).expect("sent");
@@ -2380,7 +2346,6 @@ mod tests {
         })
         .expect("sent");
         drop(jobs);
-        worker.join().expect("the queue drains");
         let answers: Vec<&str> = replies
             .try_iter()
             .map(|msg| match msg {
@@ -2995,19 +2960,87 @@ mod tests {
         assert!(matches!(of("lost"), Some(Err(_))), "never alone");
     }
 
+    /// Asks for one key over and over, so one request is always waiting while
+    /// another is answered. `answered` gives the number an answer was asked with.
+    fn answers_come_in_order(ask: impl Fn(u64), answered: impl Fn() -> u64) {
+        const ANSWERS: u64 = 20_000;
+        const ASKS_EACH: u64 = 20;
+        let mut newest = None;
+        for round in 0..ANSWERS {
+            (round * ASKS_EACH..(round + 1) * ASKS_EACH).for_each(&ask);
+            let next = Some(answered());
+            assert!(next > newest, "{next:?} came after {newest:?}");
+            newest = next;
+        }
+    }
+
+    #[test]
+    fn older_git_facts_never_arrive_after_newer_ones() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (backend, _) = backend_in(dir.path(), agent_core::testing::FakeHost::default());
+        let (msgs, replies) = mpsc::channel();
+        let inspector = spawn_inspectors(&backend, &msgs);
+        let name: SessionName = "fix".parse().expect("a name");
+        // Nothing is there, so a read is short enough for a newer one to overtake.
+        let gone = Checkout::Main(RepoRoot::new("/gone".into()).expect("absolute"));
+        answers_come_in_order(
+            |n| inspector.request(name.clone(), (gone.clone(), Some(n))),
+            || match replies.recv_timeout(PATIENCE) {
+                Ok(Msg::Inspected { read: Ok(read), .. }) => read.asked_events.expect("a number"),
+                _ => panic!("git facts"),
+            },
+        );
+    }
+
+    #[test]
+    fn an_older_document_never_arrives_after_a_newer_one() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (backend, repo) = backend_in(dir.path(), agent_core::testing::FakeHost::default());
+        let (msgs, replies) = mpsc::channel();
+        let documents = spawn_document_readers(&backend, &msgs);
+        let key = |n: u64| {
+            Key::Commit(CommitKey {
+                name: "fix".parse().expect("a name"),
+                sha: "abc1234".into(),
+                subject: n.to_string(),
+            })
+        };
+        answers_come_in_order(
+            |n| {
+                let read = (Checkout::Main(repo.clone()), key(n), Vec::new());
+                documents.request(key(n).slot(), read);
+            },
+            || match replies.recv_timeout(PATIENCE) {
+                Ok(Msg::Document {
+                    key: Key::Commit(commit),
+                    ..
+                }) => commit.subject.parse().expect("a number"),
+                _ => panic!("a document"),
+            },
+        );
+    }
+
     #[test]
     fn a_key_being_served_is_passed_over_for_a_younger_one() {
-        let queue = Arc::new(Queue::new());
-        let (served, next) = mpsc::channel();
-        let server = Arc::clone(&queue);
-        thread::spawn(move || while served.send(server.next()).is_ok() {});
-        let next = || next.recv_timeout(PATIENCE).expect("a request is served");
+        let (msgs, _replies) = mpsc::channel();
+        let (began, serving) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let two = NonZeroUsize::MIN.saturating_add(1);
+        let queue = serve(two, &msgs, move |key: &&str, n| {
+            began.send((*key, n)).expect("sent");
+            if n == 1 {
+                let _ = gate.lock().expect("a lock").recv_timeout(PATIENCE);
+            }
+            Vec::new()
+        });
+        let next = || serving.recv_timeout(PATIENCE).expect("a request is served");
         queue.request("a", 1);
         assert_eq!(next(), ("a", 1));
         queue.request("a", 2);
         queue.request("b", 3);
         assert_eq!(next(), ("b", 3));
-        queue.done(&"a");
+        release.send(()).expect("released");
         assert_eq!(next(), ("a", 2));
     }
 
