@@ -204,6 +204,35 @@ fn a_comma_in_a_name_is_quoted() {
 }
 """
 
+# Each branch of forecast-cache with the one it is cut from, then its pull
+# request: number, base, state, checks, review and title.
+BRANCHES = {
+    "api-types": ("origin/main", 35, "main", "MERGED", "SUCCESS", "APPROVED", "Type the API answers"),
+    "retry-api": ("origin/main", 31, "main", "MERGED", "SUCCESS", "APPROVED", "Retry when the API is busy"),
+    "cache-key": ("origin/main", 39, "main", "OPEN", "SUCCESS", "APPROVED", "Name a forecast by place and hour"),
+    "cache-store": ("cache-key", 41, "cache-key", "OPEN", "FAILURE", "CHANGES_REQUESTED", "Keep forecasts on disk"),
+    "auth-types": ("cache-store", 50, "cache-store", "OPEN", "SUCCESS", None, "Type the API key"),
+    "auth-login": ("auth-types", 51, "auth-types", "OPEN", "PENDING", None, "Ask for an API key once"),
+    "forecast-cache": ("cache-store", 42, "cache-store", "OPEN", "PENDING", None, "Cache forecasts for ten minutes"),
+    "api-errors": ("api-types", 37, "api-types", "OPEN", "SUCCESS", None, "Say why the API refused"),
+    "fix-timezone": ("origin/main", 38, "main", "OPEN", "SUCCESS", "APPROVED", "Use the timezone of the city"),
+}
+STACKED = ["cache-key", "cache-store", "auth-types", "auth-login", "forecast-cache"]
+
+# Answers the TUI's two questions: the pull requests of a list of branches,
+# and the checks and threads of one.
+GH = """#!/usr/bin/python3
+import json, re, sys
+pulls = json.load(open("{pulls}"))
+given = dict(a.split("=", 1) for a in sys.argv if "=" in a)
+if "number" in given:
+    answer = {{"pullRequest": next(p for p in pulls.values() if p["number"] == int(given["number"]))["detail"]}}
+else:
+    answer = {{k: {{"nodes": [pulls[v]] if v in pulls else []}} for k, v in given.items() if re.fullmatch(r"b\\d+", k)}}
+print(json.dumps({{"data": {{"repository": answer}}}}))
+"""
+
+
 def press(*keys):
     """Each key on its own, with time for what it asks for to arrive."""
     return [step for key in keys for step in (f"keys:{key}", "wait:700")]
@@ -217,6 +246,7 @@ SHOTS = {
     "send": (26, press("G", "k", "s", "Quote names that have a comma in them too")),
     "subagents": (24, press("G", "2")),
     "diff": (28, press("G", "k", "3", "j", "j", "\\r", "j", "j", "j", "j", "j", "c", "Flush once in the caller instead")),
+    "branches": (36, press("G", "3", "]", "k", "k", "k") + ["wait:1500"]),
     "actions": (26, press("G", "k", "x")),
     "brand": (26, press("G", "k")),
 }
@@ -286,14 +316,12 @@ class Demo:
         screens.mkdir()
         (self.dir / "claude").write_text(CLAUDE.format(screens=screens, agent=self.bin))
         (self.dir / "claude").chmod(0o755)
-        gh = self.bin.parent / "gh"
-        gh.write_text("#!/bin/sh\necho '{\"data\":{\"repository\":{}}}'\n")
-        gh.chmod(0o755)
         for repo, agents in AGENTS.items():
             self.repo(repo)
             for name, agent in agents.items():
                 self.agent(repo, name, agent, screens)
         self.changes()
+        self.branches()
         self.age()
         self.run(self.bin, "pin", "rate-limit")
 
@@ -342,6 +370,47 @@ class Demo:
         tree = self.home / "worktrees/weather/csv-export/src"
         (tree / "output.rs").write_text(OUTPUT_RS + CSV_RS)
         (tree / "csv_tests.rs").write_text(CSV_TESTS_RS)
+
+    def branches(self):
+        tree = self.home / "worktrees/weather/forecast-cache"
+        self.git(tree, "checkout", "-q", "--detach")
+        self.git(tree, "branch", "-D", "forecast-cache")
+        pulls = {}
+        for branch, (start, number, base, state, checks, review, title) in BRANCHES.items():
+            self.git(tree, "checkout", "-q", "-b", branch, start)
+            file = tree / f"src/{branch.replace('-', '_')}.rs"
+            file.write_text(f"pub fn {file.stem}() {{}}\n" * (number % 7 + 3))
+            self.git(tree, "add", ".")
+            self.git(tree, "commit", "-q", "-m", title)
+            head = self.git(tree, "rev-parse", "HEAD").strip()
+            url = f"https://github.com/demo/weather/pull/{number}"
+            runs = [
+                {"__typename": "CheckRun", "name": name, "status": "COMPLETED" if end else "IN_PROGRESS", "conclusion": end, "detailsUrl": f"{url}/checks", "title": why}
+                for name, end, why in [
+                    ("test", None if checks == "PENDING" else checks, "2 tests failed" if checks == "FAILURE" else None),
+                    ("lint", "SUCCESS", None),
+                ]
+            ]
+            threads = [{
+                "isResolved": False, "path": str(file.relative_to(tree)), "line": 4,
+                "comments": {"nodes": [{"author": {"login": "sam"}, "url": f"{url}#discussion_r1", "body": "Two runs at once write this twice. Can we write to a temporary file and rename it?"}]},
+            }] if review == "CHANGES_REQUESTED" else []
+            pulls[branch] = {
+                "number": number, "title": title, "url": url, "state": state, "isDraft": False, "isCrossRepository": False,
+                "headRefName": branch, "headRefOid": head, "headRef": {"target": {"oid": head}} if state == "OPEN" else None,
+                "baseRefName": base, "reviewDecision": review, "stack": {"number": 7} if branch in STACKED else None,
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": checks}}}]},
+                "detail": {
+                    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"totalCount": len(runs), "nodes": runs}}}}]},
+                    "reviewThreads": {"totalCount": len(threads), "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": threads},
+                },
+            }
+        self.git(tree, "checkout", "-q", "forecast-cache")
+        self.git(tree, "branch", "-D", "api-types")
+        (self.dir / "pulls.json").write_text(json.dumps(pulls))
+        gh = self.bin.parent / "gh"
+        gh.write_text(GH.format(pulls=self.dir / "pulls.json"))
+        gh.chmod(0o755)
 
     def shoot(self, name, rows, keys, title):
         styled = self.dir / f"{name}.ansi"

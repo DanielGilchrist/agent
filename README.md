@@ -89,6 +89,10 @@ Read an agent's changes as it works, comment on lines with `c` and send the comm
 
 <img width="900" alt="A comment being written on a line an agent has added" src="docs/images/diff.png">
 
+See an agent's branches, how they are stacked and what each pull request is waiting for in the Branches tab of `3`. `S` shows a whole stack at once, and `s` on a branch whose parent was merged writes the message asking the agent to move it
+
+<img width="900" alt="An agent's stacked branches, with a pull request's failing check and review thread" src="docs/images/branches.png">
+
 See what an agent's subagents are doing with `2`
 
 <img width="900" alt="An agent's activity, with the two subagents it is waiting for" src="docs/images/subagents.png">
