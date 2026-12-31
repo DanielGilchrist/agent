@@ -1479,14 +1479,19 @@ pub const FAKE_NOTICE: &str = "fake asks to trust the new folder";
 /// return. Reports activity when told to.
 pub struct FakeHarness {
     id: HarnessId,
+    /// It says a prompt was seen in any conversation the agent was launched
+    /// into. Otherwise it misses that, whatever `conversation` has.
     pub active: AtomicBool,
     /// What a probe of a transcript finds, unless it asks about any of the
     /// calls in `calls`.
     pub probe: Mutex<Probe>,
-    /// Conversation history returned for handoff when switching harnesses.
+    /// What the agent's conversation has once it was launched, or the one it
+    /// would find when its own isn't known.
     pub conversation: Mutex<Option<crate::ports::ConversationHistory>>,
     /// Reading the conversation fails.
     pub conversation_fails: AtomicBool,
+    /// What someone else does while the conversation is next read.
+    pub while_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The title every conversation is given.
     pub title: Mutex<Option<GivenTitle>>,
     /// The calls its transcript shows, and how far they got.
@@ -1507,6 +1512,8 @@ pub struct FakeHarness {
     pub launched_in: Mutex<Vec<OwnConversation>>,
     /// What it opens when the agent's own conversation can't be resumed.
     pub opens: Mutex<Option<TranscriptRef>>,
+    /// What it goes on in when it isn't told which conversation is the agent's.
+    pub finds: Mutex<Option<TranscriptRef>>,
     /// The conversation each look for a survivor was for.
     pub looked_for: Mutex<Vec<OwnConversation>>,
     pub journal: Journal,
@@ -1532,6 +1539,7 @@ impl FakeHarness {
             probe: Mutex::new(Probe::NoTranscript),
             conversation: Mutex::new(None),
             conversation_fails: AtomicBool::new(false),
+            while_read: Mutex::default(),
             title: Mutex::default(),
             calls: Mutex::default(),
             survivors: Lurkers::default(),
@@ -1542,6 +1550,7 @@ impl FakeHarness {
             outputs_read_in: Mutex::new(Vec::new()),
             launched_in: Mutex::new(Vec::new()),
             opens: Mutex::new(None),
+            finds: Mutex::new(None),
             looked_for: Mutex::new(Vec::new()),
             journal,
         }
@@ -1597,13 +1606,11 @@ impl Harness for FakeHarness {
     fn acknowledged(
         &self,
         _: &Path,
-        _: &OwnConversation,
+        own: &OwnConversation,
         _: &PendingPrompt,
     ) -> Result<Option<Seen>, HarnessError> {
-        Ok(self
-            .active
-            .load(Ordering::SeqCst)
-            .then(|| Seen::at(SystemTime::now())))
+        let seen = self.active.load(Ordering::SeqCst) && *own != OwnConversation::NotYet;
+        Ok(seen.then(|| Seen::at(SystemTime::now())))
     }
 
     fn label(&self) -> &'static str {
@@ -1642,10 +1649,19 @@ impl Harness for FakeHarness {
                     .unwrap_or_else(|| current.at.clone()),
                 talk: current.talk,
             },
-            OwnConversation::NotYet | OwnConversation::Unrecorded { .. } => Current {
-                at: TranscriptRef::new(format!("/t/{}-{}", ctx.session, launched.len())),
-                talk: Talk::Unspoken,
-            },
+            OwnConversation::NotYet | OwnConversation::Unrecorded { .. } => {
+                let found = self.finds.lock().expect("lock").clone();
+                match found.filter(|_| *ctx.conversation != OwnConversation::NotYet) {
+                    Some(at) => Current {
+                        at,
+                        talk: Talk::Spoken,
+                    },
+                    None => Current {
+                        at: TranscriptRef::new(format!("/t/{}-{}", ctx.session, launched.len())),
+                        talk: Talk::Unspoken,
+                    },
+                }
+            }
         };
         let spec = LaunchSpec::new("fake").args(ctx.bootstrap.map(Prompt::as_str));
         Ok(Launching::new(spec, opens))
@@ -1676,15 +1692,19 @@ impl Harness for FakeHarness {
     fn conversation(
         &self,
         _workdir: &Path,
-        _own: &OwnConversation,
+        own: &OwnConversation,
     ) -> Result<Option<crate::ports::ConversationHistory>, HarnessError> {
+        if let Some(does) = self.while_read.lock().expect("lock").take() {
+            does();
+        }
         if self.conversation_fails.load(Ordering::SeqCst) {
             return Err(HarnessError {
                 context: "reading the conversation".into(),
                 source: std::io::Error::other("unreadable"),
             });
         }
-        Ok(self.conversation.lock().expect("lock").clone())
+        let read = self.conversation.lock().expect("lock").clone();
+        Ok(read.filter(|_| *own != OwnConversation::NotYet))
     }
 
     fn survivor(
@@ -1761,12 +1781,13 @@ impl Harness for FakeHarness {
     }
 }
 
+/// The default harness, and those an agent can be switched to.
 #[derive(Default)]
-pub struct FakeHarnesses(pub FakeHarness);
+pub struct FakeHarnesses(pub FakeHarness, pub Vec<FakeHarness>);
 
 impl Harnesses for FakeHarnesses {
     fn get(&self, id: &HarnessId) -> Option<&dyn Harness> {
-        (id == self.0.id()).then_some(&self.0 as &dyn Harness)
+        self.all().into_iter().find(|harness| harness.id() == id)
     }
 
     fn default_harness(&self) -> &dyn Harness {
@@ -1774,7 +1795,9 @@ impl Harnesses for FakeHarnesses {
     }
 
     fn all(&self) -> Vec<&dyn Harness> {
-        vec![&self.0]
+        let mut all: Vec<&dyn Harness> = vec![&self.0];
+        all.extend(self.1.iter().map(|other| other as &dyn Harness));
+        all
     }
 }
 
@@ -1814,7 +1837,7 @@ impl World {
                 ..FakeHost::with(journal.clone())
             },
             store,
-            harnesses: FakeHarnesses(FakeHarness::with(journal.clone())),
+            harnesses: FakeHarnesses(FakeHarness::with(journal.clone()), Vec::new()),
             vcs: FakeVcs {
                 journal,
                 ..FakeVcs::new(&root)
@@ -1860,6 +1883,15 @@ impl World {
 
     pub fn harness(&self) -> &dyn Harness {
         &self.harnesses.0
+    }
+
+    /// Registers a harness called `id` beside the default one.
+    pub fn add_harness(&mut self, id: &str) -> HarnessId {
+        let id: HarnessId = id.parse().expect("parses");
+        let journal = self.journal().clone();
+        let other = FakeHarness::with(journal).with_id(id.clone());
+        self.harnesses.1.push(other);
+        id
     }
 
     pub fn journal(&self) -> &Journal {

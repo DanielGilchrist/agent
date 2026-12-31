@@ -1,14 +1,14 @@
 use std::time::{Duration, SystemTime};
 
 use super::{
-    Error, Installed, Own, Planned, Reached, Result, Services, find_session, is_live, settle,
-    snapshot, start_found,
+    Error, Installed, Launch, Own, Planned, Reached, Result, Services, Settled, find_session,
+    is_live, recorded, settle, snapshot, start_found,
 };
 use crate::activity::{Activity, BackgroundCommands, Busy, counted_commands};
 use crate::conversation::OwnConversation;
 use crate::model::{Entry, Presence, Running, Startable, ToStop};
 use crate::names::SessionName;
-use crate::ports::{HarnessId, Lookup, SessionInfo, SurvivorState};
+use crate::ports::{AgentRecord, HarnessId, Lookup, SessionInfo, SurvivorState};
 use crate::tenancy::{OwnRecord, ShownSessions};
 
 /// How long to wait for something that settles on its own, as polls `every`.
@@ -325,16 +325,17 @@ impl WouldStop {
     }
 }
 
-/// A restart the user has agreed to. Only a plan's [`RestartApproval::Free`] and
-/// [`WouldStop::force`] make one.
+/// An agent the user has agreed to stop so that it is started again, with the
+/// same harness or, in a [`Switch`](super::Switch), another. Only a plan's
+/// [`RestartApproval::Free`] and [`WouldStop::force`] make one.
 #[derive(Debug)]
 pub struct Restart(Box<Consented>);
 
 #[derive(Debug)]
 enum Consented {
-    /// Refused at restart time if it would stop anything by then.
+    /// Refused if it would stop anything by the time it runs.
     Clear(RestartPlan),
-    /// Refused at restart time if it would stop more than was shown.
+    /// Refused if it would stop more than was shown by the time it runs.
     Shown(RestartPlan, Stops),
 }
 
@@ -347,6 +348,113 @@ impl Restart {
 
     pub fn name(&self) -> SessionName {
         self.plan().name()
+    }
+
+    /// Stops the agent and the harness process its session leaves behind. The
+    /// order is fixed here: what would be interrupted is checked before
+    /// anything is touched, the session goes first so no client sees its
+    /// command end, and the process is gone before a launch is marked, so a
+    /// late report from it can't overwrite the mark.
+    pub(super) fn stop(self, svc: Services<'_>, patience: Patience) -> Result<Down> {
+        let (plan, shown) = match *self.0 {
+            Consented::Clear(plan) => (plan, None),
+            Consented::Shown(plan, stops) => (plan, Some(stops)),
+        };
+        let harness = svc.harness(&plan.harness)?;
+        let (at, _) = as_planned(svc, plan.at, Some(&plan.harness), &plan.saw)?;
+        let at = at.into_startable();
+        let name = at.name();
+        let own = OwnConversation::of(svc.store, &name)?;
+        let activity = svc.store.activities()?.remove(&name);
+        let looked = || match harness.survivor(Some(at.cwd()), &own)? {
+            Lookup::Elsewhere => Err(Error::OpenElsewhere {
+                name: name.clone(),
+                label: plan.label,
+            }),
+            other => Ok(other),
+        };
+        let before = looked()?;
+        if let Some(stops) = would_stop(activity.as_ref(), Seen::of(&plan.was, &before))
+            .and_then(|fresh| fresh.beyond(shown.as_ref()))
+        {
+            return Err(Error::WouldStop {
+                name,
+                stops: Box::new(stops),
+            });
+        }
+        if let Was::Live { running } = &plan.was
+            && is_live(svc, &name)?
+        {
+            svc.host.kill(running)?;
+            if !patience.wait(|| Ok(!is_live(svc, &name)?))? {
+                return Err(Error::Lingers(name));
+            }
+        }
+        clear(&name, plan.label, looked, patience)?;
+        Down::look(svc, at, Some(&plan.harness), plan.saw)
+    }
+}
+
+/// The agent planned `at`, wherever a move took it since, and its record.
+/// Refused when that names another harness than it `runs`, or its session isn't
+/// the one the plan `saw`.
+fn as_planned(
+    svc: Services<'_>,
+    at: Startable,
+    runs: Option<&HarnessId>,
+    saw: &ShownSessions,
+) -> Result<(Settled, OwnRecord)> {
+    let at = settle(svc, at)?;
+    let name = at.at().name();
+    if !saw.cover(&find_session(svc, &name)?.into()) {
+        return Err(Error::Changed(name));
+    }
+    let record = OwnRecord::read(svc, at.at())?;
+    if record.get().map(AgentRecord::harness) != runs {
+        return Err(Error::Changed(name));
+    }
+    Ok((at, record))
+}
+
+/// An agent with no session running, and its record since. What starts a
+/// stopped agent again, with its harness or another, takes one.
+#[derive(Debug)]
+pub(super) struct Down {
+    at: Settled,
+    record: OwnRecord,
+}
+
+impl Down {
+    /// Refused when a session is running, even one the plan `saw`.
+    pub(super) fn look(
+        svc: Services<'_>,
+        at: Startable,
+        runs: Option<&HarnessId>,
+        saw: ShownSessions,
+    ) -> Result<Self> {
+        let (at, record) = as_planned(svc, at, runs, &saw.killed())?;
+        Ok(Self { at, record })
+    }
+
+    pub(super) fn at(&self) -> &Startable {
+        self.at.at()
+    }
+
+    pub(super) fn record(&self) -> Option<&AgentRecord> {
+        self.record.get()
+    }
+
+    /// Refused when it was started since, as while its transcript was read.
+    pub(super) fn replace(&self, svc: Services<'_>, record: AgentRecord) -> Result<()> {
+        let name = self.at().name();
+        if is_live(svc, &name)? {
+            return Err(Error::Changed(name));
+        }
+        recorded::replace(svc, self.at(), &self.record, record).map(drop)
+    }
+
+    pub(super) fn start(&self, svc: Services<'_>, installed: Installed<'_>) -> Result<Launch> {
+        start_found(svc, &self.at, installed, None)
     }
 }
 
@@ -418,15 +526,58 @@ pub enum Asked {
     Shown(Option<SessionInfo>),
 }
 
+impl Asked {
+    /// The `session` of `name` now, for looking again later.
+    pub(super) fn saw(
+        self,
+        name: &SessionName,
+        session: Option<SessionInfo>,
+    ) -> Result<ShownSessions> {
+        let saw = ShownSessions::from(session);
+        let as_asked = match self {
+            Self::ByName => true,
+            Self::Shown(shown) => ShownSessions::from(shown).cover(&saw),
+        };
+        if as_asked {
+            Ok(saw)
+        } else {
+            Err(Error::Changed(name.clone()))
+        }
+    }
+}
+
 fn plan_for(
     svc: Services<'_>,
     at: Startable,
     asked: Asked,
     then: OnExited,
 ) -> Result<Planned<RestartApproval, OwnRestart>> {
-    let name = at.name();
     let record = OwnRecord::read(svc, &at)?;
-    let record = record.get().ok_or_else(|| Error::NoRecord(name.clone()))?;
+    let record = record.get().ok_or_else(|| Error::NoRecord(at.name()))?;
+    let planned = plan_stop(svc, at, record, asked, then)?;
+    let end = match &planned {
+        Planned::Own(_) => End::Started,
+        Planned::Elsewhere(approval) => approval.plan().end(),
+    };
+    match end {
+        End::Started => {
+            Installed::find(svc.harness(record.harness())?)?;
+        }
+        End::LeftExited => {}
+    }
+    Ok(planned)
+}
+
+/// What stopping the agent `at` of `record` to start it again would do,
+/// whichever harness is started then.
+pub(super) fn plan_stop(
+    svc: Services<'_>,
+    at: Startable,
+    record: &AgentRecord,
+    asked: Asked,
+    then: OnExited,
+) -> Result<Planned<RestartApproval, OwnRestart>> {
+    let name = at.name();
     let harness = svc.harness(record.harness())?;
     let own = OwnConversation::of(svc.store, &name)?;
     let activity = svc.store.activities()?.remove(&name);
@@ -438,12 +589,7 @@ fn plan_for(
         });
     }
     let session = find_session(svc, &name)?;
-    let saw = ShownSessions::from(session.clone());
-    if let Asked::Shown(shown) = asked
-        && !ShownSessions::from(shown).cover(&saw)
-    {
-        return Err(Error::Changed(name));
-    }
+    let saw = asked.saw(&name, session.clone())?;
     let session = session.map(|session| (session.status.presence(), ToStop::of(&session, svc.own)));
     // The caller can't be in an exited session that left nothing running.
     let was = match session {
@@ -451,7 +597,6 @@ fn plan_for(
         Some((presence, ToStop::Caller))
             if presence == Presence::Live || lookup.state().is_some() =>
         {
-            Installed::find(harness)?;
             let stops = would_stop(activity.as_ref(), Seen::live(&lookup));
             return Ok(Planned::Own(Own::new(name, OwnRestart { stops })));
         }
@@ -460,12 +605,6 @@ fn plan_for(
             then,
         },
     };
-    match was.end() {
-        End::Started => {
-            Installed::find(harness)?;
-        }
-        End::LeftExited => {}
-    }
     let stops = would_stop(activity.as_ref(), Seen::of(&was, &lookup));
     let plan = RestartPlan {
         at,
@@ -495,62 +634,22 @@ pub fn plan_restart(
     plan_for(svc, at, asked, OnExited::Start)
 }
 
-/// Stops the harness process a killed session left behind, then starts the
-/// agent again. The order is fixed here: what would be interrupted is checked
-/// before anything is touched, the session goes first so no client sees its
-/// command end, and the process is gone before the launch is marked, so a late
-/// report from it can't overwrite the mark.
+/// Stops the agent and what its session leaves behind, then starts it again.
 pub fn restart(svc: Services<'_>, go: Restart) -> Result<Restarted> {
     restart_within(svc, go, Patience::SETTLE)
 }
 
 /// [`restart`], waiting `patience` for each thing that settles on its own.
 pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Result<Restarted> {
-    let (plan, shown) = match *go.0 {
-        Consented::Clear(plan) => (plan, None),
-        Consented::Shown(plan, stops) => (plan, Some(stops)),
-    };
-    let at = settle(svc, plan.at.clone())?;
-    let name = at.at().name();
-    let harness = svc.harness(&plan.harness)?;
-    let end = plan.end();
+    let (end, label) = (go.plan().end(), go.plan().label);
     let installed = match end {
-        End::Started => Some(Installed::find(harness)?),
+        End::Started => Some(Installed::find(svc.harness(&go.plan().harness)?)?),
         End::LeftExited => None,
     };
-    if !plan.saw.cover(&find_session(svc, &name)?.into()) {
-        return Err(Error::Changed(name));
-    }
-    OwnRecord::read(svc, at.at())?;
-    let own = OwnConversation::of(svc.store, &name)?;
-    let activity = svc.store.activities()?.remove(&name);
-    let looked = || match harness.survivor(Some(at.at().cwd()), &own)? {
-        Lookup::Elsewhere => Err(Error::OpenElsewhere {
-            name: name.clone(),
-            label: plan.label,
-        }),
-        other => Ok(other),
-    };
-    let before = looked()?;
-    if let Some(stops) = would_stop(activity.as_ref(), Seen::of(&plan.was, &before))
-        .and_then(|fresh| fresh.beyond(shown.as_ref()))
-    {
-        return Err(Error::WouldStop {
-            name,
-            stops: Box::new(stops),
-        });
-    }
-    if let Was::Live { running } = &plan.was
-        && is_live(svc, &name)?
-    {
-        svc.host.kill(running)?;
-        if !patience.wait(|| Ok(!is_live(svc, &name)?))? {
-            return Err(Error::Lingers(name));
-        }
-    }
-    clear(&name, plan.label, looked, patience)?;
+    let down = go.stop(svc, patience)?;
     if let Some(installed) = installed {
-        match start_found(svc, &at, installed, None)?.wait()? {
+        let name = down.at().name();
+        match down.start(svc, installed)?.wait()? {
             Reached::Running => {}
             Reached::Late => return Err(Error::NotStartedYet(name)),
         }
@@ -558,10 +657,7 @@ pub fn restart_within(svc: Services<'_>, go: Restart, patience: Patience) -> Res
             return Err(Error::NotStarted(name));
         }
     }
-    Ok(Restarted {
-        end,
-        label: plan.label,
-    })
+    Ok(Restarted { end, label })
 }
 
 /// What was left of a process after waiting for it to be gone.

@@ -850,6 +850,36 @@ pub fn restart_approval(
         .expect("not own")
 }
 
+/// What switching `agent`, which `world` gets doing `doing`, to `agy` comes to.
+pub fn switch_approval(
+    world: &mut agent_core::testing::World,
+    agent: &str,
+    doing: agent_core::testing::Doing,
+) -> agent_core::ops::SwitchApproval {
+    let to = agent_core::ops::SwitchTo {
+        harness: world.add_harness("agy"),
+        model: None,
+        mode: agent_core::handoff::SwitchMode::Transfer,
+    };
+    let at = world.agent(agent, doing);
+    agent_core::ops::plan_switch(world.svc(), at, agent_core::ops::Asked::ByName, to)
+        .expect("plans")
+}
+
+/// A box about switching `agent`, which is working, to `agy`.
+pub fn switch_ask(
+    agent: &str,
+    windows: Option<crate::model::Windows>,
+) -> Box<crate::model::SwitchAsk> {
+    let mut world = agent_core::testing::World::new();
+    match switch_approval(&mut world, agent, agent_core::testing::Doing::Working) {
+        agent_core::ops::SwitchApproval::Needs(would_switch) => {
+            Box::new(crate::model::SwitchAsk::Stops(would_switch, windows))
+        }
+        other => panic!("nothing to stop: {other:?}"),
+    }
+}
+
 pub fn restart_fleet(world: &agent_core::testing::World) -> agent_core::ops::Fleet {
     agent_core::ops::plan_restarts(world.svc(), &[]).expect("plans")
 }

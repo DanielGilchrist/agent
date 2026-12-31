@@ -19,7 +19,7 @@ use agent_core::names::{
 };
 use agent_core::ops::{
     Approved, End, Fleet, Hazardous, Kill, RemovalPlan, Restart, RestartApproval, RestartPlan,
-    Stops,
+    Stops, Switch, WouldSwitch,
 };
 use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path_from};
 use agent_core::ports::{
@@ -1607,6 +1607,7 @@ pub enum Confirm {
     Quit(Unsent),
     Remove(Proposal),
     Restart(Box<RestartAsk>),
+    Switch(Box<SwitchAsk>),
     Restarts(Box<FleetAsk>),
     MarkedKills(Bulk<Running>),
     MarkedRemovals(Box<Bulk<Proposal>>),
@@ -1631,6 +1632,42 @@ impl RestartAsk {
 
     pub fn go(self) -> Restart {
         self.go.proceed()
+    }
+}
+
+/// A switch to another harness that needs the user's word, as a restart does.
+pub enum SwitchAsk {
+    Stops(WouldSwitch, Option<Windows>),
+    Disconnects(Switch, Windows),
+}
+
+impl SwitchAsk {
+    pub fn switch(&self) -> &Switch {
+        match self {
+            Self::Stops(would_switch, _) => would_switch.switch(),
+            Self::Disconnects(go, _) => go,
+        }
+    }
+
+    pub fn stops(&self) -> Option<&Stops> {
+        match self {
+            Self::Stops(would_switch, _) => Some(would_switch.stops()),
+            Self::Disconnects(..) => None,
+        }
+    }
+
+    pub fn windows(&self) -> Option<&Windows> {
+        match self {
+            Self::Stops(_, windows) => windows.as_ref(),
+            Self::Disconnects(_, windows) => Some(windows),
+        }
+    }
+
+    pub fn go(self) -> Switch {
+        match self {
+            Self::Stops(would_switch, _) => would_switch.force(),
+            Self::Disconnects(go, _) => go,
+        }
     }
 }
 
@@ -2127,8 +2164,9 @@ pub enum HarnessTarget {
     /// Switching an existing agent (main checkout, worktree, or no-repo folder)
     /// to a different harness.
     SwitchAgent {
-        name: SessionName,
         at: Box<Startable>,
+        /// The session it had when the picker opened.
+        shown: Option<Box<agent_core::ports::SessionInfo>>,
         current: Option<HarnessId>,
         estimate: HandoffEstimate,
         mode: agent_core::handoff::SwitchMode,
@@ -2227,6 +2265,7 @@ pub enum ChangesList {
 pub enum Planning {
     Removal(SessionName),
     Restart(SessionName),
+    Switch(SessionName),
     Restarts,
 }
 
@@ -2234,7 +2273,9 @@ impl Planning {
     pub fn checking(&self) -> &'static str {
         match self {
             Self::Removal(_) => "checking what would be lost…",
-            Self::Restart(_) | Self::Restarts => "checking what would be interrupted…",
+            Self::Restart(_) | Self::Switch(_) | Self::Restarts => {
+                "checking what would be interrupted…"
+            }
         }
     }
 }

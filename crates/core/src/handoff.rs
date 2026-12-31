@@ -14,16 +14,21 @@ pub enum SwitchMode {
     /// exported transcript from the previous harness.
     Transfer,
     /// Do not transfer context; resume the target harness's newest unclaimed
-    /// conversation in this directory if one exists.
+    /// conversation in this directory if one exists and no prompt waits.
     Fresh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HandoffPreview {
-    pub approx_tokens: usize,
-    pub turns: usize,
-    pub from_label: &'static str,
-    pub truncated: bool,
+pub enum HandoffPreview {
+    Read {
+        approx_tokens: usize,
+        turns: usize,
+        from_label: &'static str,
+        truncated: bool,
+    },
+    /// What another harness was handed and hasn't seen, whose source can't be
+    /// read again.
+    Waiting,
 }
 
 #[must_use]

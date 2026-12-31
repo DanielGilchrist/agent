@@ -5,7 +5,7 @@ use agent_core::command;
 use agent_core::model::{Startable, Unstartable};
 use agent_core::names::SessionName;
 use agent_core::ops::{
-    self, Error, Fleet, Planned, Restart, RestartApproval, Services, StopPolicy, Stops, WouldStop,
+    self, Error, Fleet, Planned, Restart, RestartApproval, Services, StopPolicy, Stops,
 };
 use agent_term::{skipped_because, stops_for};
 use anyhow::{Context, Result, bail};
@@ -34,6 +34,12 @@ pub enum OnStops {
     Ask,
     /// Interrupt it.
     Force,
+}
+
+impl OnStops {
+    pub fn from_flag(force: bool) -> Self {
+        if force { Self::Force } else { Self::Ask }
+    }
 }
 
 /// What restarting every agent does with the ones that would stop something.
@@ -114,14 +120,15 @@ pub fn one(
 ) -> Result<()> {
     let approval = match ops::plan_restart(svc, startable(svc, name)?, ops::Asked::ByName)? {
         Planned::Own(own) => {
-            if let (OnStops::Ask, Terminal::Attached, Some(stops)) =
-                (on_stops, console.terminal, own.plan().stops())
-                && !(console.ask)(&format!(
-                    "{name} is {}. Restart it? [y/N] ",
-                    describe(stops)
-                ))
-            {
-                bail!("not restarting {name}");
+            if let (Terminal::Attached, Some(stops)) = (console.terminal, own.plan().stops()) {
+                confirm_stops(
+                    Interrupting::Restart,
+                    name,
+                    stops,
+                    on_stops,
+                    console.terminal,
+                    console.ask,
+                )?;
             }
             (console.hand_over)(name)?;
             return handed_over(console.out, name);
@@ -131,7 +138,15 @@ pub fn one(
     let go = match approval {
         RestartApproval::Free(go) => go,
         RestartApproval::Needs(would_stop) => {
-            confirm_stops(name, &would_stop, on_stops, console).map(|()| would_stop.force())?
+            confirm_stops(
+                Interrupting::Restart,
+                name,
+                would_stop.stops(),
+                on_stops,
+                console.terminal,
+                console.ask,
+            )?;
+            would_stop.force()
         }
     };
     let label = go.plan().label();
@@ -145,25 +160,62 @@ pub fn one(
     Ok(())
 }
 
-/// Whether `would_stop` may go ahead, asking where somebody can answer.
-fn confirm_stops(
+/// What stops the agent, as its question and refusal say it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Interrupting {
+    Restart,
+    Switch,
+}
+
+impl Interrupting {
+    fn by(self) -> &'static str {
+        match self {
+            Self::Restart => "a restart",
+            Self::Switch => "a switch",
+        }
+    }
+
+    fn asks(self) -> &'static str {
+        match self {
+            Self::Restart => "Restart it?",
+            Self::Switch => "Switch it?",
+        }
+    }
+
+    fn refuses(self) -> &'static str {
+        match self {
+            Self::Restart => "not restarting",
+            Self::Switch => "not switching",
+        }
+    }
+}
+
+/// Whether what would stop `stops` may go ahead, asking where somebody can
+/// answer.
+pub fn confirm_stops(
+    interrupting: Interrupting,
     name: &SessionName,
-    would_stop: &WouldStop,
+    stops: &Stops,
     on_stops: OnStops,
-    console: &mut Console<'_>,
+    terminal: Terminal,
+    ask: &mut dyn FnMut(&str) -> bool,
 ) -> Result<()> {
-    let stops = describe(would_stop.stops());
-    match (on_stops, console.terminal) {
+    let stops = stops_for(stops, interrupting.by());
+    let refuses = interrupting.refuses();
+    match (on_stops, terminal) {
         (OnStops::Force, _) => Ok(()),
         (OnStops::Ask, Terminal::Attached) => {
-            if (console.ask)(&format!("{name} is {stops}. Restart it? [y/N] ")) {
+            if ask(&format!(
+                "{name} is {stops}. {} [y/N] ",
+                interrupting.asks()
+            )) {
                 Ok(())
             } else {
-                bail!("not restarting {name}")
+                bail!("{refuses} {name}")
             }
         }
         (OnStops::Ask, Terminal::Absent) => {
-            bail!("not restarting {name}: it is {stops} (re-run with --force to interrupt it)")
+            bail!("{refuses} {name}: it is {stops} (re-run with --force to interrupt it)")
         }
     }
 }

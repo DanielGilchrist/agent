@@ -371,8 +371,8 @@ mod tests {
             "claude".parse().expect("parses"),
             task.parse().expect("parses"),
         );
-        let sent = record.pending().expect("waits").prompt.as_str();
-        let content = serde_json::to_string(sent).expect("serializes");
+        let sent = record.pending().expect("waits").prompt();
+        let content = serde_json::to_string(sent.as_str()).expect("serializes");
         let cut = cut(&user("p1", "2026-11-08T10:00:00.000Z", &content, ""));
         assert_eq!(
             cut.opening.map(|o| String::from(o.text)).as_deref(),

@@ -626,7 +626,7 @@ fn switch_harness_model_step_toggles_mode_and_passes_model_override() {
         &mut m,
         Msg::HandoffEstimated {
             ticket: estimate_ticket,
-            preview: Some(agent_core::handoff::HandoffPreview {
+            preview: Some(agent_core::handoff::HandoffPreview::Read {
                 approx_tokens: 4_200,
                 turns: 8,
                 from_label: "Claude Code",
@@ -665,12 +665,18 @@ fn switch_harness_model_step_toggles_mode_and_passes_model_override() {
         update(&mut m, key(KeyCode::Char(c)));
     }
     let effects = update(&mut m, key(KeyCode::Enter));
-    assert!(matches!(m.overlay, Overlay::None));
+    assert!(matches!(
+        m.overlay,
+        Overlay::Planning {
+            planning: crate::model::Planning::Switch(_),
+            ..
+        }
+    ));
     assert!(effects.iter().any(|e| matches!(
         e,
-        Effect::Job(Job::SwitchHarness(req))
-            if req.harness == agy
-                && req.model.as_ref().map(agent_core::names::ModelName::as_str) == Some("sonnet-4")
-                && req.mode == agent_core::handoff::SwitchMode::Transfer
+        Effect::Job(Job::PlanSwitch(crate::worker::SwitchAsked { to, .. }))
+            if to.harness == agy
+                && to.model.as_ref().map(agent_core::names::ModelName::as_str) == Some("sonnet-4")
+                && to.mode == agent_core::handoff::SwitchMode::Transfer
     )));
 }
