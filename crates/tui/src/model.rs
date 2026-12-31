@@ -33,6 +33,7 @@ use agent_core::predecessor::Predecessor;
 use agent_core::revision::{BaseRef, BranchBase, BranchRange, Commit, CommitSha, DiffRange};
 use agent_core::sentence::Sentence;
 use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal, truncate_end};
+use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 
 use crate::branches::{
@@ -44,7 +45,7 @@ use crate::document::{
     BranchKey, CommitKey, DiffKey, DiffOf, Documents, FolderKey, Hover, Key, RangeBranchKey,
     StackKey,
 };
-use crate::folders::{PathField, place_of};
+use crate::folders::{PathField, place_of, stepped};
 use crate::in_flight::{InFlight, Underway};
 use crate::keyspec::Sendable;
 use crate::log::Nav;
@@ -60,7 +61,7 @@ use crate::track::{
 };
 pub use crate::track::{Inspected, Tracked, Watched};
 use crate::tree::{self, ChangesView, Node, TreeRow};
-use crate::typed::Message;
+use crate::typed::{Choice, Line, Message};
 
 pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 pub const INFO_TTL: Duration = Duration::from_secs(4);
@@ -1713,7 +1714,7 @@ impl Enter {
 /// the first visible row, kept stable while the selection moves.
 #[derive(Debug, Default, Clone)]
 pub struct Query {
-    pub text: String,
+    pub text: Line,
     index: usize,
     pub offset: usize,
 }
@@ -1728,20 +1729,19 @@ impl Query {
     }
 
     pub fn step(&mut self, delta: isize, len: usize) {
-        let current = self.index(len);
-        self.index = current
-            .saturating_add_signed(delta)
-            .min(len.saturating_sub(1));
+        self.index = stepped(Some(self.index(len)), delta, len).unwrap_or(0);
     }
 
-    pub fn push(&mut self, c: char) {
-        self.text.push(c);
-        self.index = 0;
+    pub fn press(&mut self, key: &KeyEvent) {
+        if self.text.press(key) {
+            self.index = 0;
+        }
     }
 
-    pub fn pop(&mut self) {
-        self.text.pop();
-        self.index = 0;
+    pub fn paste(&mut self, pasted: &str) {
+        if self.text.paste(pasted) {
+            self.index = 0;
+        }
     }
 }
 
@@ -2072,7 +2072,7 @@ pub enum Unreachable {
 /// cursor and, as view state, the first visible line.
 #[derive(Debug, Default, Clone)]
 pub struct HelpState {
-    pub filter: String,
+    pub filter: Line,
     /// `j` and `k` move until typing has started, then they are letters.
     pub typing: bool,
     pub selected: usize,
@@ -2215,39 +2215,6 @@ pub enum DefaultHarness {
     Missing,
 }
 
-/// Filterable harness selection state, keeping `chosen` separate from typed
-/// filter text so edits never silently keep a stale pick.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HarnessField {
-    text: String,
-    chosen: Option<HarnessId>,
-}
-
-impl HarnessField {
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub fn chosen(&self) -> Option<&HarnessId> {
-        self.chosen.as_ref()
-    }
-
-    pub fn choose(&mut self, id: HarnessId) {
-        self.text.clear();
-        self.chosen = Some(id);
-    }
-
-    pub fn edit(&mut self, f: impl FnOnce(&mut String)) {
-        f(&mut self.text);
-        self.chosen = None;
-    }
-
-    pub fn clear_filter(&mut self) {
-        self.text.clear();
-        self.chosen = None;
-    }
-}
-
 /// Filtered harness rows and the highlighted row index, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessRows {
@@ -2269,48 +2236,20 @@ pub enum HandoffEstimate {
     None,
 }
 
-/// Optional model override typed during the second step of switching harnesses.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ModelField {
-    text: String,
-}
-
-impl ModelField {
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub fn edit(&mut self, change: impl FnOnce(&mut String)) {
-        change(&mut self.text);
-    }
-
-    pub fn clear(&mut self) {
-        self.text.clear();
-    }
-
-    pub fn parsed(
-        &self,
-    ) -> Result<Option<agent_core::names::ModelName>, agent_core::names::InvalidModelName> {
-        agent_core::names::ModelName::parse_optional(&self.text)
-    }
-}
-
-/// Which step of switching harnesses the picker is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchStep {
-    ChooseHarness,
+    ChooseHarness(Choice<HarnessId>),
     ChooseModel {
         target: HarnessId,
-        model: ModelField,
+        /// Empty for the one the harness uses by default.
+        model: Line,
     },
 }
 
-/// What the harness picker popup is choosing a harness for.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum HarnessTarget {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessPicker {
     /// Setting the harness for the `New one-off` composer.
-    #[default]
-    NewNoRepo,
+    NewNoRepo(Choice<HarnessId>),
     /// Switching an existing agent (main checkout, worktree, or no-repo folder)
     /// to a different harness.
     SwitchAgent {
@@ -2324,13 +2263,6 @@ pub enum HarnessTarget {
     },
 }
 
-/// State of the centered harness picker popup.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HarnessPicker {
-    pub target: HarnessTarget,
-    pub field: HarnessField,
-}
-
 pub enum Overlay {
     None,
     New(Box<NewAgent>),
@@ -2341,7 +2273,6 @@ pub enum Overlay {
     Help(HelpState),
     /// The configured actions, to run on this agent.
     Actions(SessionName),
-    /// Choosing a harness for the one-off composer.
     HarnessPicker(HarnessPicker),
     Talk(Recipient),
     /// The box for the message in `Model::broadcast`, to these agents.
@@ -3578,7 +3509,7 @@ impl Model {
             .or_else(|| self.active_default_harness())
     }
 
-    pub fn harness_rows(&self, field: &HarnessField) -> HarnessRows {
+    pub fn harness_rows(&self, field: &Choice<HarnessId>) -> HarnessRows {
         let query = field.text().trim().to_ascii_lowercase();
         let mut ranked: Vec<(u8, (HarnessId, String))> = self
             .selectable_harnesses()
@@ -3610,11 +3541,8 @@ impl Model {
         HarnessRows { rows, at }
     }
 
-    pub fn highlighted_harness(&self, field: &HarnessField) -> Option<HarnessId> {
-        let rows = self.harness_rows(field);
-        rows.at
-            .and_then(|i| rows.rows.get(i))
-            .map(|(id, _)| id.clone())
+    pub fn highlighted_harness(&self, field: &Choice<HarnessId>) -> Option<HarnessId> {
+        self.harness_rows(field).highlighted().cloned()
     }
 
     pub fn set_harness(&mut self, id: HarnessId) {
@@ -7111,10 +7039,10 @@ impl FormKind {
 pub struct NewAgent {
     pub kind: FormKind,
     pub task: String,
-    pub name: String,
+    pub name: Line,
     pub repo: PathField,
     pub default_repo: Option<RepoRoot>,
-    pub harness: HarnessField,
+    pub harness: Choice<HarnessId>,
     pub focus: Field,
     pub error: Option<Cause>,
     pub naming: Naming,
@@ -7194,10 +7122,10 @@ impl NewAgent {
         Self {
             kind,
             task: String::new(),
-            name: String::new(),
+            name: Line::default(),
             repo: PathField::default(),
             default_repo,
-            harness: HarnessField::default(),
+            harness: Choice::default(),
             focus: Field::Task,
             error: None,
             naming: Naming::default(),
@@ -7772,17 +7700,16 @@ mod tests {
         m.detected_harnesses = DetectedHarnesses::from_installed(vec![claude.clone(), agy.clone()]);
         assert!(m.has_harness_picker());
 
-        let mut field = HarnessField::default();
+        let mut field = Choice::default();
         assert_eq!(m.harness_rows(&field).rows.len(), 2);
-        field.edit(|t| t.push('a'));
+        field.paste("a");
         assert_eq!(m.highlighted_harness(&field), Some(agy.clone()));
-        field.edit(|t| t.push('g'));
+        field.paste("g");
         assert_eq!(m.harness_rows(&field).rows.len(), 1);
-        field.edit(|t| t.push('z'));
+        field.paste("z");
         assert_eq!(m.harness_rows(&field).rows, []);
         assert_eq!(m.highlighted_harness(&field), None);
-        field.clear_filter();
-        field.choose(agy.clone());
+        field = Choice::of(agy.clone());
         assert_eq!(m.highlighted_harness(&field), Some(agy.clone()));
     }
 

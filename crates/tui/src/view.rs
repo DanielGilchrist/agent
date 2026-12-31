@@ -38,11 +38,12 @@ use crate::keymap::{self, Priority, Situation, Spelling};
 use crate::marks::{Broadcast, Bulk, Marks, Skipped};
 use crate::model::{
     AgentStatus, Areas, Blocked, CommentDraft, Confirm, Derived, Drawn, Enter, Errand, Field,
-    FirstField, FleetAsk, Focus, FormKind, HelpState, Launchable, Load, Mention, Model, NameCheck,
-    NameSource, NamingState, NewAgent, OfferEffect, Overlay, Pane, Peek, Phase, Planning, PrBranch,
-    Proposal, Pulse, Reach, Recipient, RepoInput, RepoRows, RestartAsk, Screen, StatusKind,
-    Submission, SwitchAsk, TITLE_MENTIONED, Tab, Unsent, View, Waiting, Watch, WatchView, Windows,
-    WorkRoom, elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars,
+    FirstField, FleetAsk, Focus, FormKind, HarnessPicker, HelpState, Launchable, Load, Mention,
+    Model, NameCheck, NameSource, NamingState, NewAgent, OfferEffect, Overlay, Pane, Peek, Phase,
+    Planning, PrBranch, Proposal, Pulse, Reach, Recipient, RepoInput, RepoRows, RestartAsk, Screen,
+    StatusKind, Submission, SwitchAsk, SwitchStep, TITLE_MENTIONED, Tab, Unsent, View, Waiting,
+    Watch, WatchView, Windows, WorkRoom, elsewhere_banner, elsewhere_note, fuzzy_match,
+    invalid_chars,
 };
 use crate::palette::Palette;
 use crate::picker::{Adding, At, Is, QUIET, RepoPicker, Unusable, count_of};
@@ -1423,7 +1424,7 @@ fn draw_switcher(
                     repo,
                     entry,
                     *field,
-                    &query.text,
+                    query.text.as_str(),
                     width,
                     show_icons,
                 )));
@@ -1458,7 +1459,7 @@ fn draw_switcher(
         after: Vec::new(),
         keys: vec![("Esc", "close")],
     };
-    let (text, offset) = (&query.text, query.offset);
+    let (text, offset) = (query.text.as_str(), query.offset);
     let (offset, list) = draw_query_list(frame, "Switch", text, offset, chosen, around, items);
     for (idx, icon) in row_icons
         .into_iter()
@@ -1908,13 +1909,17 @@ fn harness_section_lines(
             lines.extend(listed.into_iter().map(indented));
         }
         if can_default {
-            let prefix = "⌃D sets default in ";
-            let left = inner.saturating_sub(8 + prefix.width());
-            let path = truncate_start(&display_path(&m.config_path, m.home.as_deref()), left);
-            lines.push(indented(Line::styled(format!("{prefix}{path}"), dim())));
+            lines.push(indented(sets_default(m, inner.saturating_sub(8))));
         }
     }
     lines
+}
+
+fn sets_default(m: &Model, columns: usize) -> Line<'static> {
+    let prefix = "⌃D sets default in ";
+    let left = columns.saturating_sub(prefix.width());
+    let path = truncate_start(&display_path(&m.config_path, m.home.as_deref()), left);
+    Line::styled(format!("{prefix}{path}"), dim())
 }
 
 fn harness_line(m: &Model, form: &NewAgent, fields: &Fields, inner: usize) -> Line<'static> {
@@ -1947,9 +1952,9 @@ fn harness_line(m: &Model, form: &NewAgent, fields: &Fields, inner: usize) -> Li
     justify(left, right, inner)
 }
 
-fn handoff_context_line(target: &crate::model::HarnessTarget) -> (Option<Line<'static>>, bool) {
+fn handoff_context_line(picker: &HarnessPicker) -> (Option<Line<'static>>, bool) {
     use agent_core::handoff::{HandoffPreview, SwitchMode};
-    let crate::model::HarnessTarget::SwitchAgent { estimate, mode, .. } = target else {
+    let HarnessPicker::SwitchAgent { estimate, mode, .. } = picker else {
         return (None, false);
     };
     match estimate {
@@ -1997,7 +2002,7 @@ fn draw_choose_model(
     m: &Model,
     target: &agent_core::ports::HarnessId,
     model_text: &str,
-    whole: &crate::model::HarnessTarget,
+    whole: &HarnessPicker,
 ) {
     let width = 52.min(frame.area().width.saturating_sub(4));
     let mut lines = Vec::new();
@@ -2038,33 +2043,34 @@ fn draw_choose_model(
 fn draw_harness_picker(
     frame: &mut Frame<'_>,
     m: &Model,
-    picker: &crate::model::HarnessPicker,
+    picker: &HarnessPicker,
     icons: &mut Vec<crate::icons::IconPlacement>,
 ) {
-    if let crate::model::HarnessTarget::SwitchAgent {
-        step: crate::model::SwitchStep::ChooseModel { target, model },
-        ..
-    } = &picker.target
-    {
-        draw_choose_model(frame, m, target, model.text(), &picker.target);
-        return;
-    }
-    let rows = m.harness_rows(&picker.field);
+    let field = match picker {
+        HarnessPicker::NewNoRepo(field)
+        | HarnessPicker::SwitchAgent {
+            step: SwitchStep::ChooseHarness(field),
+            ..
+        } => field,
+        HarnessPicker::SwitchAgent {
+            step: SwitchStep::ChooseModel { target, model },
+            ..
+        } => return draw_choose_model(frame, m, target, model.as_str(), picker),
+    };
+    let rows = m.harness_rows(field);
     let width = 52.min(frame.area().width.saturating_sub(4));
     let inner = usize::from(width).saturating_sub(4);
     let max_rows = usize::from(frame.area().height.saturating_sub(7)).clamp(1, folders::MOST_ROWS);
     let mut lines = vec![Line::from(vec![
         Span::styled("filter  ", accent().add_modifier(Modifier::BOLD)),
-        Span::raw(picker.field.text().to_owned()),
+        Span::raw(field.text().to_owned()),
         Span::styled("█", dim()),
     ])];
     let has_icons = m.uses_harness_icons();
     let listed = folders::choices(&rows.rows, rows.at, inner, max_rows, |(id, label)| {
-        let detail = match &picker.target {
-            crate::model::HarnessTarget::NewNoRepo => {
-                (id == &m.harness).then(|| "default".to_owned())
-            }
-            crate::model::HarnessTarget::SwitchAgent { current, .. } => {
+        let detail = match picker {
+            HarnessPicker::NewNoRepo(_) => (id == &m.harness).then(|| "default".to_owned()),
+            HarnessPicker::SwitchAgent { current, .. } => {
                 if current.as_ref() == Some(id) {
                     Some("current".to_owned())
                 } else {
@@ -2084,23 +2090,20 @@ fn draw_harness_picker(
     } else {
         lines.extend(listed);
     }
-    let (context_line, can_toggle_mode) = handoff_context_line(&picker.target);
+    let (context_line, can_toggle_mode) = handoff_context_line(picker);
     if let Some(line) = context_line {
         lines.push(line);
     }
     let can_default = rows.highlighted().is_some_and(|id| id != &m.harness);
     if can_default {
-        let prefix = "⌃D sets default in ";
-        let left = inner.saturating_sub(prefix.width());
-        let path = truncate_start(&display_path(&m.config_path, m.home.as_deref()), left);
-        lines.push(Line::styled(format!("{prefix}{path}"), dim()));
+        lines.push(sets_default(m, inner));
     }
     let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
     let area = centred(frame, width, height);
     clear_around(frame, area);
-    let (title, enter_label, esc_label) = match &picker.target {
-        crate::model::HarnessTarget::NewNoRepo => ("Choose harness", "choose", "back"),
-        crate::model::HarnessTarget::SwitchAgent { .. } => ("Switch harness", "switch", "close"),
+    let (title, enter_label, esc_label) = match picker {
+        HarnessPicker::NewNoRepo(_) => ("Choose harness", "choose", "back"),
+        HarnessPicker::SwitchAgent { .. } => ("Switch harness", "switch", "close"),
     };
     let mut keys = vec![("⏎", enter_label), ("↑↓", "move")];
     if can_toggle_mode {
@@ -2222,12 +2225,12 @@ fn name_line(
             )];
         }
     } else {
-        let bad: Vec<usize> = invalid_chars(&form.name)
+        let bad: Vec<usize> = invalid_chars(form.name.as_str())
             .into_iter()
             .map(|(i, _)| i)
             .collect();
         let max = m.name_limit.bytes();
-        name.extend(form.name.char_indices().map(|(i, c)| {
+        name.extend(form.name.as_str().char_indices().map(|(i, c)| {
             let wrong = i + c.len_utf8() > max || bad.contains(&i);
             Span::styled(c.to_string(), if wrong { error() } else { Style::new() })
         }));
@@ -4399,7 +4402,7 @@ fn pad(text: &str, width: usize) -> String {
 /// listed.
 fn draw_help(frame: &mut Frame<'_>, m: &Model, state: &HelpState) -> usize {
     let situation = Situation::of(m);
-    let help = keymap::help(&situation, &Spelling::of(&m.keys), &state.filter);
+    let help = keymap::help(&situation, &Spelling::of(&m.keys), state.filter.as_str());
     let area = centred(frame, 78, 26);
     clear_around(frame, area);
     let describe = if area.height >= 12 { 5 } else { 0 };
@@ -4454,7 +4457,7 @@ fn help_block(state: &HelpState, rows: usize, selected: usize) -> Block<'static>
     if state.typing || !state.filter.is_empty() {
         block = block.title_bottom(
             Line::from(vec![
-                Span::raw(format!(" filter: {}", state.filter)),
+                Span::raw(format!(" filter: {}", state.filter.as_str())),
                 Span::styled("█ ", dim()),
             ])
             .left_aligned(),

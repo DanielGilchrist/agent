@@ -11,7 +11,7 @@ use agent_core::predecessor::Predecessor;
 use crate::cause::Cause;
 use crate::folders::{Completable, Folders, completable, place_of, stepped};
 use crate::model::{Mention, Model, Ticket, repo_matches};
-use crate::typed::Message;
+use crate::typed::{Message, one_line};
 
 pub struct MoveBox {
     pub from: Predecessor,
@@ -183,8 +183,7 @@ impl MoveBox {
     }
 
     pub fn paste(&mut self, text: &str) {
-        let line: String = text.chars().filter(|c| !c.is_control()).collect();
-        self.write(|text| text.insert_str(&line));
+        self.write(|typed| typed.insert_str(&one_line(text)));
     }
 }
 
