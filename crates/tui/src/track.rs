@@ -11,8 +11,8 @@ use agent_core::activity::{AgentId, Standing, Subagent, TaskId, TranscriptRef};
 use agent_core::model::Presence;
 use agent_core::names::{BranchName, GivenTitle};
 use agent_core::ports::{
-    ActivityDetail, BranchPullRequest, Checkout, Log, RangeFiles, ReadTo, TranscriptStamp,
-    WorktreeFacts,
+    ActivityDetail, BranchPullRequest, Checkout, Log, RangeFiles, ReadTo, RepoRefs,
+    TranscriptStamp, WorktreeFacts,
 };
 use agent_core::revision::{Commit, DiffRange};
 
@@ -20,7 +20,7 @@ use crate::branches::{BranchFolds, BranchSpot, BranchTree, Request, Shows};
 use crate::cause::Cause;
 use crate::document::{ERROR_TTL, Key};
 use crate::log::{Nav, Quote};
-use crate::model::{CheckHealth, Company, Inspection, RepoRefs, Ticket, Tips, Unreported};
+use crate::model::{CheckHealth, Company, Inspection, Ticket, Tips, Unreported};
 use crate::output::OutputWatch;
 use crate::touched::Baseline;
 use crate::tree::{ChangesView, TreeRow};

@@ -25,9 +25,9 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path_from};
 use agent_core::ports::{
-    ActivityDetail, BranchPullRequest, Branches, CallKind, Change, Checkout as CheckedOut,
-    ChecksRollup, ClientId, DiffBase, FileState, HarnessId, Observation, Place, Progress,
-    PullChecks, Trunk, Uncommitted, WorktreeFacts,
+    ActivityDetail, BranchPullRequest, CallKind, Change, Checkout as CheckedOut, ChecksRollup,
+    ClientId, DiffBase, FileState, HarnessId, Observation, Place, Progress, PullChecks, RepoRefs,
+    Trunk, Uncommitted, WorktreeFacts,
 };
 use agent_core::predecessor::Predecessor;
 use agent_core::revision::{BaseRef, BranchBase, BranchRange, Commit, CommitSha, DiffRange};
@@ -2945,36 +2945,30 @@ impl ListedAs {
 
 impl Ask for ListedAs {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepoRefs {
-    pub trunk: Trunk,
-    pub branches: Branches,
-}
-
 /// Where a range's head and base and the trunk were, which is all that
 /// decides what reading it gives. None for a commit's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tips([Option<CommitSha>; 3]);
 
-impl RepoRefs {
-    fn tips(&self, range: &BranchRange) -> Tips {
+impl Tips {
+    fn of(refs: &RepoRefs, range: &BranchRange) -> Self {
         let local = |name: &BranchName| {
-            let found = self.branches.local.iter().find(|b| b.name() == name);
+            let found = refs.branches().local.iter().find(|b| b.name() == name);
             found.map(|b| b.tip().clone())
         };
         let on_origin = |name: &BranchName| {
-            let found = self.branches.on_origin.iter().find(|b| b.name() == name);
+            let found = refs.branches().on_origin.iter().find(|b| b.name() == name);
             found.map(|b| b.tip().clone())
         };
         let base = match range.base.at() {
             BaseRef::Local(name) => local(name),
             BaseRef::OnOrigin(name) => on_origin(name),
         };
-        let trunk = match &self.trunk {
+        let trunk = match refs.trunk() {
             Trunk::OnOrigin(default) => Some(default.tip().clone()),
             Trunk::Assumed => None,
         };
-        Tips([local(&range.head), base, trunk])
+        Self([local(&range.head), base, trunk])
     }
 }
 
@@ -3184,9 +3178,9 @@ impl Model {
 
     pub fn tips(&self, root: &RepoRoot, range: &DiffRange) -> Tips {
         match range {
-            DiffRange::Branch(range) => {
-                self.repo_refs(root).map_or_default(|refs| refs.tips(range))
-            }
+            DiffRange::Branch(range) => self
+                .repo_refs(root)
+                .map_or_default(|refs| Tips::of(refs, range)),
             DiffRange::Commit(_) => Tips::default(),
         }
     }
@@ -3219,7 +3213,7 @@ impl Model {
         Stacking {
             head: entry.head().and_then(|head| head.branch()).cloned(),
             bases: known.map_or_default(|known| {
-                let default = match &known.from.refs.trunk {
+                let default = match known.from.refs.trunk() {
                     Trunk::OnOrigin(default) => Some(default.into()),
                     Trunk::Assumed => None,
                 };
@@ -3259,7 +3253,7 @@ impl Model {
         for (name, branches) in changed {
             let tracked = self.track(&name);
             if let Some(CachedBranches { from, .. }) = &branches {
-                let local = &from.refs.branches.local;
+                let local = &from.refs.branches().local;
                 tracked.commits.retain(|of, _| match of {
                     CheckedOut::Branch(name) => {
                         from.head.as_ref() == Some(name) || local.iter().any(|b| b.name() == name)

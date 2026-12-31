@@ -91,7 +91,8 @@ Boundaries:
 - `tui` reaches the world only through `Backend` on worker threads, and never imports an adapter crate.
 - A host's limits, such as its session name length, are declared by its adapter. `core` and `tui` speak of "the session host's limit".
 - Git facts and uncommitted work are read only in a `Checkout`. The TUI gets one from `Entry::checkout`, which gives none for a session in no repo. The files and diffs of a `DiffRange`, and the log of a `BranchRange`, come from what is committed, so they take a `RepoRoot` and need no checkout of the branch.
-- `Vcs::trunk` is the one answer to which branch is a repo's trunk. When origin's isn't known, `main` and `master` both are.
+- `Vcs::trunk` is the one answer to which branch is a repo's trunk. When origin's isn't known, `main` and `master` both are. `Vcs::refs` reads it with the branches, by the same rule.
+- A repo's refs are read again with each snapshot while it has an agent or a session, is selected, or has something other than its trunk checked out. Else they are read once.
 - A branch is read against a `BranchBase`, which is made only from a `LocalBranch` or `RemoteBranch` that was found. One with none says why (`Unbased`).
 - What is checked out is read with its uncommitted work, by `Vcs::facts`. It is asked with the base of every stacked branch of the agent (`Stacking`), since any may be checked out by then. Facts are asked for again when their `Stacking` changes, never because another base was used, and any answer to an older `Stacking` is dropped.
 - What is checked out is compared with origin's default when it has no base or that is gone. `Git::nearest` does so too for every branch, checked out or not, that shares nothing with its base or was moved off it onto the default.

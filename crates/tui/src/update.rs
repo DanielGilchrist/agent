@@ -12,7 +12,9 @@ use agent_core::activity::{
 };
 use agent_core::config::{KeyField, SavedEntry};
 use agent_core::discover::{RepoFolder, Searched, SourceKind};
-use agent_core::model::{Checkout, Entry, EntryState, RepoKey, Snapshot, Startable, Unremovable};
+use agent_core::model::{
+    Checkout, Entry, EntryState, Head, Repo, RepoKey, Snapshot, Startable, Unremovable,
+};
 use agent_core::names::{
     BranchName, CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, WebLink, clean,
 };
@@ -22,7 +24,8 @@ use agent_core::ops::{
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
     ActivityDetail, CheckState, ClientId, Edit, FileState, Heard, Listing, LocalBranch, Log,
-    Observation, Probe, PullChecks, RangeFiles, ReadTo, TitleRead, TranscriptStamp, Unlisted,
+    Observation, Probe, PullChecks, RangeFiles, ReadTo, RepoRefs, TitleRead, TranscriptStamp,
+    Unlisted,
 };
 use agent_core::revision::{Commit, DiffRange};
 use agent_core::several::Several;
@@ -47,10 +50,9 @@ use crate::model::{
     FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing, Launchable, Listed,
     ListedAs, LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState, Need, NewAgent,
     Overlay, Pane, Panel, Peek, Phase, Planning, PromptEdit, Query, Reach, Recipient, RefsLoad,
-    RefsNews, Reply, ReplyTo, RepoInput, RepoRefs, RepoRows, Screen, Stacking, StatusKind,
-    Submission, TerminalFocus, Ticket, Tips, Underway, Unreachable, View, WARNING_TTL, Watch,
-    WatchView, WorkRoom, Written, elsewhere_banner, fuzzy_match, match_rank, repo_matches,
-    unlisted,
+    RefsNews, Reply, ReplyTo, RepoInput, RepoRows, Screen, Stacking, StatusKind, Submission,
+    TerminalFocus, Ticket, Tips, Underway, Unreachable, View, WARNING_TTL, Watch, WatchView,
+    WorkRoom, Written, elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
 };
 pub(crate) use marks::{Untypeable, untypeable};
 
@@ -5073,8 +5075,8 @@ fn open_switcher(m: &mut Model) -> Vec<Effect> {
     list_pull_requests(m, PULLS_STALE_ON_OPEN)
 }
 
-/// Asks for each repo's refs once per snapshot, since anything may have made
-/// a branch or fetched one since.
+/// Asks for the refs of each repo that needs them once per snapshot, since
+/// anything may have made a branch or fetched one since.
 fn read_repo_refs(m: &mut Model) -> Vec<Effect> {
     let Some(snapshot) = m.snapshot() else {
         return Vec::new();
@@ -5082,6 +5084,7 @@ fn read_repo_refs(m: &mut Model) -> Vec<Effect> {
     let roots: Vec<RepoRoot> = snapshot
         .repos()
         .iter()
+        .filter(|repo| needs_refs(m, repo))
         .filter_map(|r| r.key().root().cloned())
         .collect();
     let mut asks = Vec::new();
@@ -5098,6 +5101,26 @@ fn read_repo_refs(m: &mut Model) -> Vec<Effect> {
         }
     }
     asks
+}
+
+/// Whether an entry of `repo` has a session or is selected.
+fn in_use(m: &Model, repo: &Repo) -> bool {
+    let selected = m.selected_entry().map(Entry::name);
+    let mut entries = repo.entries().iter();
+    entries.any(|e| e.session().is_some() || Some(e.name()) == selected)
+}
+
+/// A repo with only its trunk checked out has no stack to draw.
+fn needs_refs(m: &Model, repo: &Repo) -> bool {
+    let known = repo.key().root().and_then(|root| m.repo_refs(root));
+    in_use(m, repo)
+        || known.is_none_or(|refs| {
+            repo.entries().iter().any(|entry| {
+                let head = entry.head().and_then(Head::branch);
+                matches!(entry.checkout(), Some(Checkout::Agent(_)))
+                    || head.is_some_and(|head| !refs.trunk().is(head))
+            })
+        })
 }
 
 /// Why a repo's refs can't be read is said once, however often they are
@@ -5291,17 +5314,15 @@ fn list_pull_requests(m: &mut Model, max_age: Duration) -> Vec<Effect> {
     let Some(snapshot) = m.snapshot() else {
         return Vec::new();
     };
-    let selected = m.selected_entry().map(Entry::name);
     let wanted: Vec<PullAsk> = snapshot
         .repos()
         .iter()
         .filter_map(|r| {
             let repo = r.key().root()?.clone();
             let heads = r.entries().iter().filter_map(|e| e.head()?.branch());
-            let mut entries = r.entries().iter();
-            let in_use = entries.any(|e| e.session().is_some() || Some(e.name()) == selected);
+            let in_use = in_use(m, r);
             let refs = m.repo_refs(&repo).filter(|_| in_use);
-            let local = refs.into_iter().flat_map(|refs| &refs.branches.local);
+            let local = refs.into_iter().flat_map(|refs| &refs.branches().local);
             let created = r.entries().iter().filter(|_| in_use);
             let created = created
                 .filter_map(|e| m.tracked(e.name()))
@@ -5334,7 +5355,7 @@ fn with_bases<'a>(
     let pull = |branch: &BranchName| m.pulls.for_branch(repo, branch);
     let onto = |branch: &BranchName| {
         let base = pull(branch)?.base.as_ref();
-        base.filter(|base| !refs.trunk.is(base))
+        base.filter(|base| !refs.trunk().is(base))
     };
     let mut followed = HashSet::new();
     for branch in branches.iter().filter(|b| Work::of(pull(b)) == Work::Open) {
@@ -6036,7 +6057,7 @@ mod tests {
         BranchPullRequest, Identity, RepoWorktrees, SessionInfo, SessionStatus,
     };
     use agent_core::revision::{BranchBase, BranchRange, Commit};
-    use agent_core::testing::{commit, local_branch, remote_branch, sha};
+    use agent_core::testing::{commit, edited_refs, local_branch, remote_branch, sha};
     use crossterm::event::KeyEvent;
 
     use super::*;
@@ -6148,6 +6169,14 @@ mod tests {
     }
 
     fn snapshot(sessions: Vec<SessionInfo>, pins: &[&str]) -> agent_core::model::Snapshot {
+        snapshot_with_web(wt("/src/web"), sessions, pins)
+    }
+
+    fn snapshot_with_web(
+        web: agent_core::model::Worktree,
+        sessions: Vec<SessionInfo>,
+        pins: &[&str],
+    ) -> agent_core::model::Snapshot {
         let obs = Observation {
             sessions: agent_core::testing::standing(sessions),
             repos: vec![
@@ -6161,7 +6190,7 @@ mod tests {
                 (
                     RepoRoot::new("/src/web".into()).expect("absolute"),
                     RepoWorktrees {
-                        main: wt("/src/web"),
+                        main: web,
                         linked: Vec::new(),
                     },
                 ),
@@ -10719,10 +10748,9 @@ mod tests {
         assert!(m.place().drill().is_none());
 
         assert!(asks_for_refs_with_a_snapshot(&mut m, &root));
-        let mut refs = m.repo_refs(&root).cloned().expect("refs");
+        let refs = m.repo_refs(&root).expect("refs");
         let fetched = remote_branch("elsewhere", "b2");
-        refs.branches.on_origin.push(fetched);
-        let result = Ok(refs);
+        let result = Ok(edited_refs(refs, |b| b.on_origin.push(fetched)));
         let repo = root.clone();
         update(&mut m, Msg::RepoRefs { repo, result });
         assert!(m.hovered_document().is_some());
@@ -10756,17 +10784,16 @@ mod tests {
             })
         };
         let mut refs = m.repo_refs(&root).cloned().expect("refs");
-        let main = remote_branch("main", "c3");
         for moved in 0..3 {
             let log = m.hovered_document().expect("a log").0;
             update(&mut m, key(KeyCode::Enter));
             let diff = m.hovered_document().expect("a diff").0;
             assert_eq!(files_asked(&mut m), None, "{moved}: nothing moved");
-            match moved {
-                0 => refs.branches.local[0] = local_branch("feature", "b2"),
-                1 => refs.branches.local[1] = local_branch("feature-child", "b2"),
-                _ => refs.trunk = agent_core::ports::Trunk::OnOrigin(main.clone()),
-            }
+            refs = edited_refs(&refs, |b| match moved {
+                0 => b.local[0] = local_branch("feature", "b2"),
+                1 => b.local[1] = local_branch("feature-child", "b2"),
+                _ => b.on_origin[0] = remote_branch("main", "c3"),
+            });
             crate::fixtures::set_refs(&mut m, &root, refs.clone());
             let (range, tips) = files_asked(&mut m).expect("asked again");
             assert_ne!(m.hovered_document().expect("a diff").0, diff, "{moved}");
@@ -10798,6 +10825,48 @@ mod tests {
         let load = m.repo_refs.get_mut(&root).expect("asked");
         assert_eq!(load.answered(Ok(known)), None, "nothing changed");
         assert!(asks_for_refs(&mut m, &root), "a snapshot came meanwhile");
+    }
+
+    /// A repo with an agent beside one that has only its main checkout, which
+    /// has `head` checked out.
+    fn beside_a_repo_with_no_agent(head: &str, sessions: Vec<SessionInfo>) -> (Model, RepoRoot) {
+        let web = crate::fixtures::on_branch("/src/web", head);
+        let mut m = crate::fixtures::model("/elsewhere");
+        let snapshot = snapshot_with_web(web, sessions, &[]);
+        update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+        m.set_cursor(Cursor::Entry(name("fix")));
+        (m, root("/src/web"))
+    }
+
+    #[test]
+    fn the_refs_of_a_repo_with_no_agent_are_read_again_only_once_it_is_selected() {
+        let (mut m, web) = beside_a_repo_with_no_agent("main", Vec::new());
+        let api = RepoRoot::new("/src/api".into()).expect("absolute");
+        assert!(asks_for_refs(&mut m, &web), "its trunk isn't known");
+        crate::fixtures::read_refs(&mut m);
+        assert!(!asks_for_refs_with_a_snapshot(&mut m, &web));
+        m.set_cursor(Cursor::Entry(name("web")));
+        assert!(asks_for_refs(&mut m, &web), "with no newer snapshot");
+        crate::fixtures::read_refs(&mut m);
+        assert!(
+            asks_for_refs_with_a_snapshot(&mut m, &api),
+            "it has an agent"
+        );
+    }
+
+    #[test]
+    fn the_refs_of_a_repo_with_no_agent_are_read_again_while_a_branch_is_checked_out_there() {
+        let (mut m, web) = beside_a_repo_with_no_agent("feature", Vec::new());
+        crate::fixtures::read_refs(&mut m);
+        assert!(asks_for_refs_with_a_snapshot(&mut m, &web));
+    }
+
+    #[test]
+    fn the_refs_of_a_repo_with_a_session_on_its_trunk_are_read_again() {
+        let session = crate::fixtures::live("web", "/src/web");
+        let (mut m, web) = beside_a_repo_with_no_agent("main", vec![session]);
+        crate::fixtures::read_refs(&mut m);
+        assert!(asks_for_refs_with_a_snapshot(&mut m, &web));
     }
 
     #[test]
@@ -11510,9 +11579,7 @@ mod tests {
             .selected()
             .and_then(|(r, _)| r.key().root().cloned())
             .expect("repo root");
-        let mut refs = crate::fixtures::refs(["loose"]);
-        refs.trunk = agent_core::ports::Trunk::Assumed;
-        refs.branches.on_origin.clear();
+        let refs = edited_refs(&crate::fixtures::refs(["loose"]), |b| b.on_origin.clear());
         crate::fixtures::set_refs(&mut m, &root, refs);
         m.track(&agent).facts = None;
         m.track(&agent).created_branches = vec!["loose".parse().expect("valid")];
@@ -14372,8 +14439,9 @@ mod tests {
             update(&mut m, key(KeyCode::Char('0')));
             drawn(&mut m);
 
-            let mut refs = m.repo_refs(&root).cloned().expect("refs");
-            refs.branches.local[1] = local_branch("feature-child", "b2");
+            let refs = m.repo_refs(&root).expect("refs");
+            let moved = local_branch("feature-child", "b2");
+            let refs = edited_refs(refs, |b| b.local[1] = moved);
             crate::fixtures::set_refs(&mut m, &root, refs);
             let ask = tick(&mut m).into_iter().find_map(|e| match e {
                 Effect::ReadRangeChanges { range, tips, .. } => Some((range, tips)),

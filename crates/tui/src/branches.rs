@@ -5,12 +5,12 @@ use std::num::NonZeroUsize;
 
 use agent_core::names::BranchName;
 use agent_core::ports::{
-    BranchPullRequest, HeadSince, LocalBranch, PullRequestState, RemoteBranch, Trunk,
+    BranchPullRequest, HeadSince, LocalBranch, PullRequestState, RemoteBranch, RepoRefs, Trunk,
 };
 use agent_core::revision::{BranchBase, BranchRange};
 
 use crate::log::Quote;
-use crate::model::{Fold, RepoRefs};
+use crate::model::Fold;
 use crate::typed::Message;
 
 /// What a branch's work is read against, and what became of its parent.
@@ -757,10 +757,10 @@ struct Stacks<'a> {
 
 impl<'a> Stacks<'a> {
     fn new(refs: &'a RepoRefs, pulls: &'a [BranchPullRequest]) -> Self {
-        let local = refs.branches.local.iter();
-        let on_origin = refs.branches.on_origin.iter();
+        let local = refs.branches().local.iter();
+        let on_origin = refs.branches().on_origin.iter();
         Self {
-            trunk: &refs.trunk,
+            trunk: refs.trunk(),
             local: local.map(|branch| (branch.name(), branch)).collect(),
             on_origin: on_origin.map(|branch| (branch.name(), branch)).collect(),
             // The first of a branch is the one `PullIndex::for_branch` gives.
@@ -1259,8 +1259,8 @@ fn expand_pr_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::ports::{Branches, Maturity, PullRequestHead};
-    use agent_core::testing::{local_branch, remote_branch, sha};
+    use agent_core::ports::{Maturity, PullRequestHead};
+    use agent_core::testing::{edited_refs, local_branch, remote_branch, sha};
 
     fn br(name: &str) -> BranchName {
         name.parse().expect("valid branch")
@@ -1319,13 +1319,7 @@ mod tests {
 
     /// A repo with `local` branches, and `origin/main` as its default.
     fn repo(local: &[&str]) -> RepoRefs {
-        RepoRefs {
-            trunk: Trunk::OnOrigin(remote_branch("main", "a1")),
-            branches: Branches {
-                local: local.iter().map(|b| local_branch(b, "a1")).collect(),
-                on_origin: vec![remote_branch("main", "a1")],
-            },
-        }
+        crate::fixtures::refs(local.iter().copied())
     }
 
     fn locals(names: &[&BranchName]) -> RepoRefs {
@@ -1403,7 +1397,7 @@ mod tests {
     #[test]
     fn a_base_with_no_local_branch_is_the_one_on_origin_once_it_is_fetched() {
         let pulls = [pr(1, "child", "parent", OPEN)];
-        let mut refs = repo(&["child"]);
+        let refs = repo(&["child"]);
         let before = listed_in(&refs, "child", &pulls);
         assert_eq!(
             before[0].standing,
@@ -1412,7 +1406,7 @@ mod tests {
                 lost: Some(lost(&["main"], "parent", How::Unfetched)),
             }
         );
-        refs.branches.on_origin.push(remote_branch("parent", "a1"));
+        let refs = edited_refs(&refs, |b| b.on_origin.push(remote_branch("parent", "a1")));
         let listed = listed_in(&refs, "child", &pulls);
         assert_eq!(names(&listed), ["child"]);
         assert_eq!(listed[0].standing, on(origin("parent")));
@@ -1426,9 +1420,8 @@ mod tests {
                 pr(2, "two", "one", OPEN),
                 pr(3, "other", trunk, OPEN),
             ];
-            let mut refs = repo(&[trunk, "one", "two", "other"]);
-            refs.trunk = Trunk::Assumed;
-            refs.branches.on_origin.clear();
+            let refs = repo(&[trunk, "one", "two", "other"]);
+            let refs = edited_refs(&refs, |b| b.on_origin.clear());
             assert_eq!(names(&listed_in(&refs, trunk, &pulls)), [trunk]);
 
             let stacked = listed_in(&refs, "two", &pulls);
@@ -1445,13 +1438,10 @@ mod tests {
     fn only_what_was_on_a_branch_merged_and_deleted_has_to_move() {
         let develop = |since| pr(1, "develop", "main", PullRequestState::Merged(since));
         let fix = pr(2, "fix", "develop", OPEN);
-        let mut fetched = repo(&["fix"]);
-        fetched
-            .branches
-            .on_origin
-            .push(remote_branch("develop", "a1"));
-        let mut moved = repo(&["fix"]);
-        moved.branches.local.push(local_branch("develop", "b2"));
+        let fix_only = repo(&["fix"]);
+        let on_origin = remote_branch("develop", "a1");
+        let fetched = edited_refs(&fix_only, |b| b.on_origin.push(on_origin));
+        let moved = edited_refs(&fix_only, |b| b.local.push(local_branch("develop", "b2")));
         let local = here("develop");
         let moves = deleted(&["main"], "develop", origin("main"));
         for (refs, base) in [
@@ -1697,8 +1687,7 @@ mod tests {
     #[test]
     fn a_branch_with_no_default_branch_and_no_pull_request_has_no_base() {
         let (one, two) = (br("one"), br("two"));
-        let mut refs = locals(&[&one, &two]);
-        refs.trunk = Trunk::Assumed;
+        let refs = edited_refs(&locals(&[&one, &two]), |b| b.on_origin.clear());
         let created = std::slice::from_ref(&two);
         let tree = BranchTree::build(Some(&one), created, &refs, &HashSet::new(), &[]);
         let standings: Vec<_> = tree.branches().iter().map(|b| b.standing.clone()).collect();
@@ -1710,9 +1699,7 @@ mod tests {
 
     #[test]
     fn an_open_branch_onto_a_trunk_that_isnt_here_cant_be_compared() {
-        let mut refs = repo(&["one", "two"]);
-        refs.trunk = Trunk::Assumed;
-        refs.branches.on_origin.clear();
+        let refs = edited_refs(&repo(&["one", "two"]), |b| b.on_origin.clear());
         let pulls = [pr(1, "one", "main", OPEN), pr(2, "two", "main", CLOSED)];
         let created = [br("one"), br("two")];
         let tree = BranchTree::build(None, &created, &refs, &HashSet::new(), &pulls);
@@ -1992,8 +1979,8 @@ mod tests {
     #[test]
     fn branches_on_one_that_isnt_the_agents_fold_into_it_and_stay_so_once_it_is() {
         let pulls = ["a", "b", "c"].map(|b| pr(1, b, "develop", OPEN));
-        let mut refs = repo(&["a", "b", "c"]);
-        refs.branches.on_origin.push(remote_branch("develop", "a1"));
+        let develop = remote_branch("develop", "a1");
+        let refs = edited_refs(&repo(&["a", "b", "c"]), |b| b.on_origin.push(develop));
         let mut created = ["a", "b", "c"].map(br).to_vec();
         let build = |refs: &RepoRefs, created: &[BranchName]| {
             BranchTree::build(Some(&br("a")), created, refs, &HashSet::new(), &pulls)
@@ -2011,7 +1998,7 @@ mod tests {
         let list = tree.list(&folds, Some(&at("b")), Room::Any);
         assert_eq!(drawn(&list), folded);
 
-        refs.branches.local.push(local_branch("develop", "a1"));
+        let refs = edited_refs(&refs, |b| b.local.push(local_branch("develop", "a1")));
         created.push(br("develop"));
         let list = build(&refs, &created).list(&folds, Some(&at("b")), Room::Any);
         assert_eq!(drawn(&list), folded);
