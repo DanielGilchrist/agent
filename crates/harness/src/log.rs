@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime};
 
 use agent_core::activity::TranscriptRef;
 use agent_core::ports::{
-    ActivityDetail, ActivityMark, Asked, Call, CallState, Log, LogEntry, Outcome, Progress,
-    Question, TranscriptSpeaker, TranscriptTurn,
+    ActivityDetail, ActivityMark, Asked, Call, CallKind, CallState, Log, LogEntry, Outcome,
+    Progress, Question, TranscriptSpeaker, TranscriptTurn,
 };
 
 use crate::LONG;
@@ -110,14 +110,12 @@ impl LogBuilder {
         });
     }
 
-    pub(crate) fn called(&mut self, call: Call) {
+    /// `questions` is only read for a call that asks the user.
+    pub(crate) fn called(&mut self, call: Call, questions: impl FnOnce() -> Vec<Question>) {
+        if call.kind == CallKind::Ask {
+            self.turn.questions.push((self.entries.len(), questions()));
+        }
         self.entries.push(LogEntry::Called(Box::new(call)));
-    }
-
-    /// A call that puts `questions` to the user.
-    pub(crate) fn asked(&mut self, call: Call, questions: Vec<Question>) {
-        self.turn.questions.push((self.entries.len(), questions));
-        self.called(call);
     }
 
     /// The newest call with this id, of any turn.

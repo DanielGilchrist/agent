@@ -502,23 +502,23 @@ impl Seed {
 /// commands read inherited colour env vars without writing probe sequences to
 /// stdout before the command runs.
 fn startup_probe(command: &Cmd) -> agent_term::TerminalProbe {
-    let env_colours = agent_session::colours_from_env();
-    let colours = env_colours.map(|c| (c.foreground, c.background));
-    let palette = env_colours.and_then(|c| c.palette);
+    let from_env = Colours::from_env();
     if !matches!(command, Cmd::Tui) {
         return agent_term::TerminalProbe {
-            colours,
-            palette,
+            colours: from_env,
             graphics: agent_term::Graphics::None,
         };
     }
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     let probe = agent_term::probe_terminal(no_color);
-    agent_term::TerminalProbe {
-        colours: colours.or(probe.colours),
-        palette: palette.or(probe.palette),
-        graphics: probe.graphics,
-    }
+    let probed_palette = probe.colours.and_then(|c| c.palette);
+    let colours = from_env
+        .map(|env| Colours {
+            palette: env.palette.or(probed_palette),
+            ..env
+        })
+        .or(probe.colours);
+    agent_term::TerminalProbe { colours, ..probe }
 }
 
 fn backend(attachment: Attachment, colours: Option<Colours>) -> Result<Backend> {
@@ -555,13 +555,7 @@ fn backend(attachment: Attachment, colours: Option<Colours>) -> Result<Backend> 
 /// installed under, where `$XDG_CONFIG_HOME` defaults
 /// to `~/.config`.
 fn config_path() -> Result<PathBuf> {
-    let dir = match std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|d| d.is_absolute())
-    {
-        Some(dir) => dir,
-        None => paths::home()?.join(".config"),
-    };
+    let dir = paths::base_dir("XDG_CONFIG_HOME", ".config")?;
     Ok(dir.join(command::installed()).join("config.toml"))
 }
 
@@ -1714,7 +1708,6 @@ fn run_tui(
         editor,
         backend: Arc::new(backend),
         colours: probe.colours,
-        palette: probe.palette,
         graphics: probe.graphics,
     })
 }
@@ -1723,12 +1716,7 @@ fn run(command: Cmd, requested_harness: Option<&HarnessId>) -> Result<()> {
     let editor = Editor::from_env();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let probe = startup_probe(&command);
-    let colours = probe.colours.map(|(foreground, background)| Colours {
-        foreground,
-        background,
-        palette: probe.palette,
-    });
-    let backend = backend(attachment_for(&argv), colours)?;
+    let backend = backend(attachment_for(&argv), probe.colours)?;
     let svc = backend.services();
     let harness = chosen_harness(svc, requested_harness)?;
     match command {

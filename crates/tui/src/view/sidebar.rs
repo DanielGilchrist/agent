@@ -2063,10 +2063,10 @@ fn stack_right<'a>(
 ) -> Vec<Span<'static>> {
     let open: Vec<_> = branches.filter_map(|b| Health::of(m, root, b)).collect();
     let count = |health| open.iter().filter(|of| **of == health).count();
-    let (failing, running) = (count(Health::NeedsWork), count(Health::Running));
+    let (needing_work, running) = (count(Health::NeedsWork), count(Health::Running));
     let mut marks = Vec::new();
-    if failing > 0 {
-        marks.push(Span::styled(format!("{failing}!"), error()));
+    if needing_work > 0 {
+        marks.push(Span::styled(format!("{needing_work}!"), error()));
     }
     if running > 0 {
         marks.push(Span::styled(format!("{running}~"), warning()));
@@ -3106,6 +3106,7 @@ mod tests {
         m.set_test_facts(&who, Ok(crate::fixtures::unchanged()));
 
         let shown = screen(&render(&mut m, (120, 48))).join("\n");
+        assert!(shown.contains("2 of 5─╯"), "agents:\n{shown}");
         assert!(shown.contains("1 of 1─╯"), "activity:\n{shown}");
         assert!(
             shown.contains("0 of 0─╯"),
@@ -8206,6 +8207,9 @@ mod tests {
             "a wheel over an unfocused [3] leaves focus on the list: {:?}",
             m.panel
         );
+        assert_eq!(m.cursor(), Some(&Cursor::Entry(name("obs-layout-4"))));
+        m.panel = Focused::Changes;
+        assert_eq!(m.changes_row(), Some(0), "[3] doesn't scroll");
     }
 
     #[test]
@@ -9561,14 +9565,23 @@ mod tests {
         let terminal = render(&mut m, (100, 50));
         let buffer = terminal.backend().buffer();
         let rows = screen(&terminal);
+        let sidebar = usize::from(m.areas.sidebar.width) + 2;
         let at = |needle: &str| {
             let y = rows.iter().position(|r| r.contains(needle)).expect(needle);
-            let x = rows[y].rfind('+').expect("a count");
+            let x = rows[y]
+                .chars()
+                .take(sidebar)
+                .enumerate()
+                .filter_map(|(x, c)| (c == '+').then_some(x))
+                .last()
+                .expect("a count");
             buffer[(u16::try_from(x).expect("x"), u16::try_from(y).expect("y"))].clone()
         };
         let folder = at("▼ crates/tui/src");
         let file = at("lib.rs");
-        assert_ne!(folder.fg, file.fg);
+        assert_eq!(folder.fg, dim().fg.unwrap_or(Color::Reset));
+        assert!(folder.modifier.contains(dim().add_modifier));
+        assert_eq!(file.fg, success().fg.unwrap_or(Color::Reset));
     }
 
     #[test]

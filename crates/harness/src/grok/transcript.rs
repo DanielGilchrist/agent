@@ -363,11 +363,7 @@ fn log_of(records: &[Record], from: usize) -> LogBuilder {
             Record::Assistant { text, calls } => {
                 log.said(text, None);
                 for call in calls.iter().flatten().map(open_call) {
-                    if call.kind == CallKind::Ask {
-                        log.asked(call, Vec::new());
-                    } else {
-                        log.called(call);
-                    }
+                    log.called(call, Vec::new);
                 }
                 if calls.is_empty() {
                     log.answered();
@@ -416,7 +412,7 @@ fn finish_call(log: &mut LogBuilder, bits: &CallBits, output: &str, failed: bool
         output,
         ..open_call(bits)
     };
-    log.called(call);
+    log.called(call, Vec::new);
 }
 
 fn kind_of(name: &str) -> CallKind {

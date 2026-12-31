@@ -111,10 +111,6 @@ impl HostName {
     pub fn session(&self) -> &SessionName {
         &self.0
     }
-
-    pub fn into_session(self) -> SessionName {
-        self.0
-    }
 }
 
 impl NameLimit {

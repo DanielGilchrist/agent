@@ -43,6 +43,7 @@ use agent_core::names::{CarriageReturn, SessionName, clean};
 use agent_core::ops::Backend;
 use agent_core::ports::{ClientId, HarnessId, Observation, Store};
 use agent_core::process::LaunchSpec;
+use agent_core::theme::TerminalColours;
 use agent_term::{
     ClipboardWrite, Emulator, EmulatorFactory, Ended, Liveness, Selections, TermSize, Terminal,
     area_size, hand_over,
@@ -88,9 +89,7 @@ pub struct Options {
     /// edit asks for it, not at startup.
     pub editor: Result<Editor, EditorError>,
     /// The terminal's colours, asked before the TUI takes the tty.
-    pub colours: Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
-    /// The terminal's 16-colour ANSI palette (`OSC 4`), if reported.
-    pub palette: Option<[agent_core::theme::Rgb; 16]>,
+    pub colours: Option<TerminalColours>,
     /// Inline graphics protocol reported by the outer terminal.
     pub graphics: agent_term::Graphics,
 }
@@ -339,8 +338,7 @@ struct Runtime {
     keys: Keyboard,
     editor: Result<Editor, EditorError>,
     /// The real terminal's colours, for the attach client in this TUI's pty.
-    colours: Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
-    palette: Option<[agent_core::theme::Rgb; 16]>,
+    colours: Option<TerminalColours>,
 }
 
 impl Runtime {
@@ -353,17 +351,13 @@ impl Runtime {
         sources: Sources,
         home: Option<PathBuf>,
         keys: Keyboard,
-        terminal_colours: (
-            Option<(agent_core::theme::Rgb, agent_core::theme::Rgb)>,
-            Option<[agent_core::theme::Rgb; 16]>,
-        ),
+        colours: Option<TerminalColours>,
     ) -> (Self, Receiver<Msg>) {
         let (msgs, inbox) = mpsc::channel();
         let (input, input_ctl) = mpsc::channel();
         spawn_input(msgs.clone(), input_ctl);
         let workers = worker::spawn(Arc::clone(&backend), sources, home, msgs);
         let _ = workers.refresh.send(None);
-        let (colours, palette) = terminal_colours;
         let rt = Self {
             backend,
             emulator,
@@ -372,7 +366,6 @@ impl Runtime {
             keys,
             editor,
             colours,
-            palette,
         };
         (rt, inbox)
     }
@@ -430,29 +423,9 @@ impl Runtime {
         size: TermSize,
     ) -> std::io::Result<Terminal<Box<dyn Emulator>>> {
         let mut spec = spec.env_remove(self.backend.host.nesting_env());
-        if let Some((foreground, background)) = self.colours {
-            spec = spec
-                .env(
-                    agent_core::command::variable("FOREGROUND"),
-                    format!(
-                        "{:02x}{:02x}{:02x}",
-                        foreground.r, foreground.g, foreground.b
-                    ),
-                )
-                .env(
-                    agent_core::command::variable("BACKGROUND"),
-                    format!(
-                        "{:02x}{:02x}{:02x}",
-                        background.r, background.g, background.b
-                    ),
-                );
-            if let Some(palette) = &self.palette {
-                let mut hex = String::with_capacity(16 * 6);
-                for c in palette {
-                    use std::fmt::Write as _;
-                    let _ = write!(hex, "{:02x}{:02x}{:02x}", c.r, c.g, c.b);
-                }
-                spec = spec.env(agent_core::command::variable("PALETTE"), hex);
+        if let Some(colours) = self.colours {
+            for (variable, value) in colours.variables() {
+                spec = spec.env(variable, value);
             }
         }
         Terminal::spawn(&spec, size, (self.emulator)(size))
@@ -972,7 +945,7 @@ fn event_loop(
         options.config.sources.clone(),
         options.home.clone(),
         keys,
-        (options.colours, options.palette),
+        options.colours,
     );
 
     let mut m = Model::new(

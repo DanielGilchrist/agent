@@ -2,7 +2,6 @@ use std::num::NonZeroU8;
 
 use agent_core::activity::Pid;
 use agent_core::size::TermSize;
-use agent_core::theme::Rgb;
 
 use crate::codec::MAX_FRAME;
 use crate::version::VersionRange;
@@ -161,12 +160,7 @@ impl ClientList {
 }
 
 /// The owner's terminal colours, for answering the app's OSC 4, 10 and 11.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Colours {
-    pub foreground: Rgb,
-    pub background: Rgb,
-    pub palette: Option<[Rgb; 16]>,
-}
+pub use agent_core::theme::TerminalColours as Colours;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scrollback {

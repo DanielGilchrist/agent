@@ -10270,6 +10270,11 @@ mod tests {
     fn j_and_k_keep_moving_the_list_and_scroll_nothing_from_the_list() {
         let mut m = crate::fixtures::fleet(10);
         paged(&mut m, 10);
+        let start = selected(&m);
+        update(&mut m, key(KeyCode::Char('j')));
+        assert_ne!(selected(&m), start, "j moves down the list");
+        update(&mut m, key(KeyCode::Char('k')));
+        assert_eq!(selected(&m), start, "k moves back up");
         update(&mut m, key(KeyCode::Char('J')));
         assert_eq!(m.docs.scroll, 0, "the terminal doesn't scroll from NAV");
     }
