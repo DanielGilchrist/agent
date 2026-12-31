@@ -1023,7 +1023,7 @@ impl Harness for Grok {
             return Ok(None);
         };
         let trimmed = text.trim();
-        let words = String::from(UsersWords::from(pending.prompt.as_str()));
+        let words = String::from(UsersWords::from(pending.prompt().as_str()));
         let same_prompt = !trimmed.is_empty()
             && !words.is_empty()
             && (text.contains(&words) || words.contains(trimmed));

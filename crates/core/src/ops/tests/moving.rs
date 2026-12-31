@@ -10,6 +10,7 @@ use crate::contents::own_repo::OwnRepo;
 use crate::model::{Entry, EntryState, Revival};
 use crate::names::Title;
 use crate::ops::moving::{landed, move_within};
+use crate::ops::switching::switch_within;
 use crate::ops::{DestinationError, GoesOn, movable, typed_destination, usual_parent};
 use crate::ports::{Launches, Seen, SurvivorState};
 use crate::testing::{FAKE_NOTICE, Lurking, Mishap, Step};
@@ -395,6 +396,23 @@ fn a_prompt_its_conversation_hasnt_seen_is_sent_there_without_the_intro() {
 }
 
 #[test]
+fn a_task_sent_again_after_a_switch_and_a_move_isnt_sent_where_it_was_asked() {
+    let idea = Idea::live();
+    cut_short_once_landed(&idea);
+    let leaving = idea.stored();
+    let own = OwnConversation::of(&idea.w.store, &session("idea")).expect("reads");
+    let other = "other".parse().expect("parses");
+    let switched = leaving.clone().switched(other, None, &own);
+    let by = leaving.leaving().expect("leaving");
+    let arriving = switched.arriving(by, &OwnConversation::NotYet);
+    let waits = arriving.pending().expect("its task").prompt();
+    assert_eq!(waits.as_str(), TASK);
+    let back = arriving.switched_back(leaving.harness()).expect("a way");
+    assert_eq!(back.pending(), None);
+    assert!(matches!(back.launches(), Launches::Continuing { .. }));
+}
+
+#[test]
 fn a_folder_that_is_a_repo_moves_as_it_is() {
     let idea = Idea::live();
     let root = idea.folder.path().to_path_buf();
@@ -560,6 +578,82 @@ fn cut_short_once_landed(idea: &Idea) {
     assert!(catch_unwind(AssertUnwindSafe(|| idea.go(plan))).is_err());
     idea.w.journal().alone();
     assert!(landed(idea.w.svc(), &session("idea")).is_some());
+}
+
+/// An agent of the new name that was started since isn't the one that was
+/// shown.
+#[test]
+fn a_switch_planned_before_its_agent_was_moved_never_stops_one_started_there_since() {
+    for started_since in [false, true] {
+        let mut idea = Idea::live();
+        let to = SwitchTo {
+            harness: idea.w.add_harness("other"),
+            model: None,
+            mode: crate::handoff::SwitchMode::Transfer,
+        };
+        let planned = plan_switch(idea.w.svc(), idea.startable(), Asked::ByName, to);
+        let Ok(SwitchApproval::Free(go)) = planned else {
+            panic!("free: {planned:?}");
+        };
+        cut_short_once_landed(&idea);
+        if started_since {
+            let cwd = Some(idea.to.clone());
+            idea.w.add_session("stats", SessionStatus::Live { cwd });
+        }
+        let killed = idea.w.host.killed();
+        let switched = switch_within(idea.w.svc(), go, NOW);
+        assert_eq!(idea.w.host.killed(), killed);
+        let record = idea.w.store.record(&session("stats")).expect("reads");
+        let runs = record.expect("moved").harness().to_string();
+        if started_since {
+            assert!(matches!(switched, Err(Error::Changed(_))), "{switched:?}");
+            assert_eq!(runs, "fake");
+        } else {
+            assert_eq!(switched.expect("switches").session, session("stats"));
+            assert_eq!(runs, "other");
+        }
+    }
+}
+
+#[test]
+fn an_agent_moved_while_a_handover_waits_still_goes_back_to_the_conversation_it_had() {
+    let mut idea = Idea::live();
+    let other = idea.w.add_harness("other");
+    let to = |harness: &HarnessId| SwitchTo {
+        harness: harness.clone(),
+        model: None,
+        mode: crate::handoff::SwitchMode::Transfer,
+    };
+    let free = |planned: SwitchApproval| match planned {
+        SwitchApproval::Free(go) => go,
+        planned => panic!("free: {planned:?}"),
+    };
+    let turn = crate::ports::TranscriptTurn {
+        speaker: crate::ports::TranscriptSpeaker::User,
+        text: TASK.into(),
+    };
+    *idea.w.harnesses.0.conversation.lock().expect("lock") =
+        crate::ports::ConversationHistory::new(vec![turn], false);
+    let typed = idea.stored().relaunched(Some(prompt("and by week")));
+    idea.record(typed);
+
+    let there = plan_switch(idea.w.svc(), idea.startable(), Asked::ByName, to(&other));
+    *idea.w.host.create_fails.lock().expect("lock") = true;
+    switch_within(idea.w.svc(), free(there.expect("plans")), NOW).expect_err("no host");
+    *idea.w.host.create_fails.lock().expect("lock") = false;
+    idea.go(idea.plan()).expect("moves");
+    let record = idea.w.store.record(&session("stats")).expect("reads");
+    let waiting = pending_text(&record.expect("moved")).expect("waits");
+    assert!(waiting.starts_with(TASK), "{waiting}");
+    assert!(waiting.contains("You are continuing"), "{waiting}");
+    idea.w.host.sessions.lock().expect("lock").clear();
+
+    let back = plan_repo_switch(idea.w.svc(), &idea.root(), to(idea.w.harness().id()));
+    switch_within(idea.w.svc(), free(back.expect("plans")), NOW).expect("switches back");
+    assert_eq!(
+        idea.launches(),
+        (continues(), vec!["and by week".to_string()])
+    );
 }
 
 #[test]

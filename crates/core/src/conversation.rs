@@ -53,21 +53,46 @@ impl OwnConversation {
             .cloned()
             .collect();
         for other in store.recorded()? {
-            if let Ok(Some(record)) = store.record(&other)
-                && let Launches::Into(at)
-                | Launches::Continuing {
-                    current:
-                        InConversation {
-                            current: Current { at, .. },
-                            ..
-                        },
-                    ..
-                } = record.launches()
+            let Ok(Some(record)) = store.record(&other) else {
+                continue;
+            };
+            if let Launches::Into(at)
+            | Launches::Continuing {
+                current:
+                    InConversation {
+                        current: Current { at, .. },
+                        ..
+                    },
+                ..
+            } = record.launches()
             {
                 others.insert(at.clone());
             }
+            if let Some((_, Self::Last { current, .. })) = record.way_back() {
+                others.insert(current.current.at);
+            }
         }
         Ok(Self::Unrecorded { others })
+    }
+
+    /// Whether anything was said in it, or in one before it, since the agent was
+    /// first launched with its harness. `has_turns` reads one. One that was
+    /// spoken in before the user prompted the agent there was only found.
+    pub(crate) fn was_used(&self, has_turns: impl Fn(&Self) -> bool) -> bool {
+        let Self::Last { current, earlier } = self else {
+            return false;
+        };
+        let left = |at: &TranscriptRef| Self::Last {
+            current: Current {
+                at: at.clone(),
+                talk: Talk::Unspoken,
+            }
+            .into(),
+            earlier: BTreeMap::new(),
+        };
+        current.prompt.is_some()
+            || (current.current.talk == Talk::Unspoken && has_turns(self))
+            || earlier.keys().any(|at| has_turns(&left(at)))
     }
 }
 
@@ -115,4 +140,26 @@ pub(crate) fn also_in(
             && current(&launches, activities.get(other))
                 .is_some_and(|theirs| theirs.current.at == *at)
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_conversation_the_agent_left_counts_as_used_only_when_it_has_turns() {
+        let earlier = TranscriptRef::new("/t/earlier");
+        let own = OwnConversation::Last {
+            current: Current {
+                at: TranscriptRef::new("/t/cleared"),
+                talk: Talk::Unspoken,
+            }
+            .into(),
+            earlier: [(earlier.clone(), SystemTime::UNIX_EPOCH)].into(),
+        };
+        assert!(!own.was_used(|_| false));
+        assert!(own.was_used(|read| {
+            matches!(read, OwnConversation::Last { current, .. } if current.current.at == earlier)
+        }));
+    }
 }

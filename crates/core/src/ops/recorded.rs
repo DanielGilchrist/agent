@@ -38,7 +38,7 @@ impl<'a> Recorded<'a> {
             .cloned()
             .unwrap_or_else(|| AgentRecord::new(harness.id().clone(), None));
         let own = OwnConversation::of(svc.store, &at.name())?;
-        drop_seen(&mut without_this_start, harness, at.cwd(), &own);
+        drop_seen(svc, &mut without_this_start, at.cwd(), &own);
         let opened = without_this_start.clone().relaunched(prompt);
         let stored = replace(svc, at, &before, opened)?;
         let without_this_start = stored.clone().with_pending_of(&without_this_start);

@@ -13,8 +13,9 @@ use crate::activity::{
 };
 use crate::conversation::OwnConversation;
 use crate::discover::{self, Warning};
+use crate::handoff::HandoffPreview;
 use crate::model::{
-    self, HostedRepo, HostedWorktree, Hosting, Presence, Snapshot, Startable, ToStop, Unremovable,
+    self, HostedRepo, HostedWorktree, Hosting, Presence, Snapshot, Startable, Unremovable,
 };
 use crate::names::{
     AgentName, BranchName, Checkout, InvalidPrompt, NameError, NameLimit, Prompt, SessionName,
@@ -23,8 +24,8 @@ use crate::paths::{AgentWorktree, Layout, OwnFolder, PathError, RepoRoot, Worktr
 use crate::ports::{
     ActivityDetail, AgentRecord, Attachment, BranchPullRequest, CommandOutput, ConfigFile, Fetch,
     Forge, Harness, HarnessError, HarnessId, Harnesses, HostError, LaunchCtx, Launches, ListError,
-    Listing, Log, Probe, ReadTo, SessionHost, SessionInfo, SessionStatus, Store, StoreError,
-    TitleRead, TranscriptStamp, Unlisting, Vcs, WhenDown, Word, WorktreeStart,
+    Listing, Log, PendingPrompt, Probe, ReadTo, Seen, SessionHost, SessionInfo, SessionStatus,
+    Store, StoreError, TitleRead, TranscriptStamp, Unlisting, Vcs, WhenDown, Word, WorktreeStart,
 };
 use crate::predecessor::{Inheritance, Predecessor};
 use crate::process::{CommandError, LaunchSpec, can_run};
@@ -1449,78 +1450,23 @@ fn start_found(
     Ok(launch_to(svc, &at.name(), cwd, word, delivery))
 }
 
-/// What opening a repo's main checkout does when a session is already there
-/// running a different harness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RepoSwitch {
-    /// Join an existing live session whatever harness it runs, and resume an
-    /// exited one with its recorded harness.
-    Keep,
-    /// When the existing session runs a different harness, stop it if live,
-    /// replace its record with the requested harness, and carry over the
-    /// previous harness's conversation context (or resume the new harness's
-    /// latest conversation if there is none to carry over).
-    Switch,
-}
-
 /// Estimate the size of the conversation that switching `at` to another
 /// harness would transfer.
-pub fn handoff_preview(
-    svc: Services<'_>,
-    at: &Startable,
-) -> Option<crate::handoff::HandoffPreview> {
-    let record = OwnRecord::read(svc, at).ok()?;
-    let old_harness = record
-        .get()
-        .and_then(|record| svc.harnesses.get(record.harness()))?;
+pub fn handoff_preview(svc: Services<'_>, at: &Startable) -> Option<HandoffPreview> {
+    let mut record = OwnRecord::read(svc, at).ok()?.get()?.clone();
     let own = OwnConversation::of(svc.store, &at.name()).ok()?;
-    let history = old_harness.conversation(at.cwd(), &own).ok().flatten()?;
-    Some(crate::handoff::HandoffPreview {
-        approx_tokens: history.approx_tokens(),
-        turns: history.turns().len(),
-        from_label: old_harness.label(),
-        truncated: history.truncated(),
-    })
-}
-
-/// Switch an existing repo main checkout, agent worktree, or no-repo folder to
-/// `harness`. Refused when the target harness is missing, when the session is
-/// the caller's own, or when the session was launched in another directory.
-pub fn switch_harness(
-    svc: Services<'_>,
-    at: &Startable,
-    harness: &dyn Harness,
-    model: Option<&crate::names::ModelName>,
-    mode: crate::handoff::SwitchMode,
-) -> Result<Launch> {
-    let settled = settle(svc, at.clone())?;
-    let name = settled.at().name();
-    let occupant: Occupant = match tenancy(svc, &settled.at().site())? {
-        Tenancy::Theirs { at } => return Err(Error::Taken { name, path: at }),
-        Tenancy::Ours(session) => session.into(),
-        Tenancy::Unplaced(session) => session.into(),
-        Tenancy::Vacant(vacancy) => vacancy.into(),
-    };
-    let before = OwnRecord::read(svc, settled.at())?;
-    let same = before
-        .get()
-        .is_some_and(|record| record.harness() == harness.id());
-    if same {
-        return if occupant.presence() == Some(Presence::Live) {
-            join_in(svc, &name, None, Some(settled.at().cwd().to_path_buf()))
-        } else {
-            start_settled(svc, &settled, harness, None)
-        };
-    }
-    switch_harness_in_place(
-        svc,
-        &settled,
-        &before,
-        occupant.session(),
-        harness,
-        model,
-        mode,
-    )
+    drop_seen(svc, &mut record, at.cwd(), &own);
+    let read = switching::to_hand_over(svc, &record, own).and_then(|(harness, own)| {
+        let history = harness.conversation(at.cwd(), &own).ok().flatten()?;
+        Some(HandoffPreview::Read {
+            approx_tokens: history.approx_tokens(),
+            turns: history.turns().len(),
+            from_label: harness.label(),
+            truncated: history.truncated(),
+        })
+    });
+    let waits = || record.handover().map(|_| HandoffPreview::Waiting);
+    read.or_else(waits)
 }
 
 /// Attach to the session for `repo`'s main checkout, starting it if there
@@ -1528,159 +1474,48 @@ pub fn switch_harness(
 /// repo joins the list, so it stays shown once the session is gone.
 /// Refused when the session of that name was launched in another directory.
 pub fn open_repo(svc: Services<'_>, repo: &RepoRoot, harness: &dyn Harness) -> Result<Launch> {
-    open_repo_with(svc, repo, harness, RepoSwitch::Keep)
-}
-
-/// Like [`open_repo`], optionally switching an existing session on the repo's
-/// main checkout to `harness` when it runs a different one.
-pub fn open_repo_with(
-    svc: Services<'_>,
-    repo: &RepoRoot,
-    harness: &dyn Harness,
-    switch: RepoSwitch,
-) -> Result<Launch> {
     let hosted = listable(svc, repo)?;
     // Before the session is looked at, since the one of the name can be what
     // is left of the move.
-    let at = settle(svc, Startable::main(hosted.clone()))?;
-    let name = hosted.host().session().clone();
-    let occupant: Occupant = match tenancy(svc, &Site::Main(hosted))? {
-        Tenancy::Theirs { at } => return Err(Error::Taken { name, path: at }),
-        Tenancy::Ours(session) => session.into(),
-        Tenancy::Unplaced(session) => session.into(),
-        Tenancy::Vacant(vacancy) => vacancy.into(),
+    let at = settle(svc, Startable::main(hosted))?;
+    open(svc, &at, harness)
+}
+
+/// Joins the session of `at` when it is running, whatever harness it runs,
+/// else starts it with its recorded harness, or `harness` when it has none.
+fn open(svc: Services<'_>, at: &Settled, harness: &dyn Harness) -> Result<Launch> {
+    let launch = match occupant(svc, &at.at().site())?.presence() {
+        Some(Presence::Live) => {
+            let cwd = Some(at.at().cwd().to_path_buf());
+            join_in(svc, &at.at().name(), None, cwd)?
+        }
+        Some(Presence::Exited) | None => start_settled(svc, at, harness, None)?,
     };
-    let launch = match (occupant.presence(), switch) {
-        (Some(Presence::Live), RepoSwitch::Keep) => {
-            join_in(svc, &name, None, Some(repo.path().to_path_buf()))?
-        }
-        (Some(Presence::Exited) | None, RepoSwitch::Keep) => {
-            start_settled(svc, &at, harness, None)?
-        }
-        (presence, RepoSwitch::Switch) => {
-            let before = OwnRecord::read(svc, at.at())?;
-            let same = before
-                .get()
-                .is_some_and(|record| record.harness() == harness.id());
-            if same {
-                if presence == Some(Presence::Live) {
-                    join_in(svc, &name, None, Some(repo.path().to_path_buf()))?
-                } else {
-                    start_settled(svc, &at, harness, None)?
-                }
-            } else {
-                switch_harness_in_place(
-                    svc,
-                    &at,
-                    &before,
-                    occupant.session(),
-                    harness,
-                    None,
-                    crate::handoff::SwitchMode::Transfer,
-                )?
-            }
-        }
-    };
-    svc.store.list_repo(repo)?;
+    list_main(svc, at.at())?;
     Ok(launch)
 }
 
-fn switch_harness_in_place(
-    svc: Services<'_>,
-    at: &Settled,
-    before: &OwnRecord,
-    session: Option<SessionInfo>,
-    harness: &dyn Harness,
-    model: Option<&crate::names::ModelName>,
-    mode: crate::handoff::SwitchMode,
-) -> Result<Launch> {
-    let name = at.at().name();
-    let installed = Installed::find(harness)?;
-    if let Some(session) = session {
-        match ToStop::of(&session, svc.own) {
-            ToStop::Kill(running) => {
-                svc.host.kill(&running)?;
-                if !Patience::SETTLE.wait(|| Ok(!is_live(svc, &name)?))? {
-                    return Err(Error::Lingers(name));
-                }
-            }
-            ToStop::Caller => return Err(Error::OwnSession(name)),
-            ToStop::Nothing => {
-                if is_live(svc, &name)? {
-                    return Err(Error::Lingers(name));
-                }
-            }
-        }
-    } else if is_live(svc, &name)? {
-        return Err(Error::Lingers(name));
+/// Lists the repo when `at` is its main checkout, so it stays shown once the
+/// session is gone.
+fn list_main(svc: Services<'_>, at: &Startable) -> Result<()> {
+    if let Site::Main(repo) = at.site() {
+        svc.store.list_repo(repo.root())?;
     }
-    let has_repo = at.at().has_repo();
-    let preserved_task = before.get().and_then(AgentRecord::task).cloned();
-    let mut handoff_prompt = None;
-    if let Some(old_harness) = before
-        .get()
-        .and_then(|record| svc.harnesses.get(record.harness()))
-    {
-        let own = OwnConversation::of(svc.store, &name)?;
-        restart::clear(
-            &name,
-            old_harness.label(),
-            || Ok(old_harness.survivor(Some(at.at().cwd()), &own)?),
-            Patience::SETTLE,
-        )?;
-        if mode == crate::handoff::SwitchMode::Transfer {
-            match old_harness.conversation(at.at().cwd(), &own) {
-                Ok(Some(history)) => {
-                    let saved_to = save_handoff(svc, &name, old_harness.label(), &history);
-                    handoff_prompt = crate::handoff::prompt(
-                        old_harness.label(),
-                        &history,
-                        saved_to.as_deref(),
-                        has_repo,
-                    );
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    svc.store.note(&format!(
-                        "{name}: couldn't read {} conversation for handoff: {e}",
-                        old_harness.label()
-                    ));
-                }
-            }
-        }
-    }
-    let fresh = match handoff_prompt {
-        Some(prompt) => AgentRecord::new(harness.id().clone(), Some(prompt)),
-        None => AgentRecord::new(harness.id().clone(), None).resume_latest(),
-    }
-    .with_task(preserved_task)
-    .with_model(model.cloned());
-    recorded::replace(svc, at.at(), before, fresh)?;
-    start_found(svc, at, installed, None)
+    Ok(())
 }
 
-fn save_handoff(
-    svc: Services<'_>,
-    name: &SessionName,
-    from_label: &str,
-    history: &crate::ports::ConversationHistory,
-) -> Option<PathBuf> {
-    let scratch = svc
-        .store
-        .scratch(name)
-        .inspect_err(|e| {
-            svc.store
-                .note(&format!("{name}: no scratch directory for handoff: {e}"));
-        })
-        .ok()?;
-    let path = scratch.join("handoff.md");
-    let content = crate::handoff::markdown(from_label, history);
-    if let Err(e) = std::fs::write(&path, content) {
-        svc.store
-            .note(&format!("{name}: couldn't write handoff transcript: {e}"));
-        return None;
+/// The session `site` has. Refused when the one of its name was launched
+/// somewhere else.
+fn occupant(svc: Services<'_>, site: &Site) -> Result<Occupant> {
+    match tenancy(svc, site)? {
+        Tenancy::Theirs { at } => Err(Error::Taken {
+            name: site.name(),
+            path: at,
+        }),
+        Tenancy::Ours(session) => Ok(session.into()),
+        Tenancy::Unplaced(session) => Ok(session.into()),
+        Tenancy::Vacant(vacancy) => Ok(vacancy.into()),
     }
-    Some(path)
 }
 
 /// Attach to the agent whose worktree is `worktree`, starting its session
@@ -1728,17 +1563,22 @@ pub fn exec<T, E: From<Error>>(
     }
 }
 
-/// Drops the pending prompt of `record` once its agent has seen it. If
-/// activity can't be read, the prompt is kept: resending beats losing it.
-fn drop_seen(
-    record: &mut AgentRecord,
-    harness: &dyn Harness,
-    workdir: &Path,
-    own: &OwnConversation,
-) {
-    let seen = record
-        .pending()
-        .and_then(|p| harness.acknowledged(workdir, own, p).ok().flatten());
+/// Drops the pending prompt of `record` once its agent has seen it. A harness
+/// can miss that it did, but one the agent was switched to was launched with
+/// what waited, so anything said to it since means it has. If activity can't be
+/// read, the prompt is kept: resending beats losing it.
+fn drop_seen(svc: Services<'_>, record: &mut AgentRecord, workdir: &Path, own: &OwnConversation) {
+    let harness = svc.harnesses.get(record.harness());
+    let acknowledged = harness
+        .zip(record.pending())
+        .and_then(|(harness, p)| harness.acknowledged(workdir, own, p).ok().flatten());
+    let has_turns = |own: &OwnConversation| {
+        harness.is_some_and(|harness| matches!(harness.conversation(workdir, own), Ok(Some(_))))
+    };
+    let seen = acknowledged.or_else(|| {
+        let used = record.is_new_to_its_harness() && own.was_used(has_turns);
+        used.then(|| Seen::at(SystemTime::now()))
+    });
     if let Some(seen) = seen {
         record.acknowledge(seen);
     }
@@ -1755,8 +1595,8 @@ fn launch_spec(
     let mut record = read.clone().at_home(workdir);
     let Installed(harness) = Installed::find(svc.harness(record.harness())?)?;
     let own = OwnConversation::of(svc.store, name)?;
-    drop_seen(&mut record, harness, workdir, &own);
-    let bootstrap = record.pending().map(|p| &p.prompt);
+    drop_seen(svc, &mut record, workdir, &own);
+    let bootstrap = record.pending().map(PendingPrompt::prompt);
     // A scratch directory that can't be made leaves the system's temporary
     // directory in place rather than stopping the agent.
     let scratch = svc
@@ -1771,7 +1611,7 @@ fn launch_spec(
         session: name,
         workdir,
         conversation: &own,
-        bootstrap,
+        bootstrap: bootstrap.as_ref(),
         report: svc.exe,
         scratch: scratch.as_deref(),
         model: read.model(),
@@ -2049,6 +1889,10 @@ pub use restart::{
 };
 
 mod stop;
+mod switching;
+pub use switching::{
+    Already, Switch, SwitchApproval, SwitchTo, WouldSwitch, plan_repo_switch, plan_switch, switch,
+};
 mod taken;
 use taken::{NewWorktree, StillRunning};
 

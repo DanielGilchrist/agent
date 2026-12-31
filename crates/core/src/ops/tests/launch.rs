@@ -45,6 +45,7 @@ fn a_failed_start_speaks_of_a_prompt_only_when_it_carried_one_of_the_users() {
     assert_eq!(failed(&w, None), bare, "only the intro waits");
     assert_eq!(failed(&w, Some("go")), kept);
     assert_eq!(failed(&w, None), kept, "it still waits");
+    exec_fix(&w);
     w.harnesses.0.active.store(true, Ordering::SeqCst);
     assert_eq!(failed(&w, None), bare, "the agent has seen it");
 }
