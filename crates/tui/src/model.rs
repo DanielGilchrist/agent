@@ -45,9 +45,10 @@ use crate::document::{
     StackKey,
 };
 use crate::folders::{PathField, place_of};
+use crate::in_flight::{InFlight, Underway};
 use crate::keyspec::Sendable;
 use crate::log::Nav;
-use crate::marks::{Broadcast, Bulk, Gathering, Mark, Marks, Removals};
+use crate::marks::{Broadcast, Bulk, Gathering, Mark, Marks};
 use crate::moving::{MoveBox, Moves};
 use crate::output::OutputWatch;
 use crate::palette::Palette;
@@ -1422,7 +1423,7 @@ pub enum AgentStatus {
     Starting {
         since: SystemTime,
     },
-    /// Handed to a thread of its own and not answered yet.
+    /// Handed to a worker and not answered yet.
     Busy(Underway),
     Working {
         doing: Doing,
@@ -1642,8 +1643,7 @@ impl AgentStatus {
 pub enum Reach {
     /// The session this TUI runs in: nothing here can act on it.
     Own,
-    /// A thread of its own has it. Nothing acts on a session about to be
-    /// killed and started again.
+    /// A worker has it. Nothing acts on a session about to be stopped.
     Busy(Underway),
     Other {
         enter: Enter,
@@ -1651,31 +1651,6 @@ pub enum Reach {
         remove: Result<Box<Removable>, Unremovable>,
         restart: Result<Box<Startable>, Unrestartable>,
     },
-}
-
-/// What is being done to an agent that nothing else may be done to until it
-/// is over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Underway {
-    Restarting,
-    Moving,
-}
-
-impl Underway {
-    pub fn says(self) -> &'static str {
-        match self {
-            Self::Restarting => "restarting",
-            Self::Moving => "moving",
-        }
-    }
-
-    /// What `r` says, which would start a restart over.
-    pub fn refuses_restart(self) -> &'static str {
-        match self {
-            Self::Restarting => "already restarting",
-            Self::Moving => "moving",
-        }
-    }
 }
 
 /// Why `r` has nothing to restart.
@@ -1877,17 +1852,13 @@ pub enum Finish {
 }
 
 impl Batch {
-    pub fn add(&mut self, names: impl IntoIterator<Item = SessionName>) {
-        self.pending.extend(names);
-    }
-
-    pub fn restarting(&self, name: &SessionName) -> bool {
-        self.pending.contains(name)
+    pub fn add(&mut self, name: SessionName) {
+        self.pending.push(name);
     }
 
     /// Those that haven't answered.
-    pub fn names(&self) -> Vec<SessionName> {
-        self.pending.clone()
+    pub fn names(&self) -> &[SessionName] {
+        &self.pending
     }
 
     /// Restarts that haven't begun, which quitting drops. The first pending
@@ -1904,8 +1875,9 @@ impl Batch {
         }
     }
 
+    /// Whether it was given any and all have answered.
     pub fn is_done(&self) -> bool {
-        self.pending.is_empty()
+        self.pending.is_empty() && !self.finished.is_empty()
     }
 
     /// What to say while quitting waits for the restart in flight.
@@ -1915,12 +1887,12 @@ impl Batch {
             .map(|name| format!("finishing restart of {}", m.called(name).ongoing()))
     }
 
-    pub fn progress(&self, m: &Model) -> String {
-        let total = self.pending.len() + self.finished.len();
-        match self.pending.first() {
-            Some(name) if total == 1 => format!("restarting {}", m.called(name).ongoing()),
-            _ => format!("restarting {} of {total}…", self.finished.len() + 1),
-        }
+    pub fn progress(&self, m: &Model) -> Option<String> {
+        let name = self.pending.first()?;
+        Some(match self.pending.len() + self.finished.len() {
+            1 => format!("restarting {}", m.called(name).ongoing()),
+            total => format!("restarting {} of {total}…", self.finished.len() + 1),
+        })
     }
 
     /// What the status bar says once every restart has answered. It is an
@@ -2847,10 +2819,7 @@ pub struct Model {
     /// worktree shows up before its session has started, and a second
     /// start from `⏎` would race the first and skip its prompt.
     pub launching: Vec<(Ticket, SessionName)>,
-    /// The restarts in flight, if any.
-    pub restarts: Option<Batch>,
-    pub removals: Option<Removals>,
-    pub moves: Moves,
+    pub in_flight: InFlight,
     /// What was selected before a tab that doesn't list it was cycled
     /// to, restored by the next tab that does unless you moved meanwhile.
     displaced: Option<Cursor>,
@@ -3127,9 +3096,7 @@ impl Model {
             follow: None,
             errand: Errand::default(),
             launching: Vec::new(),
-            restarts: None,
-            removals: None,
-            moves: Moves::default(),
+            in_flight: InFlight::default(),
             displaced: None,
             next_ticket: 0,
             latest_look: None,
@@ -4564,7 +4531,7 @@ impl Model {
                 .count()
                 + usize::from(self.broadcast.holds_work())
                 + usize::from(self.errand.holds_work()),
-            restarts: self.restarts.as_ref().map_or(0, Batch::queued),
+            restarts: self.in_flight.queued_restarts(),
         }
     }
 
@@ -5303,13 +5270,14 @@ impl Model {
     /// and reports through hooks, which is the only way to know when a menu
     /// is open in it.
     pub fn reachable<'a>(&'a self, entry: &'a Entry) -> Result<Reachable<'a>, Unreachable> {
-        let EntryState::Live = entry.state() else {
-            return Err(Unreachable::NotRunning);
-        };
-        match self.reach(entry) {
-            Reach::Own => return Err(Unreachable::Own),
-            Reach::Busy(underway) => return Err(Unreachable::Busy(underway)),
-            Reach::Other { .. } => {}
+        match (self.reach(entry), entry.state()) {
+            (Reach::Busy(underway), _) => return Err(Unreachable::Busy(underway)),
+            (
+                Reach::Own | Reach::Other { .. },
+                EntryState::Exited(_) | EntryState::Idle(_) | EntryState::Unhostable(_),
+            ) => return Err(Unreachable::NotRunning),
+            (Reach::Own, EntryState::Live) => return Err(Unreachable::Own),
+            (Reach::Other { .. }, EntryState::Live) => {}
         }
         self.activity(entry.name()).ok_or(Unreachable::Unreported)?;
         Ok(Reachable { name: entry.name() })
@@ -5992,7 +5960,7 @@ impl Model {
     /// was moved from to its new name, and has the selection follow it
     /// unless it already waits for something else.
     fn follow_moves(&mut self, snapshot: &Snapshot) {
-        for moving in self.moves.all() {
+        for moving in self.in_flight.moves().all() {
             if snapshot.entry(&moving.from).is_some() {
                 continue;
             }
@@ -6164,14 +6132,7 @@ impl Model {
 
     /// What `form` means against the current snapshot.
     pub fn derive(&self, form: &NewAgent) -> Derived {
-        form.derive(
-            self.snapshot(),
-            self.catalogue(),
-            self.own_session.as_ref(),
-            &self.start_dir,
-            self.home.as_deref(),
-            self.name_limit,
-        )
+        form.derive(self)
     }
 
     /// Whether `name` is a pinned agent in the snapshot.
@@ -6364,7 +6325,7 @@ impl Model {
         let waiting = self.needs_you();
         if let (View::NeedsYou(inbox), Load::Ready { snapshot, .. }) = (&mut self.view, &self.load)
         {
-            inbox.admit(waiting, snapshot, &self.moves);
+            inbox.admit(waiting, snapshot, self.in_flight.moves());
             self.reconcile(None);
         }
     }
@@ -6372,12 +6333,9 @@ impl Model {
     /// What the status bar shows: the latest status, or else how the restarts
     /// in flight are going.
     pub fn shown_status(&self) -> Option<(String, StatusKind)> {
-        match (&self.status, &self.restarts) {
-            (Some(status), _) => Some((status.text.clone(), status.kind)),
-            (None, Some(batch)) if !batch.is_done() => {
-                Some((batch.progress(self), StatusKind::Info))
-            }
-            (None, _) => None,
+        match &self.status {
+            Some(status) => Some((status.text.clone(), status.kind)),
+            None => Some((self.in_flight.progress(self)?, StatusKind::Info)),
         }
     }
 
@@ -6391,37 +6349,26 @@ impl Model {
         sentence.says(|name| self.called(name).to_string())
     }
 
-    pub fn restarting(&self, name: &SessionName) -> bool {
-        self.restarts
-            .as_ref()
-            .is_some_and(|batch| batch.restarting(name))
+    pub fn underway(&self, name: &SessionName) -> Option<Underway> {
+        self.in_flight.underway(name)
     }
 
-    pub fn underway(&self, name: &SessionName) -> Option<Underway> {
-        if self.restarting(name) {
-            Some(Underway::Restarting)
-        } else if self.moves.names().any(|moving| moving == name) {
-            Some(Underway::Moving)
-        } else {
-            None
+    /// What keeps `name` from being pinned or unpinned: a pin made now could
+    /// land on the name it leaves.
+    pub fn pin_held(&self, name: &SessionName) -> Option<Underway> {
+        match self.underway(name)? {
+            Underway::Restarting => None,
+            held @ (Underway::Moving | Underway::Removing) => Some(held),
         }
     }
 
     /// Says why nothing was done to `name`.
     pub fn say_busy(&mut self, name: &SessionName, underway: Underway) {
-        let called = self.called(name);
-        self.info(format!("{called} is {}", underway.says()));
+        self.info(self.busy(name, underway));
     }
 
-    /// What to say while quitting waits for what is in flight.
-    pub fn finishing(&self) -> Option<String> {
-        let restarts = self.restarts.as_ref();
-        let restart = restarts.and_then(|batch| batch.finishing(self));
-        let said: Vec<String> = [restart, self.moves.finishing()]
-            .into_iter()
-            .flatten()
-            .collect();
-        (!said.is_empty()).then(|| said.join(" · "))
+    pub fn busy(&self, name: &SessionName, underway: Underway) -> String {
+        format!("{} is {}", self.called(name), underway.refuses())
     }
 
     pub fn info(&mut self, text: impl Into<String>) {
@@ -6612,6 +6559,9 @@ pub enum NameCheck {
     Own,
     /// A repo's main checkout without a session. Start it from the list.
     MainCheckout(AgentName),
+    /// An agent that is being restarted, moved or removed has the name, will
+    /// have it, or is on the branch to check out.
+    Busy(SessionName, Underway),
     /// Something listed has the name in another case.
     OtherCase(SessionName),
     /// Running: ⏎ shows it and types the task in.
@@ -6636,6 +6586,7 @@ impl NameCheck {
         limit: NameLimit,
         snapshot: Option<&Snapshot>,
         own: Option<&SessionName>,
+        in_flight: &InFlight,
     ) -> Self {
         use agent_core::model::EntryKind;
         if text.is_empty() {
@@ -6659,12 +6610,18 @@ impl NameCheck {
         if own == Some(session) {
             return Self::Own;
         }
+        if let Some(underway) = in_flight.underway(session) {
+            return Self::Busy(session.clone(), underway);
+        }
         let Some((_, entry)) = snapshot.and_then(|s| s.entry(session)) else {
-            let namesake = snapshot.and_then(|s| s.namesake(name.as_str()));
-            return match namesake {
-                Some(other) => Self::OtherCase(other.name().clone()),
-                None => Self::Free(name),
-            };
+            if let Some(other) = snapshot.and_then(|s| s.namesake(name.as_str())) {
+                return Self::OtherCase(other.name().clone());
+            }
+            let busy = in_flight.namesake(name.as_str());
+            let busy = busy.and_then(|busy| Some((busy.clone(), in_flight.underway(busy)?)));
+            return busy.map_or(Self::Free(name), |(busy, underway)| {
+                Self::Busy(busy, underway)
+            });
         };
         match (entry.kind(), entry.state()) {
             (_, EntryState::Live) => Self::Live { name },
@@ -6893,6 +6850,7 @@ impl Submission {
             | NameCheck::Invalid(_)
             | NameCheck::Own
             | NameCheck::MainCheckout(_)
+            | NameCheck::Busy(..)
             | NameCheck::OtherCase(_) => return Self::Blocked(Blocked::Name),
         };
         match repo.choice() {
@@ -6942,6 +6900,7 @@ impl Submission {
             | NameCheck::Invalid(_)
             | NameCheck::Own
             | NameCheck::MainCheckout(_)
+            | NameCheck::Busy(..)
             | NameCheck::OtherCase(_) => Self::Blocked(Blocked::Name),
         }
     }
@@ -6976,6 +6935,7 @@ impl Submission {
                 | NameCheck::Invalid(_)
                 | NameCheck::Own
                 | NameCheck::MainCheckout(_)
+                | NameCheck::Busy(..)
                 | NameCheck::OtherCase(_),
                 Ok(_),
             ) => Self::Blocked(Blocked::Name),
@@ -7330,16 +7290,10 @@ impl NewAgent {
         }
     }
 
-    pub fn derive(
-        &self,
-        snapshot: Option<&Snapshot>,
-        catalogue: &[Searched],
-        own: Option<&SessionName>,
-        start_dir: &Path,
-        home: Option<&Path>,
-        limit: NameLimit,
-    ) -> Derived {
+    pub fn derive(&self, m: &Model) -> Derived {
         use agent_core::naming::for_checkout;
+        let (snapshot, catalogue) = (m.snapshot(), m.catalogue());
+        let (own, limit) = (m.own_session.as_ref(), m.name_limit);
         let target = self.task.trim().parse::<Checkout>().ok();
         let suggestion = match &self.kind {
             FormKind::Checkout => target.as_ref().and_then(|target| {
@@ -7363,15 +7317,14 @@ impl NewAgent {
                 source: NameSource::Made,
             }),
             FormKind::New | FormKind::Continue { made: None, .. } => {
-                self.suggest_from_text(snapshot, own, limit)
+                self.suggest_from_text(snapshot, own, limit, &m.in_flight)
             }
         };
         let name = match (self.name.as_str(), &suggestion) {
             ("", Some(suggestion)) => suggestion.name.clone(),
             (typed, _) => typed.to_string(),
         };
-        let check = NameCheck::of(&name, limit, snapshot, own);
-        let mut repo_input = self.parse_repo(start_dir, home);
+        let mut repo_input = self.parse_repo(&m.start_dir, m.home.as_deref());
         // A pull request link names its repo, which wins over the selected
         // one while nothing is typed and exactly one repo has that name.
         if let (FormKind::Checkout, RepoInput::Default(_)) = (&self.kind, &repo_input)
@@ -7380,6 +7333,9 @@ impl NewAgent {
         {
             repo_input = RepoInput::Default(Some(root));
         }
+        let check = self
+            .busy_on_target(m, &repo_input)
+            .unwrap_or_else(|| NameCheck::of(&name, limit, snapshot, own, &m.in_flight));
         let submission = match &self.kind {
             FormKind::New => Submission::of(&check, &self.task, &repo_input),
             // The agent this form made is started as any other that exists.
@@ -7426,11 +7382,37 @@ impl NewAgent {
         }
     }
 
+    /// The agent a checkout would find on its branch, whatever name is typed,
+    /// while that is busy. The branch of a pull request is known once the
+    /// forge answered.
+    fn busy_on_target(&self, m: &Model, repo: &RepoInput) -> Option<NameCheck> {
+        let FormKind::Checkout = self.kind else {
+            return None;
+        };
+        let branch = match self.task.trim().parse().ok()? {
+            Checkout::Branch(branch) => branch,
+            Checkout::PullRequest(pr) => match &self.head {
+                HeadLookup::Found { pr: found, head } if *found == pr => {
+                    head.fetch(pr.number).branch()
+                }
+                _ => return None,
+            },
+        };
+        let Some(RepoChoice::Known(root)) = repo.choice() else {
+            return None;
+        };
+        let repo = m.snapshot()?.repo(&RepoKey::Root(root))?;
+        let on_it = |entry: &&Entry| entry.head().is_some_and(|h| h.branch() == Some(&branch));
+        let name = repo.entries().iter().find(on_it)?.name();
+        Some(NameCheck::Busy(name.clone(), m.underway(name)?))
+    }
+
     fn suggest_from_text(
         &self,
         snapshot: Option<&Snapshot>,
         own: Option<&SessionName>,
         limit: NameLimit,
+        in_flight: &InFlight,
     ) -> Option<NameSuggestion> {
         use agent_core::naming::{Source, Suggestion, suggest};
         let (text, words_of) = self.named_after();
@@ -7462,7 +7444,7 @@ impl NewAgent {
             (None, None) => None,
         }
         .map(|(name, source)| NameSuggestion {
-            name: free_name(&name, limit, snapshot, own),
+            name: free_name(&name, limit, snapshot, own, in_flight),
             source,
         })
     }
@@ -7503,10 +7485,12 @@ fn free_name(
     limit: NameLimit,
     snapshot: Option<&Snapshot>,
     own: Option<&SessionName>,
+    in_flight: &InFlight,
 ) -> String {
     let taken = |name: &str| {
         own.is_some_and(|own| own.as_str().eq_ignore_ascii_case(name))
             || snapshot.is_some_and(|snapshot| snapshot.namesake(name).is_some())
+            || in_flight.namesake(name).is_some()
     };
     if !taken(base.as_str()) {
         return base.to_string();
@@ -7692,7 +7676,13 @@ mod tests {
     fn a_name_taken_in_another_case_is_numbered() {
         let own = "FIX".parse().expect("parses");
         let limit = agent_core::testing::NAME_LIMIT;
-        let name = free_name(&"fix".parse().expect("parses"), limit, None, Some(&own));
+        let name = free_name(
+            &"fix".parse().expect("parses"),
+            limit,
+            None,
+            Some(&own),
+            &InFlight::default(),
+        );
         assert_eq!(name, "fix-2");
     }
 
@@ -7700,7 +7690,13 @@ mod tests {
     fn a_limit_shorter_than_the_numbered_suffix_gives_a_name_instead_of_panicking() {
         let taken: SessionName = "ab".parse().expect("parses");
         let limit = NameLimit::new(std::num::NonZeroUsize::new(1).expect("nonzero"));
-        let name = free_name(&"ab".parse().expect("parses"), limit, None, Some(&taken));
+        let name = free_name(
+            &"ab".parse().expect("parses"),
+            limit,
+            None,
+            Some(&taken),
+            &InFlight::default(),
+        );
         assert_eq!(name, "-2");
     }
 

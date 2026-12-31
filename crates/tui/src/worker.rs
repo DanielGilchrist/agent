@@ -469,8 +469,8 @@ pub enum Job {
     },
     PlanRestarts {
         ticket: Ticket,
-        /// Agents that were restarting or moving when it was asked for, which
-        /// it leaves out.
+        /// Agents that had anything underway when it was asked for, which it
+        /// leaves out.
         busy: Vec<SessionName>,
     },
     Pin(SessionName),
@@ -500,19 +500,26 @@ pub enum Job {
     },
 }
 
+/// Whether a job has the snapshot refreshed, and which goes first.
+enum Refreshes {
+    Never,
+    AfterAnswer,
+    /// What it did shows before it is said to be done.
+    BeforeAnswer,
+}
+
 impl Job {
-    /// Whether the snapshot should be refreshed after this job.
-    fn mutates(&self) -> bool {
+    fn refreshes(&self) -> Refreshes {
         match self {
+            Self::Remove(_) => Refreshes::BeforeAnswer,
             Self::Start { .. }
             | Self::Resurrect { .. }
             | Self::Launch { .. }
             | Self::Switch { .. }
             | Self::Kill(_)
-            | Self::Remove(_)
             | Self::Pin(_)
             | Self::Unpin(_)
-            | Self::ListRepo(_) => true,
+            | Self::ListRepo(_) => Refreshes::AfterAnswer,
             Self::PlanRemoval { .. }
             | Self::PlanMove { .. }
             | Self::PlanRestart { .. }
@@ -532,7 +539,7 @@ impl Job {
             | Self::PasteImage { .. }
             | Self::Run { .. }
             | Self::DetectHarnesses { .. }
-            | Self::SetDefaultHarness { .. } => false,
+            | Self::SetDefaultHarness { .. } => Refreshes::Never,
         }
     }
 }
@@ -592,7 +599,8 @@ pub struct Workers {
     pull_checks: Arc<PullChecksReader>,
     range_changes: Arc<RangeChangesReader>,
     lookouts: Lookouts,
-    pub refresh: Sender<()>,
+    /// Each may bring what to send once the snapshot was.
+    pub refresh: Sender<Option<Msg>>,
     msgs: Sender<Msg>,
 }
 
@@ -1524,23 +1532,24 @@ pub fn spawn(
     }
 }
 
-/// Refreshes the snapshot when asked, coalescing requests, and passes on what
-/// the harnesses reported in between. A refresh has the catalogue read again,
-/// and goes by the last one read.
+/// Refreshes the snapshot when asked, coalescing requests, then sends what they
+/// brought, and passes on what the harnesses reported in between. A refresh has
+/// the catalogue read again, and goes by the last one read.
 fn spawn_refresher(
     backend: Arc<Backend>,
     snapshots: Arc<Snapshots>,
     cataloguer: &Cataloguer,
     msgs: Sender<Msg>,
-) -> Sender<()> {
+) -> Sender<Option<Msg>> {
     let (asks, latest) = (cataloguer.asks.sender(), Arc::clone(&cataloguer.latest));
-    let (refresh, refresh_rx) = mpsc::channel::<()>();
+    let (refresh, refresh_rx) = mpsc::channel::<Option<Msg>>();
     thread::spawn(move || {
         let mut heard = HashMap::new();
         loop {
             let msg = match refresh_rx.recv_timeout(ACTIVITY_POLL) {
-                Ok(()) => {
-                    refresh_rx.try_iter().for_each(drop);
+                Ok(first) => {
+                    let asked = std::iter::once(first).chain(refresh_rx.try_iter());
+                    let brought: Vec<Msg> = asked.flatten().collect();
                     if let Some(asks) = Weak::upgrade(&asks) {
                         let _ = asks.send(Ask::Reread);
                     }
@@ -1548,6 +1557,9 @@ fn spawn_refresher(
                     let latest = latest.unwrap_or_else(PoisonError::into_inner).clone();
                     if snapshots.refresh(latest.as_deref()).is_err() {
                         return;
+                    }
+                    for msg in brought {
+                        let _ = msgs.send(msg);
                     }
                     continue;
                 }
@@ -1713,17 +1725,24 @@ fn spawn_cataloguer(
 
 /// The one queue every [`Job`] goes through: they run one at a time in the
 /// order sent, so what the user did first reaches an agent first.
-fn spawn_job_queue(backend: Arc<Backend>, msgs: Sender<Msg>, after: Sender<()>) -> Lane<Job> {
+fn spawn_job_queue(
+    backend: Arc<Backend>,
+    msgs: Sender<Msg>,
+    refresh: Sender<Option<Msg>>,
+) -> Lane<Job> {
     Lane::new(move |jobs: Receiver<Job>| {
         for job in jobs {
-            let mutates = job.mutates();
-            if let Some(msg) = run(&backend, job, &msgs)
-                && msgs.send(msg).is_err()
-            {
+            let refreshes = job.refreshes();
+            let answer = run(&backend, job, &msgs);
+            if let Refreshes::BeforeAnswer = refreshes {
+                let _ = refresh.send(answer);
+                continue;
+            }
+            if answer.is_some_and(|msg| msgs.send(msg).is_err()) {
                 return;
             }
-            if mutates {
-                let _ = after.send(());
+            if let Refreshes::AfterAnswer = refreshes {
+                let _ = refresh.send(None);
             }
         }
     })
@@ -2828,11 +2847,11 @@ mod tests {
                 answer.expect("an answer")
             };
             let pins = || backend.store.pinned().expect("reads").len();
-            refresh.send(()).expect("sent");
+            refresh.send(None).expect("sent");
             let first = [next(), next()];
             assert!(first.iter().any(|msg| matches!(msg, Msg::Catalogue { .. })));
             assert_eq!(pins(), 1, "before one was read");
-            refresh.send(()).expect("sent");
+            refresh.send(None).expect("sent");
             assert!(matches!(next(), Msg::Snapshot(Ok(_))));
             assert_eq!(pins(), kept, "{source}");
         }
@@ -2975,7 +2994,7 @@ mod tests {
         let (msgs, replies) = mpsc::channel();
         let sources = Sources::default();
         let workers = spawn(Arc::clone(&backend), sources, Some(home), msgs);
-        workers.refresh.send(()).expect("sent");
+        workers.refresh.send(None).expect("sent");
         workers.add_source(new_source(dir.path()));
         drop(replies);
         drop(workers);
@@ -3073,6 +3092,28 @@ mod tests {
         drop(workers);
         let moved = |msg: Msg| matches!(msg, Msg::Moved { result: Ok(_), .. });
         assert!(replies.try_iter().any(moved) && to.is_dir());
+    }
+
+    #[test]
+    fn a_removed_agent_is_off_the_list_before_it_is_said_to_be_removed() {
+        let world = agent_core::testing::World::new();
+        world.own_folder("stats");
+        let plan = crate::fixtures::planned_removal(&world, "stats");
+        let approved = plan.approve().expect("nothing would be lost");
+        let (backend, _dir) = world.into_backend();
+        let (msgs, replies) = mpsc::channel();
+        let workers = spawn(Arc::new(backend), Sources::default(), None, msgs);
+        workers.jobs.send(Job::Remove(approved)).expect("sent");
+        let mut answers = std::iter::from_fn(|| replies.recv_timeout(PATIENCE).ok())
+            .filter(|msg| matches!(msg, Msg::Snapshot(_) | Msg::Removed { .. }));
+        let Some(Msg::Snapshot(Ok((listed, _)))) = answers.next() else {
+            panic!("a snapshot comes first");
+        };
+        assert!(listed.entry(&"stats".parse().expect("a name")).is_none());
+        assert!(matches!(
+            answers.next(),
+            Some(Msg::Removed { result: Ok(_), .. })
+        ));
     }
 
     #[test]

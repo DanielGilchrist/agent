@@ -4,6 +4,7 @@ mod document;
 mod folders;
 mod hint;
 mod icons;
+mod in_flight;
 mod keymap;
 mod keyspec;
 mod log;
@@ -361,7 +362,7 @@ impl Runtime {
         let (input, input_ctl) = mpsc::channel();
         spawn_input(msgs.clone(), input_ctl);
         let workers = worker::spawn(Arc::clone(&backend), sources, home, msgs);
-        let _ = workers.refresh.send(());
+        let _ = workers.refresh.send(None);
         let (colours, palette) = terminal_colours;
         let rt = Self {
             backend,
@@ -1042,7 +1043,7 @@ fn event_loop(
         }
         if let Flow::Quit = rt.apply(&mut m, terminal, effects)? {
             let _ = icon_renderer.clear(terminal.backend_mut());
-            if let Some(finishing) = m.finishing() {
+            if let Some(finishing) = m.in_flight.finishing(&m) {
                 m.info(finishing);
                 let _ = view::paint(terminal, &mut m, &[])?;
             }
@@ -1059,7 +1060,7 @@ fn event_loop(
             last_refresh = m.clock.mono();
             rt.workers
                 .refresh
-                .send(())
+                .send(None)
                 .ok()
                 .context("the refresh worker stopped")?;
             if let Some(look) = update::recheck_elsewhere(&mut m) {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::fixtures::{fleet_doing, planned_move};
-use crate::model::{AgentStatus, Mention, Underway};
+use crate::in_flight::Underway;
+use crate::model::{AgentStatus, Mention};
 use crate::moving::{MoveBox, Stage};
 use crate::worker::{Move, Moved};
 use agent_core::ops::MovePlan;
@@ -220,7 +221,7 @@ fn escape_goes_back_a_stage_with_the_text_and_a_late_plan_is_dropped() {
     press(&mut m, KeyCode::Esc);
     assert!(matches!(m.overlay, Overlay::None));
     planned(&mut m, ticket);
-    assert!(matches!(m.overlay, Overlay::None) && m.moves.all().is_empty());
+    assert!(matches!(m.overlay, Overlay::None) && m.in_flight.moves().all().is_empty());
 }
 
 #[test]
@@ -398,17 +399,21 @@ fn two_moves_are_answered_apart_and_quitting_says_what_it_waits_for() {
     m.set_cursor(Cursor::Entry(name(OLD)));
     let first = begin(&mut m);
     assert_eq!(
-        m.moves.finishing().as_deref(),
+        m.in_flight.finishing(&m).as_deref(),
         Some("finishing move of pull stats…")
     );
     let second = m.ticket();
-    m.moves.add(crate::moving::Moving {
+    let moving = crate::moving::Moving {
         from: name("ical"),
         to: name("parser"),
         called: Mention::Title("parse ical".into()),
         ticket: second,
-    });
-    assert_eq!(m.moves.finishing().as_deref(), Some("finishing 2 moves…"));
+    };
+    m.in_flight.start_move(moving).expect("idle");
+    assert_eq!(
+        m.in_flight.finishing(&m).as_deref(),
+        Some("finishing 2 moves…")
+    );
     answer(&mut m, first, Err(Cause::message("disk full".into())));
     assert_eq!(said(&m).0, "pull stats: disk full");
     assert_eq!(m.underway(&name("ical")), Some(Underway::Moving));
@@ -574,16 +579,15 @@ fn a_key_ends_the_wait_for_its_new_row() {
 }
 
 #[test]
-fn an_agent_being_removed_is_not_moved() {
+fn a_move_to_a_name_that_became_busy_is_refused_in_the_box_with_that_name() {
     let mut m = selected();
-    m.removals.get_or_insert_with(Default::default).add(
-        name(OLD),
-        Mention::Title(TASK.into()),
-        crate::marks::Mark::Unmarked,
-    );
-    press(&mut m, KeyCode::Char('M'));
-    assert!(matches!(m.overlay, Overlay::None));
-    assert_eq!(said(&m).0, "pull stats is being removed");
+    let (_, ticket) = check(&mut m, NEW);
+    planned(&mut m, ticket);
+    m.in_flight.restart(name(NEW)).expect("idle");
+    assert!(press(&mut m, KeyCode::Enter).is_empty());
+    assert_eq!(refusal(&m).as_deref(), Some("stats is restarting"));
+    assert_eq!(open_box(&m).text.as_str(), NEW);
+    assert_eq!(m.underway(&name(OLD)), None);
 }
 
 #[test]
@@ -626,11 +630,9 @@ fn a_name_alone_goes_where_the_listed_repos_are_not_where_sessions_run() {
 fn quitting_names_a_restart_and_a_move_that_are_both_in_flight() {
     let mut m = selected();
     begin(&mut m);
-    let mut batch = crate::model::Batch::default();
-    batch.add([name("payroll-fix-3")]);
-    m.restarts = Some(batch);
+    m.in_flight.restart(name("payroll-fix-3")).expect("idle");
     assert_eq!(
-        m.finishing().as_deref(),
+        m.in_flight.finishing(&m).as_deref(),
         Some("finishing restart of payroll-fix-3… · finishing move of pull stats…")
     );
 }

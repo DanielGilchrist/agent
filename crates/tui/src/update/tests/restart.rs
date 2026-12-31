@@ -1,6 +1,7 @@
 use super::*;
 use crate::fixtures::{fleet, in_nvim, restart_approval, restart_fleet};
-use crate::model::{AgentStatus, Finish, Planning, Reach, StatusKind, Underway, Unsent};
+use crate::in_flight::Underway;
+use crate::model::{AgentStatus, Finish, Planning, Reach, StatusKind, Unsent};
 use agent_core::activity::Busy;
 use agent_core::ops::{End, Interrupts, Stops};
 use agent_core::ports::SurvivorState;
@@ -101,7 +102,7 @@ fn a_busy_agent_is_confirmed_and_n_leaves_it_alone() {
     );
     assert!(press(&mut m, 'n').is_empty());
     assert!(matches!(m.overlay, Overlay::None));
-    assert!(m.restarts.is_none());
+    assert!(m.in_flight.names().next().is_none());
 }
 
 #[test]
@@ -116,7 +117,7 @@ fn y_restarts_a_busy_agent_and_drops_the_pane_that_showed_it() {
         m.pane.session().is_none(),
         "the old client is dropped before its session is killed"
     );
-    assert!(m.restarting(&name(AGENT)));
+    assert!(m.underway(&name(AGENT)).is_some());
 }
 
 #[test]
@@ -146,7 +147,7 @@ fn a_plan_answering_a_cancelled_or_replaced_request_is_ignored() {
         },
     );
     assert!(late.is_empty());
-    assert!(m.restarts.is_none() && matches!(m.overlay, Overlay::None));
+    assert!(m.in_flight.names().next().is_none() && matches!(m.overlay, Overlay::None));
 
     press(&mut m, 'r');
     let replaced = planning_ticket(&m, &Planning::Restart(name(AGENT)));
@@ -158,7 +159,7 @@ fn a_plan_answering_a_cancelled_or_replaced_request_is_ignored() {
             result: Ok(restart_approval(&World::new(), AGENT, Doing::Idle)),
         },
     );
-    assert!(stale.is_empty() && m.restarts.is_none());
+    assert!(stale.is_empty() && m.in_flight.names().next().is_none());
     assert!(
         matches!(m.overlay, Overlay::Planning { ticket, .. } if ticket == replaced),
         "still waiting for its own answer"
@@ -277,7 +278,7 @@ fn i_restarts_only_the_idle_agents_and_is_not_offered_when_none_is_busy() {
         "i isn't offered"
     );
     assert!(press(&mut calm, 'n').is_empty());
-    assert!(calm.restarts.is_none());
+    assert!(calm.in_flight.names().next().is_none());
 }
 
 #[test]
@@ -324,9 +325,9 @@ fn progress_is_read_from_the_batch_and_the_summary_replaces_it_when_the_last_ans
         m.shown_status().map(|s| s.0),
         Some("restarting 2 of 2…".into())
     );
-    assert!(m.restarting(&name("two")) && !m.restarting(&name("one")));
+    assert!(m.underway(&name("two")).is_some() && m.underway(&name("one")).is_none());
     restarted(&mut m, "two", done(End::Started));
-    assert!(m.restarts.is_none());
+    assert!(m.in_flight.names().next().is_none());
     assert_eq!(
         m.status.as_ref().map(|s| s.text.as_str()),
         Some("restarted 2")
@@ -398,11 +399,7 @@ fn a_restarted_agent_that_is_selected_is_previewed_and_another_is_not() {
     press(&mut elsewhere, 'r');
     planned(&mut elsewhere, &World::new(), Doing::Idle);
     let other = name("rate-limit-1");
-    elsewhere
-        .restarts
-        .as_mut()
-        .expect("batch")
-        .add([other.clone()]);
+    elsewhere.in_flight.restart(other.clone()).expect("idle");
     elsewhere.set_cursor(Cursor::Entry(other.clone()));
     elsewhere.preview_at = None;
     restarted(&mut elsewhere, AGENT, done(End::Started));
@@ -581,7 +578,7 @@ fn an_idle_agent_running_commands_is_confirmed_instead_of_restarted_at_once() {
         Some(1)
     );
     assert!(
-        m.restarts.is_none(),
+        m.in_flight.names().next().is_none(),
         "nothing restarts before the user says"
     );
     assert_eq!(restarts_in(&press(&mut m, 'y')), [AGENT]);
@@ -619,7 +616,7 @@ fn a_restart_skipped_for_a_new_command_says_which_one() {
         .cloned()
         .expect("it would stop its command");
     let mut batch = crate::model::Batch::default();
-    batch.add([name("two")]);
+    batch.add(name("two"));
     batch.answer(&name("two"), Finish::Skipped(stops));
     let m = selected();
     assert_eq!(
