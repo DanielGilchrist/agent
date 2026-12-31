@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_core::model::{Called, Entry, EntryKind, Repo};
@@ -382,9 +383,9 @@ impl ForgeIndex {
         self.as_enabled_mut()?.answered(root, now, result)
     }
 
-    pub fn all_for_repo(&self, root: &RepoRoot) -> &[BranchPullRequest] {
+    pub fn all_for_repo(&self, root: &RepoRoot) -> Arc<[BranchPullRequest]> {
         self.as_enabled()
-            .map_or(&[], |pulls| pulls.all_for_repo(root))
+            .map_or_else(Arc::default, |pulls| pulls.all_for_repo(root))
     }
 
     pub fn unlisted(&self, root: &RepoRoot) -> Option<Unlisted> {
@@ -399,6 +400,11 @@ impl ForgeIndex {
 
     pub fn for_branch(&self, root: &RepoRoot, branch: &BranchName) -> Option<&BranchPullRequest> {
         self.as_enabled()?.for_branch(root, branch)
+    }
+
+    pub fn has_none_for(&self, root: &RepoRoot, branch: &BranchName) -> bool {
+        self.as_enabled()
+            .is_some_and(|pulls| pulls.has_none_for(root, branch))
     }
 
     pub fn find(&self, pr: &PullRequest) -> Option<(&RepoRoot, &BranchPullRequest)> {
@@ -431,9 +437,16 @@ enum Listing {
 #[derive(Debug)]
 struct Listed {
     at: Instant,
-    /// The branches the answer is about.
-    branches: BTreeSet<BranchName>,
-    found: Result<Vec<BranchPullRequest>, Unlisted>,
+    /// The branches last asked about, whether or not that was answered.
+    asked: BTreeSet<BranchName>,
+    answer: Result<Answer, Unlisted>,
+}
+
+/// A failed ask leaves the last one that found any.
+#[derive(Debug)]
+struct Answer {
+    about: BTreeSet<BranchName>,
+    found: Arc<[BranchPullRequest]>,
 }
 
 impl Listing {
@@ -444,11 +457,12 @@ impl Listing {
         }
     }
 
+    fn answer(&self) -> Option<&Answer> {
+        self.listed()?.answer.as_ref().ok()
+    }
+
     fn found(&self) -> &[BranchPullRequest] {
-        match self.listed().map(|l| &l.found) {
-            Some(Ok(found)) => found,
-            Some(Err(_)) | None => &[],
-        }
+        self.answer().map_or(&[], |answer| &answer.found)
     }
 }
 
@@ -482,7 +496,7 @@ impl PullIndex {
                 None => true,
                 Some(Listing::Asking { .. }) => false,
                 Some(Listing::Listed(listed)) => {
-                    now >= listed.at + max_age || listed.branches != ask.branches
+                    now >= listed.at + max_age || listed.asked != ask.branches
                 }
             };
             if stale {
@@ -516,11 +530,15 @@ impl PullIndex {
         let Some(Listing::Asking { branches, last }) = self.repos.remove(&root) else {
             return None;
         };
-        let (found, failed) = match result {
-            Ok(found) => (Ok(found), None),
+        let (answer, failed) = match result {
+            Ok(found) => {
+                let about = branches.clone();
+                let found = found.into();
+                (Ok(Answer { about, found }), None)
+            }
             Err(failed) => {
-                let kept = match last.map(|l| l.found) {
-                    Some(Ok(prev)) if !prev.is_empty() => Ok(prev),
+                let kept = match last.map(|l| l.answer) {
+                    Some(Ok(prev)) if !prev.found.is_empty() => Ok(prev),
                     _ => Err(failed.kind),
                 };
                 (kept, self.told.insert(failed.kind).then_some(failed))
@@ -530,16 +548,25 @@ impl PullIndex {
             root,
             Listing::Listed(Listed {
                 at: now,
-                branches,
-                found,
+                asked: branches,
+                answer,
             }),
         );
         failed
     }
 
     /// Every pull request known for `root`.
-    pub fn all_for_repo(&self, root: &RepoRoot) -> &[BranchPullRequest] {
-        self.repos.get(root).map_or(&[], Listing::found)
+    pub fn all_for_repo(&self, root: &RepoRoot) -> Arc<[BranchPullRequest]> {
+        let answer = self.repos.get(root).and_then(Listing::answer);
+        answer.map_or_else(Arc::default, |answer| answer.found.clone())
+    }
+
+    /// Whether the forge answered about `branch` and has no pull request from
+    /// it.
+    pub fn has_none_for(&self, root: &RepoRoot, branch: &BranchName) -> bool {
+        let answer = self.repos.get(root).and_then(Listing::answer);
+        answer.is_some_and(|answer| answer.about.contains(branch))
+            && self.for_branch(root, branch).is_none()
     }
 
     /// Why `root`'s pull requests are unavailable, when the latest check failed
@@ -548,7 +575,7 @@ impl PullIndex {
         self.repos
             .get(root)?
             .listed()?
-            .found
+            .answer
             .as_ref()
             .err()
             .copied()
@@ -694,6 +721,29 @@ mod tests {
         assert_eq!(best(titled(), "prs"), Some(SearchField::Title));
         assert_eq!(best(about("count", ""), "count"), Some(SearchField::Title));
         assert!(SearchField::Title.rank() < SearchField::Typed.rank());
+    }
+
+    #[test]
+    fn a_failed_ask_says_nothing_of_the_branches_it_added() {
+        let mut pulls = PullIndex::default();
+        let root = RepoRoot::new("/r/api".into()).expect("absolute");
+        let now = Instant::now();
+        let [fix, tidy, base] = ["fix", "tidy", "base"].map(|b| b.parse().expect("parses"));
+        let mut ask = |branches: &[&BranchName], result| {
+            let branches = branches.iter().copied().cloned().collect();
+            let repo = root.clone();
+            let _ = pulls.due([PullAsk { repo, branches }], now, Duration::ZERO);
+            pulls.answered(root.clone(), now, result);
+            [&fix, &tidy, &base].map(|b| pulls.has_none_for(&root, b))
+        };
+        let found = vec![open(1, "fix", "t")];
+        assert_eq!(ask(&[&fix, &tidy], Ok(found)), [false, true, false]);
+        let failed = Unavailable {
+            kind: Unlisted::Unreachable,
+            cause: Cause::message("offline".into()),
+        };
+        let after = ask(&[&fix, &tidy, &base], Err(failed));
+        assert_eq!(after, [false, true, false]);
     }
 
     #[test]

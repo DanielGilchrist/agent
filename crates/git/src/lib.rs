@@ -397,7 +397,7 @@ fn parse_pull_request_node(node: &Value) -> Result<BranchPullRequest, String> {
             Maturity::Ready
         }),
         "MERGED" => PullRequestState::Merged(parse_head_since(node, &head_sha)?),
-        "CLOSED" => PullRequestState::Closed,
+        "CLOSED" => PullRequestState::Closed(parse_head_since(node, &head_sha)?),
         other => return Err(format!("unknown pull request state {other:?}")),
     };
     let base = node
@@ -447,9 +447,9 @@ fn parse_pull_request_node(node: &Value) -> Result<BranchPullRequest, String> {
     })
 }
 
-/// Where the head branch of the merged pull request `node` is now, which was
-/// at `merged`.
-fn parse_head_since(node: &Value, merged: &CommitSha) -> Result<HeadSince, String> {
+/// Where the head branch of the pull request `node` is now, which was at
+/// `ended` when it was merged or closed.
+fn parse_head_since(node: &Value, ended: &CommitSha) -> Result<HeadSince, String> {
     let head = node
         .get("headRef")
         .ok_or_else(|| format!("expected headRef in {node}"))?;
@@ -462,7 +462,7 @@ fn parse_head_since(node: &Value, merged: &CommitSha) -> Result<HeadSince, Strin
         .ok_or_else(|| format!("expected the head's commit in {node}"))?
         .parse()
         .map_err(|e| format!("{e}"))?;
-    Ok(if now == *merged {
+    Ok(if now == *ended {
         HeadSince::Unmoved
     } else {
         HeadSince::Moved
@@ -2006,7 +2006,7 @@ mod tests {
             got,
             [
                 (10, PullRequestState::Open(Maturity::Ready)),
-                (31, PullRequestState::Closed),
+                (31, PullRequestState::Closed(HeadSince::Gone)),
             ],
             "with none open, the newest"
         );
@@ -2028,7 +2028,7 @@ mod tests {
             "b1":{"nodes":[{
                 "number":42,"title":"Old draft","url":"https://github.com/acme/api/pull/42",
                 "state":"CLOSED","isDraft":true,"isCrossRepository":false,
-                "headRefName":"feat/old","headRefOid":"b200000000000000000000000000000000000000","baseRefName":"main",
+                "headRefName":"feat/old","headRef":null,"headRefOid":"b200000000000000000000000000000000000000","baseRefName":"main",
                 "reviewDecision":null,
                 "commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}
             }]}
@@ -2043,7 +2043,7 @@ mod tests {
         assert_eq!(found[0].checks, Some(ChecksRollup::Failing));
         assert_eq!(
             found[1].state,
-            PullRequestState::Closed,
+            PullRequestState::Closed(HeadSince::Gone),
             "closed draft stays Closed"
         );
         assert_eq!(found[1].checks, None);
@@ -2239,9 +2239,9 @@ mod tests {
     }
 
     #[test]
-    fn a_merged_pull_request_says_where_its_head_branch_is_now() {
-        let merged = |head: &str| {
-            let node = node(7, "fix", "MERGED", false);
+    fn a_pull_request_that_ended_says_where_its_head_branch_is_now() {
+        let state = |state: &str, head: &str| {
+            let node = node(7, "fix", state, false);
             let text = node.replace(r#""headRef":null"#, head);
             let node: Value = serde_json::from_str(&text).expect("JSON");
             parse_pull_request_node(&node).map(|pull| pull.state)
@@ -2252,10 +2252,13 @@ mod tests {
             (at("7"), HeadSince::Unmoved),
             (at("8"), HeadSince::Moved),
         ] {
-            assert_eq!(merged(&head), Ok(PullRequestState::Merged(since)), "{head}");
+            let merged = Ok(PullRequestState::Merged(since));
+            assert_eq!(state("MERGED", &head), merged, "{head}");
+            let closed = Ok(PullRequestState::Closed(since));
+            assert_eq!(state("CLOSED", &head), closed, "{head}");
         }
-        assert!(merged(r#""other":null"#).is_err());
-        assert!(merged(r#""headRef":{"target":{}}"#).is_err());
+        assert!(state("CLOSED", r#""other":null"#).is_err());
+        assert!(state("MERGED", r#""headRef":{"target":{}}"#).is_err());
     }
 
     #[test]

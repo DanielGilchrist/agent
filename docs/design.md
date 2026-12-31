@@ -22,7 +22,7 @@ Three panels are stacked on the left and one fills the right.
 |---|---|
 | [1] | The agents, in four tabs: inbox, all agents by repo, one repo, pinned |
 | [2] | The selected agent's activity, subagents and background commands, in two tabs: activity and commands |
-| [3] | Its git work, in three tabs: files (uncommitted working-tree files), branches (owned branches, stacks and pull requests) and commits (live git log). In branches or commits, `⏎` drills into that target's changed file tree (`[3] ← <target>`) and `Esc` or `Backspace` pops back; `0` focuses [0]. An agent with no repo has none |
+| [3] | Its git work, in three tabs: files (uncommitted working-tree files), branches (owned branches as they were started from each other, with their pull requests) and commits (live git log). In branches or commits, `⏎` drills into that target's changed file tree (`[3] ← <target>`) and `Esc` or `Backspace` pops back; `0` focuses [0]. An agent with no repo has none |
 | [0] | What the cursor in the focused panel is on: a terminal, an activity, a transcript, a branch inspector, or a diff |
 
 `⏎` stays inside the TUI (never opening an external browser); `o` opens URLs explicitly.
@@ -32,6 +32,8 @@ Three panels are stacked on the left and one fills the right.
 - The panel that has the keys has the accent border, and its selected tab is bold in the accent. The selected tab of any other panel is bold in the default colour, and tabs that aren't selected are dim. All borders are dim while an overlay is open.
 - A panel with nothing to list stays, with one line saying why.
 - A group in [1] that doesn't fit folds until the cursor enters it. One collapsed with `-` stays collapsed until `=` expands it, across restarts of the TUI, and only the row the cursor is on shows in it.
+- [3] Branches is a tree that grows from the trunk. A stack is a straight list under its lowest branch, and arms hang under the name of a branch only where two or more start from it. `*` marks what is checked out. Finished branches (merged or closed) fold into one last row, newest first, but one stays in the tree while something open is on top of it or it is checked out. A branch that an open one is on and that isn't the agent's has a dim row of its own. On it `⏎` says in the status line why it isn't one of the agent's, and [0] says so too.
+- When the branches don't fit, stacks the cursor isn't in fold to `▸ name +1  1!`: the lowest branch, how many are on top of it, then how many need work (`!`) and how many have checks running (`~`), or `✓` when all pass. `-` and `=` fold and expand the stack or the finished branches the cursor is in. The cursor stays on its branch, not its row.
 - The agent's terminal keeps its size whatever [0] shows. Only the window size and the full width keys resize it.
 - The sidebar hides on a narrow screen so the agent gets the width. Everything has to work at 80x24.
 - Boxes are for panels and overlays. Inside them, use space and single rules.
@@ -85,6 +87,7 @@ These sit beside a state and never replace it:
 | `+` | Marked for a bulk action |
 | `#N` | Pull request number with passive state suffix (`!` failing or changes requested, `~` pending, `✓` passing, `(#N)` draft, strikethrough merged or closed, `+K` stack) so it reads with `NO_COLOR` |
 
+- In [3] Branches the mark is `#N` with the same suffix, `#N merged`, `#N closed` or `no PR`, and `not fetched` for one that is neither here nor on origin. The trunk has none. A branch that lost the one under it says how before it: `move` (merged and deleted), `on closed`, `on deleted` (closed and deleted) or `can't compare`. A merged parent that still exists asks for nothing. CI is never in words there.
 - A glyph is one cell wide and needs no Nerd Font.
 - Pull request and CI status is passive: a failing or pending check never marks an agent as needing you or rings the bell, and missing or disabled forge integration stays silent rather than showing an error banner.
 - When agents use more than one harness, terminals that support inline graphics show a 2-cell harness icon beside the state glyph (dimmed when exited or unstarted), and pickers show each harness as `Name (id)` (with icons in the standalone harness picker and switcher). Other terminals and `NO_COLOR` fall back to a 3-letter `[tag]` beside the state glyph with dim brackets (or on the right when the sidebar is narrow).

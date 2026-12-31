@@ -93,6 +93,9 @@ Boundaries:
 - Git facts and uncommitted work are read only in a `Checkout`. The TUI gets one from `Entry::checkout`, which gives none for a session in no repo. The files and diffs of a `DiffRange`, and the log of a `BranchRange`, come from what is committed, so they take a `RepoRoot` and need no checkout of the branch.
 - `Vcs::trunk` is the one answer to which branch is a repo's trunk. When origin's isn't known, `main` and `master` both are.
 - A branch is read against a `BranchBase`, which is made only from a `LocalBranch` or `RemoteBranch` that was found. One with none says why (`Unbased`).
+- How branches are stacked comes only from their pull requests, through `BranchTree::build`, never from the order they are listed in. A round is cut under its first branch by name. The tree of each agent is kept in `Tracked`, built in `settle` when what it is built from changes, and everything reads that one. `BranchTree::list` gives the rows for what is folded and the room there is, and the cursor is kept as a `BranchSpot`, from which `Panel::Changes` gets its row.
+- A branch that an open one is on and that isn't the agent's is a `MissingBranch`, which says why and has no range, so it is shown and can't be drilled into or counted. It is there only under something open. The pull requests of such branches are asked for too, since only they say whether one was merged or closed and what is under it.
+- Only the forge says a branch was deleted (`HeadSince::Gone`), never a ref that is missing. What was on a deleted branch is read against the next one down that wasn't. One that is neither deleted nor here can't be compared with.
 - A restack is asked for only once the merged parent's head was deleted (`MergedParent::Deleted`). A parent that was merged and is still there is only said.
 
 Launching, stopping and removing:

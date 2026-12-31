@@ -35,9 +35,9 @@ use crossterm::event::{
 };
 use ratatui::layout::Position;
 
-use crate::branches::Unbased;
+use crate::branches::{BranchRow, Unbased, Work};
 use crate::cause::Cause;
-use crate::document::{Documents, Key};
+use crate::document::{Documents, Hover, Key};
 use crate::folders::{FieldPress, FolderRead, NoFolders, PathField, choosing, stepped};
 use crate::keymap::Situation;
 use crate::keyspec::Sendable;
@@ -3202,13 +3202,7 @@ fn focus_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
             m.info(Missing::Room.to_string());
         }
         (KeyCode::Char('3'), _) => {
-            let row = if m.changes_drill.is_none() && m.changes_tab == ChangesTab::Branches {
-                m.selected_entry()
-                    .map_or(0, |e| m.selected_branch_index(e, &m.branch_rows(e)))
-            } else {
-                0
-            };
-            m.panel = Panel::Changes { file: row };
+            m.panel = Panel::Changes { file: 0 };
             m.sync_branch_row();
             return Some(request_branch_log(m).into_iter().collect());
         }
@@ -3369,7 +3363,27 @@ fn edit_drilled_item(m: &mut Model) -> Option<Vec<Effect>> {
 fn changes_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
     if !m.changes_lists_files() {
         return match code {
+            KeyCode::Char(c @ ('-' | '=')) if m.changes_tab == ChangesTab::Branches => {
+                let (to, nothing) = match c {
+                    '-' => (Fold::Closed, "nothing to collapse here"),
+                    _ => (Fold::Open, "nothing to expand here"),
+                };
+                match m.branch_fold() {
+                    Some((what, fold)) if fold != to => m.fold_branches(what, to),
+                    Some(_) => {}
+                    None => m.info(nothing),
+                }
+                Some(Vec::new())
+            }
             KeyCode::Enter => {
+                if m.changes_tab == ChangesTab::Branches
+                    && let Some(BranchRow::Stack { .. } | BranchRow::Finished { .. }) =
+                        m.selected_branch_row()
+                    && let Some((what, fold)) = m.branch_fold()
+                {
+                    m.fold_branches(what, fold.toggled());
+                    return Some(Vec::new());
+                }
                 if let Some((repo, range)) = m.drill_into_selected() {
                     return Some(
                         request_range_changes_for(m, repo, range)
@@ -3380,14 +3394,16 @@ fn changes_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
                 if m.changes_drill.is_some() {
                     return Some(Vec::new());
                 }
-                if let Some(crate::document::Hover::Unbased(_, branch, why)) = m.hover() {
-                    m.info(match why {
-                        Unbased::NoBase => format!("{branch} has no base to compare with"),
-                        Unbased::Unfetched(_) => why.to_string(),
-                    });
-                    return Some(Vec::new());
-                }
-                None
+                let why = match m.hover()? {
+                    Hover::Unbased(_, branch, Unbased::NoBase) => {
+                        format!("{branch} has no base to compare with")
+                    }
+                    Hover::Unbased(_, _, why @ Unbased::Unfetched(_)) => why.to_string(),
+                    Hover::Missing(_, missing) => missing.to_string(),
+                    _ => return None,
+                };
+                m.info(why);
+                Some(Vec::new())
             }
             KeyCode::Char('0') if m.hover().is_some() => Some(open_document(m)),
             KeyCode::Char('o') if m.changes_tab == ChangesTab::Branches => Some(open_branch_pr(m)),
@@ -5030,6 +5046,9 @@ fn open_switcher(m: &mut Model) -> Vec<Effect> {
 /// Maximum number of branches queried for pull requests per repo.
 const MAX_PR_BRANCHES: usize = 50;
 
+/// How many more are, of those that open pull requests are onto.
+const MAX_PR_BASES: usize = 20;
+
 /// Asks for each repo's refs once per snapshot, since anything may have made
 /// a branch or fetched one since.
 fn read_repo_refs(m: &mut Model) -> Vec<Effect> {
@@ -5197,38 +5216,21 @@ fn list_pull_requests(m: &mut Model, max_age: Duration) -> Vec<Effect> {
         .iter()
         .filter_map(|r| {
             let repo = r.key().root()?.clone();
-            let mut branches = BTreeSet::new();
-            for entry in r.entries() {
-                if branches.len() >= MAX_PR_BRANCHES {
-                    break;
-                }
-                if let Some(branch) = entry.head().and_then(|h| h.branch()) {
-                    branches.insert(branch.clone());
-                }
-            }
-            for entry in r.entries() {
-                if branches.len() >= MAX_PR_BRANCHES {
-                    break;
-                }
-                if matches!(entry.kind(), EntryKind::Agent { .. })
-                    && let Some(tracked) = m.tracked(entry.name())
-                {
-                    for branch in &tracked.created_branches {
-                        if branches.len() >= MAX_PR_BRANCHES {
-                            break;
-                        }
-                        branches.insert(branch.clone());
-                    }
-                }
-            }
-            if let Some(refs) = m.repo_refs(&repo) {
-                for branch in refs.branches.local.iter().map(LocalBranch::name) {
-                    if branches.len() >= MAX_PR_BRANCHES {
-                        break;
-                    }
-                    branches.insert(branch.clone());
-                }
-            }
+            let heads = r.entries().iter().filter_map(|e| e.head()?.branch());
+            let agents = r.entries().iter();
+            let created = agents
+                .filter(|e| matches!(e.kind(), EntryKind::Agent { .. }))
+                .filter_map(|e| m.tracked(e.name()))
+                .flat_map(|t| &t.created_branches);
+            let refs = m.repo_refs(&repo).into_iter();
+            let local = refs.flat_map(|refs| refs.branches.local.iter().map(LocalBranch::name));
+            let mut seen = HashSet::new();
+            let agents_first = heads.chain(created).chain(local);
+            let branches: Vec<&BranchName> = agents_first
+                .filter(|branch| seen.insert(*branch))
+                .take(MAX_PR_BRANCHES)
+                .collect();
+            let branches = with_bases(m, &repo, &branches);
             Some(PullAsk { repo, branches })
         })
         .collect();
@@ -5237,6 +5239,32 @@ fn list_pull_requests(m: &mut Model, max_age: Duration) -> Vec<Effect> {
         .into_iter()
         .map(Effect::ListPullRequests)
         .collect()
+}
+
+/// `branches`, and those the open ones are onto, each down to the trunk
+/// before the next. What is under one is only known once it was asked about,
+/// so a chain takes an ask for each, and the limit drops only the last found.
+fn with_bases(m: &Model, repo: &RepoRoot, branches: &[&BranchName]) -> BTreeSet<BranchName> {
+    let mut asked: BTreeSet<BranchName> = branches.iter().copied().cloned().collect();
+    let Some(refs) = m.repo_refs(repo) else {
+        return asked;
+    };
+    let most = asked.len() + MAX_PR_BASES;
+    let pull = |branch: &BranchName| m.pulls.for_branch(repo, branch);
+    let onto = |branch: &BranchName| {
+        let base = pull(branch)?.base.as_ref();
+        base.filter(|base| !refs.trunk.is(base))
+    };
+    let mut followed = HashSet::new();
+    for branch in branches.iter().filter(|b| Work::of(pull(b)) == Work::Open) {
+        let under = std::iter::successors(onto(branch), |base| onto(base));
+        for base in under.take_while(|base| followed.insert(*base)) {
+            if asked.len() < most {
+                asked.insert(base.clone());
+            }
+        }
+    }
+    asked
 }
 
 fn on_pull_requests(
@@ -5256,7 +5284,6 @@ fn on_pull_requests(
             failed.cause.first_line(m)
         ));
     }
-    m.sync_branch_row();
     m.docs.invalidate_layout();
     Vec::new()
 }
@@ -5775,20 +5802,11 @@ fn on_lower_panel(
     }
     let row = row_at(&m.areas.change_rows, mouse.row);
     if !m.changes_lists_files() && m.changes_tab == ChangesTab::Branches {
-        let len = m.selected_entry().map_or(0, |e| m.branch_rows(e).len());
-        if len == 0 {
-            m.panel = Panel::Changes { file: 0 };
-            return Some(Vec::new());
+        m.panel = Panel::Changes { file: 0 };
+        match row {
+            Some(row) => m.set_branch_row(row),
+            None => m.sync_branch_row(),
         }
-        let current = match m.panel.list() {
-            Listed::Changes { file } => file,
-            Listed::Agents | Listed::Agent { .. } => m
-                .selected_entry()
-                .map_or(0, |e| m.selected_branch_index(e, &m.branch_rows(e))),
-        };
-        let chosen = row.unwrap_or(current).min(len - 1);
-        m.panel = Panel::Changes { file: chosen };
-        m.set_branch_row(chosen);
         return Some(Vec::new());
     }
     let file = match m.panel.list() {
@@ -10670,13 +10688,7 @@ mod tests {
             let mut m = stacked_branch_fixture();
             m.changes_tab = ChangesTab::Branches;
             m.panel = Panel::Changes { file: 0 };
-            let (_, entry) = m.selected().expect("selected");
-            let rows = m.branch_rows(entry.expect("an agent"));
-            let child = rows.iter().position(|row| {
-                matches!(row, crate::branches::BranchRow::Branch(b)
-                    if b.name.as_str() == "feature-child")
-            });
-            m.set_branch_row(child.expect("listed"));
+            crate::fixtures::point_at_branch(&mut m, "feature-child");
             let pr = m.selected_branch_pr().expect("a pull request").pr.clone();
             let threads = Partial {
                 read: Vec::new(),
@@ -10782,13 +10794,7 @@ mod tests {
         m.track(&agent).created_branches = vec![child.clone()];
         m.changes_tab = ChangesTab::Branches;
         m.panel = Panel::Changes { file: 0 };
-        let (_, entry) = m.selected().expect("selected");
-        let row = m
-            .branch_rows(entry.expect("an agent"))
-            .iter()
-            .position(|row| matches!(row, crate::branches::BranchRow::Branch(b) if b.name == child))
-            .expect("listed");
-        m.set_branch_row(row);
+        crate::fixtures::point_at_branch(&mut m, "feature-child");
         (m, root)
     }
 
@@ -10880,16 +10886,7 @@ mod tests {
         m.track(&agent).created_branches = vec!["loose".parse().expect("valid")];
         m.changes_tab = ChangesTab::Branches;
         m.panel = Panel::Changes { file: 0 };
-        let (_, entry) = m.selected().expect("selected");
-        let row = m
-            .branch_rows(entry.expect("an agent"))
-            .iter()
-            .position(|row| {
-                matches!(row, crate::branches::BranchRow::Branch(b)
-                    if b.name.as_str() == "loose")
-            })
-            .expect("listed");
-        m.set_branch_row(row);
+        crate::fixtures::point_at_branch(&mut m, "loose");
         assert!(matches!(
             m.hover(),
             Some(crate::document::Hover::Unbased(_, branch, Unbased::NoBase)) if branch.as_str() == "loose"
@@ -10958,19 +10955,15 @@ mod tests {
             "o opens PR in browser"
         );
 
-        // Esc back to [3] Branches, move to non-HEAD branch (row 2), and Enter drills into its files.
+        // Esc back to [3] Branches, move to the branch on top of it, and Enter drills into its files.
         update(&mut m, key(KeyCode::Esc));
         assert!(!m.main_focused());
-        m.set_branch_row(2);
+        crate::fixtures::point_at_branch(&mut m, "feature-child");
         assert!(!m.branch_is_head());
         update(&mut m, key(KeyCode::Enter));
         assert!(matches!(
             m.changes_drill(),
-            Some(ChangesDrill::Range {
-                label,
-                return_row: 2,
-                ..
-            }) if label == "feature-child"
+            Some(ChangesDrill::Range { label, .. }) if label == "feature-child"
         ));
         assert_eq!(m.panel, Panel::Changes { file: 0 });
         assert!(matches!(
@@ -10991,10 +10984,10 @@ mod tests {
             Some("check out feature-child to edit its files")
         );
 
-        // Esc pops drill back to Branches and restores row 2.
+        // Esc pops drill back to Branches on the same row.
         update(&mut m, key(KeyCode::Esc));
         assert!(m.changes_drill().is_none());
-        assert_eq!(m.panel, Panel::Changes { file: 2 });
+        assert_eq!(m.panel, Panel::Changes { file: 1 });
     }
 
     #[test]
@@ -11058,6 +11051,91 @@ mod tests {
         update(&mut m, key(KeyCode::Esc));
         assert!(m.changes_drill().is_none());
         assert_eq!(m.panel, Panel::Changes { file: 1 });
+    }
+
+    #[test]
+    fn the_branches_open_pull_requests_are_onto_are_asked_about_down_to_the_trunk() {
+        use agent_core::ports::{Maturity, PullRequestState};
+
+        let mut m = stacked_branch_fixture();
+        let root = m
+            .selected()
+            .and_then(|(r, _)| r.key().root().cloned())
+            .expect("repo root");
+        crate::fixtures::set_refs(
+            &mut m,
+            &root,
+            crate::fixtures::refs(["errors", "old", "late", "early"]),
+        );
+        let br = |name: &str| name.parse::<BranchName>().expect("valid");
+        let open = PullRequestState::Open(Maturity::Ready);
+        let mut asked = |found: Vec<_>| {
+            let now = m.clock.mono();
+            m.pulls.answered(root.clone(), now, Ok(found));
+            let asks = list_pull_requests(&mut m, Duration::MAX / 4);
+            asks.into_iter().find_map(|effect| match effect {
+                Effect::ListPullRequests(ask) if ask.repo == root => Some(ask.branches),
+                _ => None,
+            })
+        };
+        asked(Vec::new());
+        let mut found = vec![
+            make_test_pr(37, br("errors"), "types", open),
+            make_test_pr(5, br("old"), "older", crate::fixtures::MERGED),
+            make_test_pr(45, br("late"), "early", open),
+            make_test_pr(44, br("early"), "store", crate::fixtures::MERGED),
+        ];
+        let first = asked(found.clone()).expect("types is news");
+        assert!(first.contains(&br("types")));
+        assert!(!first.contains(&br("older")), "nothing open is on it");
+        assert!(first.contains(&br("store")), "an open one is on early");
+        found.push(make_test_pr(
+            35,
+            br("types"),
+            "api",
+            crate::fixtures::MERGED,
+        ));
+        let second = asked(found.clone()).expect("so is api");
+        assert!(second.contains(&br("api")));
+        found.push(make_test_pr(30, br("api"), "main", crate::fixtures::MERGED));
+        assert_eq!(asked(found), None);
+    }
+
+    #[test]
+    fn what_an_agents_branch_is_on_is_asked_about_before_what_other_branches_are() {
+        use agent_core::ports::{Maturity, PullRequestState};
+
+        let mut m = stacked_branch_fixture();
+        let root = m
+            .selected()
+            .and_then(|(r, _)| r.key().root().cloned())
+            .expect("repo root");
+        let br = |name: &str| name.parse::<BranchName>().expect("valid");
+        let open = PullRequestState::Open(Maturity::Ready);
+        let others: Vec<String> = (10..40).map(|i| format!("a-{i}")).collect();
+        let refs = crate::fixtures::refs(others.iter().map(String::as_str));
+        crate::fixtures::set_refs(&mut m, &root, refs);
+        m.track(&name("obs-layout-4")).created_branches = vec![br("mine")];
+        let mut found = vec![
+            make_test_pr(1, br("mine"), "under", open),
+            make_test_pr(2, br("under"), "lowest", crate::fixtures::MERGED),
+        ];
+        found.extend((10..40).map(|i| {
+            let (branch, base) = (format!("a-{i}"), format!("base-{i}"));
+            make_test_pr(i, br(&branch), &base, open)
+        }));
+        let _ = list_pull_requests(&mut m, Duration::ZERO);
+        let now = m.clock.mono();
+        m.pulls.answered(root.clone(), now, Ok(found));
+        let asks = list_pull_requests(&mut m, Duration::ZERO);
+        let asked = asks.into_iter().find_map(|effect| match effect {
+            Effect::ListPullRequests(ask) if ask.repo == root => Some(ask.branches),
+            _ => None,
+        });
+        let asked = asked.expect("their bases are news");
+        assert!(asked.contains(&br("under")) && asked.contains(&br("lowest")));
+        let bases = asked.iter().filter(|b| b.as_str().starts_with("base-"));
+        assert_eq!(bases.count(), MAX_PR_BASES - 2);
     }
 
     #[test]

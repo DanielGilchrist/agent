@@ -9,12 +9,15 @@ use std::time::{Duration, Instant, SystemTime};
 use agent_core::activity::{AgentId, Standing, Subagent, TaskId, TranscriptRef};
 use agent_core::model::Presence;
 use agent_core::names::{BranchName, GivenTitle};
-use agent_core::ports::{ActivityDetail, Log, ReadTo, TranscriptStamp, WorktreeFacts};
+use agent_core::ports::{
+    ActivityDetail, BranchPullRequest, Log, ReadTo, TranscriptStamp, WorktreeFacts,
+};
 use agent_core::revision::DiffRange;
 
+use crate::branches::{BranchFolds, BranchSpot, BranchTree};
 use crate::cause::Cause;
 use crate::log::Nav;
-use crate::model::{CheckHealth, Company, Inspection, Ticket, Unreported};
+use crate::model::{CheckHealth, Company, Inspection, RepoRefs, Ticket, Unreported};
 use crate::output::OutputWatch;
 use crate::touched::Baseline;
 use crate::tree::{ChangesView, TreeRow};
@@ -150,8 +153,28 @@ pub struct Tracked {
     pub created_branches: Vec<BranchName>,
     /// Why they couldn't be read, until they are.
     pub created_trouble: Option<Cause>,
-    pub branch_row_selected: Option<usize>,
+    /// None until the repo's refs are read.
+    pub branches: Option<CachedBranches>,
+    /// What [3]'s cursor was last put on among its branches.
+    pub branch_spot: Option<BranchSpot>,
+    pub branch_folds: BranchFolds,
     pub range_changes: HashMap<DiffRange, Result<Vec<agent_core::ports::Change>, Cause>>,
+}
+
+/// An agent's branches, and what they were built from.
+pub struct CachedBranches {
+    pub from: BranchesFrom,
+    pub tree: BranchTree,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct BranchesFrom {
+    /// How many snapshots had loaded, for what other worktrees have.
+    pub snapshots: u64,
+    pub head: Option<BranchName>,
+    pub created: Vec<BranchName>,
+    pub refs: Arc<RepoRefs>,
+    pub pulls: Arc<[BranchPullRequest]>,
 }
 
 /// What reading an agent's worktree found, and when in its reports it was

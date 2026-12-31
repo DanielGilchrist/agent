@@ -1,27 +1,33 @@
 //! Agent-owned branches and `gh stack` topology for `[3] Branches`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::NonZeroUsize;
 
 use agent_core::names::BranchName;
-use agent_core::ports::{BranchPullRequest, HeadSince, LocalBranch, PullRequestState, Trunk};
+use agent_core::ports::{
+    BranchPullRequest, HeadSince, LocalBranch, PullRequestState, RemoteBranch, Trunk,
+};
 use agent_core::revision::{BranchBase, BranchRange};
 
-use crate::model::RepoRefs;
+use crate::model::{Fold, RepoRefs};
 
 /// What a branch's work is read against, and what became of its parent.
-/// Only [`build_rows`] makes one.
+/// Only [`BranchTree::build`] makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Standing {
     base: Result<BranchBase, Unbased>,
     /// None once the branch's own pull request isn't open.
-    merged: Option<Merged>,
+    ended: Option<Ended>,
 }
 
+/// How the pull request of the branch another is stacked on ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Merged {
-    /// The branch `base` is, or would be if it was fetched.
-    Kept,
-    Deleted(BranchName),
+enum Ended {
+    /// Merged, and the branch `base` is, or would be if it was fetched.
+    Merged,
+    MergedAndDeleted(BranchName),
+    Closed,
+    ClosedAndDeleted,
 }
 
 /// The branch another is stacked on, once it was merged.
@@ -31,6 +37,28 @@ pub enum MergedParent<'a> {
     Kept(&'a BranchName),
     /// Deleted, so what was stacked on it is to be restacked onto its base.
     Deleted(&'a BranchName),
+}
+
+/// How a branch lost the one under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// It was merged and deleted, so this one is to be moved.
+    Merged,
+    Closed,
+    Deleted,
+    /// There is nothing here to compare this one with.
+    Unknown,
+}
+
+impl Lost {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Merged => "move",
+            Self::Closed => "on closed",
+            Self::Deleted => "on deleted",
+            Self::Unknown => "can't compare",
+        }
+    }
 }
 
 /// Whether a branch may still get work, by its pull request.
@@ -45,7 +73,9 @@ impl Work {
     pub fn of(pull: Option<&BranchPullRequest>) -> Self {
         match Fate::of(pull) {
             Fate::Live => Self::Open,
-            Fate::Closed | Fate::Merged | Fate::Deleted => Self::Finished,
+            Fate::Closed | Fate::ClosedAndDeleted | Fate::Merged | Fate::MergedAndDeleted => {
+                Self::Finished
+            }
         }
     }
 }
@@ -57,10 +87,10 @@ enum Fate {
     Live,
     /// Closed without being merged.
     Closed,
+    ClosedAndDeleted,
     /// Merged, and still there with nothing pushed since.
     Merged,
-    /// Merged and deleted.
-    Deleted,
+    MergedAndDeleted,
 }
 
 impl Fate {
@@ -70,9 +100,17 @@ impl Fate {
         };
         match pull.state {
             PullRequestState::Open(_) | PullRequestState::Merged(HeadSince::Moved) => Self::Live,
-            PullRequestState::Closed => Self::Closed,
+            PullRequestState::Closed(HeadSince::Gone) => Self::ClosedAndDeleted,
+            PullRequestState::Closed(HeadSince::Unmoved | HeadSince::Moved) => Self::Closed,
             PullRequestState::Merged(HeadSince::Unmoved) => Self::Merged,
-            PullRequestState::Merged(HeadSince::Gone) => Self::Deleted,
+            PullRequestState::Merged(HeadSince::Gone) => Self::MergedAndDeleted,
+        }
+    }
+
+    fn is_gone(self) -> bool {
+        match self {
+            Self::MergedAndDeleted | Self::ClosedAndDeleted => true,
+            Self::Live | Self::Closed | Self::Merged => false,
         }
     }
 }
@@ -102,16 +140,17 @@ impl Standing {
     }
 
     pub fn merged_parent(&self) -> Option<MergedParent<'_>> {
-        match (self.merged.as_ref()?, &self.base) {
-            (Merged::Deleted(parent), _) => Some(MergedParent::Deleted(parent)),
-            (Merged::Kept, Ok(parent)) => Some(MergedParent::Kept(parent.branch())),
-            (Merged::Kept, Err(Unbased::Unfetched(parent))) => Some(MergedParent::Kept(parent)),
-            (Merged::Kept, Err(Unbased::NoBase)) => None,
+        match (self.ended.as_ref()?, &self.base) {
+            (Ended::MergedAndDeleted(parent), _) => Some(MergedParent::Deleted(parent)),
+            (Ended::Merged, Ok(parent)) => Some(MergedParent::Kept(parent.branch())),
+            (Ended::Merged, Err(Unbased::Unfetched(parent))) => Some(MergedParent::Kept(parent)),
+            (Ended::Merged, Err(Unbased::NoBase))
+            | (Ended::Closed | Ended::ClosedAndDeleted, _) => None,
         }
     }
 
     pub fn needs_restack(&self) -> bool {
-        matches!(self.merged, Some(Merged::Deleted(_)))
+        matches!(self.ended, Some(Ended::MergedAndDeleted(_)))
     }
 }
 
@@ -120,27 +159,328 @@ impl Standing {
 pub struct OwnedBranch {
     pub name: BranchName,
     pub is_head: bool,
-    /// Visual stack depth (`0` for root, `1` for direct child, ...).
-    pub indent: usize,
+    pub work: Work,
     pub standing: Standing,
 }
 
-/// One selectable row in `[3] Branches`.
+impl OwnedBranch {
+    /// None for a finished one, which nothing is asked of. What is checked
+    /// out is compared by git's own facts when nothing says what it is on.
+    pub fn lost(&self) -> Option<Lost> {
+        if self.work == Work::Finished {
+            return None;
+        }
+        match (&self.standing.ended, &self.standing.base) {
+            (Some(Ended::MergedAndDeleted(_)), _) => Some(Lost::Merged),
+            (Some(Ended::ClosedAndDeleted), _) => Some(Lost::Deleted),
+            (Some(Ended::Merged | Ended::Closed) | None, Err(Unbased::Unfetched(_))) => {
+                Some(Lost::Unknown)
+            }
+            (Some(Ended::Closed), Ok(_) | Err(Unbased::NoBase)) => Some(Lost::Closed),
+            (Some(Ended::Merged) | None, Err(Unbased::NoBase)) if !self.is_head => {
+                Some(Lost::Unknown)
+            }
+            (Some(Ended::Merged) | None, Ok(_) | Err(Unbased::NoBase)) => None,
+        }
+    }
+}
+
+/// A branch that an open one is on and that isn't the agent's. It has no
+/// range, so nothing of it can be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingBranch {
+    pub name: BranchName,
+    pub why: Away,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Away {
+    Unfetched,
+    /// Merged and deleted.
+    Merged,
+    /// Closed and deleted.
+    Closed,
+    OnOrigin,
+    /// Here, and checked out in another worktree or under one that is.
+    Elsewhere,
+}
+
+impl std::fmt::Display for MissingBranch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let why = match self.why {
+            Away::Unfetched => "not fetched",
+            Away::Merged => "was merged and deleted",
+            Away::Closed => "was closed and deleted",
+            Away::OnOrigin => "is only on origin",
+            Away::Elsewhere => "isn't one of this agent's branches",
+        };
+        write!(f, "{} {why}", self.name)
+    }
+}
+
+/// A branch the tree has a row for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rung {
+    Owned(OwnedBranch),
+    Missing(MissingBranch),
+}
+
+impl Rung {
+    pub fn name(&self) -> &BranchName {
+        match self {
+            Self::Owned(branch) => &branch.name,
+            Self::Missing(missing) => &missing.name,
+        }
+    }
+
+    pub fn owned(&self) -> Option<&OwnedBranch> {
+        match self {
+            Self::Owned(branch) => Some(branch),
+            Self::Missing(_) => None,
+        }
+    }
+}
+
+/// A branch and those started from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Node {
+    rung: Rung,
+    on_top: Vec<Node>,
+}
+
+impl Node {
+    fn branches(&self) -> Vec<&OwnedBranch> {
+        let above = self.on_top.iter().flat_map(Self::branches);
+        self.rung.owned().into_iter().chain(above).collect()
+    }
+
+    fn holds(&self, name: &BranchName) -> bool {
+        self.rung.name() == name || self.on_top.iter().any(|n| n.holds(name))
+    }
+
+    /// The agent's branches on top of it, when it has two or more to fold.
+    fn folded(&self) -> Option<Vec<&OwnedBranch>> {
+        let above: Vec<_> = self.on_top.iter().flat_map(Self::branches).collect();
+        let own = above.len() + usize::from(self.rung.owned().is_some());
+        (own > 1).then_some(above)
+    }
+
+    /// The branch on top of it, unless it splits.
+    fn straight_on(&self) -> Option<&Self> {
+        match self.on_top.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    /// The branches `name` is on, itself, and those in a straight line on
+    /// top of it, lowest first. None when it isn't here.
+    fn line_through(&self, name: &BranchName) -> Option<Vec<&OwnedBranch>> {
+        let above = if self.rung.name() == name {
+            std::iter::successors(self.straight_on(), |n| n.straight_on())
+                .filter_map(|n| n.rung.owned())
+                .collect()
+        } else {
+            self.on_top.iter().find_map(|n| n.line_through(name))?
+        };
+        Some(self.rung.owned().into_iter().chain(above).collect())
+    }
+
+    /// Takes out the finished branches with no open one on top of them, but
+    /// for the one checked out.
+    fn prune(mut self, finished: &mut Vec<OwnedBranch>) -> Option<Self> {
+        self.on_top = std::mem::take(&mut self.on_top)
+            .into_iter()
+            .filter_map(|n| n.prune(finished))
+            .collect();
+        match self.rung {
+            Rung::Owned(branch)
+                if self.on_top.is_empty() && branch.work == Work::Finished && !branch.is_head =>
+            {
+                finished.push(branch);
+                None
+            }
+            Rung::Missing(_) if self.on_top.is_empty() => None,
+            Rung::Owned(_) | Rung::Missing(_) => Some(self),
+        }
+    }
+
+    fn rows(&self, under: &[Arm], arm: Arm, rows: &mut Vec<BranchRow>) {
+        let arms = [under, &[arm]].concat();
+        rows.push(match &self.rung {
+            Rung::Owned(branch) => BranchRow::Branch(branch.clone(), arms.clone()),
+            Rung::Missing(missing) => BranchRow::Missing(missing.clone(), arms.clone()),
+        });
+        for (i, branch) in self.on_top.iter().enumerate() {
+            let arm = match self.on_top.len() {
+                1 => Arm::Straight,
+                of => Arm::split(i, of),
+            };
+            branch.rows(&arms, arm, rows);
+        }
+    }
+}
+
+/// How a branch hangs from the one it was started from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arm {
+    /// The only one, so it is under it in the same column.
+    Straight,
+    Split,
+    LastSplit,
+    /// Finished, so it is listed without what it was started from.
+    Listed,
+}
+
+impl Arm {
+    fn split(at: usize, of: usize) -> Self {
+        if at + 1 == of {
+            Self::LastSplit
+        } else {
+            Self::Split
+        }
+    }
+}
+
+/// What the tree grows from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Root {
+    CheckedOut(OwnedBranch),
+    Named(BranchName),
+    Unknown,
+}
+
+/// An agent's branches as they were started from each other. What it holds
+/// never depends on the order they were listed in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchTree {
+    root: Root,
+    /// Each by its lowest branch, the one with what is checked out first.
+    stacks: Vec<Node>,
+    /// Those nothing open is on top of, newest first.
+    finished: Vec<OwnedBranch>,
+}
+
+/// What the cursor of `[3] Branches` is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchSpot {
+    Branch(BranchName),
+    Finished,
+}
+
+/// What `-` and `=` fold and expand in `[3] Branches`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Foldable {
+    /// By its lowest branch.
+    Stack(BranchName),
+    Finished,
+}
+
+/// What the user folded in one agent's `[3] Branches`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchFolds {
+    /// The lowest branch of each stack that was.
+    pub stacks: HashSet<BranchName>,
+    pub finished: Fold,
+}
+
+impl Default for BranchFolds {
+    fn default() -> Self {
+        Self {
+            stacks: HashSet::new(),
+            finished: Fold::Closed,
+        }
+    }
+}
+
+/// How many rows of `[3]` the branches have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    Any,
+    Rows(usize),
+}
+
+/// The row above the branches, which the cursor never goes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heading {
+    Trunk(BranchName),
+    NoTrunk,
+}
+
+/// One selectable row in `[3] Branches`. Its arms are those of the branches
+/// it is under and its own, outermost first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchRow {
-    /// Combined diff across all branches with open work in a linear stack:
-    /// its tip against what the lowest of them sits on.
+    /// The trunk, when it is checked out.
+    Trunk(OwnedBranch),
+    Branch(OwnedBranch, Vec<Arm>),
+    Missing(MissingBranch, Vec<Arm>),
+    /// A folded stack.
     Stack {
-        open_count: usize,
-        range: BranchRange,
+        lowest: Rung,
+        above: Vec<OwnedBranch>,
+        arm: Arm,
     },
-    Branch(OwnedBranch),
+    Finished {
+        count: NonZeroUsize,
+        fold: Fold,
+    },
+}
+
+impl BranchRow {
+    /// The agent's branch its keys act on, the lowest of a folded stack.
+    pub fn branch(&self) -> Option<&OwnedBranch> {
+        match self {
+            Self::Trunk(branch) | Self::Branch(branch, _) => Some(branch),
+            Self::Stack { lowest, .. } => lowest.owned(),
+            Self::Missing(..) | Self::Finished { .. } => None,
+        }
+    }
+
+    pub fn name(&self) -> Option<&BranchName> {
+        match self {
+            Self::Missing(missing, _) => Some(&missing.name),
+            Self::Stack { lowest, .. } => Some(lowest.name()),
+            Self::Trunk(_) | Self::Branch(..) | Self::Finished { .. } => {
+                self.branch().map(|b| &b.name)
+            }
+        }
+    }
+
+    pub fn spot(&self) -> BranchSpot {
+        self.name().map_or(BranchSpot::Finished, |name| {
+            BranchSpot::Branch(name.clone())
+        })
+    }
+}
+
+/// The rows of `[3] Branches`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BranchList {
+    /// None when the trunk is checked out, so is the first row, or when
+    /// there are no rows.
+    pub heading: Option<Heading>,
+    pub rows: Vec<BranchRow>,
+    /// The row the cursor is on.
+    pub at: usize,
+}
+
+impl BranchList {
+    pub fn selected(&self) -> Option<&BranchRow> {
+        self.rows.get(self.at)
+    }
+
+    /// How many lines it takes to draw.
+    pub fn height(&self) -> usize {
+        self.rows.len() + usize::from(self.heading.is_some())
+    }
 }
 
 /// What a repo's refs and pull requests say of how its branches stack.
 struct Stacks<'a> {
-    refs: &'a RepoRefs,
+    trunk: &'a Trunk,
     local: HashMap<&'a BranchName, &'a LocalBranch>,
+    on_origin: HashMap<&'a BranchName, &'a RemoteBranch>,
     /// By [`BranchPullRequest::local_branch`], so a fork's head is never the
     /// branch of this repo that has its name.
     pulls: HashMap<BranchName, &'a BranchPullRequest>,
@@ -149,23 +489,49 @@ struct Stacks<'a> {
 impl<'a> Stacks<'a> {
     fn new(refs: &'a RepoRefs, pulls: &'a [BranchPullRequest]) -> Self {
         let local = refs.branches.local.iter();
+        let on_origin = refs.branches.on_origin.iter();
         Self {
-            refs,
+            trunk: &refs.trunk,
             local: local.map(|branch| (branch.name(), branch)).collect(),
-            pulls: pulls.iter().map(|p| (p.local_branch(), p)).collect(),
+            on_origin: on_origin.map(|branch| (branch.name(), branch)).collect(),
+            // The first of a branch is the one `PullIndex::for_branch` gives.
+            pulls: pulls.iter().rev().map(|p| (p.local_branch(), p)).collect(),
         }
     }
 
     fn is_trunk(&self, branch: &BranchName) -> bool {
-        self.refs.trunk.is(branch)
+        self.trunk.is(branch)
     }
 
     fn found(&self, branch: &BranchName) -> Result<BranchBase, Unbased> {
         let local = self.local.get(branch).copied().map(BranchBase::from);
-        let mut on_origin = self.refs.branches.on_origin.iter();
         local
-            .or_else(|| on_origin.find(|b| b.name() == branch).map(BranchBase::from))
+            .or_else(|| self.on_origin.get(branch).copied().map(BranchBase::from))
             .ok_or_else(|| Unbased::Unfetched(branch.clone()))
+    }
+
+    fn missing(&self, branch: &BranchName) -> MissingBranch {
+        let why = match self.fate(branch) {
+            Fate::MergedAndDeleted => Away::Merged,
+            Fate::ClosedAndDeleted => Away::Closed,
+            Fate::Live | Fate::Merged | Fate::Closed => {
+                if self.local.contains_key(branch) {
+                    Away::Elsewhere
+                } else if self.on_origin.contains_key(branch) {
+                    Away::OnOrigin
+                } else {
+                    Away::Unfetched
+                }
+            }
+        };
+        MissingBranch {
+            name: branch.clone(),
+            why,
+        }
+    }
+
+    fn work(&self, branch: &BranchName) -> Work {
+        Work::of(self.pulls.get(branch).copied())
     }
 
     fn fate(&self, branch: &BranchName) -> Fate {
@@ -187,10 +553,35 @@ impl<'a> Stacks<'a> {
         self.onto(branch).filter(|base| !self.is_trunk(base))
     }
 
+    /// The branches under `branch`, nearest first, whether or not they are
+    /// here. Ones that are onto each other in a round come up again.
+    fn under(&self, branch: &BranchName) -> impl Iterator<Item = &'a BranchName> {
+        std::iter::successors(self.parent(branch), |b| self.parent(b)).take(self.pulls.len())
+    }
+
+    /// With no default branch on origin it is the one the pull requests of
+    /// `listed` are onto, else one that is here.
+    fn root(&self, checked_out: Option<OwnedBranch>, listed: &BTreeSet<BranchName>) -> Root {
+        if let Some(branch) = checked_out {
+            return Root::CheckedOut(branch);
+        }
+        let named = match self.trunk {
+            Trunk::OnOrigin(default) => Some(default.name()),
+            Trunk::Assumed => {
+                let onto = listed.iter().filter_map(|b| self.onto(b));
+                let here = self.local.keys().chain(self.on_origin.keys()).copied();
+                onto.filter(|b| self.is_trunk(b))
+                    .min()
+                    .or_else(|| here.filter(|b| self.is_trunk(b)).min())
+            }
+        };
+        named.map_or(Root::Unknown, |name| Root::Named(name.clone()))
+    }
+
     /// The trunk, which a pull request calls `named`. Origin's copy of it
     /// when that is known.
     fn trunk(&self, named: Option<&BranchName>) -> Result<BranchBase, Unbased> {
-        match &self.refs.trunk {
+        match self.trunk {
             Trunk::OnOrigin(default) => Ok(default.into()),
             Trunk::Assumed => self.found(named.ok_or(Unbased::NoBase)?),
         }
@@ -200,128 +591,298 @@ impl<'a> Stacks<'a> {
         let Some(parent) = self.parent(branch) else {
             return Standing {
                 base: self.trunk(self.onto(branch)),
-                merged: None,
+                ended: None,
             };
         };
-        let (base, merged) = match self.fate(parent) {
-            Fate::Live | Fate::Closed => (self.found(parent), None),
-            Fate::Merged => (self.found(parent), Some(Merged::Kept)),
-            Fate::Deleted => (
-                self.under_deleted(parent),
-                Some(Merged::Deleted(parent.clone())),
-            ),
+        let fate = self.fate(parent);
+        let base = if fate.is_gone() {
+            self.under_gone(parent)
+        } else {
+            self.found(parent)
+        };
+        let ended = match fate {
+            Fate::Live => None,
+            Fate::Merged => Some(Ended::Merged),
+            Fate::MergedAndDeleted => Some(Ended::MergedAndDeleted(parent.clone())),
+            Fate::Closed => Some(Ended::Closed),
+            Fate::ClosedAndDeleted => Some(Ended::ClosedAndDeleted),
         };
         let open = self.pulls.get(branch).is_some_and(|pr| pr.state.is_open());
         Standing {
             base,
-            merged: merged.filter(|_| open),
+            ended: ended.filter(|_| open),
         }
     }
 
-    /// The first branch under `branch` that wasn't closed.
-    fn under_closed(&self, branch: &BranchName) -> Option<&'a BranchName> {
-        std::iter::successors(self.parent(branch), |b| self.parent(b))
-            // Closed ones can be onto each other in a round.
-            .take(self.pulls.len())
-            .find(|b| self.fate(b) != Fate::Closed)
-    }
-
-    /// What `deleted` and any deleted branches under it were merged into.
-    fn under_deleted(&self, deleted: &'a BranchName) -> Result<BranchBase, Unbased> {
-        let mut seen = HashSet::from([deleted]);
-        let mut lowest = deleted;
+    /// The next branch down from `gone` that wasn't deleted.
+    fn under_gone(&self, gone: &'a BranchName) -> Result<BranchBase, Unbased> {
+        let mut seen = HashSet::from([gone]);
+        let mut lowest = gone;
         while let Some(next) = self.parent(lowest) {
             if !seen.insert(next) {
                 return self.trunk(None);
             }
-            match self.fate(next) {
-                Fate::Deleted => lowest = next,
-                Fate::Live | Fate::Closed | Fate::Merged => return self.found(next),
+            if !self.fate(next).is_gone() {
+                return self.found(next);
             }
+            lowest = next;
         }
         self.trunk(self.onto(lowest))
     }
+
+    /// The nearest of `listed` under each of them that has one, with every
+    /// round cut under its first branch by name.
+    fn parents(&self, listed: &BTreeSet<BranchName>) -> BTreeMap<BranchName, BranchName> {
+        let mut parents: BTreeMap<BranchName, BranchName> = listed
+            .iter()
+            .filter_map(|b| {
+                let parent = self.under(b).find(|p| *p != b && listed.contains(*p))?;
+                Some((b.clone(), parent.clone()))
+            })
+            .collect();
+        for branch in listed {
+            let on_a_round = std::iter::successors(parents.get(branch), |b| parents.get(*b))
+                .take(listed.len())
+                .any(|b| b == branch);
+            if on_a_round {
+                parents.remove(branch);
+            }
+        }
+        parents
+    }
 }
 
-/// Builds the ordered list of rows for `[3] Branches` from:
-/// - `head`: the checkout's current `HEAD` branch (always included when present)
-/// - `created`: branches created in this worktree (from reflogs)
-/// - `refs`: the repo's branches (for PR `baseRefName` chaining) and its trunk
-/// - `other_heads`: branches checked out in other worktrees of the same repo
-/// - `repo_pulls`: all known PRs for this repo
-pub fn build_rows(
-    head: Option<&BranchName>,
-    created: &[BranchName],
-    refs: &RepoRefs,
-    other_heads: &HashSet<BranchName>,
-    repo_pulls: &[BranchPullRequest],
-) -> Vec<BranchRow> {
-    let stacks = Stacks::new(refs, repo_pulls);
+impl BranchTree {
+    /// - `head`: the checkout's current `HEAD` branch (always included when present)
+    /// - `created`: branches created in this worktree (from reflogs)
+    /// - `refs`: the repo's branches (for PR `baseRefName` chaining) and its trunk
+    /// - `other_heads`: branches checked out in other worktrees of the same repo
+    /// - `repo_pulls`: all known PRs for this repo
+    pub fn build(
+        head: Option<&BranchName>,
+        created: &[BranchName],
+        refs: &RepoRefs,
+        other_heads: &HashSet<BranchName>,
+        repo_pulls: &[BranchPullRequest],
+    ) -> Self {
+        let stacks = Stacks::new(refs, repo_pulls);
+        let mut owned: BTreeSet<BranchName> = head.into_iter().cloned().collect();
+        owned.extend(
+            created
+                .iter()
+                .filter(|b| !stacks.is_trunk(b) && !other_heads.contains(*b))
+                .cloned(),
+        );
+        expand_pr_chain(&mut owned, &stacks, other_heads);
 
-    let mut owned: BTreeSet<BranchName> = head.into_iter().cloned().collect();
-    owned.extend(
-        created
+        let of = |branch: &BranchName| OwnedBranch {
+            name: branch.clone(),
+            is_head: head == Some(branch),
+            work: stacks.work(branch),
+            standing: stacks.standing(branch),
+        };
+        let trunk = head.filter(|b| stacks.is_trunk(b));
+        if let Some(trunk) = trunk {
+            owned.remove(trunk);
+        }
+        let open = owned.iter().filter(|b| stacks.work(b) == Work::Open);
+        let under_open = open.flat_map(|b| stacks.under(b)).cloned();
+        let listed: BTreeSet<BranchName> = under_open.chain(owned.iter().cloned()).collect();
+        let parents = stacks.parents(&listed);
+        let rung = |branch: &BranchName| {
+            if owned.contains(branch) {
+                Rung::Owned(of(branch))
+            } else {
+                Rung::Missing(stacks.missing(branch))
+            }
+        };
+        let mut finished = Vec::new();
+        let mut trees: Vec<Node> = listed
             .iter()
-            .filter(|b| !stacks.is_trunk(b) && !other_heads.contains(*b))
-            .cloned(),
-    );
-    expand_pr_chain(&mut owned, &stacks, other_heads);
-
-    if owned.is_empty() {
-        return Vec::new();
-    }
-
-    let mut children_of: HashMap<BranchName, Vec<BranchName>> = HashMap::new();
-    let mut roots: Vec<BranchName> = Vec::new();
-    for b in &owned {
-        match stacks.parent(b).filter(|parent| owned.contains(*parent)) {
-            Some(parent) => children_of
-                .entry(parent.clone())
-                .or_default()
-                .push(b.clone()),
-            None => roots.push(b.clone()),
+            .filter(|b| !parents.contains_key(*b))
+            .filter_map(|b| grown(b, &parents, &rung).prune(&mut finished))
+            .collect();
+        trees.sort_by_key(|tree| !head.is_some_and(|h| tree.holds(h)));
+        finished.sort_by_key(|b| {
+            let number = stacks.pulls.get(&b.name).map(|pr| pr.pr.number);
+            (std::cmp::Reverse(number), b.name.clone())
+        });
+        Self {
+            root: stacks.root(trunk.map(of), &listed),
+            stacks: trees,
+            finished,
         }
     }
-    // If a cycle left no roots, seed with `head` or the first branch.
-    if roots.is_empty() {
-        roots.extend(head.or(owned.first()).cloned());
-    }
-    // Order roots so the tree containing `head` comes first.
-    roots.sort_by(|a, b| {
-        let a_has_head = head.is_some_and(|h| subtree_contains(a, h, &children_of));
-        let b_has_head = head.is_some_and(|h| subtree_contains(b, h, &children_of));
-        b_has_head.cmp(&a_has_head).then_with(|| a.cmp(b))
-    });
 
-    let ctx = OrderCtx {
-        head,
-        stacks: &stacks,
-        children_of: &children_of,
-    };
-    let mut ordered: Vec<OwnedBranch> = Vec::with_capacity(owned.len());
-    let mut visited: HashSet<BranchName> = HashSet::new();
-    for root in roots.iter().chain(&owned) {
-        ctx.visit(root, 0, &mut visited, &mut ordered);
+    /// Every branch: each stack from its lowest, then the finished ones.
+    pub fn branches(&self) -> Vec<&OwnedBranch> {
+        let trunk = match &self.root {
+            Root::CheckedOut(branch) => Some(branch),
+            Root::Named(_) | Root::Unknown => None,
+        };
+        trunk
+            .into_iter()
+            .chain(self.stacks.iter().flat_map(Node::branches))
+            .chain(&self.finished)
+            .collect()
     }
 
-    let mut rows = Vec::with_capacity(ordered.len() + 1);
-    rows.extend(linear_stack_row(&ordered, &stacks));
-    rows.extend(ordered.into_iter().map(BranchRow::Branch));
-    rows
+    pub fn find(&self, name: &BranchName) -> Option<&OwnedBranch> {
+        self.branches().into_iter().find(|b| b.name == *name)
+    }
+
+    pub fn head(&self) -> Option<&OwnedBranch> {
+        self.branches().into_iter().find(|b| b.is_head)
+    }
+
+    fn is_finished(&self, name: &BranchName) -> bool {
+        self.finished.iter().any(|b| b.name == *name)
+    }
+
+    fn stack_holding(&self, name: &BranchName) -> Option<&Node> {
+        self.stacks.iter().find(|stack| stack.holds(name))
+    }
+
+    /// What the open branches in a line through `name` have together: the
+    /// highest of them against what the lowest sits on. None for fewer than
+    /// two.
+    pub fn whole_stack(&self, name: &BranchName) -> Option<BranchRange> {
+        let mut line = self.stack_holding(name)?.line_through(name)?;
+        line.retain(|b| b.work == Work::Open);
+        let [lowest, .., highest] = line.as_slice() else {
+            return None;
+        };
+        Some(BranchRange {
+            base: lowest.standing.base.clone().ok()?,
+            head: highest.name.clone(),
+        })
+    }
+
+    /// None where there is nothing to fold: on the trunk, and in a stack
+    /// with one branch of the agent's.
+    pub fn foldable(&self, spot: &BranchSpot) -> Option<Foldable> {
+        match spot {
+            BranchSpot::Finished => Some(Foldable::Finished),
+            BranchSpot::Branch(name) if self.is_finished(name) => Some(Foldable::Finished),
+            BranchSpot::Branch(name) => {
+                let stack = self.stack_holding(name)?;
+                stack.folded()?;
+                Some(Foldable::Stack(stack.rung.name().clone()))
+            }
+        }
+    }
+
+    /// Its rows with the cursor on `spot`, or on what is checked out when
+    /// that is none or gone. When they don't fit in `room`, every stack the
+    /// cursor isn't in is folded.
+    pub fn list(&self, folds: &BranchFolds, spot: Option<&BranchSpot>, room: Room) -> BranchList {
+        let known = spot.filter(|spot| match spot {
+            BranchSpot::Branch(name) => {
+                self.find(name).is_some() || self.stack_holding(name).is_some()
+            }
+            BranchSpot::Finished => !self.finished.is_empty(),
+        });
+        let checked_out = || self.head().map(|b| BranchSpot::Branch(b.name.clone()));
+        let spot = known.cloned().or_else(checked_out);
+        let whole = self.list_folding(folds, spot.as_ref(), Overflow::Stays);
+        match room {
+            Room::Rows(rows) if whole.height() > rows => {
+                self.list_folding(folds, spot.as_ref(), Overflow::Folds)
+            }
+            Room::Rows(_) | Room::Any => whole,
+        }
+    }
+
+    fn list_folding(
+        &self,
+        folds: &BranchFolds,
+        spot: Option<&BranchSpot>,
+        overflow: Overflow,
+    ) -> BranchList {
+        let cursor = match spot {
+            Some(BranchSpot::Branch(name)) => Some(name),
+            Some(BranchSpot::Finished) | None => None,
+        };
+        let mut rows = Vec::new();
+        let mut folded_at = None;
+        if let Root::CheckedOut(branch) = &self.root {
+            rows.push(BranchRow::Trunk(branch.clone()));
+        }
+        for (i, stack) in self.stacks.iter().enumerate() {
+            let arm = Arm::split(i, self.stacks.len());
+            let within = cursor.is_some_and(|name| stack.holds(name));
+            let folds_away = overflow == Overflow::Folds && !within;
+            match stack.folded() {
+                Some(above) if folds_away || folds.stacks.contains(stack.rung.name()) => {
+                    if within {
+                        folded_at = Some(rows.len());
+                    }
+                    rows.push(BranchRow::Stack {
+                        lowest: stack.rung.clone(),
+                        above: above.into_iter().cloned().collect(),
+                        arm,
+                    });
+                }
+                Some(_) | None => stack.rows(&[], arm, &mut rows),
+            }
+        }
+        if let Some(count) = NonZeroUsize::new(self.finished.len()) {
+            let within = cursor.is_some_and(|name| self.is_finished(name));
+            let fold = if within { Fold::Open } else { folds.finished };
+            rows.push(BranchRow::Finished { count, fold });
+            if fold == Fold::Open {
+                let finished = self.finished.iter().cloned();
+                rows.extend(finished.map(|b| BranchRow::Branch(b, vec![Arm::Listed])));
+            }
+        }
+        let heading = match &self.root {
+            _ if rows.is_empty() => None,
+            Root::CheckedOut(_) => None,
+            Root::Named(name) => Some(Heading::Trunk(name.clone())),
+            Root::Unknown => Some(Heading::NoTrunk),
+        };
+        let at = folded_at
+            .or_else(|| spot.and_then(|spot| rows.iter().position(|row| row.spot() == *spot)));
+        BranchList {
+            heading,
+            rows,
+            at: at.unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Overflow {
+    Stays,
+    Folds,
+}
+
+fn grown(
+    branch: &BranchName,
+    parents: &BTreeMap<BranchName, BranchName>,
+    rung: &impl Fn(&BranchName) -> Rung,
+) -> Node {
+    let on_top = parents.iter().filter(|(_, parent)| *parent == branch);
+    Node {
+        rung: rung(branch),
+        on_top: on_top.map(|(b, _)| grown(b, parents, rung)).collect(),
+    }
 }
 
 /// Adds the local branches `owned` is stacked on and those with an open pull
-/// request stacked on it, but for the ones another worktree has.
+/// request stacked on it, but for the ones another worktree has and those
+/// past them. One between them that isn't here is looked past.
 fn expand_pr_chain(
     owned: &mut BTreeSet<BranchName>,
     stacks: &Stacks<'_>,
     other_heads: &HashSet<BranchName>,
 ) {
     loop {
-        let parents = owned.iter().filter_map(|b| stacks.parent(b));
+        let under = |b| stacks.under(b).take_while(|b| !other_heads.contains(*b));
+        let parents = owned.iter().flat_map(under);
         let children = stacks.pulls.iter().filter_map(|(child, pr)| {
-            let on_owned = stacks.parent(child).is_some_and(|p| owned.contains(p));
-            (pr.state.is_open() && on_owned).then_some(child)
+            let on_owned = || under(child).any(|p| owned.contains(p));
+            (pr.state.is_open() && on_owned()).then_some(child)
         });
         let added: Vec<BranchName> = parents
             .chain(children)
@@ -335,82 +896,6 @@ fn expand_pr_chain(
         }
         owned.extend(added);
     }
-}
-
-fn subtree_contains(
-    root: &BranchName,
-    target: &BranchName,
-    children_of: &HashMap<BranchName, Vec<BranchName>>,
-) -> bool {
-    let mut stack = vec![root];
-    let mut seen = HashSet::new();
-    while let Some(cur) = stack.pop() {
-        if !seen.insert(cur) {
-            continue;
-        }
-        if cur == target {
-            return true;
-        }
-        if let Some(kids) = children_of.get(cur) {
-            stack.extend(kids.iter());
-        }
-    }
-    false
-}
-
-struct OrderCtx<'a> {
-    head: Option<&'a BranchName>,
-    stacks: &'a Stacks<'a>,
-    children_of: &'a HashMap<BranchName, Vec<BranchName>>,
-}
-
-impl OrderCtx<'_> {
-    fn visit(
-        &self,
-        branch: &BranchName,
-        indent: usize,
-        visited: &mut HashSet<BranchName>,
-        out: &mut Vec<OwnedBranch>,
-    ) {
-        if !visited.insert(branch.clone()) {
-            return;
-        }
-        out.push(OwnedBranch {
-            name: branch.clone(),
-            is_head: self.head == Some(branch),
-            indent,
-            standing: self.stacks.standing(branch),
-        });
-        for kid in self.children_of.get(branch).into_iter().flatten() {
-            self.visit(kid, indent + 1, visited, out);
-        }
-    }
-}
-
-/// Returns `BranchRow::Stack` when there are at least 2 branches with open
-/// work, the trunk aside, forming a single linear chain. Closed ones may be
-/// between them.
-fn linear_stack_row(ordered: &[OwnedBranch], stacks: &Stacks<'_>) -> Option<BranchRow> {
-    let open: Vec<&OwnedBranch> = ordered
-        .iter()
-        .filter(|b| !stacks.is_trunk(&b.name) && stacks.fate(&b.name) == Fate::Live)
-        .collect();
-    let [lowest, .., tip] = open.as_slice() else {
-        return None;
-    };
-    let linear = open
-        .windows(2)
-        .all(|w| stacks.under_closed(&w[1].name) == Some(&w[0].name));
-    if !linear {
-        return None;
-    }
-    Some(BranchRow::Stack {
-        open_count: open.len(),
-        range: BranchRange {
-            base: lowest.standing.base.clone().ok()?,
-            head: tip.name.clone(),
-        },
-    })
 }
 
 #[cfg(test)]
@@ -434,28 +919,28 @@ mod tests {
     fn on(base: BranchBase) -> Standing {
         Standing {
             base: Ok(base),
-            merged: None,
+            ended: None,
         }
     }
 
     fn unbased(why: Unbased) -> Standing {
         Standing {
             base: Err(why),
-            merged: None,
+            ended: None,
         }
     }
 
     fn kept(base: BranchBase) -> Standing {
         Standing {
             base: Ok(base),
-            merged: Some(Merged::Kept),
+            ended: Some(Ended::Merged),
         }
     }
 
     fn deleted(parent: &str, onto: BranchBase) -> Standing {
         Standing {
             base: Ok(onto),
-            merged: Some(Merged::Deleted(br(parent))),
+            ended: Some(Ended::MergedAndDeleted(br(parent))),
         }
     }
 
@@ -475,6 +960,7 @@ mod tests {
     }
 
     const OPEN: PullRequestState = PullRequestState::Open(Maturity::Ready);
+    const CLOSED: PullRequestState = PullRequestState::Closed(HeadSince::Unmoved);
 
     /// The branches listed for `head`, with every branch of `local` in the
     /// repo and `origin/main` its default branch.
@@ -483,13 +969,8 @@ mod tests {
     }
 
     fn listed_in(refs: &RepoRefs, head: &str, pulls: &[BranchPullRequest]) -> Vec<OwnedBranch> {
-        build_rows(Some(&br(head)), &[], refs, &HashSet::new(), pulls)
-            .into_iter()
-            .filter_map(|row| match row {
-                BranchRow::Branch(b) => Some(b),
-                BranchRow::Stack { .. } => None,
-            })
-            .collect()
+        let tree = BranchTree::build(Some(&br(head)), &[], refs, &HashSet::new(), pulls);
+        tree.branches().into_iter().cloned().collect()
     }
 
     fn names(listed: &[OwnedBranch]) -> Vec<&str> {
@@ -520,87 +1001,29 @@ mod tests {
     }
 
     #[test]
-    fn single_branch_has_no_stack_row() {
-        let head = br("feat/login");
-        let rows = build_rows(
-            Some(&head),
-            std::slice::from_ref(&head),
-            &locals(&[&head]),
-            &HashSet::new(),
-            &[pr(
-                10,
-                "feat/login",
-                "main",
-                PullRequestState::Open(Maturity::Ready),
-            )],
-        );
-        assert_eq!(rows.len(), 1);
-        assert!(
-            matches!(&rows[0], BranchRow::Branch(b) if b.name == head && b.is_head && b.standing == on(origin("main")))
-        );
-    }
-
-    #[test]
-    fn three_branch_gh_stack_chains_pr_children_and_flags_restack() {
-        let base = br("feat/auth-base");
-        let oauth = br("feat/oauth");
-        let pkce = br("feat/pkce");
-        let pulls = vec![
-            pr(
-                101,
-                "feat/auth-base",
-                "main",
-                PullRequestState::Merged(HeadSince::Gone),
-            ),
-            pr(
-                102,
-                "feat/oauth",
-                "feat/auth-base",
-                PullRequestState::Open(Maturity::Ready),
-            ),
-            pr(
-                103,
-                "feat/pkce",
-                "feat/oauth",
-                PullRequestState::Open(Maturity::Draft),
-            ),
+    fn a_stack_is_found_from_any_of_its_branches_and_only_what_was_on_a_deleted_one_moves() {
+        let pulls = [
+            pr(1, "base", "main", PullRequestState::Merged(HeadSince::Gone)),
+            pr(2, "oauth", "base", OPEN),
+            pr(3, "pkce", "oauth", PullRequestState::Open(Maturity::Draft)),
         ];
-        // Even if only `oauth` is HEAD and `created` is empty, PR chaining discovers `base` and `pkce`.
-        let rows = build_rows(
-            Some(&oauth),
-            &[],
-            &locals(&[&base, &oauth, &pkce]),
-            &HashSet::new(),
-            &pulls,
-        );
-        assert_eq!(rows.len(), 4);
-        let on_main = origin("main");
+        let refs = repo(&["base", "oauth", "pkce"]);
+        let tree = BranchTree::build(Some(&br("oauth")), &[], &refs, &HashSet::new(), &pulls);
+        let whole = tree.whole_stack(&br("pkce")).expect("two are open");
+        assert_eq!(whole.to_string(), "origin/main..pkce");
+        let listed: Vec<_> = tree
+            .branches()
+            .into_iter()
+            .map(|b| (b.name.as_str(), b.is_head, b.standing.clone()))
+            .collect();
         assert_eq!(
-            rows[0],
-            BranchRow::Stack {
-                open_count: 2,
-                range: BranchRange {
-                    base: on_main.clone(),
-                    head: pkce.clone()
-                }
-            }
+            listed,
+            [
+                ("base", false, on(origin("main"))),
+                ("oauth", true, deleted("base", origin("main"))),
+                ("pkce", false, on(here("oauth"))),
+            ]
         );
-        let expected = [
-            (&base, 0, on(origin("main"))),
-            (&oauth, 1, deleted("feat/auth-base", on_main)),
-            (&pkce, 2, on(here("feat/oauth"))),
-        ];
-        for (row, (name, indent, standing)) in rows[1..].iter().zip(expected) {
-            assert_eq!(
-                *row,
-                BranchRow::Branch(OwnedBranch {
-                    name: name.clone(),
-                    is_head: *name == oauth,
-                    indent,
-                    standing
-                })
-            );
-        }
     }
 
     #[test]
@@ -635,17 +1058,9 @@ mod tests {
             assert_eq!(names(&stacked), ["one", "two"]);
             let on_trunk = here(trunk);
             assert_eq!(stacked[0].standing, on(on_trunk.clone()));
-            let rows = build_rows(Some(&br("two")), &[], &refs, &HashSet::new(), &pulls);
-            assert_eq!(
-                rows[0],
-                BranchRow::Stack {
-                    open_count: 2,
-                    range: BranchRange {
-                        base: on_trunk,
-                        head: br("two")
-                    }
-                }
-            );
+            let tree = BranchTree::build(Some(&br("two")), &[], &refs, &HashSet::new(), &pulls);
+            let whole = tree.whole_stack(&br("two")).expect("two are open");
+            assert_eq!((whole.base, whole.head), (on_trunk, br("two")));
         }
     }
 
@@ -691,11 +1106,8 @@ mod tests {
                 pr(1, "develop", "main", merged(since)),
             ];
             let listed = listed("top", &["top", "develop"], &pulls);
-            assert_eq!(
-                listed[0].standing,
-                deleted("mid", here("develop")),
-                "{since:?}"
-            );
+            let top = listed.iter().find(|b| b.is_head).expect("listed");
+            assert_eq!(top.standing, deleted("mid", here("develop")), "{since:?}");
         }
     }
 
@@ -715,14 +1127,14 @@ mod tests {
                 HeadSince::Gone,
                 Standing {
                     base: Err(Unbased::Unfetched(br("develop"))),
-                    merged: Some(Merged::Deleted(br("mid"))),
+                    ended: Some(Ended::MergedAndDeleted(br("mid"))),
                 },
             ),
             (
                 HeadSince::Unmoved,
                 Standing {
                     base: Err(Unbased::Unfetched(br("mid"))),
-                    merged: Some(Merged::Kept),
+                    ended: Some(Ended::Merged),
                 },
             ),
         ] {
@@ -734,35 +1146,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_branch_whose_pull_request_was_closed_is_no_open_work() {
-        let pulls = [
-            pr(1, "one", "main", OPEN),
-            pr(2, "two", "one", PullRequestState::Closed),
-        ];
-        let refs = repo(&["one", "two"]);
-        let rows = build_rows(Some(&br("two")), &[], &refs, &HashSet::new(), &pulls);
-        assert!(matches!(
-            rows[..],
-            [BranchRow::Branch(_), BranchRow::Branch(_)]
-        ));
-    }
-
-    /// How many open branches the stack of `one`, `two` and `three` says it
-    /// has, and its range.
-    fn stack(pulls: &[BranchPullRequest]) -> Option<(usize, String)> {
+    /// The range of the stack of `one`, `two` and `three` that `one` is in.
+    fn stack(pulls: &[BranchPullRequest]) -> Option<String> {
         let refs = repo(&["one", "two", "three"]);
-        let rows = build_rows(
-            Some(&br("one")),
-            &[br("three")],
-            &refs,
-            &HashSet::new(),
-            pulls,
-        );
-        rows.into_iter().find_map(|row| match row {
-            BranchRow::Stack { open_count, range } => Some((open_count, range.to_string())),
-            BranchRow::Branch(_) => None,
-        })
+        let created = [br("three")];
+        let tree = BranchTree::build(Some(&br("one")), &created, &refs, &HashSet::new(), pulls);
+        tree.whole_stack(&br("one")).map(|range| range.to_string())
     }
 
     fn chain(
@@ -778,21 +1167,15 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_branch_in_the_middle_of_a_stack_keeps_it_and_isnt_counted() {
-        let pulls = chain(OPEN, PullRequestState::Closed, OPEN);
-        assert_eq!(stack(&pulls), Some((2, "origin/main..three".into())));
-    }
-
-    #[test]
-    fn a_closed_tip_is_left_out_of_its_stack() {
-        let pulls = chain(OPEN, OPEN, PullRequestState::Closed);
-        assert_eq!(stack(&pulls), Some((2, "origin/main..two".into())));
-    }
-
-    #[test]
-    fn a_stack_on_a_closed_branch_is_read_against_it() {
-        let pulls = chain(PullRequestState::Closed, OPEN, OPEN);
-        assert_eq!(stack(&pulls), Some((2, "one..three".into())));
+    fn a_closed_branch_is_no_part_of_its_stack_and_breaks_none() {
+        for (one, two, three, range) in [
+            (OPEN, CLOSED, OPEN, Some("origin/main..three")),
+            (OPEN, OPEN, CLOSED, Some("origin/main..two")),
+            (CLOSED, OPEN, OPEN, Some("one..three")),
+            (OPEN, CLOSED, CLOSED, None),
+        ] {
+            assert_eq!(stack(&chain(one, two, three)).as_deref(), range);
+        }
     }
 
     #[test]
@@ -800,35 +1183,28 @@ mod tests {
         for (closed, open) in [("two", "three"), ("three", "two")] {
             let pulls = [
                 pr(1, "one", "main", OPEN),
-                pr(2, closed, "one", PullRequestState::Closed),
+                pr(2, closed, "one", CLOSED),
                 pr(3, open, "one", OPEN),
             ];
             let range = format!("origin/main..{open}");
-            assert_eq!(stack(&pulls), Some((2, range)), "{closed} closed");
+            assert_eq!(stack(&pulls), Some(range), "{closed} closed");
         }
     }
 
     #[test]
     fn closed_branches_onto_each_other_are_under_no_stack() {
         let pulls = [
-            pr(1, "one", "two", PullRequestState::Closed),
-            pr(2, "two", "one", PullRequestState::Closed),
+            pr(1, "one", "two", CLOSED),
+            pr(2, "two", "one", CLOSED),
             pr(3, "three", "two", OPEN),
             pr(4, "four", "main", OPEN),
         ];
         let refs = repo(&["one", "two", "three", "four"]);
-        let rows = build_rows(
-            Some(&br("three")),
-            &[br("four")],
-            &refs,
-            &HashSet::new(),
-            &pulls,
-        );
-        assert!(
-            !rows
-                .iter()
-                .any(|row| matches!(row, BranchRow::Stack { .. }))
-        );
+        let created = [br("four")];
+        let tree = BranchTree::build(Some(&br("three")), &created, &refs, &HashSet::new(), &pulls);
+        for name in ["one", "two", "three", "four"] {
+            assert_eq!(tree.whole_stack(&br(name)), None, "{name}");
+        }
     }
 
     #[test]
@@ -839,8 +1215,8 @@ mod tests {
             pr(2, "fix", "develop", OPEN),
         ];
         let refs = repo(&["develop", "fix"]);
-        let rows = build_rows(Some(&br("fix")), &[], &refs, &HashSet::new(), &pulls);
-        assert!(matches!(rows[0], BranchRow::Stack { open_count: 2, .. }));
+        let tree = BranchTree::build(Some(&br("fix")), &[], &refs, &HashSet::new(), &pulls);
+        assert!(tree.whole_stack(&br("fix")).is_some());
     }
 
     #[test]
@@ -935,93 +1311,331 @@ mod tests {
         let (one, two) = (br("one"), br("two"));
         let mut refs = locals(&[&one, &two]);
         refs.trunk = Trunk::Assumed;
-        let rows = build_rows(
-            Some(&one),
-            std::slice::from_ref(&two),
-            &refs,
-            &HashSet::new(),
-            &[],
-        );
-        let standing = |row: &BranchRow| match row {
-            BranchRow::Branch(b) => b.standing.clone(),
-            BranchRow::Stack { .. } => panic!("no stack"),
-        };
+        let created = std::slice::from_ref(&two);
+        let tree = BranchTree::build(Some(&one), created, &refs, &HashSet::new(), &[]);
+        let standings: Vec<_> = tree.branches().iter().map(|b| b.standing.clone()).collect();
         assert_eq!(
-            rows.iter().map(standing).collect::<Vec<_>>(),
+            standings,
             [unbased(Unbased::NoBase), unbased(Unbased::NoBase)]
         );
     }
 
+    fn lines(arms: &[Arm]) -> String {
+        let Some((own, under)) = arms.split_last() else {
+            return String::new();
+        };
+        let under = under.iter().map(|arm| match arm {
+            Arm::Split => "│  ",
+            Arm::LastSplit => "   ",
+            Arm::Straight | Arm::Listed => "",
+        });
+        let own = match own {
+            Arm::Split => "├─ ",
+            Arm::LastSplit => "└─ ",
+            Arm::Straight => "",
+            Arm::Listed => "  ",
+        };
+        under.chain([own]).collect()
+    }
+
+    /// The rows of `tree` as they are drawn, with `>` on the cursor's.
+    fn drawn(list: &BranchList) -> Vec<String> {
+        let heading = list.heading.iter().map(|heading| match heading {
+            Heading::Trunk(name) => format!("  {name}"),
+            Heading::NoTrunk => "  ?".to_string(),
+        });
+        let rows = list.rows.iter().enumerate().map(|(i, row)| {
+            let said = match row {
+                BranchRow::Trunk(branch) => branch.name.to_string(),
+                BranchRow::Branch(branch, arms) => {
+                    let lost = branch.lost().map(|lost| format!("  {}", lost.word()));
+                    format!("{}{}{}", lines(arms), branch.name, lost.unwrap_or_default())
+                }
+                BranchRow::Missing(missing, arms) => format!("{}({missing})", lines(arms)),
+                BranchRow::Stack { above, arm, .. } => {
+                    format!("{arm:?} {} +{}", row.name().expect("named"), above.len())
+                }
+                BranchRow::Finished { count, fold } => format!("{count} finished {fold:?}"),
+            };
+            format!("{} {said}", if i == list.at { ">" } else { " " })
+        });
+        heading.chain(rows).collect()
+    }
+
+    fn whole(tree: &BranchTree) -> Vec<String> {
+        drawn(&tree.list(&BranchFolds::default(), None, Room::Any))
+    }
+
+    /// `cache-store` has `auth-types` and `forecast-cache` on top of it.
+    fn split() -> Vec<BranchPullRequest> {
+        vec![
+            pr(39, "cache-key", "main", OPEN),
+            pr(41, "cache-store", "cache-key", OPEN),
+            pr(50, "auth-types", "cache-store", OPEN),
+            pr(51, "auth-login", "auth-types", OPEN),
+            pr(42, "forecast-cache", "cache-store", OPEN),
+            pr(37, "fix-timezone", "main", OPEN),
+        ]
+    }
+
     #[test]
-    fn sibling_subtrees_and_separate_roots_do_not_produce_stack_row() {
-        let r1 = br("feat/r1");
-        let r2 = br("feat/r2");
-        let c2 = br("feat/c2");
-        let pulls = vec![
-            pr(
-                1,
-                "feat/r1",
-                "main",
-                PullRequestState::Open(Maturity::Ready),
-            ),
-            pr(
-                2,
-                "feat/r2",
-                "main",
-                PullRequestState::Merged(HeadSince::Gone),
-            ),
-            pr(
-                3,
-                "feat/c2",
-                "feat/r2",
-                PullRequestState::Open(Maturity::Ready),
-            ),
+    fn a_split_hangs_from_the_name_of_the_branch_it_starts_from_however_it_is_listed() {
+        let mut pulls = split();
+        let mut names = [
+            "auth-login",
+            "auth-types",
+            "cache-key",
+            "cache-store",
+            "fix-timezone",
+            "forecast-cache",
         ];
-        let rows = build_rows(
-            Some(&r1),
-            &[r1.clone(), r2.clone(), c2.clone()],
-            &locals(&[&r1, &r2, &c2]),
+        for turn in 0..names.len() {
+            names.rotate_left(1);
+            pulls.rotate_right(turn);
+            pulls.swap(0, turn);
+            let refs = repo(&names);
+            let created: Vec<BranchName> = names.iter().map(|b| br(b)).collect();
+            let head = br("forecast-cache");
+            let tree = BranchTree::build(Some(&head), &created, &refs, &HashSet::new(), &pulls);
+            assert_eq!(
+                whole(&tree),
+                [
+                    "  main",
+                    "  ├─ cache-key",
+                    "  │  cache-store",
+                    "  │  ├─ auth-types",
+                    "  │  │  auth-login",
+                    "> │  └─ forecast-cache",
+                    "  └─ fix-timezone",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_branch_that_isnt_here_breaks_no_stack_and_no_order_does() {
+        let pulls = chain(OPEN, PullRequestState::Closed(HeadSince::Gone), OPEN);
+        for (head, created) in [("one", "three"), ("three", "one"), ("three", "three")] {
+            let refs = repo(&["one", "three"]);
+            let created = [br(created)];
+            let head = br(head);
+            let tree = BranchTree::build(Some(&head), &created, &refs, &HashSet::new(), &pulls);
+            let rows: Vec<String> = whole(&tree).iter().map(|r| r[2..].to_string()).collect();
+            assert_eq!(
+                rows,
+                [
+                    "main",
+                    "└─ one",
+                    "   (two was closed and deleted)",
+                    "   three  on deleted"
+                ],
+                "on {head}"
+            );
+            for name in ["one", "three"] {
+                let range = tree.whole_stack(&br(name)).expect("two are open");
+                assert_eq!(range.to_string(), "origin/main..three", "on {head}");
+            }
+            let three = tree.find(&br("three")).expect("listed");
+            assert_eq!(three.standing.base(), Ok(&here("one")), "the next one down");
+        }
+    }
+
+    #[test]
+    fn what_is_under_a_branch_another_worktree_has_is_shown_and_not_the_agents() {
+        let pulls = chain(OPEN, OPEN, OPEN);
+        let refs = repo(&["one", "two", "three"]);
+        let others = HashSet::from([br("two")]);
+        let under = [
+            "  main",
+            "  └─ (one isn't one of this agent's branches)",
+            "     (two isn't one of this agent's branches)",
+            ">    three",
+        ];
+        for (head, rows) in [("one", &["  main", "> └─ one"][..]), ("three", &under)] {
+            let tree = BranchTree::build(Some(&br(head)), &[], &refs, &others, &pulls);
+            assert_eq!(whole(&tree), rows);
+            let names: Vec<_> = tree.branches().iter().map(|b| b.name.as_str()).collect();
+            assert_eq!(names, [head]);
+            assert_eq!(tree.whole_stack(&br(head)), None);
+            assert_eq!(tree.foldable(&at(head)), None);
+        }
+    }
+
+    #[test]
+    fn a_stack_goes_through_the_branch_it_is_asked_for_up_to_where_it_splits() {
+        let refs = repo(&[
+            "auth-login",
+            "auth-types",
+            "cache-key",
+            "cache-store",
+            "fix-timezone",
+            "forecast-cache",
+        ]);
+        let head = br("cache-key");
+        let tree = BranchTree::build(Some(&head), &[], &refs, &HashSet::new(), &split());
+        for (name, range) in [
+            ("cache-key", "origin/main..cache-store"),
+            ("auth-types", "origin/main..auth-login"),
+            ("forecast-cache", "origin/main..forecast-cache"),
+        ] {
+            let whole = tree.whole_stack(&br(name)).expect("a stack");
+            assert_eq!(whole.to_string(), range, "{name}");
+        }
+    }
+
+    #[test]
+    fn separate_branches_are_no_stack_though_one_is_on_a_merged_one() {
+        let pulls = [
+            pr(1, "r1", "main", OPEN),
+            pr(2, "r2", "main", PullRequestState::Merged(HeadSince::Gone)),
+            pr(3, "c2", "r2", OPEN),
+        ];
+        let refs = repo(&["r1", "r2", "c2"]);
+        let created = [br("r1"), br("r2"), br("c2")];
+        let tree = BranchTree::build(Some(&br("r1")), &created, &refs, &HashSet::new(), &pulls);
+        assert_eq!(
+            whole(&tree),
+            ["  main", "> ├─ r1", "  └─ r2", "     c2  move"]
+        );
+        for name in ["r1", "r2", "c2"] {
+            assert_eq!(tree.whole_stack(&br(name)), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn branches_onto_each_other_are_each_listed_once() {
+        let pulls = [
+            pr(1, "a", "b", OPEN),
+            pr(2, "b", "a", OPEN),
+            pr(3, "c", "b", OPEN),
+            pr(4, "d", "gone", OPEN),
+            pr(5, "gone", "d", CLOSED),
+        ];
+        let created = ["a", "b", "c", "d"].map(br);
+        let refs = repo(&["a", "b", "c", "d"]);
+        for head in ["a", "b", "c", "d"] {
+            let tree = BranchTree::build(Some(&br(head)), &created, &refs, &HashSet::new(), &pulls);
+            let mut names: Vec<_> = tree.branches().iter().map(|b| b.name.as_str()).collect();
+            assert!(
+                whole(&tree).iter().any(|row| row.contains("─ a")),
+                "{head}: the first by name is the lowest"
+            );
+            names.sort_unstable();
+            assert_eq!(names, ["a", "b", "c", "d"], "{head}");
+        }
+    }
+
+    /// Two stacks, a branch of its own and three finished ones.
+    fn many() -> BranchTree {
+        let merged = PullRequestState::Merged(HeadSince::Gone);
+        let pulls = [
+            pr(41, "key", "main", OPEN),
+            pr(42, "store", "key", OPEN),
+            pr(50, "types", "main", OPEN),
+            pr(51, "login", "types", OPEN),
+            pr(37, "zone", "main", OPEN),
+            pr(29, "old", "main", CLOSED),
+            pr(31, "retry", "main", merged),
+            pr(30, "bump", "retry", merged),
+        ];
+        let names = [
+            "key", "store", "types", "login", "zone", "old", "retry", "bump",
+        ];
+        BranchTree::build(
+            Some(&br("store")),
+            &names.map(br),
+            &repo(&names),
             &HashSet::new(),
             &pulls,
-        );
-        assert!(
-            !rows.iter().any(|r| matches!(r, BranchRow::Stack { .. })),
-            "r1 (indent 0) and c2 (indent 1 under merged r2) are not parent-child"
+        )
+    }
+
+    fn at(name: &str) -> BranchSpot {
+        BranchSpot::Branch(br(name))
+    }
+
+    #[test]
+    fn with_no_room_the_stack_the_cursor_goes_to_is_the_one_that_isnt_folded() {
+        let list = many().list(&BranchFolds::default(), Some(&at("types")), Room::Rows(6));
+        assert_eq!(
+            drawn(&list),
+            [
+                "  main",
+                "  Split key +1",
+                "> ├─ types",
+                "  │  login",
+                "  └─ zone",
+                "  3 finished Closed",
+            ]
         );
     }
 
     #[test]
-    fn cycle_in_pr_bases_terminates() {
-        let a = br("feat/a");
-        let b = br("feat/b");
-        let pulls = vec![
-            pr(
-                1,
-                "feat/a",
-                "feat/b",
-                PullRequestState::Open(Maturity::Ready),
-            ),
-            pr(
-                2,
-                "feat/b",
-                "feat/a",
-                PullRequestState::Open(Maturity::Ready),
-            ),
-        ];
-        let rows = build_rows(
-            Some(&a),
-            &[a.clone(), b.clone()],
-            &locals(&[&a, &b]),
+    fn branches_on_one_that_isnt_the_agents_fold_into_it_and_stay_so_once_it_is() {
+        let pulls = ["a", "b", "c"].map(|b| pr(1, b, "develop", OPEN));
+        let mut refs = repo(&["a", "b", "c"]);
+        refs.branches.on_origin.push(remote_branch("develop", "a1"));
+        let mut created = ["a", "b", "c"].map(br).to_vec();
+        let build = |refs: &RepoRefs, created: &[BranchName]| {
+            BranchTree::build(Some(&br("a")), created, refs, &HashSet::new(), &pulls)
+        };
+        let tree = build(&refs, &created);
+        let Some(Foldable::Stack(root)) = tree.foldable(&at("b")) else {
+            panic!("a stack");
+        };
+        assert_eq!(root, br("develop"));
+        let folds = BranchFolds {
+            stacks: HashSet::from([root]),
+            ..BranchFolds::default()
+        };
+        let folded = ["  main", "> LastSplit develop +3"];
+        let list = tree.list(&folds, Some(&at("b")), Room::Any);
+        assert_eq!(drawn(&list), folded);
+
+        refs.branches.local.push(local_branch("develop", "a1"));
+        created.push(br("develop"));
+        let list = build(&refs, &created).list(&folds, Some(&at("b")), Room::Any);
+        assert_eq!(drawn(&list), folded);
+    }
+
+    #[test]
+    fn finished_branches_stay_open_while_the_cursor_is_on_one() {
+        let list = many().list(&BranchFolds::default(), Some(&at("bump")), Room::Any);
+        let finished = drawn(&list).split_off(6);
+        let opened = ["  3 finished Open", "    retry", ">   bump", "    old"];
+        assert_eq!(finished, opened);
+    }
+
+    #[test]
+    fn a_cursor_on_a_branch_that_is_gone_goes_to_what_is_checked_out() {
+        let list = many().list(&BranchFolds::default(), Some(&at("gone")), Room::Any);
+        assert_eq!(list.selected().map(BranchRow::spot), Some(at("store")));
+    }
+
+    #[test]
+    fn what_is_checked_out_stays_in_the_tree_once_it_is_merged() {
+        let pulls = [pr(
+            1,
+            "fix",
+            "main",
+            PullRequestState::Merged(HeadSince::Gone),
+        )];
+        let tree = BranchTree::build(
+            Some(&br("fix")),
+            &[],
+            &repo(&["fix"]),
             &HashSet::new(),
             &pulls,
         );
-        assert!(
-            rows.iter()
-                .any(|r| matches!(r, BranchRow::Branch(x) if x.name == a))
-        );
-        assert!(
-            rows.iter()
-                .any(|r| matches!(r, BranchRow::Branch(x) if x.name == b))
-        );
+        assert_eq!(whole(&tree), ["  main", "> └─ fix"]);
+    }
+
+    #[test]
+    fn the_trunk_is_a_row_of_its_own_when_it_is_checked_out() {
+        let pulls = [pr(1, "fix", "main", OPEN)];
+        let refs = repo(&["fix", "main"]);
+        let created = [br("fix")];
+        let tree = BranchTree::build(Some(&br("main")), &created, &refs, &HashSet::new(), &pulls);
+        assert_eq!(whole(&tree), ["> main", "  └─ fix"]);
     }
 }

@@ -709,15 +709,15 @@ pub enum Maturity {
 pub enum PullRequestState {
     Open(Maturity),
     Merged(HeadSince),
-    Closed,
+    Closed(HeadSince),
 }
 
-/// What became of a pull request's head branch once it was merged.
+/// What became of a pull request's head branch once it was merged or closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadSince {
     /// Deleted.
     Gone,
-    /// Still at the commit that was merged.
+    /// Still at the commit it was at then.
     Unmoved,
     /// Pushed to again, as a long-lived branch is.
     Moved,
