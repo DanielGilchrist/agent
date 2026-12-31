@@ -22,7 +22,17 @@ untagged() {
   tagged="$(git ls-remote origin "refs/tags/$tag")" || fail "couldn't ask origin for $tag"
   [ -z "$tagged" ] || fail "$tag is already tagged, so raise the version in Cargo.toml"
 }
+# Git refuses to fetch a tag that moved, so a tag that was ever pushed for
+# another commit stays that commit's, also once it is deleted.
+unused() {
+  local pushed
+  pushed="$(gh run list --workflow release.yml --branch "$tag" --limit 100 --json headSha --jq '.[].headSha')" ||
+    fail "couldn't ask GitHub for the releases of $tag"
+  [ -z "$(grep -vxF "$commit" <<<"$pushed" | tr -d '[:space:]')" ] ||
+    fail "$tag was pushed for another commit, so raise the version in Cargo.toml"
+}
 untagged
+unused
 platform="$(jq -c --arg uname "$(uname -sm)" '.[] | select(.uname == $uname)' .github/platforms.json)"
 [ -n "$platform" ] || fail "nothing is released for $(uname -sm). Push the tag $tag and GitHub builds every platform"
 target="$(jq -r .target <<<"$platform")"
