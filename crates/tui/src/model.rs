@@ -3359,6 +3359,7 @@ impl Model {
         let b = match row {
             BranchRow::Trunk(b)
             | BranchRow::Branch(b, _)
+            | BranchRow::Listed(b)
             | BranchRow::Stack {
                 lowest: Rung::Owned(b),
                 ..
@@ -3401,7 +3402,10 @@ impl Model {
         let fold = match &row {
             BranchRow::Finished { fold, .. } => *fold,
             BranchRow::Stack { .. } => Fold::Closed,
-            BranchRow::Trunk(_) | BranchRow::Branch(..) | BranchRow::Missing(..) => Fold::Open,
+            BranchRow::Trunk(_)
+            | BranchRow::Branch(..)
+            | BranchRow::Listed(_)
+            | BranchRow::Missing(..) => Fold::Open,
         };
         let tree = self.branch_tree(self.selected_entry()?)?;
         Some((tree.foldable(&row.spot())?, fold))

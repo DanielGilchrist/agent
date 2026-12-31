@@ -635,6 +635,7 @@ impl Situation {
             Some(
                 BranchRow::Trunk(b)
                 | BranchRow::Branch(b, _)
+                | BranchRow::Listed(b)
                 | BranchRow::Stack {
                     lowest: Rung::Owned(b),
                     ..
