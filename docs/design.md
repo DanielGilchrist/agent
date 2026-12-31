@@ -22,10 +22,10 @@ Three panels are stacked on the left and one fills the right.
 |---|---|
 | [1] | The agents, in four tabs: inbox, all agents by repo, one repo, pinned |
 | [2] | The selected agent's activity, subagents and background commands, in two tabs: activity and commands |
-| [3] | Its git work, in three tabs: files (uncommitted working-tree files), branches (owned branches as they were started from each other, with their pull requests) and commits (live git log). In branches or commits, `⏎` drills into that target's changed file tree (`[3] ← <target>`) and `Esc` or `Backspace` pops back; `0` focuses [0]. An agent with no repo has none |
+| [3] | Its git work, in three tabs: uncommitted files, branches with their pull requests, and commits. An agent with no repo has none |
 | [0] | What the cursor in the focused panel is on: a terminal, an activity, a transcript, a branch, its whole stack, the finished branches, or a diff |
 
-`⏎` stays inside the TUI (never opening an external browser); `o` opens URLs explicitly. In [2] and [3] it never enters the agent. Where it opens nothing, the status line says why.
+`⏎` stays inside the TUI (never opening an external browser); `o` opens URLs explicitly. In [2] and [3] it never enters the agent. On a branch or commit in [3] it lists the files that changed (`[3] ← <target>`), and `Esc` or `Backspace` goes back. Where it opens nothing, the status line says why.
 
 - The left panels are lists that pick what [0] shows. Anything long to read goes in [0].
 - The left panels keep balanced default proportions when their items fit, so switching focus doesn't jump empty or short panels. When the focused panel's list overflows its default height, it expands only as much as needed (up to a cap), borrowing spare space from shorter unfocused panels first. Entering [0] keeps the panel it came from expanded. For an agent with no repo, [3] stays at one line so [1] and [2] take the room.

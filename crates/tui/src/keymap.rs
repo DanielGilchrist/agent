@@ -578,7 +578,7 @@ impl Situation {
     fn reading(m: &Model) -> Reading {
         match &m.hover() {
             None => Reading::Nothing,
-            Some(Hover::Diff(_) | Hover::Folder(_) | Hover::Commit(_) | Hover::RangeDiff(_)) => {
+            Some(Hover::Diff(_) | Hover::Folder(_) | Hover::Commit(_)) => {
                 Reading::Diff(if m.diff_view.anchor.is_some() {
                     Lines::Range
                 } else {

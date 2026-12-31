@@ -714,57 +714,6 @@ impl<'m> Deck<'m> {
             .collect()
     }
 
-    fn commands_rows(
-        &self,
-        by: &SessionName,
-        list: &crate::model::ActivityList<'_>,
-        keys: Option<(usize, ActivityRow)>,
-        on: Option<Spot<'_>>,
-    ) -> ActivityRows {
-        let Some(commands) = &list.commands else {
-            return ActivityRows::Listed {
-                lines: vec![Line::styled(NO_COMMANDS, dim())],
-                hits: Vec::new(),
-                count: Count::EMPTY,
-                cursor: keys.map(|(_, row)| ActivityCursor {
-                    at: 0,
-                    offset: 0,
-                    row,
-                }),
-            };
-        };
-        let cursor = match on {
-            Some(Spot::Command(id)) => Some(id),
-            Some(Spot::Main | Spot::Subagent(_)) | None => None,
-        };
-        let mut lines = Vec::new();
-        let mut hits = Vec::new();
-        let mut cursor_line = 0;
-        for (item, line) in commands
-            .iter()
-            .zip(command_tree(commands, self.content, cursor))
-        {
-            if cursor == Some(item.id) {
-                cursor_line = lines.len();
-            }
-            hits.push(ActivityHit {
-                line: lines.len(),
-                row: Spot::Command(item.id).row(by),
-            });
-            lines.push(line);
-        }
-        ActivityRows::Listed {
-            lines,
-            hits,
-            count: Count::of(list.position() + 1, list.count()),
-            cursor: keys.map(|(offset, row)| ActivityCursor {
-                at: cursor_line,
-                offset,
-                row,
-            }),
-        }
-    }
-
     /// [2]'s lines: the activity, one per subagent, then under a `commands`
     /// heading one per background command, and the row the cursor is on
     /// while [2] has the keys. What they say is [0]'s to show.
@@ -780,66 +729,62 @@ impl<'m> Deck<'m> {
             Listed::Agents | Listed::Changes => None,
         };
         let on = keys.as_ref().map(|_| list.cursor());
-        if m.activity_tab() == ActivityTab::Commands {
-            return self.commands_rows(by, &list, keys, on);
-        }
-        let mut lines = vec![Line::raw(activity_row(
-            activity,
-            self.content,
-            on == Some(Spot::Main),
-        ))];
-        let mut hits = vec![ActivityHit {
-            line: 0,
-            row: Spot::Main.row(by),
-        }];
+        let mut lines = Vec::new();
+        let mut hits = Vec::new();
         let mut cursor_line = 0;
-        let subagents = tree(
-            &list
-                .subagents
-                .iter()
-                .map(|(id, subagent)| (*subagent, m.liveness(by, id, subagent)))
-                .collect::<Vec<_>>(),
-            self.form,
-            self.content,
-            m.clock.wall(),
-            list.subagents
-                .iter()
-                .position(|(id, _)| on == Some(Spot::Subagent(id))),
-        );
-        for ((id, _), line) in list.subagents.iter().zip(subagents) {
-            if on == Some(Spot::Subagent(id)) {
+        let mut add = |lines: &mut Vec<Line<'static>>, spot: Spot<'_>, line| {
+            if on == Some(spot) {
                 cursor_line = lines.len();
             }
             hits.push(ActivityHit {
                 line: lines.len(),
-                row: Spot::Subagent(id).row(by),
+                row: spot.row(by),
             });
             lines.push(line);
+        };
+        match (m.activity_tab(), &list.commands) {
+            (ActivityTab::Commands, Some(_)) => {}
+            (ActivityTab::Commands, None) => lines.push(Line::styled(NO_COMMANDS, dim())),
+            (ActivityTab::Activity, commands) => {
+                let main = activity_row(activity, self.content, on == Some(Spot::Main));
+                add(&mut lines, Spot::Main, Line::raw(main));
+                let subagents = tree(
+                    &list
+                        .subagents
+                        .iter()
+                        .map(|(id, subagent)| (*subagent, m.liveness(by, id, subagent)))
+                        .collect::<Vec<_>>(),
+                    self.form,
+                    self.content,
+                    m.clock.wall(),
+                    list.subagents
+                        .iter()
+                        .position(|(id, _)| on == Some(Spot::Subagent(id))),
+                );
+                for ((id, _), line) in list.subagents.iter().zip(subagents) {
+                    add(&mut lines, Spot::Subagent(id), line);
+                }
+                lines.extend(commands.as_ref().map(|_| commands_heading()));
+            }
         }
         if let Some(commands) = &list.commands {
-            lines.push(commands_heading());
             let cursor = match on {
                 Some(Spot::Command(id)) => Some(id),
                 Some(Spot::Main | Spot::Subagent(_)) | None => None,
             };
-            for (item, line) in commands
-                .iter()
-                .zip(command_tree(commands, self.content, cursor))
-            {
-                if cursor == Some(item.id) {
-                    cursor_line = lines.len();
-                }
-                hits.push(ActivityHit {
-                    line: lines.len(),
-                    row: Spot::Command(item.id).row(by),
-                });
-                lines.push(line);
+            let rows = command_tree(commands, self.content, cursor);
+            for (item, line) in commands.iter().zip(rows) {
+                add(&mut lines, Spot::Command(item.id), line);
             }
         }
+        let count = match list.count() {
+            0 => Count::EMPTY,
+            total => Count::of(list.position() + 1, total),
+        };
         ActivityRows::Listed {
             lines,
             hits,
-            count: Count::of(list.position() + 1, list.count()),
+            count,
             cursor: keys.map(|(offset, row)| ActivityCursor {
                 at: cursor_line,
                 offset,
@@ -1759,30 +1704,19 @@ fn sidebar_heights(
         }
     };
 
-    // Pass 1: borrow spare space above each unfocused panel's own content need.
-    while want > 0 {
-        let best = donors
-            .iter()
-            .copied()
-            .filter(|&i| heights[i] > need[i].max(PANEL_MIN))
-            .max_by_key(|&i| heights[i] - need[i].max(PANEL_MIN));
-        let Some(donor) = best else { break };
-        heights[donor] -= 1;
-        heights[focused] += 1;
-        want -= 1;
-    }
-
-    // Pass 2: if still needed, borrow down to PANEL_MIN from tallest donor.
-    while want > 0 {
-        let best = donors
-            .iter()
-            .copied()
-            .filter(|&i| heights[i] > PANEL_MIN)
-            .max_by_key(|&i| heights[i]);
-        let Some(donor) = best else { break };
-        heights[donor] -= 1;
-        heights[focused] += 1;
-        want -= 1;
+    // What each has above its own content goes first, then all but PANEL_MIN.
+    for floors in [need.map(|rows| rows.max(PANEL_MIN)), [PANEL_MIN; 3]] {
+        while want > 0 {
+            let best = donors
+                .iter()
+                .copied()
+                .filter(|&i| heights[i] > floors[i])
+                .max_by_key(|&i| heights[i] - floors[i]);
+            let Some(donor) = best else { break };
+            heights[donor] -= 1;
+            heights[focused] += 1;
+            want -= 1;
+        }
     }
 
     heights
@@ -1818,19 +1752,24 @@ pub(super) fn list_room(height: u16) -> u16 {
     u16::try_from(first.saturating_sub(2)).unwrap_or(u16::MAX)
 }
 
-/// The rows inside [1]'s border for the current focus, selection, and content.
-pub(super) fn list_room_for(m: &Model, height: u16) -> u16 {
-    let h = usize::from(height);
-    let rows = m.rows().len().max(1);
-    let first = match m.selected() {
+/// What [1], [2] and [3] take of `height` for the current focus, selection and
+/// content.
+fn heights_for(m: &Model, height: usize) -> [usize; 3] {
+    let rows = m.rows().len();
+    match m.selected() {
         Some((_, Some(entry))) => sidebar_heights(
-            h,
+            height,
             focused_panel(&m.panel),
             matches!(entry.kind(), EntryKind::NoRepo { .. }),
             sidebar_content_rows(m, rows, entry),
-        )[0],
-        _ => sidebar_heights(h, 0, false, [rows, 1, 1])[0],
-    };
+        ),
+        Some((_, None)) | None => sidebar_heights(height, 0, false, [rows, 1, 1]),
+    }
+}
+
+/// The rows inside [1]'s border for the current focus, selection, and content.
+pub(super) fn list_room_for(m: &Model, height: u16) -> u16 {
+    let [first, ..] = heights_for(m, usize::from(height));
     u16::try_from(first.saturating_sub(2)).unwrap_or(u16::MAX)
 }
 
@@ -1870,19 +1809,12 @@ struct Laid {
     icons: Vec<crate::icons::IconPlacement>,
     scroll: ListScroll,
     /// [2], while an agent is selected and there's room.
-    agent: Option<Panel>,
-    agent_count: Count,
-    agent_rows: Vec<(u16, ActivityHit)>,
-    /// The first line of [2] drawn, when it was.
-    agent_first: Option<FirstLine>,
-    change_rows: Vec<(u16, usize)>,
+    agent: Option<ActivityPanel>,
+    /// [3], the selected agent's files, branches, commits, or drilled-in target,
+    /// while there's room.
+    changes: Option<ChangesPanel>,
     /// The focused panel, its position clamped to what it shows.
     focus: Focused,
-    /// Whether the column had room for [3].
-    room: WorkRoom,
-    /// [3], the selected agent's files, branches, commits, or drilled-in target.
-    changes: Option<(Panel, ChangesTitle)>,
-    changes_count: Count,
 }
 
 /// Stacks `[1]`..`[3]` using balanced defaults that expand only when the
@@ -1898,21 +1830,9 @@ fn lay_out(m: &Model, area: Rect) -> Option<Laid> {
     let rows = m.rows();
     let cursor = m.cursor();
 
-    let heights = selection.map(|(_, entry)| {
-        sidebar_heights(
-            height,
-            focused_panel(&m.panel),
-            matches!(entry.kind(), EntryKind::NoRepo { .. }),
-            sidebar_content_rows(m, rows.len(), entry),
-        )
-    });
-    let list_height = heights.map_or(height, |[first, ..]| first);
-    let tier_room = heights
-        .map_or_else(
-            || sidebar_heights(height, 0, false, [rows.len().max(1), 1, 1])[0],
-            |[first, ..]| first,
-        )
-        .saturating_sub(2);
+    let [first, below @ ..] = heights_for(m, height);
+    let list_height = selection.map_or(height, |_| first);
+    let tier_room = first.saturating_sub(2);
     let visible_room = list_height.saturating_sub(2);
     let deck = Deck::new(m, snapshot, inner_w, tier_room);
     let list = list(&deck, snapshot, &rows, cursor);
@@ -1925,14 +1845,14 @@ fn lay_out(m: &Model, area: Rect) -> Option<Laid> {
     let offset = scroll(preferred, selected_line, visible_room, len);
     let visible = len.saturating_sub(offset).min(visible_room);
 
-    let lower = selection.zip(heights).map(|((repo, entry), heights)| {
-        let below = Rect::new(
+    let lower = selection.map(|(repo, entry)| {
+        let area = Rect::new(
             area.x,
             area.y + u16::try_from(list_height).unwrap_or(u16::MAX),
             area.width,
             u16::try_from(height.saturating_sub(list_height)).unwrap_or(u16::MAX),
         );
-        lower_panels(&deck, repo, entry, below, [heights[1], heights[2]])
+        lower_panels(&deck, repo, entry, area, below)
     });
 
     let mut hits = Vec::new();
@@ -1966,7 +1886,9 @@ fn lay_out(m: &Model, area: Rect) -> Option<Laid> {
     let anchor = cursor
         .cloned()
         .zip(list.selected.map(|r| r.start.saturating_sub(offset)));
-    let lower = lower.unwrap_or_else(Lower::empty);
+    let (agent, changes) = lower.unwrap_or_default();
+    let on_agent = agent.as_ref().and_then(|a| a.focus.clone());
+    let on_changes = changes.is_some() && m.panel.list() == Listed::Changes;
     Some(Laid {
         list: Panel {
             area: Rect::new(
@@ -1980,15 +1902,11 @@ fn lay_out(m: &Model, area: Rect) -> Option<Laid> {
         hits,
         icons,
         scroll: ListScroll { offset, anchor },
-        agent: lower.agent,
-        agent_count: lower.agent_count,
-        agent_rows: lower.agent_rows,
-        agent_first: lower.agent_first,
-        focus: lower.focus,
-        room: lower.room,
-        changes: lower.changes,
-        changes_count: lower.changes_count,
-        change_rows: lower.change_rows,
+        focus: on_agent
+            .or(on_changes.then_some(Focused::Changes))
+            .unwrap_or(Focused::Agents),
+        agent,
+        changes,
     })
 }
 
@@ -2071,36 +1989,6 @@ fn work_of(m: &Model, entry: &Entry) -> Work {
     }
 }
 
-/// [2] and [3] as laid out under the list, with the focus clamped to them.
-struct Lower {
-    agent: Option<Panel>,
-    agent_count: Count,
-    /// The screen row of each of [2]'s rows shown, with its index.
-    agent_rows: Vec<(u16, ActivityHit)>,
-    agent_first: Option<FirstLine>,
-    changes: Option<(Panel, ChangesTitle)>,
-    changes_count: Count,
-    change_rows: Vec<(u16, usize)>,
-    focus: Focused,
-    room: WorkRoom,
-}
-
-impl Lower {
-    fn empty() -> Self {
-        Self {
-            agent: None,
-            agent_count: Count::EMPTY,
-            agent_rows: Vec::new(),
-            agent_first: None,
-            changes: None,
-            changes_count: Count::EMPTY,
-            change_rows: Vec::new(),
-            focus: Focused::Agents,
-            room: WorkRoom::TooShort,
-        }
-    }
-}
-
 /// [2] and [3] in `area`, with the heights computed by [`sidebar_heights`].
 fn lower_panels(
     deck: &Deck<'_>,
@@ -2108,7 +1996,7 @@ fn lower_panels(
     entry: &Entry,
     area: Rect,
     [activity_height, work_height]: [usize; 2],
-) -> Lower {
+) -> (Option<ActivityPanel>, Option<ChangesPanel>) {
     let detail = deck.activity_rows(entry);
     let at = |y: usize, height: usize| {
         Rect::new(
@@ -2121,31 +2009,7 @@ fn lower_panels(
     let agent = (activity_height > 0).then(|| activity_panel(detail, at(0, activity_height)));
     let changes = (work_height > 0)
         .then(|| changes_panel(deck, repo, entry, at(activity_height, work_height)));
-    let (agent, agent_count, agent_rows, agent_first, agent_focus) = match agent {
-        Some(a) => (Some(a.panel), a.count, a.rows, a.first, a.focus),
-        None => (None, Count::EMPTY, Vec::new(), None, None),
-    };
-    let changes_focus =
-        (changes.is_some() && deck.m.panel.list() == Listed::Changes).then_some(Focused::Changes);
-    let (changes, changes_count, change_rows) = match changes {
-        Some(c) => (Some((c.panel, c.title)), c.count, c.rows),
-        None => (None, Count::EMPTY, Vec::new()),
-    };
-    Lower {
-        agent,
-        agent_count,
-        agent_rows,
-        agent_first,
-        changes,
-        changes_count,
-        change_rows,
-        focus: agent_focus.or(changes_focus).unwrap_or(Focused::Agents),
-        room: if work_height > 0 {
-            WorkRoom::Fits
-        } else {
-            WorkRoom::TooShort
-        },
-    }
+    (agent, changes)
 }
 
 /// What to look at first in what is checked out, beside its name when there
@@ -2456,7 +2320,6 @@ fn over_failure(
 
 fn commits_panel(deck: &Deck<'_>, entry: &Entry, area: Rect, title: ChangesTitle) -> ChangesPanel {
     let m = deck.m;
-    let inside = usize::from(area.height).saturating_sub(2);
     let nav = sidebar_focused(m);
     let focused = matches!(m.panel.list(), Listed::Changes);
     let commits = m.branch_commits(entry).unwrap_or_default();
@@ -2469,32 +2332,33 @@ fn commits_panel(deck: &Deck<'_>, entry: &Entry, area: Rect, title: ChangesTitle
         .enumerate()
         .map(|(i, commit)| commit_row_line(commit, deck.content, i == selected_idx, focused, nav))
         .collect();
-    let total = all.len();
-    let window_cursor = focused.then_some(selected_idx);
-    let (first, listed) = window(total, inside, window_cursor);
-    let top = area.y + 1;
-    let rows = (0..listed)
-        .map(|i| (top + u16::try_from(i).unwrap_or(0), first + i))
-        .collect();
-    let lines = match window_cursor {
-        Some(_) => all.into_iter().skip(first).take(inside).collect(),
-        None if total <= inside => all,
-        None => {
-            let mut shown: Vec<Line<'static>> = all.into_iter().take(listed).collect();
-            if let Some(hidden) = NonZeroUsize::new(total - shown.len()) {
-                let mut more = more_row(hidden, deck.content);
-                more.spans.insert(0, Span::raw(" "));
-                shown.push(more);
-            }
-            shown
-        }
-    };
+    let (lines, rows) = windowed(deck, all, area, focused.then_some(selected_idx));
     ChangesPanel {
         panel: Panel { area, lines },
         title,
-        count: Count::of(selected_idx + 1, total),
+        count: Count::of(selected_idx + 1, commits.len()),
         rows,
     }
+}
+
+/// The lines of `all` that [3] shows in `area`, scrolled to `cursor` or closed
+/// with `+k more`, and the screen row of each with its index.
+fn windowed(
+    deck: &Deck<'_>,
+    mut all: Vec<Line<'static>>,
+    area: Rect,
+    cursor: Option<usize>,
+) -> (Vec<Line<'static>>, Vec<(u16, usize)>) {
+    let inside = usize::from(area.height).saturating_sub(2);
+    let (first, listed) = window(all.len(), inside, cursor);
+    let hidden = NonZeroUsize::new(all.len() - listed).filter(|_| cursor.is_none());
+    let mut lines: Vec<_> = all.drain(first..first + listed).collect();
+    lines.extend(hidden.map(|hidden| {
+        let mut more = more_row(hidden, deck.content);
+        more.spans.insert(0, Span::raw(" "));
+        more
+    }));
+    (lines, (area.y + 1..).zip(first..first + listed).collect())
 }
 
 fn branches_tab_panel(
@@ -2531,30 +2395,13 @@ fn branches_tab_panel(
                 branch_row_line(deck, root, entry, row, i == list.at, focused && nav)
             }))
             .collect();
-    let total = all.len();
     let cursor = above + list.at;
     let window_cursor = (focused || cursor + 1 >= inside).then_some(cursor);
-    let (first, listed) = window(total, inside, window_cursor);
-    let top = area.y + 1;
-    let rows = (0..listed)
-        .filter_map(|i| {
-            let row = (first + i).checked_sub(above)?;
-            Some((top + u16::try_from(i).unwrap_or(0), row))
-        })
+    let (lines, rows) = windowed(deck, all, area, window_cursor);
+    let rows = rows
+        .into_iter()
+        .filter_map(|(y, line)| Some((y, line.checked_sub(above)?)))
         .collect();
-    let lines = match window_cursor {
-        Some(_) => all.into_iter().skip(first).take(inside).collect(),
-        None if total <= inside => all,
-        None => {
-            let mut shown: Vec<Line<'static>> = all.into_iter().take(listed).collect();
-            if let Some(hidden) = NonZeroUsize::new(total - shown.len()) {
-                let mut more = more_row(hidden, deck.content);
-                more.spans.insert(0, Span::raw(" "));
-                shown.push(more);
-            }
-            shown
-        }
-    };
     ChangesPanel {
         panel: Panel { area, lines },
         title,
@@ -3073,50 +2920,55 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, area: Rect, border: Style, 
         frame.render_widget(panel(title, corner, style_of(agents), nav && agents), area);
         return;
     };
+    let Laid {
+        agent: activity,
+        changes,
+        ..
+    } = laid;
     out.areas.page = match laid.focus {
         Focused::Agents => usize::from(laid.list.area.height),
-        Focused::Agent { .. } => laid
-            .agent
+        Focused::Agent { .. } => activity
             .as_ref()
-            .map_or(0, |p| usize::from(p.area.height)),
-        Focused::Changes => laid
-            .changes
+            .map_or(0, |a| usize::from(a.panel.area.height)),
+        Focused::Changes => changes
             .as_ref()
-            .map_or(0, |(p, _)| usize::from(p.area.height)),
+            .map_or(0, |c| usize::from(c.panel.area.height)),
         Focused::Main(..) => 0,
     }
     .saturating_sub(2);
-    out.areas.agent_panel = laid.agent.as_ref().map_or(Rect::default(), |p| p.area);
-    out.areas.changes_panel = laid
-        .changes
-        .as_ref()
-        .map_or(Rect::default(), |(p, _)| p.area);
     let list = panel(title, corner, style_of(agents), nav && agents);
     frame.render_widget(Paragraph::new(laid.list.lines).block(list), laid.list.area);
-    if let Some(Panel { area, lines }) = laid.agent {
+    if let Some(activity) = activity {
+        let Panel { area, lines } = activity.panel;
         let width = usize::from(area.width).saturating_sub(4);
         let title = activity_tabs(m.activity_tab, tab_of(agent), width);
-        let corner = laid.agent_count.corner(style_of(agent));
+        let corner = activity.count.corner(style_of(agent));
         let block = panel(title, corner, style_of(agent), nav && agent);
         frame.render_widget(Paragraph::new(lines).block(block), area);
+        out.areas.agent_panel = area;
+        out.areas.agent_rows = activity.rows;
+        out.areas.agent_first = activity.first;
     }
-    if let Some((Panel { area, lines }, changes)) = laid.changes {
+    out.work_room = Some(match changes {
+        Some(_) => WorkRoom::Fits,
+        None => WorkRoom::TooShort,
+    });
+    if let Some(changes) = changes {
+        let Panel { area, lines } = changes.panel;
         let width = usize::from(area.width).saturating_sub(4);
-        let title = changes_title_spans(&changes, tab_of(files), width);
-        let corner = laid.changes_count.corner(style_of(files));
+        let title = changes_title_spans(&changes.title, tab_of(files), width);
+        let corner = changes.count.corner(style_of(files));
         let room = usize::from(area.width).saturating_sub(7 + line_width(&corner));
-        let foot = pad_title(changes_foot(&changes, room));
+        let foot = pad_title(changes_foot(&changes.title, room));
         let block =
             panel(title, corner, style_of(files), nav && files).title_bottom(Line::from(foot));
         frame.render_widget(Paragraph::new(lines).block(block), area);
+        out.areas.changes_panel = area;
+        out.areas.change_rows = changes.rows;
     }
-    out.work_room = Some(laid.room);
     out.scroll = Some(laid.scroll);
     out.areas.rows = laid.hits;
     out.icons.extend(laid.icons);
-    out.areas.agent_rows = laid.agent_rows;
-    out.areas.agent_first = laid.agent_first;
-    out.areas.change_rows = laid.change_rows;
 }
 
 /// Whether text `wide` columns wide fits beside `title` in a border
@@ -3238,8 +3090,8 @@ mod tests {
             let before = laid(&mut m, (120, 48));
             let before_h = [
                 usize::from(before.list.area.height),
-                usize::from(before.agent.as_ref().expect("[2]").area.height),
-                usize::from(before.changes.as_ref().expect("[3]").0.area.height),
+                usize::from(panel_2(&before).panel.area.height),
+                usize::from(panel_3(&before).panel.area.height),
             ];
             assert_eq!(before_h.iter().sum::<usize>(), 47);
             let _ = expected_idx;
@@ -3248,8 +3100,8 @@ mod tests {
             let after = laid(&mut m, (120, 48));
             let after_h = [
                 usize::from(after.list.area.height),
-                usize::from(after.agent.as_ref().expect("[2]").area.height),
-                usize::from(after.changes.as_ref().expect("[3]").0.area.height),
+                usize::from(panel_2(&after).panel.area.height),
+                usize::from(panel_3(&after).panel.area.height),
             ];
             assert_eq!(after_h, before_h, "entering [0] must not jump the sidebar");
         }
@@ -3274,14 +3126,15 @@ mod tests {
         with_changes.set_cursor(Cursor::Entry(who2));
         with_changes.enter_changes_at(1);
         let laid_c = laid(&mut with_changes, (120, 48));
-        assert_eq!(laid_c.agent_count, Count::of(1, 1));
-        assert!(laid_c.changes_count.total >= 2);
-        assert_eq!(laid_c.changes_count.pos, 2);
+        assert_eq!(panel_2(&laid_c).count, Count::of(1, 1));
+        assert!(panel_3(&laid_c).count.total >= 2);
+        assert_eq!(panel_3(&laid_c).count.pos, 2);
         let shown2 = screen(&render(&mut with_changes, (120, 48))).join("\n");
         assert!(
             shown2.contains(&format!(
                 "{} of {}─╯",
-                laid_c.changes_count.pos, laid_c.changes_count.total
+                panel_3(&laid_c).count.pos,
+                panel_3(&laid_c).count.total
             )),
             "{shown2}"
         );
@@ -3290,8 +3143,8 @@ mod tests {
         one_off.show_view(Tab::Overview);
         one_off.set_cursor(Cursor::Entry(name("solo")));
         let laid_one_off = laid(&mut one_off, (120, 48));
-        assert_eq!(laid_one_off.changes_count, Count::EMPTY);
-        assert_eq!(laid_one_off.changes.as_ref().expect("[3]").0.area.height, 3);
+        assert_eq!(panel_3(&laid_one_off).count, Count::EMPTY);
+        assert_eq!(panel_3(&laid_one_off).panel.area.height, 3);
     }
 
     fn flat(facts: &WorktreeFacts) -> Vec<TreeRow> {
@@ -3379,8 +3232,16 @@ mod tests {
     fn agent_lines(laid: &Laid) -> Vec<String> {
         laid.agent
             .as_ref()
-            .map(|panel| texts(&panel.lines))
+            .map(|agent| texts(&agent.panel.lines))
             .unwrap_or_default()
+    }
+
+    fn panel_2(laid: &Laid) -> &ActivityPanel {
+        laid.agent.as_ref().expect("[2] shows")
+    }
+
+    fn panel_3(laid: &Laid) -> &ChangesPanel {
+        laid.changes.as_ref().expect("[3] shows")
     }
 
     /// Each list row's cursor and how many lines its card takes.
@@ -3573,8 +3434,8 @@ mod tests {
                 let _ = m.drill_into_selected();
             }
             let laid = laid(&mut m, (200, 50));
-            let (panel, changes) = laid.changes.as_ref().expect("[3] shows");
-            let diff = total(changes).expect("git was read");
+            let ChangesPanel { panel, title, .. } = panel_3(&laid);
+            let diff = total(title).expect("git was read");
             shown.push((
                 texts(&panel.lines)[0].clone(),
                 diff.files,
@@ -3633,8 +3494,8 @@ mod tests {
                 let _ = m.drill_into_selected();
             }
             let laid = laid(&mut m, (200, 50));
-            let (panel, changes) = laid.changes.as_ref().expect("[3] shows");
-            let diff = total(changes).expect("git was read");
+            let ChangesPanel { panel, title, .. } = panel_3(&laid);
+            let diff = total(title).expect("git was read");
             let rows = texts(&panel.lines).join("\n");
             assert!(rows.contains("new +9"), "a new file's row says so\n{rows}");
             if pass == 0 {
@@ -3847,8 +3708,8 @@ mod tests {
                     let laid = laid(&mut m, size);
                     let column = column(&m, size);
                     let mut panels = vec![&laid.list];
-                    panels.extend(laid.agent.as_ref());
-                    panels.extend(laid.changes.as_ref().map(|(p, _)| p));
+                    panels.extend(laid.agent.as_ref().map(|a| &a.panel));
+                    panels.extend(laid.changes.as_ref().map(|c| &c.panel));
                     let focused_lower = match laid.focus {
                         Focused::Agents | Focused::Main(..) => None,
                         Focused::Agent { .. } => Some(1),
@@ -4470,8 +4331,8 @@ mod tests {
         let mut m = fleet(8);
         m.set_cursor(Cursor::Entry(name("rate-limit-1")));
         let first = laid(&mut m, (200, 50));
-        let (panel, changes) = first.changes.as_ref().expect("[3] shows");
-        assert!(matches!(changes, ChangesTitle::Files { shared: 1, .. }));
+        let ChangesPanel { panel, title, .. } = panel_3(&first);
+        assert!(matches!(title, ChangesTitle::Files { shared: 1, .. }));
         let flow = panel
             .lines
             .iter()
@@ -4509,8 +4370,8 @@ mod tests {
             }),
         );
         let first = laid(&mut m, (200, 50));
-        let (panel, changes) = first.changes.as_ref().expect("[3] shows");
-        assert_eq!(total(changes).map(|total| total.files), Some(0));
+        let ChangesPanel { panel, title, .. } = panel_3(&first);
+        assert_eq!(total(title).map(|total| total.files), Some(0));
         assert_eq!(texts(&panel.lines), [" no changes"]);
         assert!(
             panel.lines[0].spans[1]
@@ -6522,7 +6383,7 @@ mod tests {
 
     fn changes_rows(m: &mut Model) -> Vec<String> {
         let laid = laid(m, (80, 40));
-        let (panel, _) = laid.changes.as_ref().expect("[3] shows");
+        let ChangesPanel { panel, .. } = panel_3(&laid);
         texts(&panel.lines)
     }
 
@@ -6597,7 +6458,7 @@ mod tests {
         let laid = laid(&mut m, (80, 40));
         assert_eq!(agent_lines(&laid), [" no activity recorded"]);
         assert!(
-            laid.agent_rows.is_empty(),
+            laid.agent.expect("[2] shows").rows.is_empty(),
             "there is no row to put a cursor on"
         );
     }
@@ -6610,7 +6471,7 @@ mod tests {
             m.set_cursor(Cursor::Entry(name("payroll-fix-3")));
             m.show_tab(ChangesTab::Branches);
             let laid = laid(&mut m, (80, height));
-            let Some((panel, _)) = laid.changes.as_ref() else {
+            let Some(ChangesPanel { panel, .. }) = laid.changes.as_ref() else {
                 continue;
             };
             assert!(
@@ -6618,7 +6479,7 @@ mod tests {
                 "{height} rows: [3] is {} tall",
                 panel.area.height
             );
-            let detail = laid.agent.as_ref().expect("[2] shows");
+            let detail = &panel_2(&laid).panel;
             assert!(
                 usize::from(detail.area.height) >= PANEL_MIN,
                 "{height} rows: [2] is {} tall",
@@ -6666,9 +6527,9 @@ mod tests {
             Err(Cause::message("fatal: not a repo\nmore".into())),
         );
         let laid = laid(&mut m, (200, 50));
-        let (panel, changes) = laid.changes.as_ref().expect("[3] shows");
+        let ChangesPanel { panel, title, .. } = panel_3(&laid);
         assert_eq!(texts(&panel.lines), [" git: fatal: not a repo"]);
-        assert!(total(changes).is_none(), "nothing was counted");
+        assert!(total(title).is_none(), "nothing was counted");
     }
 
     #[test]
@@ -6684,7 +6545,7 @@ mod tests {
         assert_eq!(texts(&after.list.lines), ["Nothing needs you"]);
         assert!(!agent_lines(&before).is_empty(), "[2] shows the agent");
         assert_eq!(agent_lines(&after), agent_lines(&before));
-        let changes = |laid: &Laid| laid.changes.as_ref().map(|(panel, _)| texts(&panel.lines));
+        let changes = |laid: &Laid| laid.changes.as_ref().map(|c| texts(&c.panel.lines));
         assert!(changes(&before).is_some(), "[3] shows the agent");
         assert_eq!(changes(&after), changes(&before));
     }
@@ -9823,7 +9684,7 @@ mod tests {
         let crate::document::Key::Folder(folder) = &key else {
             panic!("a folder is read as a folder");
         };
-        let crate::document::FolderOf::Checkout { base, .. } = &folder.of else {
+        let crate::document::DiffOf::Checkout { base, .. } = &folder.of else {
             panic!("it is of the checkout");
         };
         assert_eq!(
@@ -10977,7 +10838,7 @@ mod tests {
                 text.contains("cargo test") && text.contains("no longer listed"),
                 "{text}"
             );
-            let list = laid(&mut m, WIDE).agent.expect("[2]").lines;
+            let list = laid(&mut m, WIDE).agent.expect("[2]").panel.lines;
             let row = list
                 .iter()
                 .find(|l| text_of(l).contains("⌁ cargo test"))
@@ -13365,7 +13226,7 @@ mod tests {
             render(m, size);
             m.settle();
             let laid = laid(m, size);
-            let lines = &laid.changes.as_ref().expect("[3] drawn").0.lines;
+            let lines = &panel_3(&laid).panel.lines;
             texts(lines).iter().map(|l| l.trim_end().into()).collect()
         }
 
@@ -13634,7 +13495,7 @@ mod tests {
                         Some(crate::branches::BranchSpot::Branch(branch_name(on)));
                     render(&mut m, size);
                     let laid = laid(&mut m, size);
-                    let Some((panel, _)) = laid.changes.as_ref() else {
+                    let Some(ChangesPanel { panel, .. }) = laid.changes.as_ref() else {
                         continue;
                     };
                     let lines = texts(&panel.lines);
@@ -15130,7 +14991,7 @@ mod tests {
                 ["   main", "▌  └▸ develop +3              3!"]
             );
             let laid = laid(&mut m, (120, 48));
-            let lines = &laid.changes.as_ref().expect("[3] drawn").0.lines;
+            let lines = &panel_3(&laid).panel.lines;
             let named = lines[1].spans.iter().find(|s| s.content == "develop");
             let bold_dim = dim().add_modifier(Modifier::BOLD);
             assert_eq!(named.map(|s| s.style), Some(bold_dim));
@@ -15223,7 +15084,7 @@ mod tests {
             m.show_view(Tab::Overview);
             m.set_cursor(Cursor::Entry(name("one-off")));
             let laid = laid(&mut m, (80, 24));
-            let (panel, title) = laid.changes.as_ref().expect("[3] drawn for no-repo");
+            let ChangesPanel { panel, title, .. } = panel_3(&laid);
             assert!(matches!(title, ChangesTitle::NoRepo));
             assert_eq!(panel.area.height, 3);
             assert_eq!(texts(&panel.lines), [" no repo"]);
@@ -15264,10 +15125,10 @@ mod tests {
             assert_eq!(m.activity_tab(), ActivityTab::Commands);
             let laid_empty = laid(&mut m, (120, 40));
             assert_eq!(
-                texts(&laid_empty.agent.as_ref().expect("[2] drawn").lines),
+                texts(&panel_2(&laid_empty).panel.lines),
                 [" no background commands"]
             );
-            assert_eq!(laid_empty.agent_count, Count::EMPTY);
+            assert_eq!(panel_2(&laid_empty).count, Count::EMPTY);
             assert_eq!(m.hover(), None);
 
             // Rendering + clamping keeps focus in [2] so '[' toggles back.
@@ -15290,11 +15151,11 @@ mod tests {
             press(&mut m, KeyCode::Char(']'));
             assert_eq!(m.activity_tab(), ActivityTab::Commands);
             let laid_cmds = laid(&mut m, (120, 40));
-            let lines = texts(&laid_cmds.agent.as_ref().expect("[2] drawn").lines);
+            let lines = texts(&panel_2(&laid_cmds).panel.lines);
             assert_eq!(lines.len(), 2, "only commands listed: {lines:?}");
             assert!(lines[0].contains("cargo test"), "{lines:?}");
             assert!(lines[1].contains("npm run dev"), "{lines:?}");
-            assert_eq!(laid_cmds.agent_count, Count::of(1, 2));
+            assert_eq!(panel_2(&laid_cmds).count, Count::of(1, 2));
             assert!(matches!(
                 m.hover(),
                 Some(Hover::Command(ref n, ref id))
@@ -15356,10 +15217,10 @@ mod tests {
             // While loading, panel shows "reading commits…".
             let laid_loading = laid(&mut m, (120, 45));
             assert_eq!(
-                texts(&laid_loading.changes.as_ref().expect("[3] drawn").0.lines),
+                texts(&panel_3(&laid_loading).panel.lines),
                 [" reading commits…"]
             );
-            assert_eq!(laid_loading.changes_count, Count::EMPTY);
+            assert_eq!(panel_3(&laid_loading).count, Count::EMPTY);
 
             // Deliver two commits for the selected branch.
             let commits = [
@@ -15369,7 +15230,7 @@ mod tests {
             crate::fixtures::read_commits(&mut m, commits.into());
 
             let laid_commits = laid(&mut m, (120, 45));
-            let lines = texts(&laid_commits.changes.as_ref().expect("[3] drawn").0.lines);
+            let lines = texts(&panel_3(&laid_commits).panel.lines);
             assert_eq!(lines.len(), 2, "{lines:?}");
             assert!(
                 lines[0].contains("▌abc1234  First commit subject"),
@@ -15379,7 +15240,7 @@ mod tests {
                 lines[1].contains(" def5678  Second commit subject"),
                 "{lines:?}"
             );
-            assert_eq!(laid_commits.changes_count, Count::of(1, 2));
+            assert_eq!(panel_3(&laid_commits).count, Count::of(1, 2));
             assert!(matches!(
                 m.hover(),
                 Some(Hover::Commit(ref c)) if c.commit == commit("abc1234", "First commit subject")
