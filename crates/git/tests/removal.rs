@@ -1,12 +1,13 @@
 //! Removal over real git: which branches an agent's removal deletes, read
 //! from the reflogs of a real worktree.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use agent_core::model::Removable;
 use agent_core::names::BranchName;
-use agent_core::ops::{self, Deletes, Doom, Error, RemovalPlan, Removed, Services};
+use agent_core::ops::{self, Deletes, Doom, Error, Hazard, RemovalPlan, Removed, Services};
 use agent_core::paths::{AgentWorktree, Layout, RepoRoot};
 use agent_core::ports::Attachment;
 use agent_core::several::Several;
@@ -316,4 +317,33 @@ fn an_abandoned_branch_whose_reflogs_expired_is_kept() {
     expire_reflogs(&f.repo);
 
     assert_eq!(dooms(&f.plan()), [("fix".to_string(), Doom::Head)]);
+}
+
+/// Puts the agent on a branch `work`, one commit ahead of origin, with a tag
+/// of the same name at origin's commit.
+fn tag_an_unmerged_branch(f: &Fixture) {
+    f.agent(300, &["checkout", "-q", "-b", "work"]);
+    f.agent(301, &["tag", "work"]);
+    f.agent(302, &["commit", "-q", "--allow-empty", "-m", "unmerged"]);
+}
+
+#[test]
+fn a_tag_with_the_branchs_name_doesnt_hide_the_commits_its_removal_would_lose() {
+    let f = Fixture::new();
+    tag_an_unmerged_branch(&f);
+    assert_eq!(
+        f.plan().hazards(),
+        [Hazard::Unmerged {
+            branch: branch("work"),
+            ahead: NonZeroUsize::MIN
+        }]
+    );
+}
+
+#[test]
+fn an_agent_whose_unmerged_branch_shares_a_tags_name_isnt_merged() {
+    let f = Fixture::new();
+    assert_eq!(ops::merged(f.svc()).expect("lists").len(), 1);
+    tag_an_unmerged_branch(&f);
+    assert_eq!(ops::merged(f.svc()).expect("lists"), []);
 }

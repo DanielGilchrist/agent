@@ -1,5 +1,5 @@
 use super::*;
-use agent_core::ports::{BranchPullRequest, PullRequestState};
+use agent_core::ports::BranchPullRequest;
 
 const AUTH_PR: &str = "https://github.com/acme/api/pull/69181";
 
@@ -393,7 +393,7 @@ fn a_merged_pull_request_is_found_and_its_link_selects_the_agent() {
             69181,
             "fix-login",
             false,
-            PullRequestState::Merged,
+            crate::fixtures::MERGED,
             "Refresh tokens on 401",
         )]),
     );

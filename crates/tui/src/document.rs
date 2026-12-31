@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 
 use agent_core::activity::{AgentId, TaskId};
 use agent_core::model::RepoKey;
-use agent_core::names::{PullRequest, SessionName};
+use agent_core::names::{BranchName, PullRequest, SessionName};
 use agent_core::paths::RepoRoot;
 use agent_core::ports::{BranchLog, Change, Compared, DiffBase, FileDiff};
+use agent_core::revision::{BranchRange, Commit, CommitSha, DiffRange};
 use ratatui::text::Line;
 
+use crate::branches::Unbased;
 use crate::cause::Cause;
 use crate::review::LineInfo;
 use crate::track::FactsEpoch;
@@ -127,24 +129,7 @@ pub struct BranchKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitKey {
     pub name: SessionName,
-    pub sha: String,
-    pub subject: String,
-}
-
-/// A git ref range or single commit for which files or diffs are read.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum DiffRange {
-    Range { base: String, head: String },
-    Commit { sha: String },
-}
-
-impl DiffRange {
-    fn key_id(&self) -> String {
-        match self {
-            Self::Range { base, head } => format!("{base}..{head}"),
-            Self::Commit { sha } => sha.clone(),
-        }
-    }
+    pub commit: Commit,
 }
 
 /// A file diff in a git ref range (`base...head`) or a single commit.
@@ -154,7 +139,6 @@ pub struct RangeDiffKey {
     pub repo: RepoRoot,
     pub range: DiffRange,
     pub change: Change,
-    pub rev: String,
 }
 
 /// A branch log in a git ref range (`base..head`) for a non-HEAD branch or stack.
@@ -162,8 +146,7 @@ pub struct RangeDiffKey {
 pub struct RangeBranchKey {
     pub agent: SessionName,
     pub repo: RepoRoot,
-    pub base: String,
-    pub head: String,
+    pub range: BranchRange,
     pub label: String,
     pub pr: Option<PullRequest>,
 }
@@ -191,19 +174,19 @@ impl Key {
             Self::Folder(key) => (key.name.clone(), Some(key.path.clone())),
             Self::Commit(key) => (
                 key.name.clone(),
-                Some(PathBuf::from(format!("commit:{}", key.sha))),
+                Some(PathBuf::from(format!("commit:{}", key.commit.sha))),
             ),
             Self::RangeDiff(key) => (
                 key.agent.clone(),
                 Some(PathBuf::from(format!(
                     "range:{}:{}",
-                    key.range.key_id(),
+                    key.range,
                     key.change.path.display()
                 ))),
             ),
             Self::RangeBranch(key) => (
                 key.agent.clone(),
-                Some(PathBuf::from(format!("branch:{}..{}", key.base, key.head))),
+                Some(PathBuf::from(format!("branch:{}", key.range))),
             ),
         }
     }
@@ -244,7 +227,11 @@ impl Doc {
                 .map(text)
                 .sum(),
             Self::Branch(log) => {
-                log.commits.iter().map(String::len).sum::<usize>() + log.uncommitted.len() * 64
+                log.commits
+                    .iter()
+                    .map(|c| c.sha.as_str().len() + c.subject.len())
+                    .sum::<usize>()
+                    + log.uncommitted.len() * 64
             }
         }
     }
@@ -265,6 +252,8 @@ pub enum Hover {
     RangeDiff(RangeDiffKey),
     /// A branch log in a git ref range.
     RangeBranch(RangeBranchKey),
+    /// A branch with nothing to compare it with.
+    Unbased(SessionName, BranchName, Unbased),
     /// [2]'s activity row.
     Activity(SessionName),
     /// A subagent row in [2].
@@ -281,9 +270,10 @@ enum Item {
     File(SessionName, PathBuf),
     Branch(SessionName),
     Folder(SessionName, PathBuf),
-    Commit(SessionName, String),
-    RangeFile(SessionName, String, PathBuf),
-    RangeBranch(SessionName, String),
+    Commit(SessionName, CommitSha),
+    RangeFile(SessionName, DiffRange, PathBuf),
+    RangeBranch(SessionName, BranchRange),
+    Unbased(SessionName, BranchName),
     Activity(SessionName),
     Subagent(SessionName, AgentId),
     Command(SessionName, TaskId),
@@ -296,15 +286,14 @@ impl Hover {
             Self::Diff(key) => Item::File(key.name.clone(), key.change.path.clone()),
             Self::Branch(key) => Item::Branch(key.name.clone()),
             Self::Folder(key) => Item::Folder(key.name.clone(), key.path.clone()),
-            Self::Commit(key) => Item::Commit(key.name.clone(), key.sha.clone()),
+            Self::Commit(key) => Item::Commit(key.name.clone(), key.commit.sha.clone()),
             Self::RangeDiff(key) => Item::RangeFile(
                 key.agent.clone(),
-                key.range.key_id(),
+                key.range.clone(),
                 key.change.path.clone(),
             ),
-            Self::RangeBranch(key) => {
-                Item::RangeBranch(key.agent.clone(), format!("{}..{}", key.base, key.head))
-            }
+            Self::RangeBranch(key) => Item::RangeBranch(key.agent.clone(), key.range.clone()),
+            Self::Unbased(name, branch, _) => Item::Unbased(name.clone(), branch.clone()),
             Self::Activity(name) => Item::Activity(name.clone()),
             Self::Subagent(name, id) => Item::Subagent(name.clone(), id.clone()),
             Self::Command(name, id) => Item::Command(name.clone(), id.clone()),
@@ -321,7 +310,11 @@ impl Hover {
             Self::Commit(key) => Some(Key::Commit(key.clone())),
             Self::RangeDiff(key) => Some(Key::RangeDiff(key.clone())),
             Self::RangeBranch(key) => Some(Key::RangeBranch(key.clone())),
-            Self::Activity(_) | Self::Subagent(..) | Self::Command(..) | Self::Repo(_) => None,
+            Self::Unbased(..)
+            | Self::Activity(_)
+            | Self::Subagent(..)
+            | Self::Command(..)
+            | Self::Repo(_) => None,
         }
     }
 }

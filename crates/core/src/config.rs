@@ -25,6 +25,9 @@
 //! [tui]
 //! graphics = "auto"
 //!
+//! [forge]
+//! enabled = false
+//!
 //! [harness.claude]
 //! permission_mode = "auto"
 //! ```

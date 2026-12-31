@@ -9,11 +9,11 @@ use crate::activity::{
 use crate::model::{self, Head, ListedSession, Removable, Running};
 use crate::names::PullRequest;
 use crate::ports::{
-    BranchState, CallSeen, Identity, Launches, LocalBranch, Probe, PullRequestHead, RemoteRef,
-    SessionStatus, TranscriptStamp,
+    BranchState, CallSeen, Identity, Launches, Probe, PullRequestHead, SessionStatus,
+    TranscriptStamp,
 };
 use crate::several::Several;
-use crate::testing::{Doing, World};
+use crate::testing::{Doing, World, local_branch};
 
 /// Looks a few times without waiting between them.
 const NOW: Patience = Patience {
@@ -214,7 +214,7 @@ fn a_branch_checked_out_by_another_repos_agent_is_not_this_repos() {
         .add_worktree(
             &other,
             &wt,
-            &WorktreeStart::Branch(LocalBranch::found(branch("develop"))),
+            &WorktreeStart::Branch(local_branch("develop", "1")),
         )
         .expect("succeeds");
     w.vcs
@@ -1242,7 +1242,7 @@ fn the_trunk_and_a_branch_checked_out_in_another_worktree_are_never_planned() {
     let other = w.existing_worktree("other");
     w.vcs.set_head(wt.path(), Head::Branch(branch("fix")));
     w.vcs.set_head(other.path(), Head::Branch(branch("shared")));
-    *w.vcs.trunk.lock().expect("lock") = Some("origin/main".parse::<RemoteRef>().expect("parses"));
+    *w.vcs.trunk.lock().expect("lock") = Some(crate::testing::remote_branch("main", "a1"));
     w.vcs.set_created(
         wt.path(),
         &[branch("main"), branch("fix"), branch("shared")],
@@ -2555,7 +2555,7 @@ fn branches(names: &[&str]) -> BTreeSet<BranchName> {
 fn pull_requests_are_not_asked_for_origins_default_branch() {
     let w = World::new();
     let repo = w.vcs.root.clone();
-    *w.vcs.trunk.lock().expect("lock") = Some("origin/trunk".parse().expect("parses"));
+    *w.vcs.trunk.lock().expect("lock") = Some(crate::testing::remote_branch("trunk", "a1"));
     w.forge
         .by_branch
         .lock()

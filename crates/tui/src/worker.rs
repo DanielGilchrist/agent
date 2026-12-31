@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
@@ -14,7 +15,7 @@ use agent_core::complete::{SOURCE_BUDGET, bounded};
 use agent_core::config::{SavedEntry, Sources, add_source};
 use agent_core::discover::{self, Catalogue, RepoFolder, Searched, SourceKind};
 use agent_core::model::{Checkout, Group, Removable, Snapshot, Startable};
-use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
+use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName, WebLink};
 use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, Fleet, Kill, Launch, MovePlan, Reached, RemovalPlan,
     Removed, Restart, RestartApproval, Services, StartFailed, Switch, SwitchApproval, SwitchTo,
@@ -24,9 +25,10 @@ use agent_core::ports::{
     ActivityDetail, BranchLog, BranchPullRequest, Change, ClientId, CommandOutput, Extent,
     FileDiff, HarnessId, Hint, HostError, Log, Observation, Place, Probe, PullChecks,
     PullRequestHead, ReadTo, Rendering, SessionInfo, Sighting, StoreError, TitleRead,
-    TranscriptStamp,
+    TranscriptStamp, Vcs,
 };
-use agent_core::process::LaunchSpec;
+use agent_core::process::{CommandError, LaunchSpec};
+use agent_core::revision::DiffRange;
 use crossterm::event::{KeyEvent, MouseEvent};
 
 use crate::cause::Cause;
@@ -34,7 +36,7 @@ use crate::document::{Doc, Key, assemble};
 use crate::folders::{self, FolderRead, NoFolders};
 use crate::model::{
     CheckoutNaming, Company, Finish, Found, Inspected, Launchable, Look, Need, PromptEdit,
-    RepoChoice, Ticket, starting,
+    RepoChoice, RepoRefs, Ticket, starting,
 };
 use crate::switcher::{PullAsk, Unavailable};
 
@@ -175,10 +177,14 @@ pub enum Msg {
         repo: RepoRoot,
         result: Result<Vec<BranchPullRequest>, Unavailable>,
     },
-    /// Every local branch in `repo`.
-    RepoBranches {
+    RepoRefs {
         repo: RepoRoot,
-        branches: Vec<BranchName>,
+        result: Result<RepoRefs, Cause>,
+    },
+    /// Whether a browser was told to open `link`.
+    LinkOpened {
+        link: WebLink,
+        result: Result<(), Cause>,
     },
     /// Individual CI checks for `pr`.
     PullChecks {
@@ -188,7 +194,7 @@ pub enum Msg {
     /// Committed file changes in a ref range or single commit for `name`.
     RangeChanges {
         name: SessionName,
-        range: crate::document::DiffRange,
+        range: DiffRange,
         result: Result<Vec<Change>, Cause>,
     },
     /// The harness's model named the prompt as of `edit` (or couldn't).
@@ -230,6 +236,8 @@ pub enum Msg {
     Inspected {
         name: SessionName,
         read: Result<Inspected, Cause>,
+        /// The branches made in its worktree.
+        created: Result<Vec<BranchName>, Cause>,
     },
     /// A document, read for `key`.
     Document {
@@ -577,11 +585,12 @@ pub struct Workers {
     looker: Arc<Looker>,
     catalogues: Lane<Ask>,
     pulls: Arc<PullLists>,
-    repo_branches: Arc<RepoBranchLister>,
+    repo_refs: Arc<RepoRefsReader>,
     pull_checks: Arc<PullChecksReader>,
     range_changes: Arc<RangeChangesReader>,
     lookouts: Lookouts,
     pub refresh: Sender<()>,
+    msgs: Sender<Msg>,
 }
 
 impl Workers {
@@ -681,36 +690,52 @@ impl Workers {
         self.pulls.request(ask.repo, ask.branches);
     }
 
-    pub fn list_repo_branches(&self, repo: RepoRoot) {
-        self.repo_branches.request(repo, ());
+    pub fn read_repo_refs(&self, repo: RepoRoot) {
+        self.repo_refs.request(repo, ());
     }
 
     pub fn read_pull_checks(&self, repo: RepoRoot, pr: PullRequest) {
         self.pull_checks.request(pr, repo);
     }
 
-    pub fn read_range_changes(
-        &self,
-        name: SessionName,
-        repo: RepoRoot,
-        range: crate::document::DiffRange,
-    ) {
+    pub fn read_range_changes(&self, name: SessionName, repo: RepoRoot, range: DiffRange) {
         self.range_changes.request((name, range), repo);
     }
 
-    pub fn open_url(url: String) {
+    pub fn open_url(&self, link: WebLink) {
+        let msgs = self.msgs.clone();
         thread::spawn(move || {
-            #[cfg(target_os = "macos")]
-            let program = "open";
-            #[cfg(not(target_os = "macos"))]
-            let program = "xdg-open";
-            let _ = std::process::Command::new(program)
-                .arg(&url)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            let result = open_with(OPENER, &link);
+            let _ = msgs.send(Msg::LinkOpened { link, result });
         });
+    }
+}
+
+const OPENER: &str = if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
+/// The browser may be started by this, so it gets the user's own environment.
+fn opening(opener: &str, link: &WebLink) -> Command {
+    let mut cmd = Command::new(opener);
+    cmd.arg(link.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// Waits for `opener`, which may be the browser itself, for as long as it runs.
+fn open_with(opener: &str, link: &WebLink) -> Result<(), Cause> {
+    let status = opening(opener, link)
+        .status()
+        .map_err(|e| Cause::message(format!("running {opener}: {e}")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Cause::message(format!("{opener} failed ({status})")))
     }
 }
 
@@ -880,27 +905,19 @@ fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector
         msgs,
         INSPECTORS,
         |backend, name, (checkout, asked_events)| {
-            let facts = backend.vcs.facts(&checkout);
+            let read = backend
+                .vcs
+                .facts(&checkout)
+                .map(|facts| Inspected {
+                    facts,
+                    real_root: std::fs::canonicalize(checkout.path()).ok(),
+                    asked_events,
+                })
+                .map_err(|e| Cause::of(&e));
             vec![Msg::Inspected {
                 name: name.clone(),
-                read: facts
-                    .map(|facts| {
-                        let created_branches = match &checkout {
-                            Checkout::Agent(wt) => backend
-                                .vcs
-                                .created_branches(wt)
-                                .map(|v| v.into_iter().map(|b| b.name().clone()).collect())
-                                .unwrap_or_default(),
-                            Checkout::Main(_) | Checkout::External(_) => Vec::new(),
-                        };
-                        Inspected {
-                            facts,
-                            real_root: std::fs::canonicalize(checkout.path()).ok(),
-                            asked_events,
-                            created_branches,
-                        }
-                    })
-                    .map_err(|e| Cause::of(&e)),
+                read,
+                created: created_in(backend.vcs.as_ref(), &checkout),
             }]
         },
     )
@@ -911,56 +928,60 @@ fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector
 type DocumentReader =
     Queue<(SessionName, Option<PathBuf>), (Checkout, Key, Vec<(PathBuf, FileDiff)>)>;
 
+fn created_in(vcs: &dyn Vcs, checkout: &Checkout) -> Result<Vec<BranchName>, Cause> {
+    match checkout {
+        Checkout::Agent(worktree) => vcs
+            .created_branches(worktree)
+            .map(|made| made.iter().map(|b| b.name().clone()).collect())
+            .map_err(|e| Cause::of(&e)),
+        Checkout::Main(_) | Checkout::External(_) => Ok(Vec::new()),
+    }
+}
+
 fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<DocumentReader> {
     spawn_readers(
         backend,
         msgs,
         DOCUMENT_READERS,
         |backend, _, (checkout, key, reuse)| {
-            let result = match &key {
-                Key::Diff(diff) => backend
-                    .vcs
-                    .file_diff(&checkout, &diff.change, diff.base)
-                    .map(Doc::Diff),
-                Key::Branch(_) => backend.vcs.branch_log(&checkout).map(Doc::Branch),
-                Key::Commit(commit) => {
-                    backend
+            let result =
+                match &key {
+                    Key::Diff(diff) => backend
                         .vcs
-                        .commit_diff(&checkout, &commit.sha)
+                        .file_diff(&checkout, &diff.change, diff.base)
+                        .map(Doc::Diff),
+                    Key::Branch(_) => backend.vcs.branch_log(&checkout).map(Doc::Branch),
+                    Key::Commit(commit) => backend
+                        .vcs
+                        .commit_diff(&checkout, &commit.commit.sha)
                         .map(|files| {
                             let changes: Vec<_> = files.iter().map(|(c, _)| c.clone()).collect();
                             let diffs = files.into_iter().map(|(c, d)| (c.path, d)).collect();
                             Doc::Folder(assemble(&changes, diffs, |_| {
                                 Err(Cause::message("not read".into()))
                             }))
-                        })
-                }
-                Key::Folder(folder) => Ok(Doc::Folder(assemble(&folder.files, reuse, |c| {
-                    backend
+                        }),
+                    Key::Folder(folder) => Ok(Doc::Folder(assemble(&folder.files, reuse, |c| {
+                        backend
+                            .vcs
+                            .file_diff(&checkout, c, folder.base)
+                            .map_err(|e| Cause::of(&e))
+                    }))),
+                    Key::RangeDiff(diff) => backend
                         .vcs
-                        .file_diff(&checkout, c, folder.base)
-                        .map_err(|e| Cause::of(&e))
-                }))),
-                Key::RangeDiff(diff) => match &diff.range {
-                    crate::document::DiffRange::Range { base, head } => backend
+                        .range_file_diff(&diff.repo, &diff.range, &diff.change)
+                        .map(Doc::Diff),
+                    Key::RangeBranch(branch) => backend
                         .vcs
-                        .range_file_diff(&diff.repo, base, head, &diff.change),
-                    crate::document::DiffRange::Commit { sha } => {
-                        backend.vcs.commit_file_diff(&diff.repo, sha, &diff.change)
-                    }
+                        .range_log(&branch.repo, &branch.range)
+                        .map(|commits| {
+                            Doc::Branch(BranchLog {
+                                commits,
+                                uncommitted: Vec::new(),
+                            })
+                        }),
                 }
-                .map(Doc::Diff),
-                Key::RangeBranch(branch) => backend
-                    .vcs
-                    .range_log(&branch.repo, &branch.base, &branch.head)
-                    .map(|commits| {
-                        Doc::Branch(BranchLog {
-                            commits,
-                            uncommitted: Vec::new(),
-                        })
-                    }),
-            }
-            .map_err(|e| Cause::of(&e));
+                .map_err(|e| Cause::of(&e));
             vec![Msg::Document { key, result }]
         },
     )
@@ -1263,15 +1284,25 @@ fn spawn_pull_listers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<PullLis
     })
 }
 
-type RepoBranchLister = Queue<RepoRoot, ()>;
+/// Threads reading what is committed in a repo. More than one, so a slow repo
+/// holds up only itself.
+const GIT_READERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
-fn spawn_repo_branch_listers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<RepoBranchLister> {
-    spawn_readers(backend, msgs, NonZeroUsize::MIN, |backend, repo, ()| {
-        let branches = backend.vcs.local_branches(repo).unwrap_or_default();
-        vec![Msg::RepoBranches {
+type RepoRefsReader = Queue<RepoRoot, ()>;
+
+fn spawn_repo_refs_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<RepoRefsReader> {
+    spawn_readers(backend, msgs, GIT_READERS, |backend, repo, ()| {
+        vec![Msg::RepoRefs {
             repo: repo.clone(),
-            branches,
+            result: read_refs(backend.vcs.as_ref(), repo).map_err(|e| Cause::of(&e)),
         }]
+    })
+}
+
+fn read_refs(vcs: &dyn Vcs, repo: &RepoRoot) -> Result<RepoRefs, CommandError> {
+    Ok(RepoRefs {
+        trunk: vcs.trunk(repo)?,
+        branches: vcs.branches(repo)?,
     })
 }
 
@@ -1290,7 +1321,7 @@ fn spawn_pull_checks_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<
     })
 }
 
-type RangeChangesReader = Queue<(SessionName, crate::document::DiffRange), RepoRoot>;
+type RangeChangesReader = Queue<(SessionName, DiffRange), RepoRoot>;
 
 fn spawn_range_changes_readers(
     backend: &Arc<Backend>,
@@ -1299,17 +1330,12 @@ fn spawn_range_changes_readers(
     spawn_readers(
         backend,
         msgs,
-        NonZeroUsize::MIN,
+        GIT_READERS,
         |backend, (name, range), repo| {
-            let result = match range {
-                crate::document::DiffRange::Range { base, head } => {
-                    backend.vcs.range_changes(&repo, base, head)
-                }
-                crate::document::DiffRange::Commit { sha } => {
-                    backend.vcs.commit_changes(&repo, sha)
-                }
-            }
-            .map_err(|e| Cause::of(&e));
+            let result = backend
+                .vcs
+                .range_changes(&repo, range)
+                .map_err(|e| Cause::of(&e));
             vec![Msg::RangeChanges {
                 name: name.clone(),
                 range: range.clone(),
@@ -1458,7 +1484,7 @@ pub fn spawn(
         spawn_looker(move |path| look_at(&backend, home.as_deref(), path), &msgs)
     };
     let pulls = spawn_pull_listers(&backend, &msgs);
-    let repo_branches = spawn_repo_branch_listers(&backend, &msgs);
+    let repo_refs = spawn_repo_refs_readers(&backend, &msgs);
     let pull_checks = spawn_pull_checks_readers(&backend, &msgs);
     let range_changes = spawn_range_changes_readers(&backend, &msgs);
     let restarts = spawn_restarter(
@@ -1469,7 +1495,7 @@ pub fn spawn(
     );
     let makings = spawn_in_order(&backend, &snapshots, &msgs, make);
     let moves = spawn_in_order(&backend, &snapshots, &msgs, carry_out);
-    let jobs = spawn_job_queue(backend, msgs, refresh.clone());
+    let jobs = spawn_job_queue(backend, msgs.clone(), refresh.clone());
     Workers {
         jobs,
         restarts,
@@ -1489,11 +1515,12 @@ pub fn spawn(
         looker,
         catalogues: cataloguer.asks,
         pulls,
-        repo_branches,
+        repo_refs,
         pull_checks,
         range_changes,
         lookouts,
         refresh,
+        msgs,
     }
 }
 
@@ -2289,6 +2316,21 @@ mod tests {
         match reply {
             Msg::Elsewhere { ticket, .. } => *ticket,
             _ => panic!("a look's answer"),
+        }
+    }
+
+    #[test]
+    fn a_browser_is_opened_in_the_users_own_locale() {
+        let link = crate::fixtures::link("https://example.com");
+        assert_eq!(opening("xdg-open", &link).get_envs().count(), 0);
+    }
+
+    #[test]
+    fn an_opener_that_fails_or_is_missing_is_an_error() {
+        let link = crate::fixtures::link("https://example.com");
+        assert!(open_with("true", &link).is_ok());
+        for opener in ["false", "no-such-opener"] {
+            assert!(open_with(opener, &link).is_err(), "{opener}");
         }
     }
 
@@ -3144,8 +3186,7 @@ mod tests {
         let key = |n: u64| {
             Key::Commit(CommitKey {
                 name: "fix".parse().expect("a name"),
-                sha: "abc1234".into(),
-                subject: n.to_string(),
+                commit: agent_core::testing::commit("a1", &n.to_string()),
             })
         };
         answers_come_in_order(
@@ -3157,7 +3198,7 @@ mod tests {
                 Ok(Msg::Document {
                     key: Key::Commit(commit),
                     ..
-                }) => commit.subject.parse().expect("a number"),
+                }) => commit.commit.subject.parse().expect("a number"),
                 _ => panic!("a document"),
             },
         );

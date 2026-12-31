@@ -28,12 +28,13 @@ use crate::ports::{
     ConfigFile, DiffBase, Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError,
     HarnessId, Harnesses, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching, ListError,
     Listing, Liveness, LocalBranch, Lookup, Maker, Observation, OtherCase, PaneCommand,
-    PendingPrompt, Probe, PullRequestHead, ReadTo, RemoteBranch, RemoteRef, Rendering,
+    PendingPrompt, Probe, PullChecks, PullRequestHead, ReadTo, RemoteBranch, Rendering,
     ReplaceError, Replaced, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo, SessionStatus,
-    Stop, Store, StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp, Unlisted,
+    Stop, Store, StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp, Trunk, Unlisted,
     Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
+use crate::revision::{BranchRange, Commit, CommitSha, DiffRange};
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
 
 /// What the fakes did to the world, in order, so a test can assert that one
@@ -153,6 +154,26 @@ impl Journal {
     }
 }
 
+/// The commit sha that starts with `short`.
+pub fn sha(short: &str) -> CommitSha {
+    format!("{short:0<40}").parse().expect("hex")
+}
+
+pub fn commit(short: &str, subject: &str) -> Commit {
+    Commit {
+        sha: sha(short),
+        subject: subject.into(),
+    }
+}
+
+pub fn local_branch(name: &str, tip: &str) -> LocalBranch {
+    LocalBranch::found(name.parse().expect("a branch name"), sha(tip))
+}
+
+pub fn remote_branch(name: &str, tip: &str) -> RemoteBranch {
+    RemoteBranch::found(name.parse().expect("a branch name"), sha(tip))
+}
+
 /// One repo whose agent worktrees are real directories (so `Layout::scan`
 /// finds them) with heads and branch states set by the test.
 pub struct FakeVcs {
@@ -190,7 +211,7 @@ pub struct FakeVcs {
     pub listing_fails: Mutex<bool>,
     pub branch_names: Mutex<Branches>,
     /// Origin's default branch.
-    pub trunk: Mutex<Option<RemoteRef>>,
+    pub trunk: Mutex<Option<RemoteBranch>>,
     /// No repo has a commit.
     pub unborn: Mutex<bool>,
     pub journal: Journal,
@@ -344,8 +365,8 @@ impl Vcs for FakeVcs {
         Ok(())
     }
 
-    fn trunk(&self, _: &RepoRoot) -> Result<Option<RemoteRef>, CommandError> {
-        Ok(self.trunk.lock().expect("lock").clone())
+    fn trunk(&self, _: &RepoRoot) -> Result<Trunk, CommandError> {
+        Ok(self.trunk.lock().expect("lock").clone().into())
     }
 
     fn branches(&self, _: &RepoRoot) -> Result<Branches, CommandError> {
@@ -358,7 +379,7 @@ impl Vcs for FakeVcs {
         branch: &BranchName,
     ) -> Result<Option<LocalBranch>, CommandError> {
         let deleted = self.deleted.lock().expect("lock").contains(branch);
-        Ok((!deleted).then(|| LocalBranch::found(branch.clone())))
+        Ok((!deleted).then(|| LocalBranch::found(branch.clone(), sha("1"))))
     }
 
     fn remote_branch(
@@ -367,7 +388,7 @@ impl Vcs for FakeVcs {
         branch: &BranchName,
     ) -> Result<Option<RemoteBranch>, CommandError> {
         let fetched = self.fetched.lock().expect("lock").contains(branch);
-        Ok(fetched.then(|| RemoteBranch::found(branch.clone())))
+        Ok(fetched.then(|| RemoteBranch::found(branch.clone(), sha("1"))))
     }
 
     fn fetch(&self, _: &RepoRoot, what: &Fetch) -> Result<(), CommandError> {
@@ -465,6 +486,34 @@ impl Vcs for FakeVcs {
         Ok(BranchLog::default())
     }
 
+    fn commit_diff(
+        &self,
+        _: &model::Checkout,
+        _: &CommitSha,
+    ) -> Result<Vec<(Change, FileDiff)>, CommandError> {
+        Ok(Vec::new())
+    }
+
+    fn range_changes(&self, _: &RepoRoot, _: &DiffRange) -> Result<Vec<Change>, CommandError> {
+        Ok(Vec::new())
+    }
+
+    fn range_file_diff(
+        &self,
+        _: &RepoRoot,
+        _: &DiffRange,
+        _: &Change,
+    ) -> Result<FileDiff, CommandError> {
+        Ok(FileDiff::Text {
+            lines: Vec::new(),
+            more: 0,
+        })
+    }
+
+    fn range_log(&self, _: &RepoRoot, _: &BranchRange) -> Result<Vec<Commit>, CommandError> {
+        Ok(Vec::new())
+    }
+
     fn file_diff(
         &self,
         _: &model::Checkout,
@@ -496,7 +545,7 @@ impl Vcs for FakeVcs {
             .flatten()
             .filter(|b| !deleted.contains(b))
             .cloned()
-            .map(LocalBranch::found)
+            .map(|branch| LocalBranch::found(branch, sha("1")))
             .collect())
     }
 
@@ -581,6 +630,14 @@ impl Forge for FakeForge {
             .filter(|pr| branches.contains(&pr.local_branch()))
             .cloned()
             .collect())
+    }
+
+    fn pull_request_checks(
+        &self,
+        _: &RepoRoot,
+        _: &PullRequest,
+    ) -> Result<PullChecks, CommandError> {
+        Ok(PullChecks::default())
     }
 }
 

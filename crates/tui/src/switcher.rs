@@ -387,12 +387,6 @@ impl ForgeIndex {
             .map_or(&[], |pulls| pulls.all_for_repo(root))
     }
 
-    pub fn invalidate(&mut self, root: &RepoRoot) {
-        if let Some(pulls) = self.as_enabled_mut() {
-            pulls.invalidate(root);
-        }
-    }
-
     pub fn unlisted(&self, root: &RepoRoot) -> Option<Unlisted> {
         self.as_enabled()?.unlisted(root)
     }
@@ -548,16 +542,6 @@ impl PullIndex {
         self.repos.get(root).map_or(&[], Listing::found)
     }
 
-    /// Forces `root` to be re-asked on the next `due` check while keeping its
-    /// last known pull requests visible until the answer arrives.
-    pub fn invalidate(&mut self, root: &RepoRoot) {
-        if let Some(Listing::Listed(listed)) = self.repos.get_mut(root)
-            && let Some(stale) = listed.at.checked_sub(PULLS_REFRESH)
-        {
-            listed.at = stale;
-        }
-    }
-
     /// Why `root`'s pull requests are unavailable, when the latest check failed
     /// with no cached pull requests.
     pub fn unlisted(&self, root: &RepoRoot) -> Option<Unlisted> {
@@ -638,12 +622,13 @@ mod tests {
                 branch: branch.parse().expect("parses"),
                 cross_repository: false,
             },
+            head_sha: agent_core::testing::sha("a1"),
             base: None,
             state: agent_core::ports::PullRequestState::Open(agent_core::ports::Maturity::Ready),
             checks: None,
             review: None,
             title: title.into(),
-            url: format!("https://github.com/acme/api/pull/{number}"),
+            url: crate::fixtures::link(&format!("https://github.com/acme/api/pull/{number}")),
         }
     }
 

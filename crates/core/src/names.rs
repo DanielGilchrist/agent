@@ -250,6 +250,35 @@ impl FromStr for BranchName {
     }
 }
 
+/// A link that is only ever opened in a browser: `http` or `https`, with a
+/// host and nothing a terminal or a shell would act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebLink(String);
+string_newtype!(WebLink, InvalidWebLink);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("not a web link: {0:?}")]
+pub struct InvalidWebLink(String);
+
+impl FromStr for WebLink {
+    type Err = InvalidWebLink;
+
+    fn from_str(s: &str) -> Result<Self, InvalidWebLink> {
+        let on_the_web = s.split_once("://").is_some_and(|(scheme, rest)| {
+            let web = ["http", "https"]
+                .iter()
+                .any(|known| scheme.eq_ignore_ascii_case(known));
+            web && !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
+        });
+        let unprintable = |c: char| c.is_control() || c.is_whitespace() || is_hidden(c);
+        if on_the_web && !s.contains(unprintable) {
+            Ok(Self(s.into()))
+        } else {
+            Err(InvalidWebLink(s.into()))
+        }
+    }
+}
+
 /// The first control character in `text` other than a newline or tab, which
 /// could end a bracketed paste early and run the rest as keystrokes.
 #[must_use]
@@ -532,6 +561,31 @@ impl FromStr for Checkout {
 mod tests {
     use super::*;
     use crate::testing::NAME_LIMIT;
+
+    #[test]
+    fn only_http_and_https_with_nothing_unprintable_is_a_web_link() {
+        for good in [
+            "https://github.com/acme/api/pull/1#discussion_r1",
+            "http://ci.example/runs/1?a=b",
+            "HTTPS://ci.example",
+        ] {
+            assert_eq!(good.parse::<WebLink>().expect(good).as_str(), good);
+        }
+        for bad in [
+            "",
+            "https://",
+            "https:///etc/passwd",
+            "ci.example/1",
+            "file:///Applications/Calculator.app",
+            "javascript://alert(1)",
+            "-a Calculator https://ci.example",
+            "https://ci.example/\u{1b}]0;x\u{7}",
+            "https://ci.example/a b",
+            "https://ci.example/\u{202e}gpj.exe",
+        ] {
+            assert!(bad.parse::<WebLink>().is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn a_name_is_another_case_of_one_that_is_the_same_in_lower_case() {

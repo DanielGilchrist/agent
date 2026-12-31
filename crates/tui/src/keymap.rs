@@ -536,7 +536,7 @@ impl Situation {
             }
             Some(Hover::Branch(_) | Hover::RangeBranch(_)) => {
                 let row = match m.docs.lines().get(m.diff_view.cursor).map(|l| &l.kind) {
-                    Some(crate::review::LineKind::Link) => BranchRow::Link,
+                    Some(crate::review::LineKind::Link(_)) => BranchRow::Link,
                     Some(crate::review::LineKind::Restack { .. }) => BranchRow::Restack,
                     Some(crate::review::LineKind::Check { url, .. }) => BranchRow::Check {
                         has_url: url.is_some(),
@@ -544,7 +544,7 @@ impl Situation {
                     Some(crate::review::LineKind::Thread { url, .. }) => BranchRow::Thread {
                         has_url: url.is_some(),
                     },
-                    Some(crate::review::LineKind::Commit) => BranchRow::Commit,
+                    Some(crate::review::LineKind::Commit(_)) => BranchRow::Commit,
                     _ => BranchRow::Other,
                 };
                 Reading::Branch(row)
@@ -555,7 +555,7 @@ impl Situation {
             Some(Hover::Activity(_)) => Reading::Activity(ActivityDoc::Hooks),
             Some(Hover::Subagent(..)) => Reading::Subagent,
             Some(Hover::Command(..)) => Reading::Command,
-            Some(Hover::Repo(_)) => Reading::Repo,
+            Some(Hover::Repo(_) | Hover::Unbased(..)) => Reading::Repo,
         }
     }
 

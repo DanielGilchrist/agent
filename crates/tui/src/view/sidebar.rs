@@ -17,6 +17,7 @@ use agent_core::ports::{
     ChecksRollup, Compared, DiffStat, Edit, FileState, Maturity, PullRequestState, ReviewDecision,
     WorktreeFacts,
 };
+use agent_core::revision::Commit;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -30,11 +31,12 @@ use super::{
     sidebar_count, sidebar_focused, sidebar_title, spinner, success, truncate_end, truncate_start,
     warning, with_others_open,
 };
+use crate::branches::{self, Standing};
 use crate::cause::Cause;
 use crate::model::{
-    ActivityHit, ActivityRow, ActivityTab, AgentStatus, ChangesDrill, ChangesTab, Commands, Cursor,
-    Doing, Drawn, Extent, Failure, FirstLine, Fold, ListScroll, Listed, Mention, Model,
-    Panel as Focused, Placement, Presence, Pulse, Row, Spot, Target, Underway, WorkRoom,
+    ActivityHit, ActivityRow, ActivityTab, AgentStatus, BranchView, ChangesDrill, ChangesTab,
+    Commands, Cursor, Doing, Drawn, Extent, Failure, FirstLine, Fold, ListScroll, Listed, Mention,
+    Model, Panel as Focused, Placement, Presence, Pulse, Row, Spot, Target, Underway, WorkRoom,
 };
 use crate::tree::{Counts, Node, TreeRow};
 
@@ -1335,6 +1337,8 @@ fn row_markers(m: &Model, entry: &Entry, shows_pin: bool) -> Vec<Span<'static>> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrStatus {
     Merged,
+    /// Merged, and its branch was pushed to since.
+    MovedOn,
     Closed,
     Failing,
     ChangesRequested,
@@ -1347,16 +1351,20 @@ enum PrStatus {
 }
 
 impl PrStatus {
-    fn of(pr: &agent_core::ports::BranchPullRequest, needs_restack: bool) -> Self {
+    /// `standing` is none while the repo's refs aren't read.
+    fn of(pr: &agent_core::ports::BranchPullRequest, standing: Option<&Standing>) -> Self {
         match pr.state {
-            PullRequestState::Merged => Self::Merged,
+            PullRequestState::Merged(_) => match branches::Work::of(Some(pr)) {
+                branches::Work::Finished => Self::Merged,
+                branches::Work::Open => Self::MovedOn,
+            },
             PullRequestState::Closed => Self::Closed,
             PullRequestState::Open(maturity) => {
                 if pr.checks == Some(ChecksRollup::Failing) {
                     Self::Failing
                 } else if pr.review == Some(ReviewDecision::ChangesRequested) {
                     Self::ChangesRequested
-                } else if needs_restack {
+                } else if standing.is_some_and(Standing::needs_restack) {
                     Self::Restack
                 } else if pr.checks == Some(ChecksRollup::Pending) {
                     Self::Pending
@@ -1381,7 +1389,7 @@ impl PrStatus {
             Self::Pending => 3,
             Self::Approved | Self::Passing => 4,
             Self::Open => 5,
-            Self::Draft => 6,
+            Self::Draft | Self::MovedOn => 6,
             Self::Merged | Self::Closed => 7,
         }
     }
@@ -1397,7 +1405,7 @@ impl PrStatus {
             Self::Pending => Span::styled(format!("#{n}~"), warning()),
             Self::Approved | Self::Passing => Span::styled(format!("#{n}✓"), success()),
             Self::Draft => Span::styled(format!("(#{n})"), dim()),
-            Self::Open => Span::styled(format!("#{n}"), dim()),
+            Self::Open | Self::MovedOn => Span::styled(format!("#{n}"), dim()),
         }
     }
 
@@ -1405,6 +1413,7 @@ impl PrStatus {
         let narrow = form == Form::Short;
         let (word, style, num_style) = match self {
             Self::Merged => ("merged", dim(), dim().add_modifier(Modifier::CROSSED_OUT)),
+            Self::MovedOn => ("merged", dim(), dim()),
             Self::Closed => ("closed", dim(), dim().add_modifier(Modifier::CROSSED_OUT)),
             Self::Failing => ("fail", error().add_modifier(Modifier::BOLD), dim()),
             Self::ChangesRequested => (if narrow { "chg" } else { "changes" }, error(), dim()),
@@ -1433,6 +1442,12 @@ fn pr_badge_spans(m: &Model, entry: &Entry) -> Vec<Span<'static>> {
     else {
         return Vec::new();
     };
+    if m.repo_refs(root).is_none() {
+        let head = entry.head().and_then(agent_core::model::Head::branch);
+        let pr = head.and_then(|branch| m.pulls.for_branch(root, branch));
+        let badge = pr.map(|pr| PrStatus::of(pr, None).badge_span(pr.pr.number));
+        return badge.into_iter().collect();
+    }
     let branches: Vec<_> = m
         .branch_rows(entry)
         .into_iter()
@@ -1445,7 +1460,7 @@ fn pr_badge_spans(m: &Model, entry: &Entry) -> Vec<Span<'static>> {
         .iter()
         .filter_map(|b| {
             let pr = m.pulls.for_branch(root, &b.name)?;
-            let status = PrStatus::of(pr, b.needs_restack);
+            let status = PrStatus::of(pr, Some(&b.standing));
             Some((status.rank(), !b.is_head, status.badge_span(pr.pr.number)))
         })
         .min_by_key(|(rank, not_head, _)| (*rank, *not_head));
@@ -2127,10 +2142,10 @@ fn lower_panels(
 
 fn branch_pr_right(
     pr: &agent_core::ports::BranchPullRequest,
-    needs_restack: bool,
+    standing: &Standing,
     form: Form,
 ) -> Vec<Span<'static>> {
-    PrStatus::of(pr, needs_restack).branch_right(pr.pr.number, form)
+    PrStatus::of(pr, Some(standing)).branch_right(pr.pr.number, form)
 }
 
 fn branch_local_right(
@@ -2149,13 +2164,11 @@ fn branch_local_right(
         } else {
             vec![Span::styled("synced", dim())]
         }
-    } else if branch.needs_restack {
-        vec![Span::styled(
-            "restack",
-            warning().add_modifier(Modifier::BOLD),
-        )]
     } else {
-        Vec::new()
+        match branch.standing.base() {
+            Err(why) => vec![Span::styled(why.to_string(), dim())],
+            Ok(_) => Vec::new(),
+        }
     }
 }
 
@@ -2181,17 +2194,15 @@ fn branch_row_line(
         }
         crate::branches::BranchRow::Branch(b) => {
             let pr = root.and_then(|r| m.pulls.for_branch(r, &b.name));
-            let closed = pr.is_some_and(|p| {
-                matches!(p.state, PullRequestState::Merged | PullRequestState::Closed)
-            });
+            let finished = branches::Work::of(pr) == branches::Work::Finished;
             let rail = if b.is_head {
                 Span::raw("● ")
-            } else if closed {
+            } else if finished {
                 Span::styled("· ", dim())
             } else {
                 Span::styled("○ ", dim())
             };
-            let name_style = match (closed, selected) {
+            let name_style = match (finished, selected) {
                 (true, true) => dim().add_modifier(Modifier::BOLD),
                 (true, false) => dim(),
                 (false, true) => bold(),
@@ -2199,7 +2210,7 @@ fn branch_row_line(
             };
             let left = vec![rail, Span::styled(b.name.as_str().to_string(), name_style)];
             let right = match pr {
-                Some(pr) => branch_pr_right(pr, b.needs_restack, deck.form),
+                Some(pr) => branch_pr_right(pr, &b.standing, deck.form),
                 None => branch_local_right(m, entry, b),
             };
             justify(left, right, deck.content)
@@ -2210,13 +2221,13 @@ fn branch_row_line(
 }
 
 fn commit_row_line(
-    commit: &str,
+    commit: &Commit,
     width: usize,
     selected: bool,
     focused: bool,
     nav: bool,
 ) -> Line<'static> {
-    let (sha, subject) = commit.split_once(' ').unwrap_or((commit, ""));
+    let sha = commit.sha.short();
     let gutter = match (selected, focused, nav) {
         (true, true, true) => Span::styled(GUTTER, accent()),
         (true, true, false) => Span::styled(GUTTER, dim()),
@@ -2233,7 +2244,7 @@ fn commit_row_line(
         gutter,
         Span::styled(sha.to_string(), sha_style),
         Span::raw("  "),
-        Span::styled(truncate_end(subject, subject_room), subject_style),
+        Span::styled(truncate_end(&commit.subject, subject_room), subject_style),
     ])
 }
 
@@ -2248,9 +2259,10 @@ fn commits_panel(
     let m = deck.m;
     let focused = matches!(m.panel.list(), Listed::Changes { .. });
     let Some(commits) = m.branch_commits(entry) else {
-        let why = match m.branch_log_error(entry) {
-            Some(cause) => format!("git: {}", gist_of(&cause.says(m)).0),
-            None => "reading commits…".to_string(),
+        let why = match (m.branch_log_error(entry), m.branch_view(entry)) {
+            (Some(cause), _) => format!("git: {}", gist_of(&cause.says(m)).0),
+            (None, BranchView::Unbased(_, why)) => why.to_string(),
+            (None, BranchView::Head | BranchView::Range(_)) => "reading commits…".to_string(),
         };
         return ChangesPanel {
             panel: Panel {
@@ -2326,9 +2338,18 @@ fn branches_tab_panel(
     let m = deck.m;
     let branch_list = m.branch_rows(entry);
     if branch_list.is_empty() {
-        let why = match entry.kind() {
-            EntryKind::Orphan { .. } => "no checkout",
-            _ => "no branches",
+        let unread = repo.key().root().filter(|root| m.repo_refs(root).is_none());
+        let why = match (entry.kind(), unread) {
+            (EntryKind::Orphan { .. }, _) => "no checkout".to_string(),
+            (_, None) => "no branches".to_string(),
+            (_, Some(root)) => match m
+                .repo_refs
+                .get(root)
+                .and_then(crate::model::RefsLoad::trouble)
+            {
+                Some(cause) => format!("git: {}", gist_of(&cause.says(m)).0),
+                None => "reading branches…".to_string(),
+            },
         };
         return ChangesPanel {
             panel: Panel {
@@ -2509,7 +2530,7 @@ fn drill_panel(
         focus: matches!(m.panel.list(), Listed::Changes { .. })
             .then_some(Focused::Changes { file: 0 }),
     };
-    if let Some(range) = drill.diff_range() {
+    if let Some((_, range)) = drill.diff_range() {
         return match m
             .tracked(entry.name())
             .and_then(|t| t.range_changes.get(&range))
@@ -2951,7 +2972,10 @@ mod tests {
     use crate::keymap::Ctx;
     use crate::model::{Company, Mode};
     use crate::moving::Stage;
+    use agent_core::names::BranchName;
     use agent_core::ports::Lines;
+    use agent_core::revision::{BranchBase, BranchRange, DiffRange};
+    use agent_core::testing::{commit, local_branch, sha};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
@@ -3293,18 +3317,18 @@ mod tests {
         assert_eq!(
             second_tab(&Compared::Trunk {
                 branch: branch_name("main"),
-                base: "origin/main".parse().expect("parses")
+                base: crate::fixtures::origin_main()
             }),
             "Unpushed"
         );
         for other in [
             Compared::Branch {
                 branch: branch_name("x"),
-                base: "origin/main".parse().expect("parses"),
+                base: crate::fixtures::origin_main(),
             },
             Compared::Detached {
                 sha: "abc".into(),
-                base: "origin/main".parse().expect("parses"),
+                base: crate::fixtures::origin_main(),
             },
             Compared::NoBase {
                 checkout: detached("x"),
@@ -3365,7 +3389,7 @@ mod tests {
         facts.ahead = 24;
         facts.compared = Compared::Branch {
             branch: branch_name("fix"),
-            base: "origin/main".parse().expect("parses"),
+            base: crate::fixtures::origin_main(),
         };
         facts.changed = vec![change("a.rs", 50, 5), change("b.rs", 7, 1)];
         facts.pending = vec![change("b.rs", 2, 0)];
@@ -3429,7 +3453,7 @@ mod tests {
         };
         read.facts.compared = Compared::Branch {
             branch: branch_name("fix"),
-            base: "origin/main".parse().expect("parses"),
+            base: crate::fixtures::origin_main(),
         };
         read.facts.changed = vec![edited.clone(), new_file.clone()];
         read.facts.pending = vec![new_file, empty_file];
@@ -5109,12 +5133,18 @@ mod tests {
 
     #[test]
     fn a_switcher_row_says_when_its_pull_request_was_merged_or_closed_in_dim() {
-        use agent_core::ports::PullRequestState::{Closed, Merged};
+        use agent_core::ports::PullRequestState::Closed;
         let mut m = switcher_with_pull_requests(
             "",
             vec![
                 crate::fixtures::open_pull_request(69181, "fix-login", false, "open"),
-                crate::fixtures::pull_request(60, "chore/invoices", false, Merged, "done"),
+                crate::fixtures::pull_request(
+                    60,
+                    "chore/invoices",
+                    false,
+                    crate::fixtures::MERGED,
+                    "done",
+                ),
                 crate::fixtures::pull_request(7, "main", true, Closed, "dropped"),
             ],
         );
@@ -5181,13 +5211,13 @@ mod tests {
     #[test]
     fn the_title_adds_the_checkouts_branch_and_pull_request() {
         use agent_core::ports::Maturity::Ready;
-        use agent_core::ports::PullRequestState::{Merged, Open};
+        use agent_core::ports::PullRequestState::Open;
         assert_eq!(
             pane_title_of("auth", fix_login(Open(Ready)), 140),
             "[0] api / auth · fix-login #69181"
         );
         assert_eq!(
-            pane_title_of("auth", fix_login(Merged), 140),
+            pane_title_of("auth", fix_login(crate::fixtures::MERGED), 140),
             "[0] api / auth · fix-login #69181 merged"
         );
         assert_eq!(
@@ -5217,10 +5247,10 @@ mod tests {
 
     #[test]
     fn the_title_gives_up_its_branch_before_its_pull_request_before_its_name() {
-        use agent_core::ports::PullRequestState::Merged;
+        use crate::fixtures::MERGED;
         let mut seen: Vec<String> = Vec::new();
         for width in 60..=100 {
-            let title = pane_title_of("auth", fix_login(Merged), width);
+            let title = pane_title_of("auth", fix_login(MERGED), width);
             if seen.last() != Some(&title) {
                 seen.push(title);
             }
@@ -5398,47 +5428,52 @@ mod tests {
                 branch: branch.clone(),
                 cross_repository: false,
             },
+            head_sha: agent_core::testing::sha("a1"),
             base: Some(base.parse().expect("valid")),
             state,
             checks,
             review,
             title: format!("PR {num}"),
-            url: format!("https://github.com/acme/demo/pull/{num}"),
+            url: crate::fixtures::link(&format!("https://github.com/acme/demo/pull/{num}")),
         }
     }
 
     fn sample_pull_checks() -> agent_core::ports::PullChecks {
-        use agent_core::ports::{CheckState, PullCheck, PullChecks, ReviewThread};
+        use agent_core::ports::{CheckState, Checks, Partial, PullCheck, PullChecks, ReviewThread};
         PullChecks {
-            checks: vec![
-                PullCheck {
-                    name: "unit-tests".into(),
-                    state: CheckState::Failing,
-                    url: Some("https://ci.example/1".into()),
-                    summary: Some("2 failed".into()),
-                },
-                PullCheck {
-                    name: "lint".into(),
-                    state: CheckState::Pending,
-                    url: None,
-                    summary: None,
-                },
-                PullCheck {
-                    name: "build".into(),
-                    state: CheckState::Passing,
-                    url: None,
-                    summary: None,
-                },
-            ],
-            total: 3,
-            threads: vec![ReviewThread {
+            checks: Checks {
+                left_out: 0,
+                read: vec![
+                    PullCheck {
+                        name: "unit-tests".into(),
+                        state: CheckState::Failing,
+                        url: Some(crate::fixtures::link("https://ci.example/1")),
+                        summary: Some("2 failed".into()),
+                    },
+                    PullCheck {
+                        name: "lint".into(),
+                        state: CheckState::Pending,
+                        url: None,
+                        summary: None,
+                    },
+                    PullCheck {
+                        name: "build".into(),
+                        state: CheckState::Passing,
+                        url: None,
+                        summary: None,
+                    },
+                ],
+            },
+            threads: Partial::whole(vec![ReviewThread {
                 path: Some(PathBuf::from("src/lib.rs")),
                 line: Some(12),
                 author: "alice".into(),
                 body: "Fix edge case".into(),
-                url: Some("https://github.com/acme/demo/pull/43#discussion_r1".into()),
+                url: Some(crate::fixtures::link(
+                    "https://github.com/acme/demo/pull/43#discussion_r1",
+                )),
                 resolved: false,
-            }],
+            }]),
         }
     }
 
@@ -5479,10 +5514,8 @@ mod tests {
             .unwrap_or_else(|| bn("rate-limit-1"));
         let base_br = bn("stack-base");
         let child_br = bn("stack-child");
-        m.repo_branches.insert(
-            root.clone(),
-            vec![base_br.clone(), head_branch.clone(), child_br.clone()],
-        );
+        let refs = crate::fixtures::refs(["stack-base", head_branch.as_str(), "stack-child"]);
+        crate::fixtures::set_refs(&mut m, &root, refs);
         let _ = m.pulls.due(
             [crate::switcher::PullAsk {
                 repo: root.clone(),
@@ -5508,7 +5541,7 @@ mod tests {
             root.clone(),
             m.clock.mono(),
             Ok(vec![
-                sample_pr(41, &base_br, "main", PullRequestState::Merged, None, None),
+                sample_pr(41, &base_br, "main", crate::fixtures::MERGED, None, None),
                 sample_pr(
                     42,
                     &head_branch,
@@ -5554,7 +5587,7 @@ mod tests {
         m.docs.loaded(
             &key,
             Ok(crate::document::Doc::Branch(BranchLog {
-                commits: vec!["abc1234 Child commit".into()],
+                commits: vec![commit("abc1234", "Child commit")],
                 uncommitted: Vec::new(),
             })),
             m.clock.mono(),
@@ -5571,7 +5604,7 @@ mod tests {
             m.docs.loaded(
                 &key,
                 Ok(crate::document::Doc::Branch(BranchLog {
-                    commits: vec!["abc1234 Commit subject".into()],
+                    commits: vec![commit("abc1234", "Commit subject")],
                     uncommitted: Vec::new(),
                 })),
                 m.clock.mono(),
@@ -5581,12 +5614,13 @@ mod tests {
 
         let (mut m, agent, root, head_branch, child_br) = palette_branch_base(palette);
         m.changes_tab = ChangesTab::Branches;
-        let range = crate::document::DiffRange::Range {
-            base: head_branch.as_str().to_string(),
-            head: child_br.as_str().to_string(),
+        let label = child_br.to_string();
+        let range = BranchRange {
+            base: BranchBase::from(&local_branch(head_branch.as_str(), "a1")),
+            head: child_br,
         };
         m.track(&agent).range_changes.insert(
-            range,
+            DiffRange::Branch(range.clone()),
             Ok(vec![Change::tracked(
                 "src/child.rs",
                 Lines::Counted {
@@ -5596,13 +5630,11 @@ mod tests {
                 TrackedState::Committed,
             )]),
         );
-        m.changes_drill = Some(ChangesDrill::Branch {
+        m.changes_drill = Some(ChangesDrill::Range {
             agent,
             repo: root,
-            base: head_branch.as_str().to_string(),
-            tip: child_br.as_str().to_string(),
-            label: child_br.as_str().to_string(),
-            is_head: false,
+            range,
+            label,
             return_row: 3,
         });
         m.panel = Focused::Changes { file: 0 };
@@ -8041,7 +8073,7 @@ mod tests {
         m.docs.loaded(
             &key,
             Ok(crate::document::Doc::Branch(BranchLog {
-                commits: vec!["abc1234 Fix the rounding".into()],
+                commits: vec![commit("abc1234", "Fix the rounding")],
                 uncommitted: vec![agent_core::ports::Uncommitted {
                     path: "src/a.rs".into(),
                     state: FileState::Unstaged(Edit::Modified),
@@ -8328,10 +8360,10 @@ mod tests {
 
     #[test]
     fn the_title_of_a_conversation_gives_way_to_the_pull_request() {
-        use agent_core::ports::PullRequestState::Merged;
+        use crate::fixtures::MERGED;
         let mut m = crate::fixtures::main_checkout_called(Some(GRAPH));
         m.set_cursor(Cursor::Entry(name("api")));
-        let merged = crate::fixtures::pull_request(69181, "chore/enums", false, Merged, "done");
+        let merged = crate::fixtures::pull_request(69181, "chore/enums", false, MERGED, "done");
         find_pulls(&mut m, vec![merged]);
         let mut seen = HashSet::new();
         for width in 50..=140 {
@@ -9704,7 +9736,7 @@ mod tests {
                 m.docs.loaded(
                     &key,
                     Ok(crate::document::Doc::Branch(agent_core::ports::BranchLog {
-                        commits: vec!["abc1234 Fix login".into()],
+                        commits: vec![commit("abc1234", "Fix login")],
                         uncommitted: Vec::new(),
                     })),
                     m.clock.mono(),
@@ -9937,9 +9969,9 @@ mod tests {
         let draft: Vec<_> = m.agents.values().flat_map(|t| &t.draft).collect();
         assert_eq!(draft.len(), 1);
         assert!(
-            draft[0].label.starts_with("src/a.rs@abc1234:"),
+            draft[0].label().starts_with("src/a.rs@abc1234:"),
             "{}",
-            draft[0].label
+            draft[0].label()
         );
     }
 
@@ -9957,8 +9989,8 @@ mod tests {
             &key,
             Ok(Doc::Branch(BranchLog {
                 commits: vec![
-                    "abc1234 Fix the rounding".into(),
-                    "def5678 Add tests".into(),
+                    commit("abc1234", "Fix the rounding"),
+                    commit("def5678", "Add tests"),
                 ],
                 uncommitted: vec![agent_core::ports::Uncommitted {
                     path: "src/a.rs".into(),
@@ -9981,7 +10013,10 @@ mod tests {
         let Some(Hover::Commit(commit)) = m.hover() else {
             panic!("a commit opens");
         };
-        assert_eq!(commit.sha, "abc1234");
+        assert_eq!(
+            commit.commit,
+            agent_core::testing::commit("abc1234", "Fix the rounding")
+        );
         m.settle();
         let key = m
             .docs
@@ -10045,7 +10080,7 @@ mod tests {
         press(&mut m, KeyCode::Enter);
         let draft: Vec<_> = m.agents.values().flat_map(|t| &t.draft).collect();
         assert_eq!(draft.len(), 1);
-        assert!(draft[0].label.ends_with(":20-21"), "{}", draft[0].label);
+        assert!(draft[0].label().ends_with(":20-21"), "{}", draft[0].label());
         assert_eq!(draft[0].quoted.len(), 3);
 
         press(&mut m, KeyCode::Char('V'));
@@ -12789,12 +12824,15 @@ mod tests {
                     branch: bn(branch),
                     cross_repository: false,
                 },
+                head_sha: agent_core::testing::sha("a1"),
                 base: Some(bn(base)),
                 state,
                 checks,
                 review: None,
                 title: format!("PR {num}"),
-                url: format!("https://github.com/acme/badge-repo/pull/{num}"),
+                url: crate::fixtures::link(&format!(
+                    "https://github.com/acme/badge-repo/pull/{num}"
+                )),
             }
         }
 
@@ -12831,7 +12869,7 @@ mod tests {
                 crate::worker::Msg::Snapshot(Ok((snapshot, Vec::new()))),
             );
             let open = PullRequestState::Open(Maturity::Ready);
-            let branches: Vec<BranchName> = [
+            let branches = [
                 "passing-ag",
                 "failing-ag",
                 "merged-ag",
@@ -12839,15 +12877,12 @@ mod tests {
                 "stack-2",
                 "stacked-ag",
                 "main",
-            ]
-            .into_iter()
-            .map(bn)
-            .collect();
-            m.repo_branches.insert(root.clone(), branches.clone());
+            ];
+            crate::fixtures::set_refs(&mut m, &root, crate::fixtures::refs(branches));
             let _ = m.pulls.due(
                 [crate::switcher::PullAsk {
                     repo: root.clone(),
-                    branches: branches.into_iter().collect(),
+                    branches: branches.map(bn).into(),
                 }],
                 m.clock.mono(),
                 std::time::Duration::ZERO,
@@ -12858,8 +12893,8 @@ mod tests {
                 Ok(vec![
                     badge_pr(11, "passing-ag", "main", open, Some(ChecksRollup::Passing)),
                     badge_pr(12, "failing-ag", "main", open, Some(ChecksRollup::Failing)),
-                    badge_pr(13, "merged-ag", "main", PullRequestState::Merged, None),
-                    badge_pr(21, "stack-1", "main", PullRequestState::Merged, None),
+                    badge_pr(13, "merged-ag", "main", crate::fixtures::MERGED, None),
+                    badge_pr(21, "stack-1", "main", crate::fixtures::MERGED, None),
                     badge_pr(22, "stack-2", "stack-1", open, Some(ChecksRollup::Passing)),
                     badge_pr(
                         23,
@@ -12906,7 +12941,61 @@ mod tests {
             }
         }
 
+        #[test]
+        fn branches_say_whether_they_are_being_read_or_why_they_cant_be() {
+            use crate::cause::Cause;
+            use crate::model::RefsLoad;
+
+            let mut m = stacked_branch_model();
+            let (repo, _) = m.selected().expect("selected");
+            let root = repo.key().root().expect("root").clone();
+            m.changes_tab = crate::model::ChangesTab::Branches;
+            let asking = RefsLoad::asked(1);
+            let mut failed = asking.clone();
+            failed.answered(Err(Cause::message("git timed out\nand more".into())));
+            let mut again = failed.clone();
+            assert!(again.ask_again(2));
+            for (load, says) in [
+                (asking, "reading branches…"),
+                (failed, "git: git timed out"),
+                (again, "git: git timed out"),
+            ] {
+                m.repo_refs.insert(root.clone(), load);
+                let shown = screen(&render(&mut m, (120, 50))).join("\n");
+                assert!(shown.contains(says), "{says}:\n{shown}");
+                assert!(!shown.contains("no base"), "{shown}");
+            }
+        }
+
+        #[test]
+        fn a_branch_pushed_to_since_it_was_merged_isnt_drawn_as_finished() {
+            use agent_core::ports::HeadSince;
+
+            for (since, rail, struck) in [
+                (HeadSince::Moved, "○ stack-base", false),
+                (HeadSince::Unmoved, "· stack-base", true),
+                (HeadSince::Gone, "· stack-base", true),
+            ] {
+                let state = PullRequestState::Merged(since);
+                let mut m = stacked_branch_model_on(state);
+                m.changes_tab = ChangesTab::Branches;
+                m.panel = Focused::Changes { file: 0 };
+                let shown = screen(&render(&mut m, (120, 50))).join("\n");
+                assert!(shown.contains(rail), "{since:?}:\n{shown}");
+
+                let pr = badge_pr(101, "stack-base", "main", state, None);
+                let badge = PrStatus::of(&pr, None).badge_span(101);
+                let is_struck = badge.style.add_modifier.contains(Modifier::CROSSED_OUT);
+                assert_eq!(is_struck, struck, "{since:?}");
+            }
+        }
+
         fn stacked_branch_model() -> Model {
+            stacked_branch_model_on(crate::fixtures::MERGED)
+        }
+
+        /// The pull request of the branch the others are stacked on is `base`.
+        fn stacked_branch_model_on(base: PullRequestState) -> Model {
             use agent_core::ports::Maturity;
 
             let mut m = fleet(4);
@@ -12929,7 +13018,8 @@ mod tests {
                 head_branch.clone(),
                 "stack-tip".parse().expect("b"),
             ];
-            m.repo_branches.insert(root.clone(), branches.clone());
+            let refs = crate::fixtures::refs(branches.iter().map(BranchName::as_str));
+            crate::fixtures::set_refs(&mut m, &root, refs);
             let _ = m.pulls.due(
                 [crate::switcher::PullAsk {
                     repo: root.clone(),
@@ -12944,7 +13034,7 @@ mod tests {
                 root,
                 m.clock.mono(),
                 Ok(vec![
-                    badge_pr(101, "stack-base", "main", PullRequestState::Merged, None),
+                    badge_pr(101, "stack-base", "main", base, None),
                     badge_pr(
                         102,
                         head_branch.as_str(),
@@ -13047,7 +13137,7 @@ mod tests {
             assert!(
                 open_effects.iter().any(|e| matches!(
                     e,
-                    crate::update::Effect::OpenUrl(url) if url.ends_with("/pull/103")
+                    crate::update::Effect::OpenUrl(url) if url.as_str().ends_with("/pull/103")
                 )),
                 "o should open selected branch PR"
             );
@@ -13243,8 +13333,8 @@ mod tests {
                     key,
                     result: Ok(Doc::Branch(agent_core::ports::BranchLog {
                         commits: vec![
-                            "abc1234 First commit subject".into(),
-                            "def5678 Second commit subject".into(),
+                            commit("abc1234", "First commit subject"),
+                            commit("def5678", "Second commit subject"),
                         ],
                         uncommitted: Vec::new(),
                     })),
@@ -13265,7 +13355,7 @@ mod tests {
             assert_eq!(laid_commits.changes_count, Count::of(1, 2));
             assert!(matches!(
                 m.hover(),
-                Some(Hover::Commit(ref c)) if c.sha == "abc1234" && c.subject == "First commit subject"
+                Some(Hover::Commit(ref c)) if c.commit == commit("abc1234", "First commit subject")
             ));
 
             // 'o' is gated off on Commits tab (not offered in keymap and does nothing).
@@ -13287,7 +13377,7 @@ mod tests {
             assert_eq!(m.panel, Focused::Changes { file: 1 });
             assert!(matches!(
                 m.hover(),
-                Some(Hover::Commit(ref c)) if c.sha == "def5678"
+                Some(Hover::Commit(ref c)) if c.commit.sha == sha("def5678")
             ));
 
             // 'y' copies the selected commit's sha.
@@ -13295,7 +13385,7 @@ mod tests {
             assert!(
                 y_effects
                     .iter()
-                    .any(|e| matches!(e, Effect::Copy(s) if s == "def5678")),
+                    .any(|e| matches!(e, Effect::Copy(s) if s == sha("def5678").as_str())),
                 "y should copy selected commit sha"
             );
 
