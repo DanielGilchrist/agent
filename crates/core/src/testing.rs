@@ -29,9 +29,9 @@ use crate::ports::{
     HarnessId, Harnesses, Heard, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching,
     ListError, Listing, Liveness, LocalBranch, Lookup, Maker, Observation, OtherCase, PaneCommand,
     PendingPrompt, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo, RemoteBranch, Rendering,
-    ReplaceError, Replaced, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo, SessionStatus,
-    Stop, Store, StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp, Trunk, Unlisted,
-    Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
+    ReplaceError, Replaced, RepoRefs, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo,
+    SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp,
+    Trunk, Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 use crate::revision::{BranchBase, BranchRange, Commit, CommitSha, DiffRange, ReadRange};
@@ -172,6 +172,18 @@ pub fn local_branch(name: &str, tip: &str) -> LocalBranch {
 
 pub fn remote_branch(name: &str, tip: &str) -> RemoteBranch {
     RemoteBranch::found(name.parse().expect("a branch name"), sha(tip))
+}
+
+/// `refs` with its branches changed by `edit`. The default stays the same
+/// branch, and isn't known once that is gone.
+pub fn edited_refs(refs: &RepoRefs, edit: impl FnOnce(&mut Branches)) -> RepoRefs {
+    let mut branches = refs.branches().clone();
+    edit(&mut branches);
+    let default = match refs.trunk() {
+        Trunk::OnOrigin(default) => Some(default.name()),
+        Trunk::Assumed => None,
+    };
+    RepoRefs::new(branches, default)
 }
 
 /// One repo whose agent worktrees are real directories (so `Layout::scan`
@@ -369,8 +381,11 @@ impl Vcs for FakeVcs {
         Ok(self.trunk.lock().expect("lock").clone().into())
     }
 
-    fn branches(&self, _: &RepoRoot) -> Result<Branches, CommandError> {
-        Ok(self.branch_names.lock().expect("lock").clone())
+    fn refs(&self, _: &RepoRoot) -> Result<RepoRefs, CommandError> {
+        let branches = self.branch_names.lock().expect("lock").clone();
+        let default = self.trunk.lock().expect("lock");
+        let default = default.as_ref().map(RemoteBranch::name);
+        Ok(RepoRefs::new(branches, default))
     }
 
     fn local_branch(

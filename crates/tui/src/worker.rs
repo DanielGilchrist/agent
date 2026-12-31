@@ -24,9 +24,9 @@ use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
     ActivityDetail, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Heard, Hint, HostError,
     Log, Observation, Place, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo, Rendering,
-    SessionInfo, Sighting, StoreError, TitleRead, TranscriptStamp, Vcs,
+    RepoRefs, SessionInfo, Sighting, StoreError, TitleRead, TranscriptStamp, Vcs,
 };
-use agent_core::process::{CommandError, LaunchSpec};
+use agent_core::process::LaunchSpec;
 use agent_core::revision::DiffRange;
 use crossterm::event::{KeyEvent, MouseEvent};
 
@@ -35,7 +35,7 @@ use crate::document::{DiffOf, Doc, Key, assemble};
 use crate::folders::{self, FolderRead, NoFolders};
 use crate::model::{
     CheckoutNaming, Company, Finish, Found, Inspected, Launchable, ListedAs, Look, Need,
-    PromptEdit, RepoChoice, RepoRefs, Stacking, Ticket, Tips, starting,
+    PromptEdit, RepoChoice, Stacking, Ticket, Tips, starting,
 };
 use crate::switcher::PullAsk;
 use crate::update::CHECKS_AT_ONCE;
@@ -1294,15 +1294,8 @@ fn spawn_repo_refs_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Re
     spawn_readers(backend, msgs, GIT_READERS, |backend, repo, ()| {
         vec![Msg::RepoRefs {
             repo: repo.clone(),
-            result: read_refs(backend.vcs.as_ref(), repo).map_err(|e| Cause::of(&e)),
+            result: backend.vcs.refs(repo).map_err(|e| Cause::of(&e)),
         }]
-    })
-}
-
-fn read_refs(vcs: &dyn Vcs, repo: &RepoRoot) -> Result<RepoRefs, CommandError> {
-    Ok(RepoRefs {
-        trunk: vcs.trunk(repo)?,
-        branches: vcs.branches(repo)?,
     })
 }
 

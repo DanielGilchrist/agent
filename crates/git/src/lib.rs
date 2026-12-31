@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fmt::Display;
 use std::io::ErrorKind;
 use std::num::NonZeroUsize;
@@ -14,10 +15,10 @@ use agent_core::model::{self, Head, Worktree};
 use agent_core::names::{self, BranchName, NameError, PullRequest, WebLink};
 use agent_core::paths::{AgentWorktree, RepoRoot, Searchable, resolved};
 use agent_core::ports::{
-    Added, Base, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change,
-    ChangeKind, CheckState, Checkout, Checks, ChecksRollup, Compared, DiffBase, Edit, Fetch,
-    FileDiff, FileState, Forge, HeadSince, Heard, Lines, ListError, LocalBranch, Maturity, Partial,
-    PullCheck, PullChecks, PullRequestHead, PullRequestState, RangeFiles, RemoteBranch,
+    Added, Base, BranchAge, BranchLog, BranchPullRequest, BranchState, Change, ChangeKind,
+    CheckState, Checkout, Checks, ChecksRollup, Compared, DiffBase, Edit, Fetch, FileDiff,
+    FileState, Forge, HeadSince, Heard, Lines, ListError, LocalBranch, Maturity, Partial,
+    PullCheck, PullChecks, PullRequestHead, PullRequestState, RangeFiles, RemoteBranch, RepoRefs,
     RepoWorktrees, Rest, ReviewDecision, ReviewThread, TrackedState, Trunk, Uncommitted, Unlisted,
     Vcs, WorktreeFacts, WorktreeStart, reviewed_pull_request,
 };
@@ -31,8 +32,10 @@ use serde_json::Value;
 mod moving;
 mod nested;
 mod reflog;
+mod refs;
 
 use nested::NestedGit;
+use refs::AtHead;
 
 /// A diff over this many lines keeps only the first of them.
 const DIFF_LINES: usize = 5000;
@@ -46,6 +49,10 @@ const UNTRACKED_BUDGET: u64 = 8 * 1024 * 1024;
 const BINARY_PROBE: usize = 8000;
 /// A diff that takes longer than this to produce is given up on.
 const DIFF_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How many branches' logs one command is asked for, whose arguments the
+/// system limits.
+const REFLOGS_AT_ONCE: usize = 500;
 
 /// A checkout of a large repo can take minutes.
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -1062,34 +1069,6 @@ fn compared_refs(compared: &Compared) -> Option<(String, String)> {
     }
 }
 
-/// `git for-each-ref` output in [`REF_FORMAT`]. A name git allows and
-/// [`BranchName`] doesn't is left out.
-fn parse_branches(cmd: &Command, refs: &str) -> Result<Branches, CommandError> {
-    let mut branches = Branches::default();
-    for line in refs.lines() {
-        let (tip, name) = line
-            .split_once(' ')
-            .ok_or_else(|| parse_error(cmd, format!("expected '<sha> <ref>', got {line:?}")))?;
-        let tip: CommitSha = parsed(cmd, tip)?;
-        if let Some(name) = name.strip_prefix("refs/heads/") {
-            let name = name.parse().ok();
-            branches
-                .local
-                .extend(name.map(|name| LocalBranch::found(name, tip)));
-        } else if let Some(name) = name.strip_prefix("refs/remotes/origin/")
-            && name != "HEAD"
-        {
-            let name = name.parse().ok();
-            branches
-                .on_origin
-                .extend(name.map(|name| RemoteBranch::found(name, tip)));
-        }
-    }
-    Ok(branches)
-}
-
-const REF_FORMAT: &str = "--format=%(objectname) %(refname)";
-
 /// The command that shows what was `read` as a diff written in `format`.
 fn range_diff(dir: &Path, read: &ReadRange, format: &[&str]) -> Command {
     let mut cmd = literal_git(dir);
@@ -1275,23 +1254,12 @@ impl Git {
         Ok(BranchState::UpstreamGone { ahead })
     }
 
-    /// `branch` among the local branches, from any of the repo's
-    /// worktrees: refs are shared.
-    fn local_branch_in(
-        dir: &Path,
-        branch: &BranchName,
-    ) -> Result<Option<LocalBranch>, CommandError> {
-        let tip = Self::tip(dir, &local_ref(branch))?;
-        Ok(tip.map(|tip| LocalBranch::found(branch.clone(), tip)))
-    }
-
     /// The log of the worktree's own HEAD, oldest first.
     fn head_log(dir: &Path) -> Result<Vec<reflog::Entry>, CommandError> {
-        // Git doesn't show the log of a HEAD whose branch has no commit yet.
-        if Self::resolves(dir, "HEAD")? {
-            Self::reflog(dir, "HEAD")
-        } else {
-            Self::head_log_file(dir)
+        match Self::reflog(dir, "HEAD") {
+            // Git doesn't show the log of a HEAD whose branch has no commit yet.
+            Err(_) if !Self::resolves(dir, "HEAD")? => Self::head_log_file(dir),
+            read => read,
         }
     }
 
@@ -1306,17 +1274,36 @@ impl Git {
     }
 
     fn reflog(dir: &Path, reference: &str) -> Result<Vec<reflog::Entry>, CommandError> {
-        let mut cmd = git(dir);
-        cmd.args([
-            "reflog",
-            "show",
-            "--date=unix",
-            reflog::FORMAT,
-            reference,
-            "--",
-        ]);
-        let out = process::run(&mut cmd)?;
+        let (cmd, out) = Self::show_reflogs(dir, &[], &[reference])?;
         reflog::parse(&out).map_err(|e| parse_error(&cmd, e))
+    }
+
+    fn show_reflogs(
+        dir: &Path,
+        options: &[&str],
+        refs: &[impl AsRef<OsStr>],
+    ) -> Result<(Command, String), CommandError> {
+        let mut cmd = git(dir);
+        cmd.args(["reflog", "show", "--date=unix", reflog::FORMAT])
+            .args(options)
+            .args(refs)
+            .arg("--");
+        let out = process::run(&mut cmd)?;
+        Ok((cmd, out))
+    }
+
+    /// The log of each of `refs` that is there and has one, by its whole name
+    /// and oldest first.
+    fn reflogs(
+        dir: &Path,
+        refs: &[String],
+    ) -> Result<HashMap<String, Vec<reflog::Entry>>, CommandError> {
+        let mut logs = HashMap::new();
+        for some in refs.chunks(REFLOGS_AT_ONCE) {
+            let (cmd, out) = Self::show_reflogs(dir, &["--ignore-missing"], some)?;
+            logs.extend(reflog::parse_each(&out).map_err(|e| parse_error(&cmd, e))?);
+        }
+        Ok(logs)
     }
 
     fn head_log_file(dir: &Path) -> Result<Vec<reflog::Entry>, CommandError> {
@@ -1432,25 +1419,10 @@ impl Git {
         Ok(process::run(&mut cmd)?.is_empty())
     }
 
-    fn on_origin(dir: &Path, branch: &BranchName) -> Result<Option<RemoteBranch>, CommandError> {
-        let tip = Self::tip(dir, &origin_ref(branch))?;
-        Ok(tip.map(|tip| RemoteBranch::found(branch.clone(), tip)))
-    }
-
     /// Origin's default branch, as seen from `dir` (any of the repo's
-    /// worktrees: refs are shared). `origin/HEAD` can name one that is gone.
+    /// worktrees: refs are shared).
     fn default_base(dir: &Path) -> Result<Option<RemoteBranch>, CommandError> {
-        let named: Option<BranchName> = Self::symbolic_ref(dir, "refs/remotes/origin/HEAD")?
-            .and_then(|target| target.strip_prefix("refs/remotes/origin/")?.parse().ok());
-        let usual = ["main", "master"]
-            .into_iter()
-            .filter_map(|name| name.parse().ok());
-        for candidate in named.into_iter().chain(usual) {
-            if let Some(found) = Self::on_origin(dir, &candidate)? {
-                return Ok(Some(found));
-            }
-        }
-        Ok(None)
+        refs::default(dir)
     }
 
     /// `changes` with the state `status` gives each file, and the untracked
@@ -1533,17 +1505,20 @@ impl Vcs for Git {
         if !dir.is_dir() {
             return Ok(None);
         }
-        let mut inside = git(dir);
-        inside.args(["rev-parse", "--is-inside-work-tree"]);
-        let out = process::output(&mut inside)?;
-        match out.status.code() {
-            Some(0) => {}
-            Some(128) => return Ok(None),
-            _ => return Err(process::failed(&inside, &out)),
-        }
         let mut cmd = git(dir);
         cmd.args(["worktree", "list", "--porcelain"]);
-        let stdout = process::run(&mut cmd)?;
+        let listed = process::output(&mut cmd)?;
+        if !listed.status.success() {
+            let mut inside = git(dir);
+            inside.args(["rev-parse", "--is-inside-work-tree"]);
+            let out = process::output(&mut inside)?;
+            return match out.status.code() {
+                Some(0) => Err(process::failed(&cmd, &listed)),
+                Some(128) => Ok(None),
+                _ => Err(process::failed(&inside, &out)),
+            };
+        }
+        let stdout = String::from_utf8_lossy(&listed.stdout);
         let worktrees = parse_repo_worktrees(&stdout).map_err(|e| parse_error(&cmd, e))?;
         RepoRoot::new(worktrees.main.path)
             .map(Some)
@@ -1623,16 +1598,8 @@ impl Vcs for Git {
         process::run(git(repo.path()).args(["worktree", "prune"])).map(drop)
     }
 
-    fn branches(&self, repo: &RepoRoot) -> Result<Branches, CommandError> {
-        let mut cmd = git(repo.path());
-        cmd.args([
-            "for-each-ref",
-            REF_FORMAT,
-            "refs/heads",
-            "refs/remotes/origin",
-        ]);
-        let refs = process::run(&mut cmd)?;
-        parse_branches(&cmd, &refs)
+    fn refs(&self, repo: &RepoRoot) -> Result<RepoRefs, CommandError> {
+        refs::all(repo.path())
     }
 
     fn local_branch(
@@ -1640,7 +1607,8 @@ impl Vcs for Git {
         repo: &RepoRoot,
         branch: &BranchName,
     ) -> Result<Option<LocalBranch>, CommandError> {
-        Self::local_branch_in(repo.path(), branch)
+        let tip = Self::tip(repo.path(), &local_ref(branch))?;
+        Ok(tip.map(|tip| LocalBranch::found(branch.clone(), tip)))
     }
 
     fn remote_branch(
@@ -1648,7 +1616,8 @@ impl Vcs for Git {
         repo: &RepoRoot,
         branch: &BranchName,
     ) -> Result<Option<RemoteBranch>, CommandError> {
-        Self::on_origin(repo.path(), branch)
+        let tip = Self::tip(repo.path(), &origin_ref(branch))?;
+        Ok(tip.map(|tip| RemoteBranch::found(branch.clone(), tip)))
     }
 
     fn fetch(&self, repo: &RepoRoot, what: &Fetch) -> Result<(), CommandError> {
@@ -1853,19 +1822,23 @@ impl Vcs for Git {
 
     fn created_branches(&self, worktree: &AgentWorktree) -> Result<Vec<LocalBranch>, CommandError> {
         let worktree = worktree.path();
-        let current = Self::head_at(worktree)?.into_branch();
-        let arrivals = reflog::arrivals(&Self::head_log(worktree)?, current.as_ref());
-        let mut created = Vec::new();
-        for branch in reflog::candidates(&arrivals) {
-            let Some(local) = Self::local_branch_in(worktree, &branch)? else {
-                continue;
-            };
-            let log = Self::branch_log(worktree, &branch)?;
-            if reflog::created_by(&arrivals, &branch, &log) {
-                created.push(local);
-            }
-        }
-        Ok(created)
+        let branches = refs::local(worktree)?;
+        let mut at_head = branches.iter().filter(|(_, at)| *at == AtHead::CheckedOut);
+        let current = at_head.next().map(|(branch, _)| branch.name());
+        // Read after the refs: a branch made in between is then only missing.
+        // The other way round it takes the place of the one the worktree was
+        // made on, when nothing in the log names that.
+        let arrivals = reflog::arrivals(&Self::head_log(worktree)?, current);
+        let candidates = reflog::candidates(&arrivals);
+        let mut found: Vec<LocalBranch> = branches.into_iter().map(|(b, _)| b).collect();
+        found.retain(|branch| candidates.contains(branch.name()));
+        let names: Vec<String> = found.iter().map(|b| local_ref(b.name())).collect();
+        let logs = Self::reflogs(worktree, &names)?;
+        found.retain(|branch| {
+            let log = logs.get(&local_ref(branch.name()));
+            log.is_some_and(|log| reflog::created_by(&arrivals, branch.name(), log))
+        });
+        Ok(found)
     }
 
     fn branch_age(
@@ -2991,7 +2964,8 @@ mod tests {
         run_git(&work, &["fetch", "-q"]);
         run_git(&work, &["branch", "mine"]);
         let repo = RepoRoot::new(work.clone()).expect("absolute");
-        let branches = Git.branches(&repo).expect("lists");
+        let refs = Git.refs(&repo).expect("lists");
+        let branches = refs.branches();
         let tip = run_git(&work, &["rev-parse", "HEAD"]);
         assert_eq!(
             branches.local,
@@ -3004,24 +2978,6 @@ mod tests {
                 remote_branch("main", &tip)
             ]
         );
-    }
-
-    #[test]
-    fn parse_branches_skips_names_git_allows_but_branch_names_refuse() {
-        let names = [
-            "heads/ok",
-            "heads/a b",
-            "remotes/origin/HEAD",
-            "remotes/origin/up",
-        ];
-        let refs = names
-            .iter()
-            .map(|name| format!("{} refs/{name}\n", sha("a1")))
-            .collect::<Vec<_>>()
-            .concat();
-        let parsed = parse_branches(&git(Path::new("/")), &refs).expect("parses");
-        assert_eq!(parsed.local.len(), 1);
-        assert_eq!(parsed.on_origin.len(), 1);
     }
 
     fn stat(added: usize, removed: usize, files: usize) -> agent_core::ports::DiffStat {
@@ -4356,6 +4312,40 @@ mod tests {
     }
 
     #[test]
+    fn a_repos_refs_say_the_trunk_that_origins_head_names_until_that_is_gone() {
+        let (_tmp, _origin, work) = clone_with(&[("a.txt", "one\n")]);
+        let repo = RepoRoot::new(work.clone()).expect("absolute");
+        let trunk = || {
+            let trunk = Git.refs(&repo).expect("reads").trunk().clone();
+            assert_eq!(trunk, Git.trunk(&repo).expect("reads"));
+            trunk
+        };
+        let (develop, head) = ("refs/remotes/origin/develop", "refs/remotes/origin/HEAD");
+        let newer = commit_file(&work, "b.txt", "two\n");
+        run_git(&work, &["update-ref", develop, "HEAD"]);
+        run_git(&work, &["symbolic-ref", head, develop]);
+        let named = remote_branch("develop", newer.as_str());
+        assert_eq!(trunk(), Trunk::OnOrigin(named));
+        run_git(&work, &["update-ref", "-d", develop]);
+        let main = Git.remote_branch(&repo, &branch("main")).expect("reads");
+        assert_eq!(trunk(), main.into());
+        run_git(&work, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        assert_eq!(trunk(), Trunk::Assumed);
+    }
+
+    #[test]
+    fn the_logs_of_branches_leave_out_one_that_is_gone() {
+        let (_tmp, _origin, work) = clone_with(&[("a.txt", "one\n")]);
+        let [main, gone] = ["main", "gone"].map(|name| local_ref(&branch(name)));
+        let logs = Git::reflogs(&work, &[gone.clone(), main.clone()]).expect("reads");
+        assert_eq!(logs.keys().collect::<Vec<_>>(), [&main]);
+        let logs = Git::reflogs(&work, std::slice::from_ref(&gone)).expect("reads");
+        assert!(!logs.contains_key(&gone));
+        run_git(&work, &["checkout", "-q", "--orphan", "unborn"]);
+        Git::reflogs(&work, &[gone]).expect("reads with no commit checked out");
+    }
+
+    #[test]
     fn a_branch_is_gone_from_its_remote_though_one_ending_in_its_name_is_there() {
         let (_tmp, origin, work) = clone_with(&[("a.txt", "one\n")]);
         run_git(&work, &["checkout", "-q", "-b", "fix"]);
@@ -4437,7 +4427,8 @@ mod tests {
         let fix = branch("fix");
         let found = Git.local_branch(&repo, &fix).expect("asks");
         assert_eq!(found, Some(local_branch("fix", tip.as_str())));
-        let listed = Git.branches(&repo).expect("lists").local;
+        let refs = Git.refs(&repo).expect("lists");
+        let listed = &refs.branches().local;
         assert_eq!(
             listed.iter().map(LocalBranch::name).collect::<Vec<_>>(),
             [&fix, &branch("main")]

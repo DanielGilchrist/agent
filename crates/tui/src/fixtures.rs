@@ -1117,7 +1117,11 @@ pub fn read_refs(m: &mut Model) {
 }
 
 /// `refs` as the answer to an ask made since the last snapshot.
-pub fn set_refs(m: &mut Model, root: &agent_core::paths::RepoRoot, refs: crate::model::RepoRefs) {
+pub fn set_refs(
+    m: &mut Model,
+    root: &agent_core::paths::RepoRoot,
+    refs: agent_core::ports::RepoRefs,
+) {
     let mut load = crate::model::RefsLoad::asked(m.snapshots);
     load.answered(Ok(refs));
     m.repo_refs.insert(root.clone(), load);
@@ -1258,16 +1262,14 @@ pub fn origin_main() -> agent_core::revision::BranchBase {
 }
 
 /// A repo's refs with local `branches`, and `origin/main` as its default.
-pub fn refs<'a>(branches: impl IntoIterator<Item = &'a str>) -> crate::model::RepoRefs {
+pub fn refs<'a>(branches: impl IntoIterator<Item = &'a str>) -> agent_core::ports::RepoRefs {
     let main = agent_core::testing::remote_branch("main", "a1");
-    crate::model::RepoRefs {
-        trunk: agent_core::ports::Trunk::OnOrigin(main.clone()),
-        branches: agent_core::ports::Branches {
-            local: branches
-                .into_iter()
-                .map(|name| agent_core::testing::local_branch(name, "a1"))
-                .collect(),
-            on_origin: vec![main],
-        },
-    }
+    let branches = agent_core::ports::Branches {
+        local: branches
+            .into_iter()
+            .map(|name| agent_core::testing::local_branch(name, "a1"))
+            .collect(),
+        on_origin: vec![main.clone()],
+    };
+    agent_core::ports::RepoRefs::new(branches, Some(main.name()))
 }

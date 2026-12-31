@@ -13602,8 +13602,8 @@ mod tests {
                 let mut m = on_branches("fix", &branches, &[]);
                 let (repo, _) = m.selected().expect("selected");
                 let root = repo.key().root().expect("root").clone();
-                let mut refs = crate::fixtures::refs(["fix", "main", "master"]);
-                refs.trunk = agent_core::ports::Trunk::Assumed;
+                let refs = crate::fixtures::refs(["fix", "main", "master"]);
+                let refs = agent_core::testing::edited_refs(&refs, |b| b.on_origin.clear());
                 crate::fixtures::set_refs(&mut m, &root, refs);
                 m.settle();
                 assert_eq!(drawn(&mut m)[0], format!("   {trunk}"));
@@ -14325,11 +14325,12 @@ mod tests {
         fn move_branch(m: &mut Model, branch: &str) {
             let (repo, _) = m.selected().expect("selected");
             let root = repo.key().root().expect("root").clone();
-            let mut refs = m.repo_refs(&root).expect("read").clone();
-            let local = refs.branches.local.iter_mut();
-            for found in local.filter(|b| b.name().as_str() == branch) {
-                *found = agent_core::testing::local_branch(branch, "b2");
-            }
+            let refs = m.repo_refs(&root).expect("read");
+            let refs = agent_core::testing::edited_refs(refs, |b| {
+                let mut local = b.local.iter_mut();
+                let found = local.find(|b| b.name().as_str() == branch);
+                *found.expect("listed") = agent_core::testing::local_branch(branch, "b2");
+            });
             crate::fixtures::set_refs(m, &root, refs);
             m.settle();
         }
@@ -14615,8 +14616,8 @@ mod tests {
         fn a_branch_that_cant_be_compared_needs_work_without_a_pull_request() {
             let branches = [("a", "", 0, READY, None), ("b", "a", 2, READY, PASS)];
             let mut m = on_branches("b", &branches, &[]);
-            let mut refs = crate::fixtures::refs(["a", "b"]);
-            refs.trunk = agent_core::ports::Trunk::Assumed;
+            let refs = crate::fixtures::refs(["a", "b"]);
+            let refs = agent_core::testing::edited_refs(&refs, |b| b.on_origin.clear());
             let (repo, _) = m.selected().expect("selected");
             let root = repo.key().root().expect("root").clone();
             crate::fixtures::set_refs(&mut m, &root, refs);

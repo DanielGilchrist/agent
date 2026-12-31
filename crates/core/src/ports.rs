@@ -493,6 +493,34 @@ impl LocalBranch {
     }
 }
 
+/// A repo's branches and which is its trunk, read together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRefs {
+    trunk: Trunk,
+    branches: Branches,
+}
+
+impl RepoRefs {
+    /// `default` is origin's default branch, which isn't known when
+    /// `branches` don't have it.
+    pub fn new(branches: Branches, default: Option<&BranchName>) -> Self {
+        let mut on_origin = branches.on_origin.iter();
+        let default = on_origin.find(|b| Some(b.name()) == default).cloned();
+        Self {
+            trunk: default.into(),
+            branches,
+        }
+    }
+
+    pub fn trunk(&self) -> &Trunk {
+        &self.trunk
+    }
+
+    pub fn branches(&self) -> &Branches {
+        &self.branches
+    }
+}
+
 /// The branches a repo's refs name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Branches {
@@ -587,8 +615,9 @@ pub trait Vcs: Send + Sync {
     ) -> Result<(), CommandError>;
     fn prune_worktrees(&self, repo: &RepoRoot) -> Result<(), CommandError>;
     /// The repo's local branches and the branches on origin it knows of,
-    /// from its refs alone: nothing is fetched.
-    fn branches(&self, repo: &RepoRoot) -> Result<Branches, CommandError>;
+    /// from its refs alone: nothing is fetched. The trunk is as
+    /// [`Vcs::trunk`] gives it.
+    fn refs(&self, repo: &RepoRoot) -> Result<RepoRefs, CommandError>;
     fn local_branch(
         &self,
         repo: &RepoRoot,

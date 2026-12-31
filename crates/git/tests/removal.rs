@@ -9,7 +9,7 @@ use agent_core::model::Removable;
 use agent_core::names::BranchName;
 use agent_core::ops::{self, Deletes, Doom, Error, Hazard, RemovalPlan, Removed, Services};
 use agent_core::paths::{AgentWorktree, Layout, RepoRoot};
-use agent_core::ports::Attachment;
+use agent_core::ports::{Attachment, LocalBranch, Vcs};
 use agent_core::several::Several;
 use agent_core::testing::World;
 use agent_git::Git;
@@ -242,8 +242,6 @@ fn a_change_in_the_branches_between_plan_and_removal_is_refused() {
 
 #[test]
 fn the_branch_a_worktree_was_made_on_and_a_renamed_branch_count_as_created_there() {
-    use agent_core::ports::Vcs;
-
     let f = Fixture::new();
     let born = f
         .layout
@@ -264,15 +262,160 @@ fn the_branch_a_worktree_was_made_on_and_a_renamed_branch_count_as_created_there
     git_at(born.path(), 310, &["checkout", "-q", "-b", "draft"]);
     git_at(born.path(), 320, &["branch", "-m", "renamed"]);
     git_at(born.path(), 330, &["checkout", "-q", "reviewed"]);
-    let names = |worktree: &AgentWorktree| -> Vec<String> {
-        Git.created_branches(worktree)
-            .expect("reads the reflogs")
-            .iter()
-            .map(|b| b.name().to_string())
-            .collect()
+    let names = |worktree| -> Vec<String> {
+        let created = created(worktree).into_iter();
+        created.map(|(name, _)| name).collect()
     };
     assert_eq!(names(&born), ["renamed", "reviewed"]);
     assert_eq!(names(&f.worktree), Vec::<String>::new());
+}
+
+/// The branches made in `worktree` and where each is.
+fn created(worktree: &AgentWorktree) -> Vec<(String, String)> {
+    let found = Git.created_branches(worktree).expect("reads");
+    let of = |b: &LocalBranch| (b.name().to_string(), b.tip().to_string());
+    found.iter().map(of).collect()
+}
+
+#[test]
+fn each_change_to_the_branches_made_in_a_worktree_shows_in_the_next_read() {
+    let f = Fixture::new();
+    let tip = |of: &str| git_at(f.repo.path(), 0, &["rev-parse", of]);
+    f.agent(210, &["checkout", "-q", "-b", "a"]);
+    f.agent(211, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    f.agent(220, &["checkout", "-q", "-b", "b"]);
+    let (first, base) = (tip("a"), tip("origin/main"));
+    let made = |names: &[(&str, &String)]| -> Vec<(String, String)> {
+        let owned = names
+            .iter()
+            .map(|(n, at)| ((*n).to_string(), (*at).clone()));
+        owned.collect()
+    };
+    assert_eq!(created(&f.worktree), made(&[("a", &first), ("b", &first)]));
+
+    f.agent(230, &["pack-refs", "--all"]);
+    f.agent(231, &["tag", "a"]);
+    assert_eq!(
+        created(&f.worktree),
+        made(&[("a", &first), ("b", &first)]),
+        "packed"
+    );
+
+    f.agent(240, &["branch", "-f", "a", "origin/main"]);
+    assert_eq!(
+        created(&f.worktree),
+        made(&[("a", &base), ("b", &first)]),
+        "reset"
+    );
+
+    f.agent(250, &["branch", "-m", "c"]);
+    assert_eq!(
+        created(&f.worktree),
+        made(&[("a", &base), ("c", &first)]),
+        "renamed"
+    );
+
+    f.agent(260, &["symbolic-ref", "refs/heads/link", "refs/heads/a"]);
+    f.agent(261, &["checkout", "-q", "link"]);
+    assert_eq!(
+        created(&f.worktree),
+        made(&[("a", &base), ("c", &first)]),
+        "a link"
+    );
+
+    f.agent(270, &["checkout", "-q", "-b", "d"]);
+    f.agent(271, &["branch", "-q", "-D", "c"]);
+    assert_eq!(
+        created(&f.worktree),
+        made(&[("a", &base), ("d", &base)]),
+        "deleted"
+    );
+
+    let log = "logs/refs/heads/d";
+    std::fs::remove_file(f.repo.path().join(".git").join(log)).expect("removes");
+    assert_eq!(
+        created(&f.worktree),
+        made(&[("a", &base)]),
+        "a log that is gone"
+    );
+
+    expire_reflogs(&f.repo);
+    assert_eq!(created(&f.worktree), made(&[]), "expired");
+}
+
+#[test]
+fn a_branch_that_points_at_another_and_has_no_log_goes_by_the_log_of_that_one() {
+    let f = Fixture::new();
+    f.agent(210, &["branch", "a"]);
+    f.agent(210, &["symbolic-ref", "refs/heads/link", "refs/heads/a"]);
+    let log = f.repo.path().join(".git/logs/refs/heads/link");
+    if log.exists() {
+        std::fs::remove_file(log).expect("removes");
+    }
+    f.agent(210, &["checkout", "-q", "link"]);
+    f.agent(210, &["checkout", "-q", "a"]);
+    let names: Vec<_> = created(&f.worktree)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names, ["a", "link"]);
+}
+
+const COUNTED: &str = "COUNTED_WORKTREES";
+
+/// The only worktree there is, in a test run again by [`commands_of`].
+fn counted() -> Option<AgentWorktree> {
+    let root = std::env::var_os(COUNTED)?;
+    let layout = Layout::new(root.into()).expect("absolute");
+    layout.scan().expect("lists").pop()
+}
+
+/// The git commands `test` runs once it is run again with git told to log
+/// them, which a process can't change for itself safely.
+fn commands_of(test: &str, f: &Fixture) -> Vec<String> {
+    let trace = f.layout.root().join("trace");
+    let again = Command::new(std::env::current_exe().expect("a test binary"))
+        .args(["--exact", test])
+        .env("GIT_TRACE", &trace)
+        .env(COUNTED, f.layout.root())
+        .output()
+        .expect("runs");
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert!(said.contains("1 passed"), "{said}");
+    let trace = std::fs::read_to_string(trace).expect("reads");
+    let ran = trace.lines().filter_map(|line| {
+        let (_, command) = line.split_once("built-in: git ")?;
+        command.split(' ').next()
+    });
+    // The user's ssh command is looked up once for each process.
+    let ran = ran.filter(|command| *command != "config");
+    ran.map(str::to_string).collect()
+}
+
+#[test]
+fn the_branches_made_in_a_worktree_take_three_commands_however_many_there_are() {
+    if let Some(worktree) = counted() {
+        assert_eq!(Git.created_branches(&worktree).expect("reads").len(), 12);
+        return;
+    }
+    let f = Fixture::new();
+    for k in 0..12 {
+        f.agent(210 + k, &["checkout", "-q", "-b", &format!("b{k}")]);
+    }
+    let name = "the_branches_made_in_a_worktree_take_three_commands_however_many_there_are";
+    assert_eq!(commands_of(name, &f), ["for-each-ref", "reflog", "reflog"]);
+}
+
+#[test]
+fn a_repos_branches_and_trunk_take_one_command_and_so_does_the_repo_of_a_folder() {
+    if let Some(worktree) = counted() {
+        let repo = Git.repo_of(worktree.searchable()).expect("asks");
+        Git.refs(&repo.expect("a repo")).expect("reads");
+        return;
+    }
+    let name = "a_repos_branches_and_trunk_take_one_command_and_so_does_the_repo_of_a_folder";
+    let ran = commands_of(name, &Fixture::new());
+    assert_eq!(ran, ["worktree", "for-each-ref"]);
 }
 
 fn expire_reflogs(repo: &RepoRoot) {

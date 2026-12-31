@@ -2,14 +2,15 @@
 //! worktree's own HEAD log (`.git/worktrees/<id>/logs/HEAD`) and each
 //! branch's log (`.git/logs/refs/heads/<branch>`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use agent_core::names::BranchName;
 use agent_core::ports::BranchAge;
 
-/// What `git reflog show` prints per entry: the selector with its time
-/// (`HEAD@{1700000000}` under `--date=unix`), the commit, the subject.
-pub const FORMAT: &str = "--format=%gd%x09%H%x09%gs";
+/// What `git reflog show` prints per entry: the selector, which is the whole
+/// name of the ref and the time (`HEAD@{1700000000}` under `--date=unix`), the
+/// commit, the subject.
+pub const FORMAT: &str = "--format=%gD%x09%H%x09%gs";
 
 /// The branch's creation, as `git branch`, `git checkout -b`, `git switch -c`
 /// and `git worktree add -b` record it.
@@ -28,32 +29,41 @@ pub struct Entry {
     subject: String,
 }
 
-/// `git reflog show` output, which is newest first, oldest first.
+/// `git reflog show` output for one ref, which is newest first, oldest first.
 pub fn parse(out: &str) -> Result<Vec<Entry>, String> {
-    let mut entries = out
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            let (Some(selector), Some(commit), subject) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                return Err(format!("unreadable reflog entry {line:?}"));
-            };
-            let at = selector
-                .rsplit_once("@{")
-                .and_then(|(_, rest)| rest.strip_suffix('}'))
-                .and_then(|secs| secs.parse().ok())
-                .ok_or_else(|| format!("no time in reflog selector {selector:?}"))?;
-            Ok(Entry {
-                at,
-                commit: commit.to_string(),
-                subject: subject.unwrap_or_default().to_string(),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    entries.reverse();
-    Ok(entries)
+    let entries = out.lines().rev().filter(|line| !line.is_empty());
+    entries
+        .map(|line| parse_line(line).map(|(_, entry)| entry))
+        .collect()
+}
+
+/// `git reflog show` output for several refs, by the whole name of each. Git
+/// mixes them by time, each newest first, and this gives each oldest first.
+pub fn parse_each(out: &str) -> Result<HashMap<String, Vec<Entry>>, String> {
+    let mut logs: HashMap<String, Vec<Entry>> = HashMap::new();
+    for line in out.lines().rev().filter(|line| !line.is_empty()) {
+        let (name, entry) = parse_line(line)?;
+        logs.entry(name.to_string()).or_default().push(entry);
+    }
+    Ok(logs)
+}
+
+fn parse_line(line: &str) -> Result<(&str, Entry), String> {
+    let mut fields = line.splitn(3, '\t');
+    let (Some(selector), Some(commit), subject) = (fields.next(), fields.next(), fields.next())
+    else {
+        return Err(format!("unreadable reflog entry {line:?}"));
+    };
+    let (name, at) = selector
+        .rsplit_once("@{")
+        .and_then(|(name, rest)| Some((name, rest.strip_suffix('}')?.parse().ok()?)))
+        .ok_or_else(|| format!("no time in reflog selector {selector:?}"))?;
+    let entry = Entry {
+        at,
+        commit: commit.to_string(),
+        subject: subject.unwrap_or_default().to_string(),
+    };
+    Ok((name, entry))
 }
 
 /// A log as git keeps it in a file, which is oldest first:
@@ -220,6 +230,20 @@ mod tests {
             [entry(10, DETACHED, ""), entry(20, "c2", "commit: a\tb")]
         );
         assert!(parse("HEAD\tc\tx\n").is_err());
+    }
+
+    #[test]
+    fn logs_that_git_mixed_are_told_apart_by_the_whole_name() {
+        let out = "refs/heads/a@{20}\tc3\tcommit: z\nrefs/heads/x/a@{15}\tc2\tcommit: y\n\
+                   refs/heads/a@{10}\tc1\tcommit: x\n";
+        let logs = parse_each(out).expect("parses");
+        assert_eq!(logs.len(), 2);
+        assert_eq!(
+            logs["refs/heads/a"],
+            [entry(10, "c1", "commit: x"), entry(20, "c3", "commit: z")]
+        );
+        assert_eq!(logs["refs/heads/x/a"], [entry(15, "c2", "commit: y")]);
+        assert!(parse_each("HEAD\tc\tx\n").is_err());
     }
 
     #[test]

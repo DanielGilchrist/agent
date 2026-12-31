@@ -230,9 +230,10 @@ pub fn branches(svc: Services<'_>, dir: &Path) -> Completion {
     let Some(repo) = done.settle(ops::repo_for(svc, dir)) else {
         return done;
     };
-    let Some(found) = done.settle(svc.vcs.branches(&repo).map(Some)) else {
+    let Some(refs) = done.settle(svc.vcs.refs(&repo).map(Some)) else {
         return done;
     };
+    let found = refs.branches();
     let local = found.local.iter().map(LocalBranch::name);
     let remote = found
         .on_origin
