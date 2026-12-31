@@ -52,7 +52,7 @@ pub struct WorktreeFacts {
 }
 
 /// What a worktree has checked out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Checkout {
     Branch(BranchName),
     /// A detached HEAD, as its short sha.
@@ -125,6 +125,13 @@ impl Compared {
             Checkout::Branch(branch) if branch == *base.branch() => Self::Trunk { branch, base },
             Checkout::Branch(branch) => Self::Branch { branch, base },
         }
+    }
+
+    pub fn checkout(&self) -> Checkout {
+        self.branch().map_or_else(
+            || Checkout::Detached(self.head().to_string()),
+            |branch| Checkout::Branch(branch.clone()),
+        )
     }
 
     /// The branch or short sha the checkout is at.

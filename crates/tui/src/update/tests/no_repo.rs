@@ -93,7 +93,7 @@ fn chosen(m: &Model) -> Option<&str> {
 
 #[test]
 fn it_starts_from_every_selection_and_an_empty_list_and_is_shown_without_being_entered() {
-    let panels = [Panel::Agents, Panel::activity(), Panel::Changes { file: 0 }];
+    let panels = [Panel::Agents, Panel::activity(), Panel::Changes];
     let mut cases = Vec::new();
     for (tab, agents) in Tab::ALL.into_iter().flat_map(|tab| [(tab, 0), (tab, 8)]) {
         let on = |cursor: Option<&Cursor>, panel: &Panel| {

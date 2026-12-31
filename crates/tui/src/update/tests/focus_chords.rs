@@ -147,7 +147,7 @@ fn focus_right_in_the_activity_and_changes_panels_focuses_their_document_in_main
     let mut m = shown();
     update(&mut m, key(KeyCode::Char('3')));
     update(&mut m, right());
-    assert!(matches!(m.panel, Panel::Main(Origin::Changes { .. }, _)));
+    assert!(matches!(m.panel, Panel::Main(Origin::Changes, _)));
 }
 
 #[test]
@@ -181,8 +181,8 @@ fn focus_left_from_agent_goes_back_to_nav_in_the_panel_it_was_entered_from() {
     for entered_from in [
         Panel::Agents,
         Panel::activity(),
-        Panel::Changes { file: 1 },
-        Panel::Main(crate::model::Origin::Changes { file: 1 }, None),
+        Panel::Changes,
+        Panel::Main(crate::model::Origin::Changes, None),
     ] {
         let mut m = typing();
         m.panel = entered_from.clone();
@@ -210,7 +210,7 @@ fn focus_left_from_a_document_in_main_goes_back_to_the_list_panel_it_came_from()
     update(&mut m, right());
     let effects = update(&mut m, left());
     assert!(effects.is_empty());
-    assert_eq!(m.panel, Panel::Changes { file: 1 });
+    assert_eq!(crate::fixtures::on_changes_row(&m), Some(1));
 
     let mut m = shown();
     update(&mut m, key(KeyCode::Char('2')));
@@ -221,7 +221,7 @@ fn focus_left_from_a_document_in_main_goes_back_to_the_list_panel_it_came_from()
 
 #[test]
 fn focus_left_does_nothing_from_a_list_panel() {
-    for panel in [Panel::Agents, Panel::activity(), Panel::Changes { file: 0 }] {
+    for panel in [Panel::Agents, Panel::activity(), Panel::Changes] {
         let mut m = shown();
         m.panel = panel.clone();
         let effects = update(&mut m, left());

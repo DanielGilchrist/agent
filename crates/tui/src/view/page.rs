@@ -509,7 +509,7 @@ fn whole_stack_body(m: &Model, key: &StackKey, columns: usize) -> Body {
     let range = &key.stack.range;
     let count = key.stack.branches().count();
     let read = m.range_read(&key.agent, &DiffRange::Branch(range.clone()));
-    let files = read.and_then(RangeRead::files);
+    let files = read.and_then(RangeRead::read);
     let base = files.and_then(|files| read_against(&files.read));
     let against = base.map_or_else(String::new, |base| format!(" vs {base}"));
     let title = vec![
@@ -1364,8 +1364,7 @@ fn repo_body(m: &Model, key: &RepoKey, columns: usize) -> Option<Body> {
     });
     for entry in repo.entries().iter().filter(|e| m.shown(e)) {
         let mut line = status_line(m, entry, columns.saturating_sub(2));
-        let work = m.facts(entry.name());
-        if let Some(Ok(facts)) = work {
+        if let Some(facts) = m.facts(entry.name()) {
             let d = facts.diff();
             if d.files > 0 {
                 let files = log::plural(d.files, "file", "files");
@@ -2007,7 +2006,8 @@ mod tests {
     fn sample_pull_checks() -> ChecksLoad {
         ChecksLoad::Read {
             at: std::time::Instant::now(),
-            checks: PullChecks {
+            ask: crate::fixtures::model("/src/demo").ticket(),
+            found: PullChecks {
                 checks: Checks {
                     left_out: 2,
                     read: vec![
@@ -2141,7 +2141,7 @@ mod tests {
         };
         let passes = pr(Some(ChecksRollup::Passing), Some(ReviewDecision::Approved));
         let asking = ChecksLoad::Asking {
-            ticket: crate::fixtures::model("/src/demo").ticket(),
+            ask: crate::fixtures::model("/src/demo").ticket(),
             last: None,
             why: None,
         };
@@ -2149,7 +2149,8 @@ mod tests {
         assert!(shown.contains("\n\n ✓ checks passing\n ✓ approved\n\n loading checks…\n"));
         let read = ChecksLoad::Read {
             at: std::time::Instant::now(),
-            checks: PullChecks {
+            ask: crate::fixtures::model("/src/demo").ticket(),
+            found: PullChecks {
                 checks: Checks {
                     left_out: 0,
                     read: vec![
@@ -2165,6 +2166,7 @@ mod tests {
 
         let failed = ChecksLoad::Failed {
             at: std::time::Instant::now(),
+            ask: crate::fixtures::model("/src/demo").ticket(),
             last: None,
             why: "gh failed".into(),
         };
@@ -2177,11 +2179,12 @@ mod tests {
         let last = sample_pull_checks().read().cloned();
         let failed = ChecksLoad::Failed {
             at: std::time::Instant::now(),
+            ask: crate::fixtures::model("/src/demo").ticket(),
             last,
             why: "gh failed".into(),
         };
         let again = ChecksLoad::Asking {
-            ticket: crate::fixtures::model("/src/demo").ticket(),
+            ask: crate::fixtures::model("/src/demo").ticket(),
             last: failed.read().cloned(),
             why: failed.why().cloned(),
         };

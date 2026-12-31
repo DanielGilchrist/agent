@@ -613,9 +613,7 @@ impl Workers {
     /// Asks for a document about the agent's `checkout`.
     /// `reuse` holds diffs already read, for a folder's to take.
     pub fn read_document(&self, key: Key, checkout: Checkout, reuse: Vec<(PathBuf, FileDiff)>) {
-        let at = key.slot().1;
-        self.documents
-            .request((key.name().clone(), at), (checkout, key, reuse));
+        self.documents.request(key.slot(), (checkout, key, reuse));
     }
 
     /// Asks for what subagent `id` of an agent working in `workdir` has done.
@@ -942,8 +940,7 @@ fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector
 
 /// Reads documents (diffs and branch logs) on [`DOCUMENT_READERS`] threads,
 /// one per agent and file at a time.
-type DocumentReader =
-    Queue<(SessionName, Option<PathBuf>), (Checkout, Key, Vec<(PathBuf, FileDiff)>)>;
+type DocumentReader = Queue<crate::document::Slot, (Checkout, Key, Vec<(PathBuf, FileDiff)>)>;
 
 fn created_in(vcs: &dyn Vcs, checkout: &Checkout) -> Result<Vec<BranchName>, Cause> {
     match checkout {

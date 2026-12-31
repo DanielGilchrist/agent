@@ -2,20 +2,23 @@
 //! record so pruning one drops everything known about it.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_core::activity::{AgentId, Standing, Subagent, TaskId, TranscriptRef};
 use agent_core::model::Presence;
 use agent_core::names::{BranchName, GivenTitle};
 use agent_core::ports::{
-    ActivityDetail, BranchPullRequest, Log, RangeFiles, ReadTo, TranscriptStamp, WorktreeFacts,
+    ActivityDetail, BranchPullRequest, Checkout, Log, RangeFiles, ReadTo, TranscriptStamp,
+    WorktreeFacts,
 };
-use agent_core::revision::DiffRange;
+use agent_core::revision::{Commit, DiffRange};
 
 use crate::branches::{BranchFolds, BranchSpot, BranchTree, Request, Shows};
 use crate::cause::Cause;
+use crate::document::{ERROR_TTL, Key};
 use crate::log::{Nav, Quote};
 use crate::model::{CheckHealth, Company, Inspection, RepoRefs, Ticket, Tips, Unreported};
 use crate::output::OutputWatch;
@@ -38,10 +41,40 @@ impl FactsEpoch {
     }
 }
 
-/// One read of an agent's git facts and what it found.
-pub struct FactsRead {
+/// An agent's git facts and which read they came from.
+pub struct Facts {
     pub epoch: FactsEpoch,
-    pub result: Result<Inspected, Cause>,
+    pub inspected: Inspected,
+}
+
+/// What reading an agent's git facts last came to. The last ones stay when
+/// they can't be read again.
+pub enum FactsRead {
+    Read(Facts),
+    Failed { last: Option<Facts>, why: Cause },
+}
+
+impl FactsRead {
+    pub fn last(&self) -> Option<&Facts> {
+        match self {
+            Self::Read(facts) => Some(facts),
+            Self::Failed { last, .. } => last.as_ref(),
+        }
+    }
+
+    pub fn into_last(self) -> Option<Facts> {
+        match self {
+            Self::Read(facts) => Some(facts),
+            Self::Failed { last, .. } => last,
+        }
+    }
+
+    pub fn why(&self) -> Option<&Cause> {
+        match self {
+            Self::Read(_) => None,
+            Self::Failed { why, .. } => Some(why),
+        }
+    }
 }
 
 impl Compose {
@@ -56,7 +89,7 @@ impl Compose {
 }
 
 /// What file list a [`CachedTree`] was built from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TreeSource {
     Uncommitted,
     HeadBranch,
@@ -176,11 +209,10 @@ pub enum ImagePaste {
 /// agent leaves the snapshot.
 #[derive(Default)]
 pub struct Tracked {
-    /// Its git facts, or why they couldn't be read, as last read.
     pub facts: Option<FactsRead>,
-    /// The folders its [3] has closed. A folder that isn't named is open,
-    /// so one that appears starts open.
-    pub collapsed: HashSet<PathBuf>,
+    /// The folders its [3] has closed in each list of files. A folder that
+    /// isn't named is open, so one that appears starts open.
+    pub collapsed: HashMap<TreeSource, HashSet<PathBuf>>,
     pub tree: Option<CachedTree>,
     /// When its facts were last asked for.
     pub inspection: Option<Inspection>,
@@ -231,42 +263,128 @@ pub struct Tracked {
     /// Read through `Model::shown_stack`, since there may be no stack.
     pub branch_shows: Shows,
     pub range_changes: HashMap<DiffRange, RangeRead>,
+    /// The commits [3] lists of each branch whose log was read, checked out
+    /// or not.
+    pub commits: HashMap<Checkout, CommitsRead>,
 }
 
-/// The files of a range. The last ones stay while they are read again and
-/// when that fails.
-pub enum RangeRead {
+/// The files of a range, asked for with where its branches were.
+pub type RangeRead = Reread<RangeFiles, Tips>;
+
+pub type CommitsRead = Reread<Vec<Commit>, Key>;
+
+/// Something that is read again and again. What was found last stays while it
+/// is read again and when that fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reread<T, A, E = Cause> {
     Asking {
-        last: Option<RangeFiles>,
+        ask: A,
+        last: Option<T>,
         /// Why the read before failed, until this one is answered.
-        why: Option<Cause>,
+        why: Option<E>,
     },
     Read {
-        /// Where its branches were when they were asked for.
-        tips: Tips,
-        files: RangeFiles,
+        at: Instant,
+        ask: A,
+        found: T,
     },
     Failed {
         at: Instant,
-        last: Option<RangeFiles>,
-        why: Cause,
+        ask: A,
+        last: Option<T>,
+        why: E,
     },
 }
 
-impl RangeRead {
-    pub fn files(&self) -> Option<&RangeFiles> {
+/// What something was asked for with.
+pub trait Ask: PartialEq {
+    /// Whether an answer to this is one to `asked` too.
+    fn answers(&self, asked: &Self) -> bool {
+        self == asked
+    }
+}
+
+impl Ask for Tips {}
+
+impl Ask for Ticket {}
+
+impl Ask for Key {
+    /// A read that replaced another of its slot is the only one answered.
+    fn answers(&self, asked: &Self) -> bool {
+        self.slot() == asked.slot()
+    }
+}
+
+impl<T, A: Ask, E> Reread<T, A, E> {
+    pub fn read(&self) -> Option<&T> {
         match self {
             Self::Asking { last, .. } | Self::Failed { last, .. } => last.as_ref(),
-            Self::Read { files, .. } => Some(files),
+            Self::Read { found, .. } => Some(found),
         }
     }
 
-    pub fn why(&self) -> Option<&Cause> {
+    pub fn why(&self) -> Option<&E> {
         match self {
             Self::Asking { why, .. } => why.as_ref(),
             Self::Failed { why, .. } => Some(why),
             Self::Read { .. } => None,
         }
+    }
+
+    fn ask(&self) -> &A {
+        match self {
+            Self::Asking { ask, .. } | Self::Read { ask, .. } | Self::Failed { ask, .. } => ask,
+        }
+    }
+
+    fn into_parts(self) -> (Option<T>, Option<E>) {
+        match self {
+            Self::Asking { last, why, .. } => (last, why),
+            Self::Read { found, .. } => (Some(found), None),
+            Self::Failed { last, why, .. } => (last, Some(why)),
+        }
+    }
+
+    pub fn asking(before: Option<Self>, ask: A) -> Self {
+        let (last, why) = before.map_or((None, None), Self::into_parts);
+        Self::Asking { ask, last, why }
+    }
+
+    /// Keeps the answer to `ask`. One that failed is dropped when something
+    /// else was asked for since.
+    pub fn answer<K: Eq + Hash>(
+        reads: &mut HashMap<K, Self>,
+        key: K,
+        ask: A,
+        at: Instant,
+        result: Result<T, E>,
+    ) {
+        let read = match result {
+            Ok(found) => Self::Read { at, ask, found },
+            Err(_) if reads.get(&key).is_some_and(|r| !ask.answers(r.ask())) => return,
+            Err(why) => {
+                let last = reads.remove(&key).and_then(|before| before.into_parts().0);
+                Self::Failed { at, ask, last, why }
+            }
+        };
+        reads.insert(key, read);
+    }
+
+    /// Whether to ask for `key` at `now`, which is then taken as done. One that
+    /// waits for its answer isn't asked for again, whatever `ask` is by then.
+    #[must_use]
+    pub fn due<K: Eq + Hash>(reads: &mut HashMap<K, Self>, key: K, ask: A, now: Instant) -> bool {
+        let due = match reads.get(&key) {
+            None => true,
+            Some(Self::Asking { .. }) => false,
+            Some(Self::Read { ask: last, .. }) => *last != ask,
+            Some(Self::Failed { at, .. }) => now.saturating_duration_since(*at) >= ERROR_TTL,
+        };
+        if due {
+            let before = reads.remove(&key);
+            reads.insert(key, Self::asking(before, ask));
+        }
+        due
     }
 }
 
@@ -343,10 +461,15 @@ impl Tracked {
         }
     }
 
+    pub fn collapsed(&self, of: &TreeSource) -> &HashSet<PathBuf> {
+        static NONE: LazyLock<HashSet<PathBuf>> = LazyLock::new(HashSet::new);
+        self.collapsed.get(of).unwrap_or(&NONE)
+    }
+
     /// Opens the folders in `folders`, which are closed or not.
-    pub fn open_folders(&mut self, folders: &[PathBuf]) {
-        for folder in folders {
-            self.collapsed.remove(folder);
+    pub fn open_folders(&mut self, of: &TreeSource, folders: &[PathBuf]) {
+        if let Some(collapsed) = self.collapsed.get_mut(of) {
+            collapsed.retain(|closed| !folders.contains(closed));
         }
     }
 }

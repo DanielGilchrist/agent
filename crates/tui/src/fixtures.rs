@@ -878,7 +878,7 @@ pub fn restart_fleet(world: &agent_core::testing::World) -> agent_core::ops::Fle
     agent_core::ops::plan_restarts(world.svc(), &[]).expect("plans")
 }
 
-fn on_branch(path: &str, branch: &str) -> Worktree {
+pub fn on_branch(path: &str, branch: &str) -> Worktree {
     Worktree {
         path: path.into(),
         head: Head::Branch(branch.parse().expect("parses")),
@@ -1152,10 +1152,37 @@ pub fn read_range_as(
 ) {
     let (repo, _) = m.snapshot().and_then(|s| s.entry(agent)).expect("listed");
     let tips = m.tips(repo.key().root().expect("a repo"), &range);
-    let read = crate::track::RangeRead::Read { tips, files };
+    let read = crate::track::RangeRead::Read {
+        at: m.clock.mono(),
+        ask: tips,
+        found: files,
+    };
     let tracked = m.track(agent);
     tracked.range_changes.insert(range, read);
     tracked.tree = None;
+}
+
+/// `commits` as the answer to an ask for those [3] lists.
+pub fn read_commits(m: &mut Model, commits: Vec<agent_core::revision::Commit>) {
+    let (key, _) = m
+        .branch_log_key(m.selected_entry().expect("an agent"))
+        .expect("commits to read");
+    let result = Ok(log(commits));
+    update(m, Msg::Document { key, result });
+}
+
+pub fn log(commits: Vec<agent_core::revision::Commit>) -> crate::document::Doc {
+    crate::document::Doc::Branch(agent_core::ports::BranchLog {
+        base: None,
+        commits,
+        uncommitted: Vec::new(),
+    })
+}
+
+/// The row of [3] the keys are on, the first when it lists nothing. None in
+/// its document or another panel.
+pub fn on_changes_row(m: &Model) -> Option<usize> {
+    (m.panel == crate::model::Panel::Changes).then(|| m.changes_row().unwrap_or(0))
 }
 
 /// Puts the cursor of [3] Branches on `branch`, which is listed.
@@ -1166,7 +1193,7 @@ pub fn point_at_branch(m: &mut Model, branch: &str) {
         .rows
         .iter()
         .position(|row| row.name().is_some_and(|b| b.as_str() == branch));
-    m.set_branch_row(row.expect("listed"));
+    m.set_changes_row(row.expect("listed"));
 }
 
 pub fn origin_main() -> agent_core::revision::BranchBase {
