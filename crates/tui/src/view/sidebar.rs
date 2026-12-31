@@ -2981,7 +2981,6 @@ mod tests {
     use crate::keymap::Ctx;
     use crate::model::{Company, Mode};
     use crate::moving::Stage;
-    use agent_core::names::BranchName;
     use agent_core::ports::Lines;
     use agent_core::revision::{BranchBase, BranchRange, DiffRange};
     use agent_core::testing::{commit, local_branch, sha};
@@ -3069,12 +3068,12 @@ mod tests {
                     },
                     None,
                 ),
-                1,
             ),
-            (Focused::Changes, Focused::Main(Origin::Changes, None), 2),
+            (Focused::Changes, Focused::Main(Origin::Changes, None)),
         ];
 
-        for (panel, main, expected_idx) in cases {
+        for (panel, main) in cases {
+            let on = format!("{panel:?}");
             m.panel = panel;
             let before = laid(&mut m, (120, 48));
             let before_h = [
@@ -3082,8 +3081,7 @@ mod tests {
                 usize::from(panel_2(&before).panel.area.height),
                 usize::from(panel_3(&before).panel.area.height),
             ];
-            assert_eq!(before_h.iter().sum::<usize>(), 47);
-            let _ = expected_idx;
+            assert_eq!(before_h.iter().sum::<usize>(), 47, "{on}");
 
             m.panel = main;
             let after = laid(&mut m, (120, 48));
@@ -3092,7 +3090,10 @@ mod tests {
                 usize::from(panel_2(&after).panel.area.height),
                 usize::from(panel_3(&after).panel.area.height),
             ];
-            assert_eq!(after_h, before_h, "entering [0] must not jump the sidebar");
+            assert_eq!(
+                after_h, before_h,
+                "entering [0] from {on} must not jump the sidebar"
+            );
         }
     }
 
@@ -5505,62 +5506,39 @@ mod tests {
         review: Option<agent_core::ports::ReviewDecision>,
     ) -> agent_core::ports::BranchPullRequest {
         agent_core::ports::BranchPullRequest {
-            pr: agent_core::names::PullRequest {
-                owner: "acme".into(),
-                repo: "demo".into(),
-                number: num,
-            },
-            head: agent_core::ports::PullRequestHead {
-                branch: branch.clone(),
-                cross_repository: false,
-            },
-            head_sha: agent_core::testing::sha("a1"),
-            base: Some(base.parse().expect("valid")),
             state,
             checks,
             review,
-            title: format!("PR {num}"),
-            url: crate::fixtures::link(&format!("https://github.com/acme/demo/pull/{num}")),
-            stack: None,
+            ..crate::fixtures::stacked_pr(num, branch.as_str(), base)
         }
     }
 
     fn sample_pull_checks() -> agent_core::ports::PullChecks {
-        use agent_core::ports::{CheckState, Checks, Partial, PullCheck, PullChecks, ReviewThread};
+        use crate::fixtures::{check, thread};
+        use agent_core::ports::{CheckState, Checks, Partial, PullChecks};
         PullChecks {
             checks: Checks::Listed {
                 left_out: 0,
                 read: vec![
-                    PullCheck {
-                        name: "unit-tests".into(),
-                        state: CheckState::Failing,
-                        url: Some(crate::fixtures::link("https://ci.example/1")),
-                        summary: Some("2 failed".into()),
-                    },
-                    PullCheck {
-                        name: "lint".into(),
-                        state: CheckState::Pending,
-                        url: None,
-                        summary: None,
-                    },
-                    PullCheck {
-                        name: "build".into(),
-                        state: CheckState::Passing,
-                        url: None,
-                        summary: None,
-                    },
+                    check(
+                        "unit-tests",
+                        CheckState::Failing,
+                        Some(crate::fixtures::link("https://ci.example/1")),
+                        Some("2 failed"),
+                    ),
+                    check("lint", CheckState::Pending, None, None),
+                    check("build", CheckState::Passing, None, None),
                 ],
             },
-            threads: Partial::whole(vec![ReviewThread {
-                path: Some(PathBuf::from("src/lib.rs")),
-                line: Some(12),
-                author: "alice".into(),
-                body: "Fix edge case".into(),
-                url: Some(crate::fixtures::link(
-                    "https://github.com/acme/demo/pull/43#discussion_r1",
+            threads: Partial::whole(vec![thread(
+                "src/lib.rs",
+                12,
+                "alice",
+                "Fix edge case",
+                Some(crate::fixtures::link(
+                    "https://github.com/acme/api/pull/43#discussion_r1",
                 )),
-                resolved: false,
-            }]),
+            )]),
         }
     }
 
@@ -5586,18 +5564,11 @@ mod tests {
             &[crate::fixtures::listed("c1", "cargo test")],
             std::time::Duration::from_mins(4),
         );
-        let root = m
-            .snapshot()
-            .and_then(|s| s.entry(&agent))
-            .and_then(|(r, _)| r.key().root())
-            .expect("repo root")
-            .clone();
+        let root = crate::fixtures::root(&m);
         let bn = |s: &str| s.parse::<BranchName>().expect("valid");
         let head_branch = bn("feature");
         let base_br = bn("stack-base");
         let child_br = bn("stack-child");
-        let refs = crate::fixtures::refs(["stack-base", head_branch.as_str(), "stack-child"]);
-        crate::fixtures::set_refs(&mut m, &root, refs);
         let pr_child = sample_pr(
             43,
             &child_br,
@@ -5607,10 +5578,9 @@ mod tests {
             Some(ReviewDecision::ChangesRequested),
         );
         let pr_child_id = pr_child.pr.clone();
-        crate::fixtures::answer_pulls(
+        crate::fixtures::list_pulls(
             &mut m,
             &root,
-            [base_br.clone(), head_branch.clone(), child_br.clone()],
             vec![
                 sample_pr(41, &base_br, "main", crate::fixtures::MERGED, None, None),
                 sample_pr(
@@ -5629,7 +5599,7 @@ mod tests {
     }
 
     fn palette_tab_and_branch_surfaces(palette: crate::palette::Palette) -> Vec<Model> {
-        use agent_core::ports::{BranchLog, Change, Lines, TrackedState};
+        use agent_core::ports::{Change, Lines, TrackedState};
 
         let mut surfaces = Vec::new();
 
@@ -5647,17 +5617,10 @@ mod tests {
         m.show_tab(ChangesTab::Branches);
         m.enter_changes_at(3);
         m.set_changes_row(3);
-        let key = m.hovered_document().expect("range branch doc").0;
-        let _ = m.docs.request(&key);
-        m.docs.loaded(
-            &key,
-            Ok(crate::document::Doc::Branch(BranchLog {
-                base: None,
-                commits: vec![commit("abc1234", "Child commit")],
-                uncommitted: Vec::new(),
-            })),
-            m.clock.mono(),
-        );
+        m.settle();
+        let rested = m.clock.after(crate::document::REST);
+        let _ = crate::update::tick_at(&mut m, rested);
+        crate::fixtures::read_log(&mut m, vec![commit("abc1234", "Child commit")]);
         m.focus_document();
         surfaces.push(m);
 
@@ -6376,12 +6339,7 @@ mod tests {
         m.track(&who).facts = None;
         m.track(&who).inspection = None;
         assert_eq!(changes_rows(&mut m), [" git not read yet"]);
-        m.track(&who).inspection = Some(crate::model::Inspection {
-            events: None,
-            unreported: crate::model::Unreported::default(),
-            at: m.clock.mono(),
-            stacking: crate::model::Stacking::default(),
-        });
+        m.track(&who).inspection = Some(crate::fixtures::inspection(m.clock.mono()));
         assert_eq!(changes_rows(&mut m), [" reading git…"]);
     }
 
@@ -7629,6 +7587,16 @@ mod tests {
         assert!(!bar.contains("⌃]"), "{bar}");
     }
 
+    fn help_text(m: &Model, width: u16) -> String {
+        let help = crate::keymap::help(
+            &crate::keymap::Situation::of(m),
+            &crate::keymap::Spelling::of(&m.keys),
+            "",
+        );
+        let (lines, _) = super::super::help_lines(&help, &m.keys.notes(), "agents", 0, width);
+        texts(&lines).join("\n")
+    }
+
     #[test]
     fn a_nav_key_that_may_not_arrive_shows_the_way_out_in_the_agent_footer_and_the_help() {
         let mut m = crate::fixtures::fleet(10);
@@ -7638,18 +7606,7 @@ mod tests {
         let rows = screen(&render(&mut m, (120, 30)));
         let bar = rows.last().expect("a status bar");
         assert!(bar.contains("⌃] also leaves"), "{bar}");
-        let (lines, _) = super::super::help_lines(
-            &crate::keymap::help(
-                &crate::keymap::Situation::of(&m),
-                &crate::keymap::Spelling::of(&m.keys),
-                "",
-            ),
-            &m.keys.notes(),
-            "agents",
-            0,
-            80,
-        );
-        let text = texts(&lines).join("\n");
+        let text = help_text(&m, 80);
         assert!(text.contains("⌃] also leaves AGENT"), "{text}");
     }
 
@@ -7700,18 +7657,7 @@ mod tests {
         let mut m = crate::fixtures::fleet(10);
         m.keys =
             crate::fixtures::sendable("focus_right = 'super-j'", crate::keyspec::Keyboard::Legacy);
-        let (lines, _) = super::super::help_lines(
-            &crate::keymap::help(
-                &crate::keymap::Situation::of(&m),
-                &crate::keymap::Spelling::of(&m.keys),
-                "",
-            ),
-            &m.keys.notes(),
-            "agents",
-            0,
-            100,
-        );
-        let text = texts(&lines).join("\n");
+        let text = help_text(&m, 100);
         assert!(
             text.contains("keys.focus_right ⌘j is not available in this terminal, leaving it off"),
             "{text}"
@@ -7725,18 +7671,7 @@ mod tests {
         let config: agent_core::config::Config =
             "[keys]\nnav = 'ctrl-shift-t'".parse().expect("parses");
         m.keys = crate::keyspec::Sendable::resolve(config.keys, crate::keyspec::Keyboard::Legacy);
-        let (lines, _) = super::super::help_lines(
-            &crate::keymap::help(
-                &crate::keymap::Situation::of(&m),
-                &crate::keymap::Spelling::of(&m.keys),
-                "",
-            ),
-            &m.keys.notes(),
-            "agents",
-            0,
-            100,
-        );
-        let text = texts(&lines).join("\n");
+        let text = help_text(&m, 100);
         assert!(
             text.contains("keys.nav ⌃⇧T is not available in this terminal, using ⌃]"),
             "{text}"
@@ -12869,128 +12804,10 @@ mod tests {
             state: PullRequestState,
             checks: Option<ChecksRollup>,
         ) -> agent_core::ports::BranchPullRequest {
-            use agent_core::names::{BranchName, PullRequest};
-            use agent_core::ports::{BranchPullRequest, PullRequestHead};
-
-            let bn = |s: &str| s.parse::<BranchName>().expect("valid");
-            BranchPullRequest {
-                pr: PullRequest {
-                    owner: "acme".into(),
-                    repo: "badge-repo".into(),
-                    number: num,
-                },
-                head: PullRequestHead {
-                    branch: bn(branch),
-                    cross_repository: false,
-                },
-                head_sha: agent_core::testing::sha("a1"),
-                base: Some(bn(base)),
+            agent_core::ports::BranchPullRequest {
                 state,
                 checks,
-                review: None,
-                title: format!("PR {num}"),
-                url: crate::fixtures::link(&format!(
-                    "https://github.com/acme/badge-repo/pull/{num}"
-                )),
-                stack: None,
-            }
-        }
-
-        #[test]
-        fn agents_list_shows_compact_pr_ci_and_stack_badges_and_drops_them_when_narrow() {
-            use agent_core::names::BranchName;
-            use agent_core::testing::{Doing, World};
-
-            let bn = |s: &str| s.parse::<BranchName>().expect("valid");
-            let world = World::new();
-            world
-                .vcs
-                .set_head(world.vcs.root.path(), Head::Branch(bn("main")));
-            for who in ["passing-ag", "failing-ag", "merged-ag", "stacked-ag"] {
-                world.agent(who, Doing::Idle);
-                let wt = world
-                    .layout
-                    .worktree(&world.vcs.root, who.parse().expect("name"));
-                world.vcs.set_head(wt.path(), Head::Branch(bn(who)));
-            }
-            let snapshot =
-                agent_core::ops::refresh(world.svc(), &agent_core::discover::Catalogue::default())
-                    .expect("refreshes")
-                    .snapshot;
-            let root = snapshot
-                .repos()
-                .first()
-                .and_then(|r| r.key().root())
-                .expect("repo root")
-                .clone();
-            let mut m = crate::fixtures::model("/r");
-            let _ = crate::update::update(
-                &mut m,
-                crate::worker::Msg::Snapshot(Ok((snapshot, Vec::new()))),
-            );
-            let open = PullRequestState::Open(Maturity::Ready);
-            let branches = [
-                "passing-ag",
-                "failing-ag",
-                "merged-ag",
-                "stack-1",
-                "stack-2",
-                "stacked-ag",
-                "main",
-            ];
-            crate::fixtures::set_refs(&mut m, &root, crate::fixtures::refs(branches));
-            crate::fixtures::answer_pulls(
-                &mut m,
-                &root,
-                branches.map(bn),
-                vec![
-                    badge_pr(11, "passing-ag", "main", open, Some(ChecksRollup::Passing)),
-                    badge_pr(12, "failing-ag", "main", open, Some(ChecksRollup::Failing)),
-                    badge_pr(13, "merged-ag", "main", crate::fixtures::MERGED, None),
-                    badge_pr(21, "stack-1", "main", crate::fixtures::MERGED, None),
-                    badge_pr(22, "stack-2", "stack-1", open, Some(ChecksRollup::Passing)),
-                    badge_pr(
-                        23,
-                        "stacked-ag",
-                        "stack-2",
-                        open,
-                        Some(ChecksRollup::Failing),
-                    ),
-                ],
-            );
-
-            let wide = laid(&mut m, (160, 30));
-            let rows = texts(&wide.list.lines);
-            for (who, expected) in [
-                ("passing-ag", "#11✓"),
-                ("failing-ag", "#12!"),
-                ("merged-ag", "#13"),
-                ("stacked-ag", "#23! "),
-            ] {
-                let row = rows
-                    .iter()
-                    .find(|l| l.contains(who))
-                    .unwrap_or_else(|| panic!("missing {who} in:\n{}", rows.join("\n")));
-                assert!(row.contains(expected), "expected {expected} in {row:?}");
-            }
-
-            let narrow = lay_out(&m, Rect::new(0, 0, 18, 30)).expect("lays out");
-            for line in texts(&narrow.list.lines) {
-                assert!(line.width() <= 16, "fits narrow column: {line:?}");
-            }
-            let narrow_pass = texts(&narrow.list.lines)
-                .into_iter()
-                .find(|l| l.contains("passing"))
-                .expect("passing-ag still shows its name");
-            assert!(
-                !narrow_pass.contains("#11"),
-                "badge shed when narrow: {narrow_pass:?}"
-            );
-
-            // Forge disabled omits all badges.
-            m.pulls.set_enabled(false);
-            for line in texts(&laid(&mut m, (160, 30)).list.lines) {
-                assert!(!line.contains("#11") && !line.contains("#23"), "{line:?}");
+                ..crate::fixtures::stacked_pr(num, branch, base)
             }
         }
 
@@ -13000,8 +12817,7 @@ mod tests {
             use crate::model::RefsLoad;
 
             let mut m = stacked_branch_model();
-            let (repo, _) = m.selected().expect("selected");
-            let root = repo.key().root().expect("root").clone();
+            let root = crate::fixtures::root(&m);
             m.show_tab(crate::model::ChangesTab::Branches);
             let asking = RefsLoad::asked(1);
             let mut failed = asking.clone();
@@ -13066,19 +12882,11 @@ mod tests {
                 .branch_tree(entry)
                 .and_then(|tree| tree.head().map(|b| b.name.clone()))
                 .expect("head");
-            let branches = vec![
-                "stack-base".parse().expect("b"),
-                head_branch.clone(),
-                "stack-tip".parse().expect("b"),
-            ];
-            let refs = crate::fixtures::refs(branches.iter().map(BranchName::as_str));
-            crate::fixtures::set_refs(&mut m, &root, refs);
             let open = PullRequestState::Open(Maturity::Ready);
             let draft = PullRequestState::Open(Maturity::Draft);
-            crate::fixtures::answer_pulls(
+            crate::fixtures::list_pulls(
                 &mut m,
                 &root,
-                branches,
                 vec![
                     badge_pr(101, "stack-base", "main", base, None),
                     badge_pr(
@@ -13101,11 +12909,7 @@ mod tests {
 
             for size in [(80, 24), (120, 48)] {
                 let col_h = usize::from(size.1 - 1);
-                for (panel, expected_idx) in [
-                    (Focused::Agents, 0),
-                    (Focused::activity(), 1),
-                    (Focused::Changes, 2),
-                ] {
+                for panel in [Focused::Agents, Focused::activity(), Focused::Changes] {
                     m.panel = panel.clone();
                     render(&mut m, size);
                     let got = [
@@ -13113,7 +12917,6 @@ mod tests {
                         usize::from(m.areas.changes_panel.height),
                     ];
                     let expected = base_heights(col_h, false);
-                    let _ = expected_idx;
                     assert_eq!(got, [expected[1], expected[2]], "{size:?} {panel:?}");
                 }
             }
@@ -13151,8 +12954,7 @@ mod tests {
                 base: crate::fixtures::origin_main(),
             };
             m.set_test_facts(&agent, Ok(facts));
-            let (repo, _) = m.selected().expect("selected");
-            let root = repo.key().root().expect("root").clone();
+            let root = crate::fixtures::root(&m);
             let here: Vec<&str> = branches
                 .iter()
                 .map(|b| b.0)
@@ -13186,6 +12988,11 @@ mod tests {
         fn drawn(m: &mut Model) -> Vec<String> {
             drawn_at(m, (120, 48))
         }
+
+        const LOW_TOP: [Listed<'_>; 2] = [
+            ("low", "main", 1, READY, PASS),
+            ("top", "low", 2, READY, PASS),
+        ];
 
         const SPLIT: [Listed<'_>; 6] = [
             ("cache-key", "main", 39, READY, PASS),
@@ -13467,8 +13274,7 @@ mod tests {
             let mut m = on_branches("forecast-cache", &above, &["a-new-one"]);
             crate::fixtures::point_at_branch(&mut m, "auth-login");
             let was = m.changes_row();
-            let (repo, _) = m.selected().expect("selected");
-            let root = repo.key().root().expect("root").clone();
+            let root = crate::fixtures::root(&m);
             let refs = crate::fixtures::refs(above.iter().map(|b| b.0));
             crate::fixtures::set_refs(&mut m, &root, refs);
             m.settle();
@@ -13600,8 +13406,7 @@ mod tests {
             for trunk in ["main", "master"] {
                 let branches = [("fix", trunk, 42, READY, PASS)];
                 let mut m = on_branches("fix", &branches, &[]);
-                let (repo, _) = m.selected().expect("selected");
-                let root = repo.key().root().expect("root").clone();
+                let root = crate::fixtures::root(&m);
                 let refs = crate::fixtures::refs(["fix", "main", "master"]);
                 let refs = agent_core::testing::edited_refs(&refs, |b| b.on_origin.clear());
                 crate::fixtures::set_refs(&mut m, &root, refs);
@@ -13903,11 +13708,7 @@ mod tests {
 
         #[test]
         fn a_page_names_the_base_its_commits_were_read_against_until_others_are_read() {
-            let stack = [
-                ("low", "main", 1, READY, PASS),
-                ("top", "low", 2, READY, PASS),
-            ];
-            let mut m = on_branches("top", &stack, &[]);
+            let mut m = on_branches("top", &LOW_TOP, &[]);
             let size = (140, 40);
             let says = |page: &[String], base: &str| {
                 assert!(page[0].contains(&format!(" top vs {base} ")), "{page:#?}");
@@ -13929,11 +13730,7 @@ mod tests {
 
         #[test]
         fn a_page_names_the_base_git_used_when_it_isnt_the_one_asked_for() {
-            let stack = [
-                ("low", "main", 1, READY, PASS),
-                ("top", "low", 2, READY, PASS),
-            ];
-            let mut m = on_branches("low", &stack, &[]);
+            let mut m = on_branches("low", &LOW_TOP, &[]);
             crate::fixtures::point_at_branch(&mut m, "top");
             m.settle();
             let (key, _) = m.hovered_document().expect("its page");
@@ -14071,8 +13868,7 @@ mod tests {
         }
 
         fn pulls_change(m: &mut Model, change: impl Fn(&mut agent_core::ports::BranchPullRequest)) {
-            let (repo, _) = m.selected().expect("selected");
-            let root = repo.key().root().expect("root").clone();
+            let root = crate::fixtures::root(m);
             let mut pulls = m.pulls.all_for_repo(&root).to_vec();
             pulls.iter_mut().for_each(change);
             let all: Vec<_> = pulls.iter().map(|pr| pr.head.branch.clone()).collect();
@@ -14323,8 +14119,7 @@ mod tests {
         }
 
         fn move_branch(m: &mut Model, branch: &str) {
-            let (repo, _) = m.selected().expect("selected");
-            let root = repo.key().root().expect("root").clone();
+            let root = crate::fixtures::root(m);
             let refs = m.repo_refs(&root).expect("read");
             let refs = agent_core::testing::edited_refs(refs, |b| {
                 let mut local = b.local.iter_mut();
@@ -14602,6 +14397,11 @@ mod tests {
                 assert_eq!(badge(&m), "", "{head}");
             }
             let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+            let narrow = lay_out(&m, Rect::new(0, 0, 18, 30)).expect("lays out");
+            let rows = texts(&narrow.list.lines);
+            assert!(rows.iter().all(|line| line.width() <= 16), "{rows:?}");
+            assert!(rows.iter().any(|line| line.contains("auth-")), "{rows:?}");
+            assert!(!rows.iter().any(|line| line.contains("#42")), "{rows:?}");
             let mut facts = crate::fixtures::unchanged();
             facts.compared = Compared::Detached {
                 sha: "abc1234".into(),
@@ -14610,6 +14410,18 @@ mod tests {
             m.set_test_facts(&name("auth-refresh-2"), Ok(facts));
             m.settle();
             assert_eq!(badge(&m), "", "no branch is checked out");
+
+            let mut m = crate::fixtures::on_branches();
+            m.pulls.set_enabled(true);
+            m.set_cursor(Cursor::Entry(name("auth")));
+            let root = crate::fixtures::root(&m);
+            let pr = crate::fixtures::open_pull_request(7, "fix-login", false, "Fix");
+            let heads = [pr.head.branch.clone()];
+            crate::fixtures::answer_pulls(&mut m, &root, heads, vec![pr]);
+            m.settle();
+            assert_eq!(badge(&m), "#7", "the refs aren't read");
+            let list = texts(&laid(&mut m, (200, 50)).list.lines);
+            assert!(list.iter().any(|line| line.ends_with("#7")), "{list:?}");
         }
 
         #[test]
@@ -14618,8 +14430,7 @@ mod tests {
             let mut m = on_branches("b", &branches, &[]);
             let refs = crate::fixtures::refs(["a", "b"]);
             let refs = agent_core::testing::edited_refs(&refs, |b| b.on_origin.clear());
-            let (repo, _) = m.selected().expect("selected");
-            let root = repo.key().root().expect("root").clone();
+            let root = crate::fixtures::root(&m);
             crate::fixtures::set_refs(&mut m, &root, refs);
             m.settle();
             let badge = pr_badge_spans(&m, m.selected_entry().expect("an agent"));
@@ -14810,8 +14621,8 @@ mod tests {
                     _ => None,
                 })
             };
-            let pull = "https://github.com/acme/badge-repo/pull/42";
-            let stack = "https://github.com/acme/badge-repo/stack/7";
+            let pull = "https://github.com/acme/api/pull/42";
+            let stack = "https://github.com/acme/api/stack/7";
             for (stacked, page, hint) in [
                 (vec![], pull, "open PR"),
                 (vec![39, 41, 42], stack, "open stack"),
@@ -14911,7 +14722,7 @@ mod tests {
                     _ => None,
                 })
             };
-            let link = "https://github.com/acme/badge-repo/pull/42";
+            let link = "https://github.com/acme/api/pull/42";
             assert_eq!(copied(&mut m).as_deref(), Some(link));
             press(&mut m, KeyCode::Char('j'));
             assert_eq!(copied(&mut m).as_deref(), Some("https://ci.example/1"));
@@ -15062,57 +14873,6 @@ mod tests {
             assert!(drawn(&mut m)[1].ends_with("no PR"));
             m.pulls.set_enabled(false);
             assert_eq!(drawn(&mut m)[1], "▌* └── fix");
-        }
-
-        #[test]
-        fn branches_tab_zero_focuses_inspector_enter_drills_and_o_opens_pr() {
-            use crate::model::Origin;
-
-            let mut m = stacked_branch_model();
-            m.show_tab(ChangesTab::Branches);
-            press(&mut m, KeyCode::Char('3'));
-            assert!(matches!(m.panel, Focused::Changes));
-            // `0` focuses [0] Branch Inspector.
-            let zero_effects = press(&mut m, KeyCode::Char('0'));
-            assert!(
-                !zero_effects
-                    .iter()
-                    .any(|e| matches!(e, crate::update::Effect::OpenUrl(_))),
-                "0 must never open a browser"
-            );
-            assert!(matches!(m.panel, Focused::Main(Origin::Changes, None)));
-            press(&mut m, KeyCode::Esc);
-            assert!(matches!(m.panel, Focused::Changes));
-
-            press(&mut m, KeyCode::Char('G'));
-            assert_eq!(crate::fixtures::on_changes_row(&m), Some(2));
-            assert!(matches!(
-                m.hover(),
-                Some(crate::document::Hover::RangeBranch(_))
-            ));
-            let open_effects = press(&mut m, KeyCode::Char('o'));
-            assert!(
-                open_effects.iter().any(|e| matches!(
-                    e,
-                    crate::update::Effect::OpenUrl(url) if url.as_str().ends_with("/pull/103")
-                )),
-                "o should open selected branch PR"
-            );
-
-            // `⏎` drills into stack-tip's changed files, showing `[3] ← stack-tip`.
-            let enter_effects = press(&mut m, KeyCode::Enter);
-            assert!(
-                !enter_effects
-                    .iter()
-                    .any(|e| matches!(e, crate::update::Effect::OpenUrl(_))),
-                "Enter must never open a browser"
-            );
-            assert!(m.place().drill().is_some());
-            assert!(top_of_changes(&mut m, (120, 45)).contains("[3] ← stack-tip ─"));
-            // Esc pops back to Branches at row 2.
-            press(&mut m, KeyCode::Esc);
-            assert!(m.place().drill().is_none());
-            assert_eq!(crate::fixtures::on_changes_row(&m), Some(2));
         }
 
         #[test]

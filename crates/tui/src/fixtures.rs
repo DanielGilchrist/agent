@@ -1103,6 +1103,96 @@ pub fn pull_request(
     }
 }
 
+/// An open pull request on `acme/api` onto `base`, titled by its number.
+pub fn stacked_pr(number: u64, branch: &str, base: &str) -> agent_core::ports::BranchPullRequest {
+    let title = format!("PR {number}");
+    agent_core::ports::BranchPullRequest {
+        base: Some(base.parse().expect("parses")),
+        ..open_pull_request(number, branch, false, &title)
+    }
+}
+
+/// Gives `root` a local branch for each of `pulls`, then `pulls` as the
+/// answer about them.
+pub fn list_pulls(
+    m: &mut Model,
+    root: &RepoRoot,
+    pulls: Vec<agent_core::ports::BranchPullRequest>,
+) {
+    let heads: Vec<_> = pulls.iter().map(|pr| pr.head.branch.clone()).collect();
+    set_refs(
+        m,
+        root,
+        refs(heads.iter().map(agent_core::names::BranchName::as_str)),
+    );
+    answer_pulls(m, root, heads, pulls);
+}
+
+/// The repo root of the selected agent.
+pub fn root(m: &Model) -> RepoRoot {
+    let (repo, _) = m.selected().expect("an agent");
+    repo.key().root().expect("a repo").clone()
+}
+
+pub fn check(
+    name: &str,
+    state: agent_core::ports::CheckState,
+    url: Option<agent_core::names::WebLink>,
+    summary: Option<&str>,
+) -> agent_core::ports::PullCheck {
+    agent_core::ports::PullCheck {
+        name: name.into(),
+        state,
+        url,
+        summary: summary.map(str::to_owned),
+    }
+}
+
+/// An unresolved review thread.
+pub fn thread(
+    path: &str,
+    line: usize,
+    author: &str,
+    body: &str,
+    url: Option<agent_core::names::WebLink>,
+) -> agent_core::ports::ReviewThread {
+    agent_core::ports::ReviewThread {
+        path: Some(path.into()),
+        line: Some(line),
+        author: author.into(),
+        body: body.into(),
+        url,
+        resolved: false,
+    }
+}
+
+/// An agent's checkout as it was read at `at`, with no events and no stack.
+pub fn inspection(at: std::time::Instant) -> crate::model::Inspection {
+    crate::model::Inspection {
+        events: None,
+        unreported: crate::model::Unreported::default(),
+        at,
+        stacking: crate::model::Stacking::default(),
+    }
+}
+
+/// `commits` as what the page the cursor is on reads.
+pub fn read_log(m: &mut Model, commits: Vec<agent_core::revision::Commit>) {
+    let (key, _) = m.hovered_document().expect("a page");
+    assert!(m.docs.awaits(&key), "the page was never asked for");
+    let result = Ok(log(commits));
+    update(m, Msg::Document { key, result });
+}
+
+/// Draws `m` on a terminal of `width` by `height` and gives what it shows.
+pub fn painted(m: &mut Model, (width, height): (u16, u16)) -> String {
+    let backend = ratatui::backend::TestBackend::new(width, height);
+    let mut terminal = ratatui::Terminal::new(backend).expect("a terminal");
+    crate::update::resized(m, ratatui::layout::Rect::new(0, 0, width, height));
+    crate::view::paint(&mut terminal, m, &[]).expect("draws");
+    terminal.backend().to_string()
+}
+
 pub fn link(url: &str) -> agent_core::names::WebLink {
     url.parse().expect("a web link")
 }

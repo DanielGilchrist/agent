@@ -601,6 +601,7 @@ mod tests {
     use agent_core::model::OneOff;
 
     use super::*;
+    use crate::fixtures::open_pull_request;
 
     fn searchable<'a>(
         name: &'a str,
@@ -617,32 +618,10 @@ mod tests {
         }
     }
 
-    fn open(number: u64, branch: &str, title: &str) -> BranchPullRequest {
-        BranchPullRequest {
-            pr: PullRequest {
-                owner: "acme".into(),
-                repo: "api".into(),
-                number,
-            },
-            head: agent_core::ports::PullRequestHead {
-                branch: branch.parse().expect("parses"),
-                cross_repository: false,
-            },
-            head_sha: agent_core::testing::sha("a1"),
-            base: None,
-            state: agent_core::ports::PullRequestState::Open(agent_core::ports::Maturity::Ready),
-            checks: None,
-            review: None,
-            title: title.into(),
-            url: crate::fixtures::link(&format!("https://github.com/acme/api/pull/{number}")),
-            stack: None,
-        }
-    }
-
     #[test]
     fn a_name_match_outranks_a_branch_match_and_a_title_match_ranks_last() {
         let branch: BranchName = "fix-login".parse().expect("parses");
-        let pull = open(69181, "fix-login", "Refresh tokens on 401");
+        let pull = open_pull_request(69181, "fix-login", false, "Refresh tokens on 401");
         let s = searchable("auth", Some(&branch), Some(&pull));
         assert_eq!(s.best("auth"), Some(SearchField::Name));
         assert_eq!(s.best("api"), Some(SearchField::Repo));
@@ -654,7 +633,7 @@ mod tests {
 
     #[test]
     fn a_number_matches_with_or_without_its_hash_from_its_start() {
-        let pull = open(69181, "fix", "t");
+        let pull = open_pull_request(69181, "fix", false, "t");
         let s = searchable("auth", None, Some(&pull));
         assert_eq!(s.best("69181"), Some(SearchField::Number));
         assert_eq!(s.best("#69181"), Some(SearchField::Number));
@@ -720,7 +699,7 @@ mod tests {
         };
         let heard = Heard {
             about: [fix.clone(), tidy.clone()].into(),
-            found: vec![open(1, "fix", "t")],
+            found: vec![open_pull_request(1, "fix", false, "t")],
             failed: None,
         };
         assert_eq!(ask(&[&fix, &tidy], heard), [false, true, false]);

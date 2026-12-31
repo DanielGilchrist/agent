@@ -577,6 +577,11 @@ impl Documents {
         true
     }
 
+    #[cfg(test)]
+    pub fn awaits(&self, key: &Key) -> bool {
+        self.requested.contains(key)
+    }
+
     /// What [0] has for the hovered document.
     pub fn resolve(&self) -> Resolved<'_> {
         let (Some(wanted), Some((key, loaded))) = (&self.wanted, &self.shown) else {
