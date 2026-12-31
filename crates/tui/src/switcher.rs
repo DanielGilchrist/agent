@@ -656,6 +656,7 @@ mod tests {
             review: None,
             title: title.into(),
             url: crate::fixtures::link(&format!("https://github.com/acme/api/pull/{number}")),
+            stack: None,
         }
     }
 

@@ -10,11 +10,11 @@ use agent_core::activity::{AgentId, Standing, Subagent, TaskId, TranscriptRef};
 use agent_core::model::Presence;
 use agent_core::names::{BranchName, GivenTitle};
 use agent_core::ports::{
-    ActivityDetail, BranchPullRequest, Log, ReadTo, TranscriptStamp, WorktreeFacts,
+    ActivityDetail, BranchPullRequest, Change, Log, ReadTo, TranscriptStamp, WorktreeFacts,
 };
 use agent_core::revision::DiffRange;
 
-use crate::branches::{BranchFolds, BranchSpot, BranchTree, Request};
+use crate::branches::{BranchFolds, BranchSpot, BranchTree, Request, Shows};
 use crate::cause::Cause;
 use crate::log::{Nav, Quote};
 use crate::model::{CheckHealth, Company, Inspection, RepoRefs, Ticket, Tips, Unreported};
@@ -228,14 +228,46 @@ pub struct Tracked {
     /// What [3]'s cursor was last put on among its branches.
     pub branch_spot: Option<BranchSpot>,
     pub branch_folds: BranchFolds,
+    /// Read through `Model::shown_stack`, since there may be no stack.
+    pub branch_shows: Shows,
     pub range_changes: HashMap<DiffRange, RangeRead>,
 }
 
-/// The files of a range, and where its branches were when they were asked
-/// for.
-pub struct RangeRead {
-    pub tips: Tips,
-    pub result: Result<Vec<agent_core::ports::Change>, Cause>,
+/// The files of a range. The last ones stay while they are read again and
+/// when that fails.
+pub enum RangeRead {
+    Asking {
+        last: Option<Vec<Change>>,
+        /// Why the read before failed, until this one is answered.
+        why: Option<Cause>,
+    },
+    Read {
+        /// Where its branches were when they were asked for.
+        tips: Tips,
+        files: Vec<Change>,
+    },
+    Failed {
+        at: Instant,
+        last: Option<Vec<Change>>,
+        why: Cause,
+    },
+}
+
+impl RangeRead {
+    pub fn files(&self) -> Option<&[Change]> {
+        match self {
+            Self::Asking { last, .. } | Self::Failed { last, .. } => last.as_deref(),
+            Self::Read { files, .. } => Some(files),
+        }
+    }
+
+    pub fn why(&self) -> Option<&Cause> {
+        match self {
+            Self::Asking { why, .. } => why.as_ref(),
+            Self::Failed { why, .. } => Some(why),
+            Self::Read { .. } => None,
+        }
+    }
 }
 
 /// An agent's branches, and what they were built from.

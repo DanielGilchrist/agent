@@ -3,9 +3,9 @@ use std::fmt::Display;
 use std::io::ErrorKind;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use agent_core::contents::own_repo::Stage;
@@ -53,7 +53,40 @@ const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(600);
 pub struct Git;
 
 /// GitHub through the `gh` CLI.
-pub struct GitHub;
+#[derive(Debug, Default)]
+pub struct GitHub {
+    /// Repos on a server that refused [`STACK_FIELD`], which fails the whole
+    /// query, so it isn't asked of them again.
+    without_stacks: Mutex<HashSet<RepoRoot>>,
+}
+
+impl GitHub {
+    fn pulls_of(
+        &self,
+        repo: &RepoRoot,
+        branches: &[BranchName],
+        ask: impl Fn(&BranchQuery) -> Result<Output, ListError>,
+    ) -> Result<Vec<BranchPullRequest>, ListError> {
+        let refused = self
+            .without_stacks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(repo);
+        if !refused {
+            let answer = ask(&BranchQuery::of(branches, Stacks::Asked))?;
+            if !refuses_stacks(&answer) {
+                return read_branch_pull_requests(&answer, branches);
+            }
+            let mut repos = self
+                .without_stacks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            repos.insert(repo.clone());
+        }
+        let answer = ask(&BranchQuery::of(branches, Stacks::Unknown))?;
+        read_branch_pull_requests(&answer, branches)
+    }
+}
 
 impl Forge for GitHub {
     fn pull_request_head(&self, pr: &PullRequest) -> Result<PullRequestHead, CommandError> {
@@ -75,7 +108,7 @@ impl Forge for GitHub {
     ) -> Result<Vec<BranchPullRequest>, ListError> {
         let mut found = Vec::new();
         for chunk in branches.chunks(BRANCHES_PER_QUERY) {
-            found.extend(ask_about_branches(repo, chunk)?);
+            found.extend(self.pulls_of(repo, chunk, |query| ask_about_branches(repo, query))?);
         }
         Ok(found)
     }
@@ -101,6 +134,8 @@ const PULLS_PER_BRANCH: usize = 10;
 const PULL_FIELDS: &str = "number title url state isDraft isCrossRepository headRefName \
     headRefOid headRef { target { oid } } baseRefName reviewDecision \
     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
+/// Unknown to a GitHub Enterprise server without stacks.
+const STACK_FIELD: &str = "stack { number }";
 const CHECK_FIELDS: &str = "commits(last: 1) { nodes { commit { statusCheckRollup { \
       contexts(first: 50) { totalCount nodes { \
         __typename \
@@ -218,11 +253,7 @@ fn every_thread(
     }
 }
 
-fn ask_about_branches(
-    repo: &RepoRoot,
-    branches: &[BranchName],
-) -> Result<Vec<BranchPullRequest>, ListError> {
-    let query = BranchQuery::of(branches);
+fn ask_about_branches(repo: &RepoRoot, query: &BranchQuery) -> Result<Output, ListError> {
     let mut cmd = process::quiet("gh");
     cmd.current_dir(repo.path())
         .args(["api", "graphql"])
@@ -231,7 +262,7 @@ fn ask_about_branches(
     for (variable, branch) in &query.variables {
         cmd.args(["-f", &format!("{variable}={branch}")]);
     }
-    let out = process::output_within(&mut cmd, GH_TIMEOUT).map_err(|error| ListError {
+    process::output_within(&mut cmd, GH_TIMEOUT).map_err(|error| ListError {
         kind: match &error {
             CommandError::Spawn { source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
                 Unlisted::NoTool
@@ -239,12 +270,27 @@ fn ask_about_branches(
             _ => Unlisted::Unreachable,
         },
         error,
-    })?;
+    })
+}
+
+fn refuses_stacks(answer: &Output) -> bool {
+    let answer: Value = serde_json::from_slice(&answer.stdout).unwrap_or_default();
+    let mut errors = answer["errors"].as_array().into_iter().flatten();
+    errors.any(|error| {
+        let about = &error["extensions"];
+        about["code"] == "undefinedField" && about["fieldName"] == "stack"
+    })
+}
+
+fn read_branch_pull_requests(
+    out: &Output,
+    branches: &[BranchName],
+) -> Result<Vec<BranchPullRequest>, ListError> {
     match parse_branch_pull_requests(&String::from_utf8_lossy(&out.stdout), branches) {
         Ok(found) => Ok(found),
         Err(_) if !out.status.success() => Err(ListError {
             kind: unlisted_by(&String::from_utf8_lossy(&out.stderr)),
-            error: gh_graphql_failed(&out),
+            error: gh_graphql_failed(out),
         }),
         Err(detail) => Err(ListError {
             kind: Unlisted::Unreadable,
@@ -253,7 +299,7 @@ fn ask_about_branches(
     }
 }
 
-fn gh_graphql_failed(out: &std::process::Output) -> CommandError {
+fn gh_graphql_failed(out: &Output) -> CommandError {
     CommandError::Failed {
         command: "gh api graphql".into(),
         status: out.status.to_string(),
@@ -278,6 +324,13 @@ fn unlisted_by(stderr: &str) -> Unlisted {
     }
 }
 
+/// Whether the server a query is for has stacks to ask about.
+#[derive(Debug, Clone, Copy)]
+enum Stacks {
+    Asked,
+    Unknown,
+}
+
 /// One GraphQL query asking for the pull requests of `branches`, the `i`th
 /// under the alias `b<i>`: a `pr/N` branch as pull request N, any other by
 /// the head branch its pull requests were opened from.
@@ -289,7 +342,11 @@ struct BranchQuery {
 }
 
 impl BranchQuery {
-    fn of(branches: &[BranchName]) -> Self {
+    fn of(branches: &[BranchName], stacks: Stacks) -> Self {
+        let of_each = match stacks {
+            Stacks::Asked => format!("{PULL_FIELDS} {STACK_FIELD}"),
+            Stacks::Unknown => PULL_FIELDS.to_string(),
+        };
         let mut declared = vec!["$owner: String!".to_string(), "$name: String!".to_string()];
         let mut fields = Vec::new();
         let mut variables = Vec::new();
@@ -298,7 +355,7 @@ impl BranchQuery {
             match reviewed_pull_request(branch).map(i32::try_from) {
                 Some(Ok(number)) => {
                     fields.push(format!(
-                        "{alias}: pullRequest(number: {number}) {{ {PULL_FIELDS} }}"
+                        "{alias}: pullRequest(number: {number}) {{ {of_each} }}"
                     ));
                 }
                 Some(Err(_)) => {}
@@ -307,7 +364,7 @@ impl BranchQuery {
                     fields.push(format!(
                         "{alias}: pullRequests(headRefName: ${alias}, first: {PULLS_PER_BRANCH}, \
                          orderBy: {{field: CREATED_AT, direction: DESC}}, \
-                         states: [OPEN, MERGED, CLOSED]) {{ nodes {{ {PULL_FIELDS} }} }}"
+                         states: [OPEN, MERGED, CLOSED]) {{ nodes {{ {of_each} }} }}"
                     ));
                     variables.push((alias, branch.as_str().to_string()));
                 }
@@ -429,6 +486,10 @@ fn parse_pull_request_node(node: &Value) -> Result<BranchPullRequest, String> {
     if pr.number != number {
         return Err(format!("{url} isn't pull request {number}"));
     }
+    let stack = node.pointer("/stack/number").and_then(Value::as_u64);
+    let stack = stack
+        .zip(url.as_str().rsplit_once("/pull/"))
+        .and_then(|(n, (repo, _))| format!("{repo}/stack/{n}").parse().ok());
     Ok(BranchPullRequest {
         pr,
         head: PullRequestHead {
@@ -444,6 +505,7 @@ fn parse_pull_request_node(node: &Value) -> Result<BranchPullRequest, String> {
         review,
         title: text("title")?.to_string(),
         url,
+        stack,
     })
 }
 
@@ -1999,7 +2061,10 @@ mod tests {
 
     #[test]
     fn a_query_asks_for_each_head_branch_by_variable_and_each_pr_branch_by_number() {
-        let query = BranchQuery::of(&[branch("fix-login"), branch("pr/7"), branch("123")]);
+        let query = BranchQuery::of(
+            &[branch("fix-login"), branch("pr/7"), branch("123")],
+            Stacks::Unknown,
+        );
         assert_eq!(
             query.variables,
             [
@@ -2032,7 +2097,7 @@ mod tests {
 
     #[test]
     fn a_pr_branch_past_what_github_numbers_is_not_asked_about() {
-        let query = BranchQuery::of(&[branch("pr/99999999999")]);
+        let query = BranchQuery::of(&[branch("pr/99999999999")], Stacks::Unknown);
         assert!(!query.text.contains("b0"), "{}", query.text);
     }
 
@@ -2043,7 +2108,7 @@ mod tests {
             .collect();
         let chunks: Vec<BranchQuery> = branches
             .chunks(BRANCHES_PER_QUERY)
-            .map(BranchQuery::of)
+            .map(|chunk| BranchQuery::of(chunk, Stacks::Unknown))
             .collect();
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].variables.len(), BRANCHES_PER_QUERY);
@@ -2077,6 +2142,60 @@ mod tests {
         );
         assert_eq!(found[0].title, "T 10");
         assert_eq!(found[0].pr.slug(), "acme/api");
+    }
+
+    #[test]
+    fn a_pull_request_in_a_stack_links_its_page() {
+        let stacked = |stack: &str| node(41, "fix", "OPEN", false).replacen('{', stack, 1);
+        for (node, link) in [
+            (
+                stacked(r#"{"stack":{"number":7},"#),
+                Some("https://github.com/acme/api/stack/7"),
+            ),
+            (stacked(r#"{"stack":null,"#), None),
+            (stacked("{"), None),
+        ] {
+            let text = format!(r#"{{"data":{{"repository":{{"b0":{{"nodes":[{node}]}}}}}}}}"#);
+            let found = parse_branch_pull_requests(&text, &[branch("fix")]).expect("parses");
+            assert_eq!(found[0].stack.as_ref().map(WebLink::as_str), link);
+        }
+    }
+
+    #[test]
+    fn a_server_that_doesnt_know_stacks_is_asked_without_them_from_then_on() {
+        use std::cell::RefCell;
+        use std::os::unix::process::ExitStatusExt;
+
+        let answer = |code: i32, stdout: String| Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.into_bytes(),
+            stderr: Vec::new(),
+        };
+        let asked = RefCell::new(Vec::new());
+        let ask = |query: &BranchQuery| {
+            let stacks = query.text.contains(STACK_FIELD);
+            asked.borrow_mut().push(stacks);
+            Ok(if stacks {
+                let refusal = r#"{"errors":[{"path":["query","repository","b0","nodes","stack"],"extensions":{"code":"undefinedField","typeName":"PullRequest","fieldName":"stack"},"message":"Field 'stack' doesn't exist on type 'PullRequest'"}]}"#;
+                answer(1, refusal.into())
+            } else {
+                let fix = node(41, "fix", "OPEN", false);
+                answer(
+                    0,
+                    format!(r#"{{"data":{{"repository":{{"b0":{{"nodes":[{fix}]}}}}}}}}"#),
+                )
+            })
+        };
+        let github = GitHub::default();
+        let api = RepoRoot::new("/src/api".into()).expect("absolute");
+        for _ in 0..2 {
+            let found = github.pulls_of(&api, &[branch("fix")], ask);
+            assert_eq!(found.expect("lists").len(), 1);
+        }
+        assert_eq!(asked.take(), [true, false, false]);
+        let web = RepoRoot::new("/src/web".into()).expect("absolute");
+        github.pulls_of(&web, &[branch("fix")], ask).expect("lists");
+        assert_eq!(asked.take(), [true, false], "another repo can be elsewhere");
     }
 
     #[test]

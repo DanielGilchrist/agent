@@ -512,6 +512,51 @@ impl Default for BranchFolds {
     }
 }
 
+/// What `[0]` shows of the branch the cursor of `[3] Branches` is on, and
+/// `⏎` opens the files of.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Shows {
+    #[default]
+    Branch,
+    /// `through` is the branch the cursor was last on, so going to one of
+    /// another stack ends it.
+    WholeStack { through: BranchName },
+}
+
+/// Open branches on top of each other, and what they have together: the
+/// highest of them against what the lowest sits on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WholeStack {
+    pub lowest: OwnedBranch,
+    pub next: OwnedBranch,
+    pub rest: Vec<OwnedBranch>,
+    pub range: BranchRange,
+}
+
+impl WholeStack {
+    /// Lowest first.
+    pub fn branches(&self) -> impl Iterator<Item = &OwnedBranch> {
+        [&self.lowest, &self.next].into_iter().chain(&self.rest)
+    }
+}
+
+/// Why a branch has no whole stack to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoStack {
+    Single,
+    /// The lowest has nothing to be read against.
+    Unbased(Unbased),
+}
+
+impl std::fmt::Display for NoStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Single => f.write_str("no stack here"),
+            Self::Unbased(why) => why.fmt(f),
+        }
+    }
+}
+
 /// How many rows of `[3]` the branches have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Room {
@@ -923,18 +968,31 @@ impl BranchTree {
         self.stacks.iter().find(|stack| stack.holds(name))
     }
 
-    /// What the open branches in a line through `name` have together: the
-    /// highest of them against what the lowest sits on. None for fewer than
-    /// two.
-    pub fn whole_stack(&self, name: &BranchName) -> Option<BranchRange> {
-        let mut line = self.stack_holding(name)?.line_through(name)?;
-        line.retain(|b| b.work == Work::Open);
-        let [lowest, .., highest] = line.as_slice() else {
-            return None;
+    pub fn same_stack(&self, one: &BranchName, other: &BranchName) -> bool {
+        self.stack_holding(one).is_some_and(|s| s.holds(other))
+    }
+
+    /// The open branches in a line through `name`, up to where it next
+    /// splits.
+    pub fn whole_stack(&self, name: &BranchName) -> Result<WholeStack, NoStack> {
+        let stack = self.stack_holding(name);
+        let line = stack.and_then(|stack| stack.line_through(name));
+        let mut open = line
+            .into_iter()
+            .flatten()
+            .filter(|b| b.work == Work::Open)
+            .cloned();
+        let (Some(lowest), Some(next)) = (open.next(), open.next()) else {
+            return Err(NoStack::Single);
         };
-        Some(BranchRange {
-            base: lowest.standing.base.clone().ok()?,
-            head: highest.name.clone(),
+        let rest: Vec<_> = open.collect();
+        let base = lowest.standing.base.clone().map_err(NoStack::Unbased)?;
+        let head = rest.last().unwrap_or(&next).name.clone();
+        Ok(WholeStack {
+            range: BranchRange { base, head },
+            lowest,
+            next,
+            rest,
         })
     }
 
@@ -1192,6 +1250,7 @@ mod tests {
             url: format!("https://github.com/acme/api/pull/{number}")
                 .parse()
                 .expect("a link"),
+            stack: None,
         }
     }
 
@@ -1204,7 +1263,7 @@ mod tests {
         ];
         let refs = repo(&["base", "oauth", "pkce"]);
         let tree = BranchTree::build(Some(&br("oauth")), &[], &refs, &HashSet::new(), &pulls);
-        let whole = tree.whole_stack(&br("pkce")).expect("two are open");
+        let whole = tree.whole_stack(&br("pkce")).expect("two are open").range;
         assert_eq!(whole.to_string(), "origin/main..pkce");
         let listed: Vec<_> = tree
             .branches()
@@ -1257,7 +1316,7 @@ mod tests {
             let on_trunk = here(trunk);
             assert_eq!(stacked[0].standing, on(on_trunk.clone()));
             let tree = BranchTree::build(Some(&br("two")), &[], &refs, &HashSet::new(), &pulls);
-            let whole = tree.whole_stack(&br("two")).expect("two are open");
+            let whole = tree.whole_stack(&br("two")).expect("two are open").range;
             assert_eq!((whole.base, whole.head), (on_trunk, br("two")));
         }
     }
@@ -1357,7 +1416,8 @@ mod tests {
         let refs = repo(&["one", "two", "three"]);
         let created = [br("three")];
         let tree = BranchTree::build(Some(&br("one")), &created, &refs, &HashSet::new(), pulls);
-        tree.whole_stack(&br("one")).map(|range| range.to_string())
+        let whole = tree.whole_stack(&br("one")).ok()?;
+        Some(whole.range.to_string())
     }
 
     fn chain(
@@ -1409,7 +1469,7 @@ mod tests {
         let created = [br("four")];
         let tree = BranchTree::build(Some(&br("three")), &created, &refs, &HashSet::new(), &pulls);
         for name in ["one", "two", "three", "four"] {
-            assert_eq!(tree.whole_stack(&br(name)), None, "{name}");
+            assert_eq!(tree.whole_stack(&br(name)), Err(NoStack::Single), "{name}");
         }
     }
 
@@ -1422,7 +1482,7 @@ mod tests {
         ];
         let refs = repo(&["develop", "fix"]);
         let tree = BranchTree::build(Some(&br("fix")), &[], &refs, &HashSet::new(), &pulls);
-        assert!(tree.whole_stack(&br("fix")).is_some());
+        assert!(tree.whole_stack(&br("fix")).is_ok());
     }
 
     #[test]
@@ -1657,7 +1717,7 @@ mod tests {
                 "on {head}"
             );
             for name in ["one", "three"] {
-                let range = tree.whole_stack(&br(name)).expect("two are open");
+                let range = tree.whole_stack(&br(name)).expect("two are open").range;
                 assert_eq!(range.to_string(), "origin/main..three", "on {head}");
             }
             let three = tree.find(&br("three")).expect("listed");
@@ -1681,7 +1741,7 @@ mod tests {
             assert_eq!(whole(&tree), rows);
             let names: Vec<_> = tree.branches().iter().map(|b| b.name.as_str()).collect();
             assert_eq!(names, [head]);
-            assert_eq!(tree.whole_stack(&br(head)), None);
+            assert_eq!(tree.whole_stack(&br(head)), Err(NoStack::Single));
             assert_eq!(tree.foldable(&at(head)), None);
         }
     }
@@ -1703,7 +1763,7 @@ mod tests {
             ("auth-types", "origin/main..auth-login"),
             ("forecast-cache", "origin/main..forecast-cache"),
         ] {
-            let whole = tree.whole_stack(&br(name)).expect("a stack");
+            let whole = tree.whole_stack(&br(name)).expect("a stack").range;
             assert_eq!(whole.to_string(), range, "{name}");
         }
     }
@@ -1723,7 +1783,7 @@ mod tests {
             ["  main", "> ├─ r1", "  └─ r2", "     c2  move"]
         );
         for name in ["r1", "r2", "c2"] {
-            assert_eq!(tree.whole_stack(&br(name)), None, "{name}");
+            assert_eq!(tree.whole_stack(&br(name)), Err(NoStack::Single), "{name}");
         }
     }
 

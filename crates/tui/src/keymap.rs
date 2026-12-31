@@ -11,7 +11,7 @@ use agent_core::brand::says;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
-use crate::branches::Ask;
+use crate::branches::{Ask, Shows};
 use crate::document::Hover;
 use crate::keyspec::Sendable;
 use crate::marks::Mark;
@@ -138,6 +138,8 @@ pub struct Situation {
     pub group: Option<Fold>,
     /// What branch is selected for the agent (or `None` when none).
     pub branch_target: BranchTarget,
+    /// What `S` has [0] go to.
+    pub other_shows: Option<Shows>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +248,8 @@ pub enum Reading {
     Diff(Lines),
     /// The branch, with the cursor on a commit or not.
     Branch(BranchRow),
+    /// The whole stack, and whether the forge has a page for it.
+    WholeStack(Avail),
     /// The activity document, and what kind it is.
     Activity(ActivityDoc),
     Subagent,
@@ -369,6 +373,10 @@ impl Situation {
         matches!(self.reading, Reading::Branch(_))
     }
 
+    fn whole_stack(&self) -> bool {
+        matches!(self.reading, Reading::WholeStack(_))
+    }
+
     fn branch_has_pr(&self) -> bool {
         matches!(
             self.branch_target,
@@ -386,6 +394,9 @@ impl Situation {
 
     /// What `⏎` does in [3] when it lists branches or commits.
     fn drill_label(&self) -> Option<&'static str> {
+        if self.whole_stack() {
+            return Some("files");
+        }
         match self.branch_target {
             BranchTarget::Finished(Fold::Open) if self.lists_branches() => Some("collapse"),
             BranchTarget::Finished(Fold::Closed)
@@ -417,6 +428,9 @@ impl Situation {
 
     fn open_url_label(&self) -> Option<&'static str> {
         match self.ctx {
+            Ctx::Changes | Ctx::Main if self.reading == Reading::WholeStack(Avail::Offered) => {
+                Some("open stack")
+            }
             Ctx::Changes => (!self.changes_drilled
                 && self.changes_tab == ChangesTab::Branches
                 && self.branch_has_pr())
@@ -425,7 +439,9 @@ impl Situation {
                 Reading::Branch(BranchRow::Link) => Some("open PR"),
                 Reading::Branch(BranchRow::Check { has_url: true }) => Some("open check"),
                 Reading::Branch(BranchRow::Thread { has_url: true }) => Some("open thread"),
-                Reading::Branch(_) => self.branch_has_pr().then_some("open PR"),
+                Reading::Branch(_) | Reading::WholeStack(_) => {
+                    self.branch_has_pr().then_some("open PR")
+                }
                 _ => None,
             },
             _ => None,
@@ -564,6 +580,7 @@ impl Situation {
             },
             marked: m.marks().map(|marks| marks.count()),
             branch_target: Self::branch_target(m),
+            other_shows: m.other_shows().ok(),
         }
     }
 
@@ -595,6 +612,7 @@ impl Situation {
                 };
                 Reading::Branch(row)
             }
+            Some(Hover::WholeStack(_)) => Reading::WholeStack(Avail::of(m.stack_link())),
             Some(Hover::Activity(name)) if m.activity_has_log(name) => {
                 Reading::Activity(ActivityDoc::Log)
             }
@@ -1008,11 +1026,24 @@ pub const BINDINGS: &[Binding] = &[
         "Scroll [0] two rows at a time without leaving the list.",
     ),
     Binding::new(
+        &["S"],
+        Ctxs::of(&[Ctx::Changes]),
+        at(7),
+        By(|s| {
+            let shows = s.other_shows.as_ref().filter(|_| s.lists_branches())?;
+            Some(match shows {
+                Shows::Branch => "branch",
+                Shows::WholeStack { .. } => "whole stack",
+            })
+        }),
+        "In [3] Branches: switch [0] and ⏎ between the branch and its whole stack, up to where it splits.",
+    ),
+    Binding::new(
         &["o"],
         Ctxs::of(&[Ctx::Changes, Ctx::Main]),
         RankBy(|s| s.open_url_label().map(|_| 6)),
         By(Situation::open_url_label),
-        "Open the selected check, review thread, or branch pull request in your browser.",
+        "Open the selected check, review thread, or branch pull request in your browser. On the whole stack: its page on GitHub, or the branch's pull request when it has none.",
     ),
     Binding::new(
         &["e"],
@@ -1706,6 +1737,7 @@ mod tests {
                 has_pr: true,
                 within: None,
             },
+            other_shows: None,
         }
     }
 
