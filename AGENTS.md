@@ -471,7 +471,7 @@ Clippy pedantic passes with no `#[allow]` and no `#[expect]`, ever, reason or no
 - `update` is tested by building a `Model` with `fixtures` (`fleet`, `connect`, `sighted`), sending `Msg`s through `update` or `tick_at`, and asserting on the returned `Effect`s and the model. No threads, no terminal.
 - `view` is tested by drawing to ratatui's `TestBackend` and reading the buffer. Layout tests run at every size in `SIZES`, down to 80x24.
 - `ops` is tested over the in-memory ports in `core::testing`. Their `Journal` records kills, stops, reports, creates and detaches in order, for tests of what must come before what, and `World` wires every fake to one of them with agents in it. Adapters are tested on their parsers with captured output, and `git` and `store` against real repos and directories under `tempfile::tempdir()`.
-- `nav_keys_do_something_exactly_where_the_keymap_table_says` presses every key in every context and fails when a handler and `BINDINGS` disagree. A new key goes in the table, not in `RETIRED_KEYS` (in the `view/sidebar.rs` tests).
+- `nav_keys_do_something_exactly_where_the_keymap_table_says` presses every key in every context and fails when a handler and `BINDINGS` disagree. A new key goes in the table, not in `RETIRED_KEYS` (in `view/sidebar/tests/keys.rs`).
 - A test name is a sentence saying what holds: `uncommitted_work_outranks_how_far_ahead_or_behind_it_is`.
 - Never `sleep` to wait on async work. Drive time with `tick_at` and feed the `Msg` the worker would send.
 - No test touches the user's state, worktrees or sessions. A test needing a path gets a temp dir. A test needing a session uses `FakeHost`.
