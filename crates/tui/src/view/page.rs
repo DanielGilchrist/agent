@@ -22,14 +22,14 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::log;
 use super::sidebar::{
-    BRANCH_TAB, activity_message, branch_mark, command_rows, edit_letter, fits_beside, others_on,
-    second_tab, status_line, subagent_rows,
+    BRANCH_TAB, activity_message, branch_mark, command_rows, edit_letter, fits_beside,
+    missing_mark, others_on, second_tab, status_line, subagent_rows,
 };
 use super::{
     accent, age, ago, bold, dim, error, fit, justify, line_width, repo_heading, spinner, success,
     truncate_end, truncate_start, warning, with_others_open, wrap,
 };
-use crate::branches::{Lost, MissingBranch, OwnedBranch, Unbased};
+use crate::branches::{Link, Lost, MissingBranch, OwnedBranch, Rung, Unbased};
 use crate::cause::Cause;
 use crate::document::{
     BranchKey, CommitKey, DiffKey, DiffOf, Doc, FolderDocs, FolderKey, Hover, Key, Laid, Loaded,
@@ -483,30 +483,37 @@ fn whole_stack_body(m: &Model, key: &StackKey, columns: usize) -> Body {
     let against = base.map_or_else(String::new, |base| format!(" vs {base}"));
     let title = titled("Whole stack", format!(" · {count} branches{against}"));
     let mut rows = Vec::new();
-    for branch in key.stack.branches() {
-        let mark: Vec<_> = branch_mark(m, Some(&key.repo), &branch.name)
-            .into_iter()
-            .collect();
-        let room = columns.saturating_sub(5 + line_width(&mark));
-        let name = truncate_end(branch.name.as_str(), room);
-        let (star, style) = if branch.is_head {
-            (" * ", bold())
-        } else {
-            ("   ", Style::new())
+    let rungs = key.stack.rungs();
+    let root = Some(&key.repo);
+    for (i, rung) in rungs.iter().enumerate() {
+        let link = Link::of(i, rungs.len());
+        let below = Span::styled(format!(" {}", link.below()), dim());
+        let (mark, star, style) = match rung {
+            Rung::Owned(b) if b.is_head => (branch_mark(m, root, &b.name), "*", bold()),
+            Rung::Owned(b) => (branch_mark(m, root, &b.name), " ", Style::new()),
+            Rung::Missing(missing) => (missing_mark(m, root, missing), " ", dim()),
         };
+        let mark: Vec<_> = mark.into_iter().collect();
+        let room = columns.saturating_sub(5 + line_width(&mark));
         let mut row = vec![
             Span::styled(star, accent()),
-            Span::styled(name, style),
+            Span::styled(format!("{} ", link.mark()), dim()),
+            Span::styled(truncate_end(rung.name().as_str(), room), style),
             Span::raw("  "),
         ];
         row.extend(mark);
         rows.push(Line::from(row));
-        let said = stacked_says(&branch_header(m, &key.agent, Some(&branch.name)), branch);
-        let wrapped = said
-            .iter()
-            .flat_map(|said| wrap(said, columns.saturating_sub(5)));
-        rows.extend(wrapped.map(|said| Line::raw(format!("     {said}"))));
-        rows.push(Line::raw(""));
+        if let Rung::Owned(branch) = rung {
+            let said = stacked_says(&branch_header(m, &key.agent, Some(&branch.name)), branch);
+            let wrapped = said
+                .iter()
+                .flat_map(|said| wrap(said, columns.saturating_sub(5)));
+            rows.extend(
+                wrapped
+                    .map(|said| Line::from(vec![below.clone(), Span::raw(format!("   {said}"))])),
+            );
+        }
+        rows.push(Line::from(below));
     }
     let why = read.and_then(RangeRead::why);
     rows.extend(files.map_or_default(|read| combined_rows(count, &read.files, columns)));

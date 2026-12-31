@@ -33,7 +33,7 @@ use super::{
     selected_tab, selected_tab_elsewhere, sidebar_count, sidebar_focused, sidebar_title, spinner,
     success, title_text, truncate_end, truncate_start, unselected_tab, warning, with_others_open,
 };
-use crate::branches::{self, Arm, Away, BranchRow, BranchTree, Heading, OwnedBranch, Room};
+use crate::branches::{self, Away, BranchRow, BranchTree, Heading, OwnedBranch, Room};
 use crate::cause::Cause;
 use crate::model::{
     ActivityHit, ActivityRow, ActivityTab, AgentStatus, BranchView, ChangesAt, ChangesDrill,
@@ -2040,23 +2040,17 @@ pub(super) fn branch_mark(
     Some(PrStatus::of(m, pr).branch_mark(pr.pr.number))
 }
 
-/// What is drawn before a name for its `arms`, at most `most` of them. When
-/// there are more, those nearest the trunk stay and its own does.
-fn hanging(arms: &[Arm], most: usize) -> String {
-    let drawn: Vec<&str> = arms
-        .iter()
-        .enumerate()
-        .filter_map(|(i, arm)| match (arm, i + 1 == arms.len()) {
-            (Arm::Straight, _) => None,
-            (Arm::Listed, _) => Some("  "),
-            (Arm::Split, true) => Some("├─ "),
-            (Arm::Split, false) => Some("│  "),
-            (Arm::LastSplit, true) => Some("└─ "),
-            (Arm::LastSplit, false) => Some("   "),
-        })
-        .collect();
-    let (outer, own) = drawn.split_at(drawn.len().saturating_sub(1));
-    outer.iter().take(most - 1).chain(own).copied().collect()
+pub(super) fn missing_mark(
+    m: &Model,
+    root: Option<&RepoRoot>,
+    missing: &branches::MissingBranch,
+) -> Option<Span<'static>> {
+    match missing.why {
+        Away::Unfetched => Some(Span::styled("not fetched", dim())),
+        Away::Merged | Away::Closed | Away::OnOrigin | Away::Elsewhere => {
+            branch_mark(m, root, &missing.name)
+        }
+    }
 }
 
 /// How many of a folded stack's branches need work, then how many have
@@ -2096,39 +2090,32 @@ fn branch_row_line(
         (true, false) => Span::styled(GUTTER, dim()),
         (false, _) => Span::raw(" "),
     };
-    // A third of the row at most, so a name keeps some of it however deep
+    // Two fifths of the row at most, so a name keeps some of it however deep
     // the splits go.
-    let hanging = |arms: &[Arm]| hanging(arms, (deck.content / 9).max(1));
+    let most = (deck.content / 10).max(1);
     let mut more = String::new();
     let (name, work, lines, right) = match row {
         BranchRow::Trunk(b) => (&b.name, b.work, String::new(), Vec::new()),
-        BranchRow::Branch(b, arms) => {
+        BranchRow::Branch(b, lead) => {
             let lost = b.wrong().map(|word| Span::styled(word, warning()));
             let right = lost.into_iter().chain(branch_mark(m, root, &b.name));
-            (&b.name, b.work, hanging(arms), right.collect())
+            (&b.name, b.work, lead.drawn(most), right.collect())
         }
-        BranchRow::Missing(missing, arms) => {
-            let mark = match missing.why {
-                Away::Unfetched => Some(Span::styled("not fetched", dim())),
-                Away::Merged | Away::Closed | Away::OnOrigin | Away::Elsewhere => {
-                    branch_mark(m, root, &missing.name)
-                }
-            };
-            let right = mark.into_iter().collect();
+        BranchRow::Listed(b) => {
+            let mark = branch_mark(m, root, &b.name).into_iter().collect();
+            (&b.name, b.work, "  ".to_string(), mark)
+        }
+        BranchRow::Missing(missing, lead) => {
+            let right = missing_mark(m, root, missing).into_iter().collect();
             let work = branches::Work::Finished;
-            (&missing.name, work, hanging(arms), right)
+            (&missing.name, work, lead.drawn(most), right)
         }
         BranchRow::Stack { lowest, above, arm } => {
             let all = lowest.owned().into_iter().chain(above);
-            let lines = match arm {
-                Arm::Split => "├▸ ",
-                Arm::LastSplit => "└▸ ",
-                Arm::Straight | Arm::Listed => "▸ ",
-            };
             more = format!(" +{}", above.len());
             let right = stack_right(m, root, all);
             let work = lowest.owned().map_or(branches::Work::Finished, |b| b.work);
-            (lowest.name(), work, lines.to_string(), right)
+            (lowest.name(), work, arm.folded(), right)
         }
         BranchRow::Finished { count, fold } => {
             let style = if selected { bold() } else { dim() };
@@ -13047,7 +13034,7 @@ mod tests {
                 m.show_tab(ChangesTab::Branches);
                 m.enter_changes();
                 let shown = screen(&render(&mut m, (120, 50)));
-                let row = shown.iter().find(|row| row.contains("─ stack-base"));
+                let row = shown.iter().find(|row| row.contains("─┐ stack-base"));
                 assert!(
                     row.is_some_and(|row| row.contains(mark)),
                     "{since:?}: {row:?}"
@@ -13233,16 +13220,16 @@ mod tests {
                 (
                     "one branch",
                     &one,
-                    &["   main", "▌* └─ forecast-cache        #42~"],
+                    &["   main", "▌* └── forecast-cache       #42~"],
                 ),
                 (
                     "one stack",
                     &stack,
                     &[
                         "   main",
-                        "   └─ cache-key             #39✓",
-                        "      cache-store           #41!",
-                        "▌*    forecast-cache       (#42)",
+                        "   └─┐ cache-key            #39✓",
+                        "     │ cache-store          #41!",
+                        "▌*   └ forecast-cache      (#42)",
                     ],
                 ),
                 (
@@ -13250,11 +13237,11 @@ mod tests {
                     &stacks,
                     &[
                         "   main",
-                        "   ├─ cache-key              #39",
-                        "▌* │  forecast-cache        #42~",
-                        "   ├─ auth-types            #50✓",
-                        "   │  auth-login            #51~",
-                        "   └─ try-sqlite           no PR",
+                        "   ├─┐ cache-key             #39",
+                        "▌* │ └ forecast-cache       #42~",
+                        "   ├─┐ auth-types           #50✓",
+                        "   │ └ auth-login           #51~",
+                        "   └── try-sqlite          no PR",
                     ],
                 ),
                 (
@@ -13262,12 +13249,12 @@ mod tests {
                     &SPLIT,
                     &[
                         "   main",
-                        "   ├─ cache-key             #39✓",
-                        "   │  cache-store           #41!",
-                        "   │  ├─ auth-types         #50✓",
-                        "   │  │  auth-login         #51~",
-                        "▌* │  └─ forecast-cache     #42~",
-                        "   └─ fix-timezone          #37✓",
+                        "   ├─┐ cache-key            #39✓",
+                        "   │ └ cache-store          #41!",
+                        "   │   ├─┐ auth-types       #50✓",
+                        "   │   │ └ auth-login       #51~",
+                        "▌* │   └── forecast-cache   #42~",
+                        "   └── fix-timezone         #37✓",
                     ],
                 ),
                 (
@@ -13275,14 +13262,14 @@ mod tests {
                     &stack_on_a_stack,
                     &[
                         "   main",
-                        "   ├─ cache-key             #39✓",
-                        "   │  cache-store           #41!",
-                        "   │  ├─ auth-types         #50✓",
-                        "   │  │  ├─ auth-login      #51~",
-                        "   │  │  └─ auth-tokens    (#52)",
-                        "   │  │     auth-refresh   (#53)",
-                        "▌* │  └─ forecast-cache     #42~",
-                        "   └─ fix-timezone          #37✓",
+                        "   ├─┐ cache-key            #39✓",
+                        "   │ └ cache-store          #41!",
+                        "   │   ├── auth-types       #50✓",
+                        "   │   │   ├── auth-login   #51~",
+                        "   │   │   └─┐ auth-tokens (#52)",
+                        "   │   │     └ auth-refre… (#53)",
+                        "▌* │   └── forecast-cache   #42~",
+                        "   └── fix-timezone         #37✓",
                     ],
                 ),
             ];
@@ -13324,7 +13311,7 @@ mod tests {
                 ("high", "low", 42, CLOSED, PASS),
             ];
             let rows = drawn(&mut on_branches("high", &ended, &[]));
-            assert_eq!(rows[2], "▌*    high            #42 closed");
+            assert_eq!(rows[2], "▌*   └ high           #42 closed");
         }
 
         const FINISHED: [Listed<'_>; 3] = [
@@ -13340,7 +13327,7 @@ mod tests {
             let mut m = on_branches("forecast-cache", &branches, &[]);
             let folded = [
                 "   main",
-                "▌* └─ forecast-cache        #42~",
+                "▌* └── forecast-cache       #42~",
                 " ▸ 3 finished",
             ];
             assert_eq!(drawn(&mut m), folded);
@@ -13366,13 +13353,77 @@ mod tests {
         }
 
         #[test]
+        fn a_level_left_out_of_a_narrow_panel_is_marked_where_it_was() {
+            let mut branches = SPLIT.to_vec();
+            branches.extend([
+                ("auth-tokens", "auth-types", 52, DRAFT, None),
+                ("auth-refresh", "auth-tokens", 53, DRAFT, None),
+            ]);
+            let mut m = on_branches("forecast-cache", &branches, &[]);
+            let rows = drawn_at(&mut m, (80, 24));
+            assert_eq!(
+                rows,
+                [
+                    "   main",
+                    "   ├─┐ cache-key       #39✓",
+                    "   │ └ cache-store     #41!",
+                    "   │   ├── auth-types  #50✓",
+                    "   │ … ├── auth-login  #51~",
+                    "   │ … └─┐ auth-toke… (#52)",
+                    "   │ …   └ auth-refr… (#53)",
+                    "▌* │   └── forecast-c… #42~",
+                    "   └── fix-timezone    #37✓",
+                ]
+            );
+        }
+
+        #[test]
+        fn at_the_narrowest_the_uncommitted_count_goes_before_a_stacked_name_is_cut() {
+            let branches = [
+                ("feat/switch-harness", "main", 3, READY, PASS),
+                (
+                    "fix/background-read-order",
+                    "feat/switch-harness",
+                    5,
+                    READY,
+                    PASS,
+                ),
+                (
+                    "feat/review-mode",
+                    "fix/background-read-order",
+                    1,
+                    READY,
+                    PASS,
+                ),
+            ];
+            let mut m = on_branches("feat/review-mode", &branches, &[]);
+            let agent = name("auth-refresh-2");
+            let mut facts = facts();
+            facts.pending = facts.changed.clone();
+            facts.compared = Compared::Branch {
+                branch: branch_name("feat/review-mode"),
+                base: crate::fixtures::origin_main(),
+            };
+            m.set_test_facts(&agent, Ok(facts));
+            assert_eq!(
+                drawn_at(&mut m, (80, 24)),
+                [
+                    "   main",
+                    "   └─┐ feat/switch-har… #3✓",
+                    "     │ fix/background-… #5✓",
+                    "▌*   └ feat/review-mode #1✓",
+                ]
+            );
+        }
+
+        #[test]
         fn a_stack_folds_and_expands_with_the_cursor_in_it() {
             let mut m = on_branches("forecast-cache", &SPLIT, &[]);
             press(&mut m, KeyCode::Char('-'));
             let folded = [
                 "   main",
-                "▌  ├▸ cache-key +4        1!  2~",
-                "   └─ fix-timezone          #37✓",
+                "▌  ├─▸ cache-key +4       1!  2~",
+                "   └── fix-timezone         #37✓",
             ];
             assert_eq!(drawn(&mut m), folded);
             press(&mut m, KeyCode::Char('j'));
@@ -13401,10 +13452,10 @@ mod tests {
                 drawn_at(&mut m, (100, 22)),
                 [
                     "   main",
-                    "   ├─ table-rows       #60✓",
-                    "▌* │  table-sort       #61✓",
-                    "   ├▸ cache-key +4   1!  2~",
-                    "   └─ fix-timezone     #37✓",
+                    "   ├─┐ table-rows      #60✓",
+                    "▌* │ └ table-sort      #61✓",
+                    "   ├─▸ cache-key +4  1!  2~",
+                    "   └── fix-timezone    #37✓",
                     " ▸ 3 finished",
                 ]
             );
@@ -13507,14 +13558,14 @@ mod tests {
                 ];
                 let mut m = on_branches("high", &branches, &["low"]);
                 let rows = drawn(&mut m);
-                assert!(rows[1].starts_with("   └─ low "), "{rows:?}");
+                assert!(rows[1].starts_with("   └─┐ low "), "{rows:?}");
                 assert!(rows[1].ends_with(under), "{rows:?}");
-                assert!(rows[2].starts_with("▌*    high "), "{rows:?}");
+                assert!(rows[2].starts_with("▌*   └ high "), "{rows:?}");
                 assert!(rows[2].ends_with(&format!("{lost}  #42✓")), "{rows:?}");
                 assert_eq!(rows[3], " ▸ 1 finished");
 
                 press(&mut m, KeyCode::Char('k'));
-                assert!(drawn(&mut m)[1].starts_with("▌  └─ low "));
+                assert!(drawn(&mut m)[1].starts_with("▌  └─┐ low "));
                 let shown = screen(&render(&mut m, (160, 48))).join("\n");
                 assert!(shown.contains(why), "{why}:\n{shown}");
                 let opened = press(&mut m, KeyCode::Char('o'));
@@ -14066,15 +14117,17 @@ mod tests {
             assert_eq!(
                 wide[1..],
                 [
-                    "   one  #41!",
-                    "     low was merged into main and deleted.",
-                    "     This branch has to move onto main.",
-                    "     checks failing",
-                    "",
-                    "   two  (#42)",
-                    "     draft",
-                    "",
-                    " * three  #43~",
+                    " ┐ low  #40 merged",
+                    " │",
+                    " │ one  #41!",
+                    " │   low was merged into main and deleted.",
+                    " │   This branch has to move onto main.",
+                    " │   checks failing",
+                    " │",
+                    " │ two  (#42)",
+                    " │   draft",
+                    " │",
+                    "*└ three  #43~",
                     "     checks running",
                     "",
                     " What all three changed together",
@@ -14086,13 +14139,40 @@ mod tests {
             let small = page_as_it_is(&mut m, (80, 24));
             assert!(small[0].contains("[0] Whole stack"), "{small:?}");
             for row in [
-                "   one  #41!",
-                "     draft",
-                " * three  #43~",
+                " │ one  #41!",
+                " │   draft",
+                "*└ three  #43~",
                 "   src/key.rs       +2 −1",
             ] {
                 assert!(small.iter().any(|r| r == row), "{row}: {small:?}");
             }
+        }
+
+        #[test]
+        fn the_whole_stack_has_a_row_for_a_branch_of_it_that_isnt_the_agents() {
+            let branches = [
+                ("one", "main", 41, READY, PASS),
+                ("two", "one", 42, READY, PASS),
+                ("three", "two", 43, READY, PASS),
+            ];
+            let mut m = on_branches("three", &branches, &["two"]);
+            press(&mut m, KeyCode::Char('S'));
+            let page = page_as_it_is(&mut m, (160, 48));
+            assert!(page[0].contains("2 branches"), "{page:?}");
+            assert_eq!(
+                page[1..],
+                [
+                    " ┐ one  #41✓",
+                    " │   checks passing",
+                    " │",
+                    " │ two  not fetched",
+                    " │",
+                    "*└ three  #43✓",
+                    "     two isn't fetched, so there is nothing to compare this with.",
+                    "     git fetch gets it.",
+                    "     checks passing",
+                ]
+            );
         }
 
         #[test]
@@ -14944,7 +15024,7 @@ mod tests {
             press(&mut m, KeyCode::Char('-'));
             assert_eq!(
                 drawn(&mut m),
-                ["   main", "▌  └▸ develop +3              3!"]
+                ["   main", "▌  └─▸ develop +3             3!"]
             );
             let laid = laid(&mut m, (120, 48));
             let lines = &panel_3(&laid).panel.lines;
@@ -14980,7 +15060,7 @@ mod tests {
             let mut m = on_branches("fix", &branches, &[]);
             assert!(drawn(&mut m)[1].ends_with("no PR"));
             m.pulls.set_enabled(false);
-            assert_eq!(drawn(&mut m)[1], "▌* └─ fix");
+            assert_eq!(drawn(&mut m)[1], "▌* └── fix");
         }
 
         #[test]

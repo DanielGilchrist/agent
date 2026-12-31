@@ -386,17 +386,19 @@ impl Node {
         }
     }
 
+    /// Itself and those in a straight line on top of it, lowest first.
+    fn line(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |n| n.straight_on())
+    }
+
     /// The branches `name` is on, itself, and those in a straight line on
     /// top of it, lowest first. None when it isn't here.
-    fn line_through(&self, name: &BranchName) -> Option<Vec<&OwnedBranch>> {
-        let above = if self.rung.name() == name {
-            std::iter::successors(self.straight_on(), |n| n.straight_on())
-                .filter_map(|n| n.rung.owned())
-                .collect()
-        } else {
-            self.on_top.iter().find_map(|n| n.line_through(name))?
-        };
-        Some(self.rung.owned().into_iter().chain(above).collect())
+    fn line_through(&self, name: &BranchName) -> Option<Vec<&Rung>> {
+        if self.rung.name() == name {
+            return Some(self.line().map(|n| &n.rung).collect());
+        }
+        let above = self.on_top.iter().find_map(|n| n.line_through(name))?;
+        Some(std::iter::once(&self.rung).chain(above).collect())
     }
 
     /// Takes out the finished branches with no open one on top of them, but
@@ -419,39 +421,126 @@ impl Node {
     }
 
     fn rows(&self, under: &[Arm], arm: Arm, rows: &mut Vec<BranchRow>) {
-        let arms = [under, &[arm]].concat();
-        rows.push(match &self.rung {
-            Rung::Owned(branch) => BranchRow::Branch(branch.clone(), arms.clone()),
-            Rung::Missing(missing) => BranchRow::Missing(missing.clone(), arms.clone()),
-        });
-        for (i, branch) in self.on_top.iter().enumerate() {
-            let arm = match self.on_top.len() {
-                1 => Arm::Straight,
-                of => Arm::split(i, of),
+        let length = self.line().count();
+        let mut top = self;
+        for (i, node) in self.line().enumerate() {
+            let lead = Lead {
+                under: under.to_vec(),
+                arm,
+                link: Link::of(i, length),
             };
-            branch.rows(&arms, arm, rows);
+            rows.push(match &node.rung {
+                Rung::Owned(branch) => BranchRow::Branch(branch.clone(), lead),
+                Rung::Missing(missing) => BranchRow::Missing(missing.clone(), lead),
+            });
+            top = node;
+        }
+        let under = [under, &[arm]].concat();
+        for (i, branch) in top.on_top.iter().enumerate() {
+            branch.rows(&under, Arm::of(i, top.on_top.len()), rows);
         }
     }
 }
 
-/// How a branch hangs from the one it was started from.
+/// Whether more hang under the same branch below this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arm {
-    /// The only one, so it is under it in the same column.
-    Straight,
-    Split,
-    LastSplit,
-    /// Finished, so it is listed without what it was started from.
-    Listed,
+    Middle,
+    Last,
 }
 
 impl Arm {
-    fn split(at: usize, of: usize) -> Self {
+    fn of(at: usize, of: usize) -> Self {
         if at + 1 == of {
-            Self::LastSplit
+            Self::Last
         } else {
-            Self::Split
+            Self::Middle
         }
+    }
+
+    fn tee(self) -> &'static str {
+        match self {
+            Self::Middle => "├─",
+            Self::Last => "└─",
+        }
+    }
+
+    fn passing(self) -> &'static str {
+        match self {
+            Self::Middle => "│ ",
+            Self::Last => "  ",
+        }
+    }
+
+    /// What is drawn before the name of a folded stack.
+    pub fn folded(self) -> String {
+        format!("{}▸ ", self.tee())
+    }
+}
+
+/// Where a branch is in a line of them, each on the one before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Alone,
+    Lowest,
+    Between,
+    Top,
+}
+
+impl Link {
+    pub fn of(at: usize, of: usize) -> Self {
+        match (at == 0, at + 1 == of) {
+            (true, true) => Self::Alone,
+            (true, false) => Self::Lowest,
+            (false, false) => Self::Between,
+            (false, true) => Self::Top,
+        }
+    }
+
+    /// The line beside its name.
+    pub fn mark(self) -> &'static str {
+        match self {
+            Self::Alone => "─",
+            Self::Lowest => "┐",
+            Self::Between => "│",
+            Self::Top => "└",
+        }
+    }
+
+    /// The line beside what is listed under its name.
+    pub fn below(self) -> &'static str {
+        match self {
+            Self::Lowest | Self::Between => "│",
+            Self::Alone | Self::Top => " ",
+        }
+    }
+}
+
+/// What a row of the tree draws before its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lead {
+    /// The arms of the splits it is above, outermost first.
+    under: Vec<Arm>,
+    arm: Arm,
+    link: Link,
+}
+
+impl Lead {
+    /// At most `most` arms, its own included. When there are more, those
+    /// nearest the trunk stay and its own does.
+    pub fn drawn(&self, most: usize) -> String {
+        let Self { under, arm, link } = self;
+        let kept = under.len().min(most.saturating_sub(1));
+        let outer = under.iter().take(kept).enumerate().map(|(i, arm)| {
+            let left_out = i + 1 == kept && kept < under.len();
+            [arm.passing(), if left_out { "… " } else { "  " }].concat()
+        });
+        let outer: String = outer.collect();
+        let stem = match link {
+            Link::Alone | Link::Lowest => arm.tee(),
+            Link::Between | Link::Top => arm.passing(),
+        };
+        format!("{outer}{stem}{} ", link.mark())
     }
 }
 
@@ -517,20 +606,41 @@ pub enum Shows {
     WholeStack { through: BranchName },
 }
 
+/// An open branch of a whole stack, and those right under it that aren't
+/// the agent's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub missing: Vec<MissingBranch>,
+    pub branch: OwnedBranch,
+}
+
 /// Open branches on top of each other, and what they have together: the
 /// highest of them against what the lowest sits on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WholeStack {
-    pub lowest: OwnedBranch,
-    pub next: OwnedBranch,
-    pub rest: Vec<OwnedBranch>,
+    pub lowest: Step,
+    pub next: Step,
+    pub rest: Vec<Step>,
     pub range: BranchRange,
 }
 
 impl WholeStack {
-    /// Lowest first.
-    pub fn branches(&self) -> impl Iterator<Item = &OwnedBranch> {
+    fn steps(&self) -> impl Iterator<Item = &Step> {
         [&self.lowest, &self.next].into_iter().chain(&self.rest)
+    }
+
+    /// The agent's branches, lowest first.
+    pub fn branches(&self) -> impl Iterator<Item = &OwnedBranch> {
+        self.steps().map(|step| &step.branch)
+    }
+
+    /// Every branch of it, lowest first.
+    pub fn rungs(&self) -> Vec<Rung> {
+        let rungs = self.steps().flat_map(|step| {
+            let missing = step.missing.iter().cloned().map(Rung::Missing);
+            missing.chain([Rung::Owned(step.branch.clone())])
+        });
+        rungs.collect()
     }
 }
 
@@ -565,14 +675,15 @@ pub enum Heading {
     NoTrunk,
 }
 
-/// One selectable row in `[3] Branches`. Its arms are those of the branches
-/// it is under and its own, outermost first.
+/// One selectable row in `[3] Branches`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchRow {
     /// The trunk, when it is checked out.
     Trunk(OwnedBranch),
-    Branch(OwnedBranch, Vec<Arm>),
-    Missing(MissingBranch, Vec<Arm>),
+    Branch(OwnedBranch, Lead),
+    Missing(MissingBranch, Lead),
+    /// A finished one, without what it was started from.
+    Listed(OwnedBranch),
     /// A folded stack.
     Stack {
         lowest: Rung,
@@ -589,7 +700,7 @@ impl BranchRow {
     /// The agent's branch its keys act on, the lowest of a folded stack.
     pub fn branch(&self) -> Option<&OwnedBranch> {
         match self {
-            Self::Trunk(branch) | Self::Branch(branch, _) => Some(branch),
+            Self::Trunk(branch) | Self::Branch(branch, _) | Self::Listed(branch) => Some(branch),
             Self::Stack { lowest, .. } => lowest.owned(),
             Self::Missing(..) | Self::Finished { .. } => None,
         }
@@ -599,7 +710,7 @@ impl BranchRow {
         match self {
             Self::Missing(missing, _) => Some(&missing.name),
             Self::Stack { lowest, .. } => Some(lowest.name()),
-            Self::Trunk(_) | Self::Branch(..) | Self::Finished { .. } => {
+            Self::Trunk(_) | Self::Branch(..) | Self::Listed(_) | Self::Finished { .. } => {
                 self.branch().map(|b| &b.name)
             }
         }
@@ -977,17 +1088,24 @@ impl BranchTree {
     pub fn whole_stack(&self, name: &BranchName) -> Result<WholeStack, NoStack> {
         let stack = self.stack_holding(name);
         let line = stack.and_then(|stack| stack.line_through(name));
-        let mut open = line
-            .into_iter()
-            .flatten()
-            .filter(|b| b.work == Work::Open)
-            .cloned();
+        let mut missing = Vec::new();
+        let mut open = line.into_iter().flatten().filter_map(|rung| match rung {
+            Rung::Missing(branch) => {
+                missing.push(branch.clone());
+                None
+            }
+            Rung::Owned(branch) => (branch.work == Work::Open).then(|| Step {
+                missing: std::mem::take(&mut missing),
+                branch: branch.clone(),
+            }),
+        });
         let (Some(lowest), Some(next)) = (open.next(), open.next()) else {
             return Err(NoStack::Single);
         };
         let rest: Vec<_> = open.collect();
-        let base = lowest.standing.base.clone().map_err(NoStack::Unbased)?;
-        let head = rest.last().unwrap_or(&next).name.clone();
+        let base = lowest.branch.standing.base.clone();
+        let base = base.map_err(NoStack::Unbased)?;
+        let head = rest.last().unwrap_or(&next).branch.name.clone();
         Ok(WholeStack {
             range: BranchRange { base, head },
             lowest,
@@ -1047,7 +1165,7 @@ impl BranchTree {
             rows.push(BranchRow::Trunk(branch.clone()));
         }
         for (i, stack) in self.stacks.iter().enumerate() {
-            let arm = Arm::split(i, self.stacks.len());
+            let arm = Arm::of(i, self.stacks.len());
             let within = cursor.is_some_and(|name| stack.holds(name));
             let folds_away = overflow == Overflow::Folds && !within;
             match stack.folded() {
@@ -1061,7 +1179,9 @@ impl BranchTree {
                         arm,
                     });
                 }
-                Some(_) | None => stack.rows(&[], arm, &mut rows),
+                Some(_) | None => {
+                    stack.rows(&[], arm, &mut rows);
+                }
             }
         }
         if let Some(count) = NonZeroUsize::new(self.finished.len()) {
@@ -1070,7 +1190,7 @@ impl BranchTree {
             rows.push(BranchRow::Finished { count, fold });
             if fold == Fold::Open {
                 let finished = self.finished.iter().cloned();
-                rows.extend(finished.map(|b| BranchRow::Branch(b, vec![Arm::Listed])));
+                rows.extend(finished.map(BranchRow::Listed));
             }
         }
         let heading = match &self.root {
@@ -1600,24 +1720,6 @@ mod tests {
         assert_eq!((wrong("one"), wrong("two")), (Some("can't compare"), None));
     }
 
-    fn lines(arms: &[Arm]) -> String {
-        let Some((own, under)) = arms.split_last() else {
-            return String::new();
-        };
-        let under = under.iter().map(|arm| match arm {
-            Arm::Split => "│  ",
-            Arm::LastSplit => "   ",
-            Arm::Straight | Arm::Listed => "",
-        });
-        let own = match own {
-            Arm::Split => "├─ ",
-            Arm::LastSplit => "└─ ",
-            Arm::Straight => "",
-            Arm::Listed => "  ",
-        };
-        under.chain([own]).collect()
-    }
-
     /// The rows of `tree` as they are drawn, with `>` on the cursor's.
     fn drawn(list: &BranchList) -> Vec<String> {
         let heading = list.heading.iter().map(|heading| match heading {
@@ -1627,18 +1729,22 @@ mod tests {
         let rows = list.rows.iter().enumerate().map(|(i, row)| {
             let said = match row {
                 BranchRow::Trunk(branch) => branch.name.to_string(),
-                BranchRow::Branch(branch, arms) => {
+                BranchRow::Branch(branch, lead) => {
                     let wrong = branch.wrong().map(|word| format!("  {word}"));
                     format!(
                         "{}{}{}",
-                        lines(arms),
+                        lead.drawn(usize::MAX),
                         branch.name,
                         wrong.unwrap_or_default()
                     )
                 }
-                BranchRow::Missing(missing, arms) => format!("{}({missing})", lines(arms)),
+                BranchRow::Listed(branch) => format!("  {}", branch.name),
+                BranchRow::Missing(missing, lead) => {
+                    format!("{}({missing})", lead.drawn(usize::MAX))
+                }
                 BranchRow::Stack { above, arm, .. } => {
-                    format!("{arm:?} {} +{}", row.name().expect("named"), above.len())
+                    let name = row.name().expect("named");
+                    format!("{}{name} +{}", arm.folded(), above.len())
                 }
                 BranchRow::Finished { count, fold } => format!("{count} finished {fold:?}"),
             };
@@ -1686,12 +1792,12 @@ mod tests {
                 whole(&tree),
                 [
                     "  main",
-                    "  ├─ cache-key",
-                    "  │  cache-store",
-                    "  │  ├─ auth-types",
-                    "  │  │  auth-login",
-                    "> │  └─ forecast-cache",
-                    "  └─ fix-timezone",
+                    "  ├─┐ cache-key",
+                    "  │ └ cache-store",
+                    "  │   ├─┐ auth-types",
+                    "  │   │ └ auth-login",
+                    "> │   └── forecast-cache",
+                    "  └── fix-timezone",
                 ]
             );
         }
@@ -1710,9 +1816,9 @@ mod tests {
                 rows,
                 [
                     "main",
-                    "└─ one",
-                    "   (two was closed and deleted)",
-                    "   three  on deleted"
+                    "└─┐ one",
+                    "  │ (two was closed and deleted)",
+                    "  └ three  on deleted"
                 ],
                 "on {head}"
             );
@@ -1732,11 +1838,11 @@ mod tests {
         let others = HashSet::from([br("two")]);
         let under = [
             "  main",
-            "  └─ (one isn't one of this agent's branches)",
-            "     (two isn't one of this agent's branches)",
-            ">    three",
+            "  └─┐ (one isn't one of this agent's branches)",
+            "    │ (two isn't one of this agent's branches)",
+            ">   └ three",
         ];
-        for (head, rows) in [("one", &["  main", "> └─ one"][..]), ("three", &under)] {
+        for (head, rows) in [("one", &["  main", "> └── one"][..]), ("three", &under)] {
             let tree = BranchTree::build(Some(&br(head)), &[], &refs, &others, &pulls);
             assert_eq!(whole(&tree), rows);
             let names: Vec<_> = tree.branches().iter().map(|b| b.name.as_str()).collect();
@@ -1780,7 +1886,7 @@ mod tests {
         let tree = BranchTree::build(Some(&br("r1")), &created, &refs, &HashSet::new(), &pulls);
         assert_eq!(
             whole(&tree),
-            ["  main", "> ├─ r1", "  └─ r2", "     c2  move"]
+            ["  main", "> ├── r1", "  └─┐ r2", "    └ c2  move"]
         );
         for name in ["r1", "r2", "c2"] {
             assert_eq!(tree.whole_stack(&br(name)), Err(NoStack::Single), "{name}");
@@ -1802,7 +1908,7 @@ mod tests {
             let tree = BranchTree::build(Some(&br(head)), &created, &refs, &HashSet::new(), &pulls);
             let mut names: Vec<_> = tree.branches().iter().map(|b| b.name.as_str()).collect();
             assert!(
-                whole(&tree).iter().any(|row| row.contains("─ a")),
+                whole(&tree).iter().any(|row| row.contains("─┐ a")),
                 "{head}: the first by name is the lowest"
             );
             names.sort_unstable();
@@ -1874,10 +1980,10 @@ mod tests {
             drawn(&list),
             [
                 "  main",
-                "  Split key +1",
-                "> ├─ types",
-                "  │  login",
-                "  └─ zone",
+                "  ├─▸ key +1",
+                "> ├─┐ types",
+                "  │ └ login",
+                "  └── zone",
                 "  3 finished Closed",
             ]
         );
@@ -1901,7 +2007,7 @@ mod tests {
             stacks: HashSet::from([root]),
             ..BranchFolds::default()
         };
-        let folded = ["  main", "> LastSplit develop +3"];
+        let folded = ["  main", "> └─▸ develop +3"];
         let list = tree.list(&folds, Some(&at("b")), Room::Any);
         assert_eq!(drawn(&list), folded);
 
@@ -1940,7 +2046,7 @@ mod tests {
             &HashSet::new(),
             &pulls,
         );
-        assert_eq!(whole(&tree), ["  main", "> └─ fix"]);
+        assert_eq!(whole(&tree), ["  main", "> └── fix"]);
     }
 
     #[test]
@@ -1949,6 +2055,6 @@ mod tests {
         let refs = repo(&["fix", "main"]);
         let created = [br("fix")];
         let tree = BranchTree::build(Some(&br("main")), &created, &refs, &HashSet::new(), &pulls);
-        assert_eq!(whole(&tree), ["> main", "  └─ fix"]);
+        assert_eq!(whole(&tree), ["> main", "  └── fix"]);
     }
 }
