@@ -289,12 +289,9 @@ fn push_assistant<'a>(
             PartKind::Tool => {
                 if let Some(call) = call_of(part, &data, started) {
                     calling |= call.state == CallState::Running;
-                    if call.kind == CallKind::Ask {
-                        let args = data.pointer("/state/input").and_then(Value::as_object);
-                        log.asked(call, parse_questions(args));
-                    } else {
-                        log.called(call);
-                    }
+                    log.called(call, || {
+                        parse_questions(data.pointer("/state/input").and_then(Value::as_object))
+                    });
                 }
             }
             PartKind::Other => {}

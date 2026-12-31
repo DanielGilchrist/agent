@@ -2,7 +2,7 @@
 //! along with the agent.
 
 use super::restart::{Patience, clear};
-use super::{Error, Result, Services};
+use super::{Error, Result, Services, harness_of};
 use crate::conversation::{OwnConversation, also_in};
 use crate::model::{Presence, Running};
 use crate::names::SessionName;
@@ -112,10 +112,7 @@ impl<'a> Background<'a> {
         let Some(record) = svc.store.record(agent.name())? else {
             return Ok(None);
         };
-        let harness = svc
-            .harnesses
-            .get(record.harness())
-            .ok_or_else(|| Error::UnknownHarness(record.harness().clone()))?;
+        let harness = harness_of(svc, &record)?;
         Ok(Some(Self {
             svc,
             harness,

@@ -104,6 +104,15 @@ pub fn home() -> Result<PathBuf, PathError> {
     absolute(home)
 }
 
+/// The XDG base directory `variable` names, else `under_home`. A relative one
+/// is ignored.
+pub fn base_dir(variable: &str, under_home: &str) -> Result<PathBuf, PathError> {
+    let named = std::env::var_os(variable).map(PathBuf::from);
+    named
+        .filter(|dir| dir.is_absolute())
+        .map_or_else(|| Ok(home()?.join(under_home)), Ok)
+}
+
 fn absolute(path: PathBuf) -> Result<PathBuf, PathError> {
     if path.is_absolute() {
         Ok(path)

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use agent_core::command;
 use agent_core::names::SessionName;
+use agent_core::theme::TerminalColours;
 use nix::unistd::Uid;
 
 /// A variable the spawner may have, which would mislead the program about
@@ -168,12 +169,11 @@ impl ChildEnvironment {
             set.push((AUTH_SOCK, path.clone().into_os_string()));
         }
         let own: Vec<&str> = set.iter().map(|(name, _)| *name).collect();
+        let colours = TerminalColours::variable_names();
         let kept = self.inherited.into_iter().filter(|(name, _)| {
             name.to_str().is_none_or(|name| {
                 name != AUTH_SOCK
-                    && name != agent_core::command::variable("FOREGROUND")
-                    && name != agent_core::command::variable("BACKGROUND")
-                    && name != agent_core::command::variable("PALETTE")
+                    && !colours.iter().any(|colour| colour == name)
                     && !DENIED.iter().any(|denied| denied.matches(name))
                     && !own.contains(&name)
             })

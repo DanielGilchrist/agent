@@ -2,7 +2,7 @@ use std::io::{IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
-use agent_core::theme::Rgb;
+use agent_core::theme::{Rgb, TerminalColours};
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
@@ -29,8 +29,7 @@ impl Graphics {
 /// (`OSC 4`), and inline graphics support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TerminalProbe {
-    pub colours: Option<(Rgb, Rgb)>,
-    pub palette: Option<[Rgb; 16]>,
+    pub colours: Option<TerminalColours>,
     pub graphics: Graphics,
 }
 
@@ -41,42 +40,35 @@ pub fn probe_terminal(no_color: bool) -> TerminalProbe {
     if no_color {
         return TerminalProbe::default();
     }
+    let unasked = || TerminalProbe {
+        colours: None,
+        graphics: env_graphics(),
+    };
     let stdin = std::io::stdin();
     if !stdin.is_terminal() || !std::io::stdout().is_terminal() {
-        return TerminalProbe {
-            colours: None,
-            palette: None,
-            graphics: env_graphics(),
-        };
+        return unasked();
     }
     if crossterm::terminal::enable_raw_mode().is_err() {
-        return TerminalProbe {
-            colours: None,
-            palette: None,
-            graphics: env_graphics(),
-        };
+        return unasked();
     }
     let reply = probe_raw();
     let _ = crossterm::terminal::disable_raw_mode();
     let colours = match (answer(&reply, b"10"), answer(&reply, b"11")) {
-        (Some(foreground), Some(background)) => Some((foreground, background)),
+        (Some(foreground), Some(background)) => Some(TerminalColours {
+            foreground,
+            background,
+            palette: parse_palette(&reply),
+        }),
         _ => None,
     };
-    let palette = parse_palette(&reply);
     let graphics = resolve_graphics(&reply, env_graphics());
-    TerminalProbe {
-        colours,
-        palette,
-        graphics,
-    }
+    TerminalProbe { colours, graphics }
 }
 
 /// The terminal's default foreground, background, and 16-colour ANSI palette.
-pub fn reported() -> Option<(Rgb, Rgb, Option<[Rgb; 16]>)> {
+pub fn reported() -> Option<TerminalColours> {
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
-    let probe = probe_terminal(no_color);
-    let (foreground, background) = probe.colours?;
-    Some((foreground, background, probe.palette))
+    probe_terminal(no_color).colours
 }
 
 fn env_graphics() -> Graphics {
