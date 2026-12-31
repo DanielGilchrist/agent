@@ -23,7 +23,7 @@ use crate::output::tail_bytes;
 use crate::settings::{Word, expand_dirs};
 use crate::shared::{
     NonEmpty, SafeId, bracketed_paste, clip, db_read_to, failure, finished, first_question,
-    permission_question, reported, sqlite_query_json, stopped, write_atomic,
+    permission_question, reported, sqlite_query_json, stopped, write_scratch_file,
 };
 use crate::{LONG, SNIPPET};
 
@@ -183,10 +183,11 @@ impl OpenCode {
         target_session: &SafeId,
     ) -> io::Result<PathBuf> {
         let dir = scratch.join(PLUGIN_DIR_NAME);
-        std::fs::create_dir_all(&dir)?;
         let parents = self.known_parents();
-        write_atomic(
-            &dir.join("index.js"),
+        write_scratch_file(
+            scratch,
+            PLUGIN_DIR_NAME,
+            "index.js",
             plugin_js(report, session, target_session.as_str(), &parents).as_bytes(),
         )?;
         Ok(dir)

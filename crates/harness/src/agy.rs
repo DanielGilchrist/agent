@@ -23,7 +23,7 @@ use crate::output::{Refusal, tail_regular};
 use crate::settings::{Word, expand_dirs};
 use crate::shared::{
     SafeId, bracketed_paste, clip, db_read_to, failure, first_question, hook_command, lost_note,
-    reported, sqlite_query_json, sqlite_query_text, write_atomic,
+    reported, sqlite_query_json, sqlite_query_text, write_scratch_file,
 };
 use crate::{LONG, SNIPPET};
 
@@ -190,10 +190,9 @@ impl Agy {
 
     fn write_hooks_dir(scratch: &Path, report: &Path, session: &str) -> io::Result<PathBuf> {
         let hook_dir = scratch.join(HOOK_DIR_NAME);
-        let agents_dir = hook_dir.join(".agents");
-        std::fs::create_dir_all(&agents_dir)?;
+        let agents_dir = format!("{HOOK_DIR_NAME}/.agents");
         let content = hooks_json(report, session);
-        write_atomic(&agents_dir.join("hooks.json"), content.as_bytes())?;
+        write_scratch_file(scratch, &agents_dir, "hooks.json", content.as_bytes())?;
         Ok(hook_dir)
     }
 
