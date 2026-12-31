@@ -17,12 +17,14 @@ use agent_core::ports::{
     Added, Base, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change,
     ChangeKind, CheckState, Checkout, Checks, ChecksRollup, Compared, DiffBase, Edit, Fetch,
     FileDiff, FileState, Forge, HeadSince, Lines, ListError, LocalBranch, Maturity, Partial,
-    PullCheck, PullChecks, PullRequestHead, PullRequestState, RemoteBranch, RepoWorktrees, Rest,
-    ReviewDecision, ReviewThread, TrackedState, Trunk, Uncommitted, Unlisted, Vcs, WorktreeFacts,
-    WorktreeStart, reviewed_pull_request,
+    PullCheck, PullChecks, PullRequestHead, PullRequestState, RangeFiles, RemoteBranch,
+    RepoWorktrees, Rest, ReviewDecision, ReviewThread, TrackedState, Trunk, Uncommitted, Unlisted,
+    Vcs, WorktreeFacts, WorktreeStart, reviewed_pull_request,
 };
 use agent_core::process::{self, Capped, CommandError};
-use agent_core::revision::{BaseRef, BranchBase, BranchRange, Commit, CommitSha, DiffRange};
+use agent_core::revision::{
+    BaseRef, BranchBase, BranchRange, Commit, CommitSha, DiffRange, ReadRange,
+};
 use serde_json::Value;
 
 #[cfg(test)]
@@ -1022,18 +1024,14 @@ fn parse_branches(cmd: &Command, refs: &str) -> Result<Branches, CommandError> {
 
 const REF_FORMAT: &str = "--format=%(objectname) %(refname)";
 
-/// The command that shows `range` as a diff written in `format`.
-fn range_diff(dir: &Path, range: &DiffRange, format: &[&str]) -> Result<Command, CommandError> {
+/// The command that shows what was `read` as a diff written in `format`.
+fn range_diff(dir: &Path, read: &ReadRange, format: &[&str]) -> Command {
     let mut cmd = literal_git(dir);
-    match range {
+    match read.range() {
         DiffRange::Branch(BranchRange { base, head }) => cmd
             .args(["diff", "--no-renames", "--no-ext-diff"])
             .args(format)
-            .arg(format!(
-                "{}...{}",
-                base_ref(&Git::nearest(dir, base, head)?),
-                local_ref(head)
-            )),
+            .arg(format!("{}...{}", base_ref(base), local_ref(head))),
         DiffRange::Commit(sha) => cmd
             .args(["diff-tree", "--root", "--no-commit-id", "-r"])
             .args([
@@ -1045,7 +1043,7 @@ fn range_diff(dir: &Path, range: &DiffRange, format: &[&str]) -> Result<Command,
             .arg(sha.as_str()),
     };
     cmd.arg("--");
-    Ok(cmd)
+    cmd
 }
 
 /// `git log` output in the format [`Git::log`] asks for.
@@ -1758,8 +1756,8 @@ impl Vcs for Git {
         sha: &CommitSha,
     ) -> Result<Vec<(Change, FileDiff)>, CommandError> {
         let worktree = checkout.path();
-        let commit = DiffRange::Commit(sha.clone());
-        let mut cmd = range_diff(worktree, &commit, &["--patch", "--no-color"])?;
+        let commit = ReadRange::found(DiffRange::Commit(sha.clone()));
+        let mut cmd = range_diff(worktree, &commit, &["--patch", "--no-color"]);
         match process::output_capped(&mut cmd, DIFF_TIMEOUT, DIFF_BYTES * 4)? {
             Capped::Whole(out) if !out.status.success() => Err(process::failed(&cmd, &out)),
             Capped::Whole(out) => Ok(split_commit(&String::from_utf8_lossy(&out.stdout), false)),
@@ -1842,21 +1840,29 @@ impl Vcs for Git {
         &self,
         repo: &RepoRoot,
         range: &DiffRange,
-    ) -> Result<Vec<Change>, CommandError> {
-        let out = process::run(&mut range_diff(repo.path(), range, &["--numstat", "-z"])?)?;
-        Ok(parse_numstat(&out))
+    ) -> Result<RangeFiles, CommandError> {
+        let read = ReadRange::found(match range {
+            DiffRange::Branch(BranchRange { base, head }) => DiffRange::Branch(BranchRange {
+                base: Self::nearest(repo.path(), base, head)?,
+                head: head.clone(),
+            }),
+            DiffRange::Commit(_) => range.clone(),
+        });
+        let out = process::run(&mut range_diff(repo.path(), &read, &["--numstat", "-z"]))?;
+        let files = parse_numstat(&out);
+        Ok(RangeFiles { read, files })
     }
 
     fn range_file_diff(
         &self,
         repo: &RepoRoot,
-        range: &DiffRange,
+        read: &ReadRange,
         change: &Change,
     ) -> Result<FileDiff, CommandError> {
         if change.lines() == Lines::Binary {
             return Ok(FileDiff::Binary { bytes: None });
         }
-        let mut cmd = range_diff(repo.path(), range, &["--patch", "--no-color"])?;
+        let mut cmd = range_diff(repo.path(), read, &["--patch", "--no-color"]);
         cmd.arg(&change.path);
         run_capped_diff(&mut cmd, false, || FileDiff::Binary { bytes: None })
     }
@@ -4021,12 +4027,12 @@ mod tests {
     }
 
     fn paths_in(repo: &RepoRoot, range: &DiffRange) -> Vec<PathBuf> {
-        let changes = Git.range_changes(repo, range).expect("reads");
-        changes.into_iter().map(|c| c.path).collect()
+        let read = Git.range_changes(repo, range).expect("reads");
+        read.files.into_iter().map(|c| c.path).collect()
     }
 
-    fn lines_of(repo: &RepoRoot, range: &DiffRange, change: &Change) -> Vec<String> {
-        match Git.range_file_diff(repo, range, change).expect("reads") {
+    fn lines_of(repo: &RepoRoot, read: &ReadRange, change: &Change) -> Vec<String> {
+        match Git.range_file_diff(repo, read, change).expect("reads") {
             FileDiff::Text { lines, .. } => lines,
             FileDiff::Binary { .. } => panic!("expected text"),
         }
@@ -4044,17 +4050,14 @@ mod tests {
         let (_tmp, origin, _) = clone_with(&[("a.txt", "hello\n")]);
         let repo = RepoRoot::new(origin.clone()).expect("absolute");
         let root = DiffRange::Commit(head_sha(&origin));
-        let files = Git.range_changes(&repo, &root).expect("reads");
+        let RangeFiles { read, files } = Git.range_changes(&repo, &root).expect("reads");
         assert_eq!(paths_in(&repo, &root), [Path::new("a.txt")]);
-        assert_eq!(lines_of(&repo, &root, &files[0])[1..], ["+hello"]);
+        assert_eq!(lines_of(&repo, &read, &files[0])[1..], ["+hello"]);
 
         let second = DiffRange::Commit(commit_file(&origin, "a.txt", "hello\nworld\n"));
-        let files = Git.range_changes(&repo, &second).expect("reads");
+        let RangeFiles { read, files } = Git.range_changes(&repo, &second).expect("reads");
         assert_eq!(paths_in(&repo, &second), [Path::new("a.txt")]);
-        assert_eq!(
-            lines_of(&repo, &second, &files[0])[1..],
-            [" hello", "+world"]
-        );
+        assert_eq!(lines_of(&repo, &read, &files[0])[1..], [" hello", "+world"]);
     }
 
     #[test]
@@ -4068,9 +4071,9 @@ mod tests {
         let sha = head_sha(&work);
         let repo = RepoRoot::new(work.clone()).expect("absolute");
         let merge = DiffRange::Commit(sha.clone());
-        let files = Git.range_changes(&repo, &merge).expect("reads");
+        let RangeFiles { read, files } = Git.range_changes(&repo, &merge).expect("reads");
         assert_eq!(paths_in(&repo, &merge), [Path::new("side.txt")]);
-        assert_eq!(lines_of(&repo, &merge, &files[0])[1..], ["+side"]);
+        assert_eq!(lines_of(&repo, &read, &files[0])[1..], ["+side"]);
         let whole = Git.commit_diff(&at(&work), &sha).expect("reads");
         let whole: Vec<_> = whole.iter().map(|(c, _)| c.path.as_path()).collect();
         assert_eq!(whole, [Path::new("side.txt")]);
@@ -4093,12 +4096,15 @@ mod tests {
         let repo = RepoRoot::new(work.clone()).expect("absolute");
         let whole = Git.commit_diff(&at(&work), &sha).expect("reads");
         let range = DiffRange::Commit(sha);
-        let listed = Git.range_changes(&repo, &range).expect("reads");
+        let RangeFiles {
+            read,
+            files: listed,
+        } = Git.range_changes(&repo, &range).expect("reads");
         let changes: Vec<Change> = whole.iter().map(|(change, _)| change.clone()).collect();
         assert_eq!(changes, listed);
         assert_eq!(listed.len(), 2);
         for (change, diff) in &whole {
-            let alone = Git.range_file_diff(&repo, &range, change).expect("reads");
+            let alone = Git.range_file_diff(&repo, &read, change).expect("reads");
             assert_eq!(diff, &alone, "{change:?}");
         }
     }
@@ -4381,8 +4387,12 @@ mod tests {
             assert_eq!(log.base.as_ref(), facts.compared.base());
             let listed: Vec<_> = log.commits.iter().map(|c| c.subject.clone()).collect();
             assert_eq!(subjects(&work, &facts.compared), listed);
-            let files = paths_in(&repo, &DiffRange::Branch(range.clone()));
+            let asked = DiffRange::Branch(range.clone());
+            let RangeFiles { read, files } = Git.range_changes(&repo, &asked).expect("reads");
+            let base = facts.compared.base().expect("a base").clone();
+            assert_eq!(*read.range(), DiffRange::Branch(on(base, "top")));
             assert_eq!(facts.changed.len(), files.len());
+            assert_eq!(lines_of(&repo, &read, &files[0])[1..], ["+one"]);
             (facts.compared.base().cloned(), listed)
         };
         run_git(&work, &["checkout", "-q", "mid"]);
@@ -4434,12 +4444,12 @@ mod tests {
         let repo = RepoRoot::new(work.clone()).expect("absolute");
         let main = BranchBase::from(&local_branch("main", "a1"));
         let range = DiffRange::Branch(on(main.clone(), "fix"));
-        let files = Git.range_changes(&repo, &range).expect("reads");
+        let RangeFiles { read, files } = Git.range_changes(&repo, &range).expect("reads");
         let odd = files
             .iter()
             .find(|c| c.path == Path::new("[ab].rs"))
             .expect("listed");
-        assert_eq!(lines_of(&repo, &range, odd)[1..], ["+pattern"]);
+        assert_eq!(lines_of(&repo, &read, odd)[1..], ["+pattern"]);
         let FileDiff::Text { lines, .. } = Git
             .file_diff(&at(&work), odd, &DiffBase::Fork(main))
             .expect("reads")

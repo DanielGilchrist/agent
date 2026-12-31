@@ -271,12 +271,6 @@ impl Standing {
         let said = matches!(&self.lost, Some(lost) if lost.how == How::Unfetched);
         self.base.as_ref().err().filter(|_| !said)
     }
-
-    pub fn has_to_move(&self) -> bool {
-        self.lost
-            .as_ref()
-            .is_some_and(|lost| matches!(lost.how, How::MergedAndDeleted { .. }))
-    }
 }
 
 /// One branch owned by (or chained into the stack of) an agent.
@@ -966,6 +960,12 @@ impl BranchTree {
 
     fn stack_holding(&self, name: &BranchName) -> Option<&Node> {
         self.stacks.iter().find(|stack| stack.holds(name))
+    }
+
+    /// The agent's branches in the stack `name` is in, itself included.
+    pub fn stack_of(&self, name: &BranchName) -> Vec<&OwnedBranch> {
+        self.stack_holding(name)
+            .map_or_else(Vec::new, Node::branches)
     }
 
     pub fn same_stack(&self, one: &BranchName, other: &BranchName) -> bool {

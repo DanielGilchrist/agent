@@ -2,7 +2,7 @@
 //! loaded off the UI thread, a cache of the last few, and the scroll
 //! position of the one on screen.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use agent_core::model::RepoKey;
 use agent_core::names::{BranchName, SessionName};
 use agent_core::paths::RepoRoot;
 use agent_core::ports::{BranchLog, Change, Compared, DiffBase, FileDiff};
-use agent_core::revision::{BranchRange, Commit, CommitSha, DiffRange};
+use agent_core::revision::{BranchRange, Commit, CommitSha, DiffRange, ReadRange};
 use ratatui::text::Line;
 
 use crate::branches::{MissingBranch, Unbased, WholeStack};
@@ -45,16 +45,37 @@ pub struct DiffKey {
     pub epoch: FactsEpoch,
 }
 
-/// A folder in [3]: the files under it from the git facts, in the tree's
-/// order, and what their diffs are read against. A newer epoch of the
-/// facts is another document.
+/// A folder in [3]: the files under it in the tree's order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderKey {
     pub name: SessionName,
     pub path: PathBuf,
     pub files: Vec<Change>,
-    pub base: DiffBase,
-    pub epoch: FactsEpoch,
+    pub of: FolderOf,
+}
+
+/// What the diffs of a folder's files are read from. A newer epoch of the
+/// facts, or a branch that moved, is another document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderOf {
+    Checkout {
+        base: DiffBase,
+        epoch: FactsEpoch,
+    },
+    Range {
+        repo: RepoRoot,
+        read: ReadRange,
+        tips: Tips,
+    },
+}
+
+impl FolderKey {
+    pub fn range(&self) -> Option<&DiffRange> {
+        match &self.of {
+            FolderOf::Checkout { .. } => None,
+            FolderOf::Range { read, .. } => Some(read.range()),
+        }
+    }
 }
 
 /// Files of a folder whose diffs are read, at most.
@@ -138,7 +159,7 @@ pub struct CommitKey {
 pub struct RangeDiffKey {
     pub agent: SessionName,
     pub repo: RepoRoot,
-    pub range: DiffRange,
+    pub read: ReadRange,
     pub tips: Tips,
     pub change: Change,
 }
@@ -174,23 +195,29 @@ pub enum Key {
 /// the same slot replaces an older one that hasn't started.
 pub type Slot = (SessionName, Option<PathBuf>);
 
+fn in_range(range: &DiffRange, path: &Path) -> PathBuf {
+    PathBuf::from(format!("range:{range}:{}", path.display()))
+}
+
 impl Key {
     pub fn slot(&self) -> Slot {
         match self {
             Self::Diff(key) => (key.name.clone(), Some(key.change.path.clone())),
             Self::Branch(key) => (key.name.clone(), None),
-            Self::Folder(key) => (key.name.clone(), Some(key.path.clone())),
+            Self::Folder(key) => {
+                let path = match key.range() {
+                    Some(range) => in_range(range, &key.path),
+                    None => key.path.clone(),
+                };
+                (key.name.clone(), Some(path))
+            }
             Self::Commit(key) => (
                 key.name.clone(),
                 Some(PathBuf::from(format!("commit:{}", key.commit.sha))),
             ),
             Self::RangeDiff(key) => (
                 key.agent.clone(),
-                Some(PathBuf::from(format!(
-                    "range:{}:{}",
-                    key.range,
-                    key.change.path.display()
-                ))),
+                Some(in_range(key.read.range(), &key.change.path)),
             ),
             Self::RangeBranch(key) => (
                 key.agent.clone(),
@@ -283,7 +310,7 @@ pub enum Hover {
 enum Item {
     File(SessionName, PathBuf),
     Branch(SessionName),
-    Folder(SessionName, PathBuf),
+    Folder(SessionName, Option<DiffRange>, PathBuf),
     Commit(SessionName, CommitSha),
     RangeFile(SessionName, DiffRange, PathBuf),
     RangeBranch(SessionName, BranchRange),
@@ -301,11 +328,13 @@ impl Hover {
         match self {
             Self::Diff(key) => Item::File(key.name.clone(), key.change.path.clone()),
             Self::Branch(key) => Item::Branch(key.name.clone()),
-            Self::Folder(key) => Item::Folder(key.name.clone(), key.path.clone()),
+            Self::Folder(key) => {
+                Item::Folder(key.name.clone(), key.range().cloned(), key.path.clone())
+            }
             Self::Commit(key) => Item::Commit(key.name.clone(), key.commit.sha.clone()),
             Self::RangeDiff(key) => Item::RangeFile(
                 key.agent.clone(),
-                key.range.clone(),
+                key.read.range().clone(),
                 key.change.path.clone(),
             ),
             Self::RangeBranch(key) => Item::RangeBranch(key.agent.clone(), key.range.clone()),
@@ -547,27 +576,30 @@ impl Documents {
         }
     }
 
-    /// Diffs of `files` already read in this base and facts epoch, to
-    /// reuse in a folder's.
-    pub fn cached_diffs(
-        &self,
-        name: &SessionName,
-        base: &DiffBase,
-        epoch: FactsEpoch,
-        files: &[Change],
-    ) -> Vec<(PathBuf, FileDiff)> {
+    /// Diffs of `folder`'s files already read from what it is of.
+    pub fn cached_diffs(&self, folder: &FolderKey) -> Vec<(PathBuf, FileDiff)> {
         self.cache
             .iter()
-            .filter_map(|e| match (&e.key, e.loaded.as_ref()) {
-                (Key::Diff(key), Ok(Doc::Diff(diff)))
-                    if key.name == *name && key.base == *base && key.epoch == epoch =>
-                {
-                    files
-                        .iter()
-                        .any(|c| c.path == key.change.path && c.kind == key.change.kind)
-                        .then(|| (key.change.path.clone(), diff.clone()))
-                }
-                _ => None,
+            .filter_map(|e| {
+                let Ok(Doc::Diff(diff)) = e.loaded.as_ref() else {
+                    return None;
+                };
+                let (name, change, same) = match (&e.key, &folder.of) {
+                    (Key::Diff(key), FolderOf::Checkout { base, epoch }) => (
+                        &key.name,
+                        &key.change,
+                        key.base == *base && key.epoch == *epoch,
+                    ),
+                    (Key::RangeDiff(key), FolderOf::Range { repo, read, tips }) => (
+                        &key.agent,
+                        &key.change,
+                        key.repo == *repo && key.read == *read && key.tips == *tips,
+                    ),
+                    _ => return None,
+                };
+                let listed = |c: &Change| c.path == change.path && c.kind == change.kind;
+                (same && *name == folder.name && folder.files.iter().any(listed))
+                    .then(|| (change.path.clone(), diff.clone()))
             })
             .collect()
     }
@@ -1074,39 +1106,56 @@ mod tests {
     }
 
     #[test]
-    fn cached_file_diffs_are_offered_only_for_the_same_base_epoch_and_counts() {
+    fn cached_file_diffs_are_offered_only_for_what_the_folder_is_of_and_the_same_counts() {
         let mut docs = Documents::default();
-        let k = key("d/a", 1);
         let t0 = Instant::now();
-        docs.settle(Some(&Hover::Diff(k.clone())), t0);
-        let due = docs.due(t0 + REST).expect("due");
-        docs.loaded(&due, Ok(diff("a")), t0);
-        let files = [change("d/a")];
-        let name = k.name.clone();
-        assert_eq!(
-            docs.cached_diffs(&name, &fork(), FactsEpoch::ORIGIN, &files)
-                .len(),
-            1
-        );
-        assert_eq!(
-            docs.cached_diffs(&name, &DiffBase::Head, FactsEpoch::ORIGIN, &files),
-            []
-        );
-        assert_eq!(
-            docs.cached_diffs(&name, &fork(), FactsEpoch::ORIGIN.next(), &files),
-            []
-        );
-        let changed = [Change::tracked(
-            "d/a",
-            Lines::Counted {
-                added: 2,
-                removed: 0,
-            },
-            TrackedState::Committed,
-        )];
-        assert_eq!(
-            docs.cached_diffs(&name, &fork(), FactsEpoch::ORIGIN, &changed),
-            []
-        );
+        let edited = key("d/a", 1);
+        let repo = RepoRoot::new("/r".into()).expect("absolute");
+        let of_commit = |sha| ReadRange::found(DiffRange::Commit(agent_core::testing::sha(sha)));
+        let committed = RangeDiffKey {
+            agent: edited.name.clone(),
+            repo: repo.clone(),
+            read: of_commit("a1"),
+            tips: Tips::default(),
+            change: change("d/a"),
+        };
+        for (hover, says) in [
+            (Hover::Diff(edited.clone()), "edited"),
+            (Hover::RangeDiff(committed), "committed"),
+        ] {
+            docs.settle(Some(&hover), t0);
+            let due = docs.due(t0 + REST).expect("due");
+            docs.loaded(&due, Ok(diff(says)), t0);
+        }
+        let checkout = |base, epoch| FolderOf::Checkout { base, epoch };
+        let range = |sha| FolderOf::Range {
+            repo: repo.clone(),
+            read: of_commit(sha),
+            tips: Tips::default(),
+        };
+        let now = FactsEpoch::ORIGIN;
+        for (of, added, says) in [
+            (checkout(fork(), now), 1, Some("edited")),
+            (checkout(DiffBase::Head, now), 1, None),
+            (checkout(fork(), now.next()), 1, None),
+            (checkout(fork(), now), 2, None),
+            (range("a1"), 1, Some("committed")),
+            (range("b2"), 1, None),
+        ] {
+            let folder = FolderKey {
+                name: edited.name.clone(),
+                path: "d".into(),
+                files: vec![key("d/a", added).change],
+                of,
+            };
+            let found = docs
+                .cached_diffs(&folder)
+                .into_iter()
+                .map(|(_, d)| Doc::Diff(d));
+            assert_eq!(
+                found.collect::<Vec<_>>(),
+                says.map(diff).into_iter().collect::<Vec<_>>()
+            );
+        }
     }
 }

@@ -121,6 +121,21 @@ pub enum DiffRange {
     Commit(CommitSha),
 }
 
+/// A range as it was read: the base of a branch is the one that was used.
+/// Only [`Vcs`](crate::ports::Vcs) implementations should construct one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadRange(DiffRange);
+
+impl ReadRange {
+    pub fn found(range: DiffRange) -> Self {
+        Self(range)
+    }
+
+    pub fn range(&self) -> &DiffRange {
+        &self.0
+    }
+}
+
 impl fmt::Display for DiffRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

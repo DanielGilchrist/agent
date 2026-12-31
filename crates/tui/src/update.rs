@@ -23,8 +23,8 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
-    ActivityDetail, Change, CheckState, ClientId, Edit, FileState, Listing, LocalBranch, Log,
-    Observation, Probe, PullChecks, ReadTo, TitleRead, TranscriptStamp, Unlisted,
+    ActivityDetail, CheckState, ClientId, Edit, FileState, Listing, LocalBranch, Log, Observation,
+    Probe, PullChecks, RangeFiles, ReadTo, TitleRead, TranscriptStamp, Unlisted,
 };
 use agent_core::revision::{Commit, DiffRange};
 use agent_core::several::Several;
@@ -1946,10 +1946,7 @@ fn read_document(m: &mut Model) -> Option<Effect> {
     let due = m.docs.due(m.clock.mono())?;
     debug_assert_eq!(due, key);
     let reuse = match &due {
-        Key::Folder(folder) => {
-            m.docs
-                .cached_diffs(&folder.name, &folder.base, folder.epoch, &folder.files)
-        }
+        Key::Folder(folder) => m.docs.cached_diffs(folder),
         Key::Diff(_)
         | Key::Branch(_)
         | Key::Commit(_)
@@ -2590,7 +2587,8 @@ pub fn commit_rev(m: &Model) -> Option<crate::review::Rev> {
         Some(crate::document::Hover::Commit(key)) => {
             Some(crate::review::Rev::Commit(key.commit.sha))
         }
-        Some(crate::document::Hover::RangeDiff(key)) => Some(key.range.into()),
+        Some(crate::document::Hover::RangeDiff(key)) => Some(key.read.range().clone().into()),
+        Some(crate::document::Hover::Folder(key)) => key.range().cloned().map(Into::into),
         _ => None,
     }
 }
@@ -5174,7 +5172,7 @@ fn on_range_changes(
     name: &SessionName,
     range: &DiffRange,
     tips: Tips,
-    result: Result<Vec<Change>, Cause>,
+    result: Result<RangeFiles, Cause>,
 ) {
     let at = m.clock.mono();
     let Some(tracked) = m.agents.get_mut(name) else {
@@ -10841,11 +10839,12 @@ mod tests {
             assert_ne!(m.hovered_document().expect("a diff").0, diff, "{moved}");
             update(&mut m, key(KeyCode::Esc));
             assert_ne!(m.hovered_document().expect("a log").0, log, "{moved}");
+            let files = vec![crate::fixtures::modified("src/child.rs")];
             let answer = Msg::RangeChanges {
                 name: name("obs-layout-4"),
-                range,
+                range: range.clone(),
                 tips,
-                result: Ok(vec![crate::fixtures::modified("src/child.rs")]),
+                result: Ok(crate::fixtures::range_files(range, files)),
             };
             update(&mut m, answer);
         }
@@ -11541,6 +11540,9 @@ mod tests {
                 "feature-child".parse().expect("valid")
             ))
         );
+        let sit = crate::keymap::Situation::of(&m);
+        let hints = crate::keymap::footer(&sit, &crate::keymap::Spelling::default());
+        assert!(hints.iter().all(|hint| hint.keys != "e"), "it says why not");
         let on_e = update(&mut m, key(KeyCode::Char('e')));
         assert!(on_e.into_iter().all(|e| !matches!(e, Effect::Edit(_))));
         assert_eq!(
@@ -11596,15 +11598,15 @@ mod tests {
         assert!(matches!(
             m.changes_drill(),
             Some(ChangesDrill::Commit {
-                sha: of,
+                commit: of,
                 return_row: 1,
                 ..
-            }) if *of == sha("1111111")
+            }) if of.sha == sha("1111111")
         ));
         assert!(matches!(
             m.hover(),
             Some(crate::document::Hover::RangeDiff(k))
-                if k.range == DiffRange::Commit(sha("1111111"))
+                if *k.read.range() == DiffRange::Commit(sha("1111111"))
                     && k.change.path == std::path::Path::new("src/deleted.rs")
         ));
         // `e` refuses because src/deleted.rs is marked deleted.

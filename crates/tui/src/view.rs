@@ -560,7 +560,11 @@ fn selected_tab() -> Style {
 /// The selected tab of any other panel. Its title is drawn over a DIM border,
 /// so the dimming is taken off.
 fn selected_tab_elsewhere() -> Style {
-    bold().fg(Color::Reset).remove_modifier(Modifier::DIM)
+    title_text().patch(bold())
+}
+
+fn title_text() -> Style {
+    Style::new().fg(Color::Reset).remove_modifier(Modifier::DIM)
 }
 
 /// Starts from the default colour, since a title is drawn over its border,

@@ -8,10 +8,10 @@ use agent_core::model::{Head, RepoKey};
 use agent_core::names::{BranchName, CarriageReturn, SessionName, clean};
 use agent_core::ports::{
     Added, BranchLog, BranchPullRequest, Change, CheckState, CommandOutput, Compared, Count, Cut,
-    Edit, FileDiff, FileState, Lines, Maturity, PullCheck, PullChecks, PullRequestState,
+    DiffStat, Edit, FileDiff, FileState, Maturity, PullCheck, PullChecks, PullRequestState,
     ReviewThread,
 };
-use agent_core::revision::{BranchBase, DiffRange};
+use agent_core::revision::{BranchBase, BranchRange, DiffRange, ReadRange};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -508,11 +508,14 @@ fn range_branch_body(m: &Model, hover: &RangeBranchKey, columns: usize) -> Body 
 fn whole_stack_body(m: &Model, key: &StackKey, columns: usize) -> Body {
     let range = &key.stack.range;
     let count = key.stack.branches().count();
-    let base = base_name(&range.base, range.head.as_str());
+    let read = m.range_read(&key.agent, &DiffRange::Branch(range.clone()));
+    let files = read.and_then(RangeRead::files);
+    let base = files.and_then(|files| read_against(&files.read));
+    let against = base.map_or_else(String::new, |base| format!(" vs {base}"));
     let title = vec![
         Span::raw("[0] "),
         Span::styled("Whole stack", bold()),
-        Span::styled(format!(" · {count} branches vs {base}"), dim()),
+        Span::styled(format!(" · {count} branches{against}"), dim()),
     ];
     let mut rows = Vec::new();
     for branch in key.stack.branches() {
@@ -540,13 +543,8 @@ fn whole_stack_body(m: &Model, key: &StackKey, columns: usize) -> Body {
         rows.extend(wrapped.map(|said| Line::raw(format!("     {said}"))));
         rows.push(Line::raw(""));
     }
-    let range = DiffRange::Branch(range.clone());
-    let read = m
-        .tracked(&key.agent)
-        .and_then(|t| t.range_changes.get(&range));
-    let files = read.and_then(RangeRead::files);
     let why = read.and_then(RangeRead::why);
-    rows.extend(files.map_or_default(|files| combined_rows(count, files, columns)));
+    rows.extend(files.map_or_default(|read| combined_rows(count, &read.files, columns)));
     rows.extend(why.map(|why| failure_row(&why.first_line(m), columns.saturating_sub(1))));
     Body {
         loading: files.is_none() && why.is_none(),
@@ -599,8 +597,8 @@ fn combined_rows(branches: usize, files: &[Change], columns: usize) -> Vec<Line<
         row.extend(count);
         rows.push(Line::from(row));
     }
-    let s = if files.len() == 1 { "" } else { "s" };
-    rows.push(Line::styled(format!(" {} file{s}", files.len()), dim()));
+    let count = log::plural(files.len(), "file", "files");
+    rows.push(Line::styled(format!(" {count}"), dim()));
     rows
 }
 
@@ -677,17 +675,7 @@ fn folder_body(m: &Model, hover: &FolderKey, columns: usize, budget: usize) -> B
         }
         Resolved::Missing => Rows::Built(folder_rows(m, hover, None, columns).0),
     };
-    let (mut added, mut removed) = (0, 0);
-    for change in &hover.files {
-        if let Lines::Counted {
-            added: a,
-            removed: r,
-        } = change.lines()
-        {
-            added += a;
-            removed += r;
-        }
-    }
+    let total = DiffStat::of(&hover.files);
     let mut title = vec![
         Span::raw("[0] "),
         Span::styled(
@@ -697,16 +685,14 @@ fn folder_body(m: &Model, hover: &FolderKey, columns: usize, budget: usize) -> B
             ),
             bold(),
         ),
-        Span::styled(format!(" {} files", hover.files.len()), dim()),
+        Span::styled(
+            format!(" {}", log::plural(total.files, "file", "files")),
+            dim(),
+        ),
     ];
-    for (count, text, style) in [
-        (added, format!(" +{added}"), success()),
-        (removed, format!(" −{removed}"), error()),
-    ] {
-        if count > 0 {
-            title.push(Span::styled(text, style));
-        }
-    }
+    let counts = count_spans(total.count());
+    title.extend((!counts.is_empty()).then(|| Span::raw(" ")));
+    title.extend(counts);
     Body {
         rows,
         diff: true,
@@ -813,7 +799,10 @@ fn section_rows(
     if docs.more_files > 0 {
         rows.push(Line::raw(""));
         rows.push(Line::styled(
-            format!("+{} more files, open one to see its diff", docs.more_files),
+            format!(
+                "+{}, open one to see its diff",
+                log::plural(docs.more_files, "more file", "more files")
+            ),
             dim(),
         ));
     }
@@ -1338,11 +1327,19 @@ fn status_code(state: FileState) -> String {
 }
 
 /// Without its remote, unless `head` is its local branch.
-fn base_name(base: &BranchBase, head: &str) -> String {
+pub(super) fn base_name(base: &BranchBase, head: &str) -> String {
     if base.branch().as_str() == head {
         base.to_string()
     } else {
         base.branch().to_string()
+    }
+}
+
+/// The base a branch was read against. A commit has none.
+pub(super) fn read_against(read: &ReadRange) -> Option<String> {
+    match read.range() {
+        DiffRange::Branch(BranchRange { base, head }) => Some(base_name(base, head.as_str())),
+        DiffRange::Commit(_) => None,
     }
 }
 
@@ -1371,8 +1368,9 @@ fn repo_body(m: &Model, key: &RepoKey, columns: usize) -> Option<Body> {
         if let Some(Ok(facts)) = work {
             let d = facts.diff();
             if d.files > 0 {
+                let files = log::plural(d.files, "file", "files");
                 line.push(Span::styled(
-                    format!("  {} files +{} −{}", d.files, d.added, d.removed),
+                    format!("  {files} +{} −{}", d.added, d.removed),
                     dim(),
                 ));
             }
