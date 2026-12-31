@@ -23,7 +23,8 @@ use uuid::Uuid;
 use crate::settings::{Word, expand_dirs};
 use crate::shared::{
     NonEmpty, SafeId, bracketed_paste, clip, db_read_to, failure, finished, hook_command,
-    lost_note, permission_question, reported, stopped, text_arg, write_atomic,
+    lost_note, permission_question, reported, stopped, text_arg, write_scratch_file,
+    write_users_file,
 };
 use crate::{LONG, SNIPPET};
 
@@ -267,9 +268,9 @@ impl Grok {
 
     fn write_hooks_dir(scratch: &Path, report: &Path, session: &str) -> io::Result<PathBuf> {
         let dir = scratch.join(HOOK_DIR_NAME);
-        fs::create_dir_all(&dir)?;
         let filename = format!("{}.json", agent_core::command::installed());
-        write_atomic(&dir.join(filename), hooks_json(report, session).as_bytes())?;
+        let hooks = hooks_json(report, session);
+        write_scratch_file(scratch, HOOK_DIR_NAME, &filename, hooks.as_bytes())?;
         Ok(dir)
     }
 
@@ -323,7 +324,7 @@ impl Grok {
             changed = true;
         }
         if changed {
-            write_atomic(
+            write_users_file(
                 &path,
                 toml::to_string(&table)
                     .map_err(io::Error::other)?
@@ -361,7 +362,7 @@ impl Grok {
         if !next.is_empty() {
             next.push('\n');
         }
-        write_atomic(&path, next.as_bytes())
+        write_users_file(&path, next.as_bytes())
     }
 
     fn apply_settings(
