@@ -758,13 +758,6 @@ fn saving_remotes(listed: &str) -> Vec<&str> {
     saving.map(|(name, _)| name).collect()
 }
 
-struct Against {
-    /// The empty tree when HEAD has no commit yet.
-    last_commit: String,
-    /// `None` too when HEAD has no commit, which forked from nothing.
-    base: Option<RemoteBranch>,
-}
-
 /// Bytes left to read untracked files with.
 struct Budget(u64);
 
@@ -927,6 +920,18 @@ fn base_ref(base: &BranchBase) -> String {
     }
 }
 
+/// Its base, and what was checked out when it was read, which HEAD may have
+/// left.
+fn compared_refs(compared: &Compared) -> Option<(String, String)> {
+    match compared {
+        Compared::Trunk { branch, base } | Compared::Branch { branch, base } => {
+            Some((base_ref(base), local_ref(branch)))
+        }
+        Compared::Detached { sha, base } => Some((base_ref(base), sha.clone())),
+        Compared::NoBase { .. } => None,
+    }
+}
+
 /// `git for-each-ref` output in [`REF_FORMAT`]. A name git allows and
 /// [`BranchName`] doesn't is left out.
 fn parse_branches(cmd: &Command, refs: &str) -> Result<Branches, CommandError> {
@@ -956,13 +961,17 @@ fn parse_branches(cmd: &Command, refs: &str) -> Result<Branches, CommandError> {
 const REF_FORMAT: &str = "--format=%(objectname) %(refname)";
 
 /// The command that shows `range` as a diff written in `format`.
-fn range_diff(dir: &Path, range: &DiffRange, format: &[&str]) -> Command {
+fn range_diff(dir: &Path, range: &DiffRange, format: &[&str]) -> Result<Command, CommandError> {
     let mut cmd = literal_git(dir);
     match range {
         DiffRange::Branch(BranchRange { base, head }) => cmd
             .args(["diff", "--no-renames", "--no-ext-diff"])
             .args(format)
-            .arg(format!("{}...{}", base_ref(base), local_ref(head))),
+            .arg(format!(
+                "{}...{}",
+                base_ref(&Git::nearest(dir, base, head)?),
+                local_ref(head)
+            )),
         DiffRange::Commit(sha) => cmd
             .args(["diff-tree", "--root", "--no-commit-id", "-r"])
             .args([
@@ -974,7 +983,7 @@ fn range_diff(dir: &Path, range: &DiffRange, format: &[&str]) -> Command {
             .arg(sha.as_str()),
     };
     cmd.arg("--");
-    cmd
+    Ok(cmd)
 }
 
 /// `git log` output in the format [`Git::log`] asks for.
@@ -1248,20 +1257,71 @@ impl Git {
         query(git(dir).args(["rev-parse", "--verify", "--quiet", reference]))
     }
 
-    /// What the work in `dir` is compared with.
-    fn against(dir: &Path) -> Result<Against, CommandError> {
+    /// The empty tree when HEAD has no commit yet.
+    fn last_commit(dir: &Path) -> Result<String, CommandError> {
         if Self::resolves(dir, "HEAD")? {
-            return Ok(Against {
-                last_commit: "HEAD".to_string(),
-                base: Self::default_base(dir)?,
-            });
+            return Ok("HEAD".to_string());
         }
         let mut cmd = git(dir);
         cmd.args(["hash-object", "-t", "tree", "/dev/null"]);
-        Ok(Against {
-            last_commit: process::run(&mut cmd)?.trim().to_string(),
-            base: None,
-        })
+        Ok(process::run(&mut cmd)?.trim().to_string())
+    }
+
+    /// With no base when HEAD has no commit, which forked from nothing.
+    fn compared(
+        dir: &Path,
+        stacked: &BTreeMap<BranchName, BranchBase>,
+    ) -> Result<Compared, CommandError> {
+        let checkout = Self::checkout(dir)?;
+        if !Self::resolves(dir, "HEAD")? {
+            return Ok(Compared::NoBase { checkout });
+        }
+        let onto = match &checkout {
+            Checkout::Branch(branch) => stacked.get_key_value(branch),
+            Checkout::Detached(_) => None,
+        };
+        let base = match onto {
+            Some((branch, onto)) if Self::resolves(dir, &base_ref(onto))? => {
+                Some(Self::nearest(dir, onto, branch)?)
+            }
+            Some(_) | None => Self::default_base(dir)?.as_ref().map(BranchBase::from),
+        };
+        Ok(Compared::of(checkout, base))
+    }
+
+    /// `base`, or origin's default branch when `head` shares nothing with
+    /// `base` or was moved onto the default off it: the default then has all
+    /// that it shares with `base`, and shares something newer.
+    fn nearest(
+        dir: &Path,
+        base: &BranchBase,
+        head: &BranchName,
+    ) -> Result<BranchBase, CommandError> {
+        let head = local_ref(head);
+        let default = Self::default_base(dir)?.as_ref().map(BranchBase::from);
+        let Some(default) = default.filter(|default| default != base) else {
+            return Ok(base.clone());
+        };
+        let (onto, trunk) = (base_ref(base), base_ref(&default));
+        let moved = Self::shares_all(dir, [&onto, &head], &trunk)?
+            && !Self::shares_all(dir, [&trunk, &head], &onto)?;
+        Ok(if moved { default } else { base.clone() })
+    }
+
+    /// Whether `other` has every commit that both of `pair` have.
+    fn shares_all(dir: &Path, pair: [&str; 2], other: &str) -> Result<bool, CommandError> {
+        let mut cmd = git(dir);
+        cmd.args(["merge-base", "--all"]).args(pair);
+        let out = process::output(&mut cmd)?;
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Err(process::failed(&cmd, &out));
+        }
+        let newest = String::from_utf8_lossy(&out.stdout);
+        let mut cmd = git(dir);
+        cmd.args(["rev-list", "--max-count=1"])
+            .args(newest.lines())
+            .args(["--not", other, "--"]);
+        Ok(process::run(&mut cmd)?.is_empty())
     }
 
     fn on_origin(dir: &Path, branch: &BranchName) -> Result<Option<RemoteBranch>, CommandError> {
@@ -1328,30 +1388,26 @@ impl Git {
     }
 
     /// Where HEAD forked from `base`.
-    fn fork_point(dir: &Path, base: &RemoteBranch) -> Result<String, CommandError> {
+    fn fork_point(dir: &Path, base: &str) -> Result<String, CommandError> {
         let mut cmd = git(dir);
-        cmd.args(["merge-base", "HEAD", &origin_ref(base.name())]);
+        cmd.args(["merge-base", "HEAD", base]);
         Ok(process::run(&mut cmd)?.trim().to_string())
     }
 
     /// The files changed since the fork point from `base`, committed or not.
-    fn fork_changes(
-        dir: &Path,
-        base: &RemoteBranch,
-        status: &Status,
-    ) -> Result<Vec<Change>, CommandError> {
+    fn fork_changes(dir: &Path, base: &str, status: &Status) -> Result<Vec<Change>, CommandError> {
         let fork = Self::fork_point(dir, base)?;
         Ok(Self::overlay(Self::numstat(dir, &fork)?, status))
     }
 
-    /// How many commits `base` is `(behind, ahead)` of HEAD's.
-    fn compare(dir: &Path, base: &RemoteBranch) -> Result<(usize, usize), CommandError> {
+    /// How many commits `head` is `(behind, ahead)` of `base`.
+    fn compare(dir: &Path, base: &str, head: &str) -> Result<(usize, usize), CommandError> {
         let mut cmd = git(dir);
         cmd.args([
             "rev-list",
             "--left-right",
             "--count",
-            &format!("{}...HEAD", origin_ref(base.name())),
+            &format!("{base}...{head}"),
         ]);
         let counts = process::run(&mut cmd)?;
         counts
@@ -1592,20 +1648,23 @@ impl Vcs for Git {
         process::run(git(at.path()).args(["init", "-q"])).map(drop)
     }
 
-    fn facts(&self, checkout: &model::Checkout) -> Result<WorktreeFacts, CommandError> {
+    fn facts(
+        &self,
+        checkout: &model::Checkout,
+        stacked: &BTreeMap<BranchName, BranchBase>,
+    ) -> Result<WorktreeFacts, CommandError> {
         let worktree = checkout.path();
         let status = Status::read(worktree, Self::status(worktree)?);
-        let Against { last_commit, base } = Self::against(worktree)?;
-        let pending = Self::pending(worktree, &last_commit, &status)?;
-        let compared = Compared::of(Self::checkout(worktree)?, base.as_ref());
-        let Some(base) = base else {
+        let pending = Self::pending(worktree, &Self::last_commit(worktree)?, &status)?;
+        let compared = Self::compared(worktree, stacked)?;
+        let Some((base, head)) = compared_refs(&compared) else {
             return Ok(WorktreeFacts {
                 changed: pending.clone(),
                 pending,
                 ..WorktreeFacts::unchanged(compared)
             });
         };
-        let (behind, ahead) = Self::compare(worktree, &base)?;
+        let (behind, ahead) = Self::compare(worktree, &base, &head)?;
         Ok(WorktreeFacts {
             ahead,
             behind,
@@ -1615,18 +1674,19 @@ impl Vcs for Git {
         })
     }
 
-    fn branch_log(&self, checkout: &model::Checkout) -> Result<BranchLog, CommandError> {
+    fn branch_log(
+        &self,
+        checkout: &model::Checkout,
+        compared: &Compared,
+    ) -> Result<BranchLog, CommandError> {
         let worktree = checkout.path();
-        let uncommitted = Self::status(worktree)?;
-        let Some(base) = Self::against(worktree)?.base else {
-            return Ok(BranchLog {
-                commits: Vec::new(),
-                uncommitted,
-            });
-        };
         Ok(BranchLog {
-            commits: Self::log(worktree, &origin_ref(base.name()), "HEAD")?,
-            uncommitted,
+            base: compared.base().cloned(),
+            commits: match compared_refs(compared) {
+                Some((base, head)) => Self::log(worktree, &base, &head)?,
+                None => Vec::new(),
+            },
+            uncommitted: Self::status(worktree)?,
         })
     }
 
@@ -1637,7 +1697,7 @@ impl Vcs for Git {
     ) -> Result<Vec<(Change, FileDiff)>, CommandError> {
         let worktree = checkout.path();
         let commit = DiffRange::Commit(sha.clone());
-        let mut cmd = range_diff(worktree, &commit, &["--patch", "--no-color"]);
+        let mut cmd = range_diff(worktree, &commit, &["--patch", "--no-color"])?;
         match process::output_capped(&mut cmd, DIFF_TIMEOUT, DIFF_BYTES * 4)? {
             Capped::Whole(out) if !out.status.success() => Err(process::failed(&cmd, &out)),
             Capped::Whole(out) => Ok(split_commit(&String::from_utf8_lossy(&out.stdout), false)),
@@ -1649,7 +1709,7 @@ impl Vcs for Git {
         &self,
         checkout: &model::Checkout,
         change: &Change,
-        base: DiffBase,
+        base: &DiffBase,
     ) -> Result<FileDiff, CommandError> {
         let worktree = checkout.path();
         let path = change.path.as_path();
@@ -1664,10 +1724,9 @@ impl Vcs for Git {
                 ..
             } => return Ok(binary()),
             ChangeKind::Tracked { .. } => {
-                let against = Self::against(worktree)?;
-                let since = match (base, against.base) {
-                    (DiffBase::Fork, Some(default)) => Self::fork_point(worktree, &default)?,
-                    (DiffBase::Fork, None) | (DiffBase::Head, _) => against.last_commit,
+                let since = match base {
+                    DiffBase::Fork(base) => Self::fork_point(worktree, &base_ref(base))?,
+                    DiffBase::Head => Self::last_commit(worktree)?,
                 };
                 cmd.arg(since).arg("--").arg(path);
                 false
@@ -1722,7 +1781,7 @@ impl Vcs for Git {
         repo: &RepoRoot,
         range: &DiffRange,
     ) -> Result<Vec<Change>, CommandError> {
-        let out = process::run(&mut range_diff(repo.path(), range, &["--numstat", "-z"]))?;
+        let out = process::run(&mut range_diff(repo.path(), range, &["--numstat", "-z"])?)?;
         Ok(parse_numstat(&out))
     }
 
@@ -1735,13 +1794,18 @@ impl Vcs for Git {
         if change.lines() == Lines::Binary {
             return Ok(FileDiff::Binary { bytes: None });
         }
-        let mut cmd = range_diff(repo.path(), range, &["--patch", "--no-color"]);
+        let mut cmd = range_diff(repo.path(), range, &["--patch", "--no-color"])?;
         cmd.arg(&change.path);
         run_capped_diff(&mut cmd, false, || FileDiff::Binary { bytes: None })
     }
 
-    fn range_log(&self, repo: &RepoRoot, range: &BranchRange) -> Result<Vec<Commit>, CommandError> {
-        Self::log(repo.path(), &base_ref(&range.base), &local_ref(&range.head))
+    fn range_log(&self, repo: &RepoRoot, range: &BranchRange) -> Result<BranchLog, CommandError> {
+        let base = Self::nearest(repo.path(), &range.base, &range.head)?;
+        Ok(BranchLog {
+            commits: Self::log(repo.path(), &base_ref(&base), &local_ref(&range.head))?,
+            base: Some(base),
+            uncommitted: Vec::new(),
+        })
     }
 }
 
@@ -2436,7 +2500,11 @@ mod tests {
     fn facts_classify_the_checkout_against_the_default_branch() {
         let (_tmp, _origin, work) = clone_with(&[]);
         let run = run_git;
-        let compared = || Git.facts(&at(&work)).expect("succeeds").compared;
+        let compared = || {
+            Git.facts(&at(&work), &BTreeMap::new())
+                .expect("succeeds")
+                .compared
+        };
         let branch = |name: &str| -> BranchName { name.parse().expect("parses") };
         let base = || BranchBase::from(&remote_branch("main", "a1"));
         assert_eq!(
@@ -2482,7 +2550,7 @@ mod tests {
             &["commit", "-q", "--allow-empty", "-m", "upstream"],
         );
         git(&work, &["fetch", "-q"]);
-        let facts = Git.facts(&at(&work)).expect("succeeds");
+        let facts = Git.facts(&at(&work), &BTreeMap::new()).expect("succeeds");
         assert_eq!((facts.ahead, facts.behind, facts.dirty()), (1, 1, 1));
         assert_eq!(
             facts.compared,
@@ -2493,7 +2561,7 @@ mod tests {
         );
         std::fs::write(work.join("new.txt"), "x\n").expect("writes");
         let new_txt = || Change::untracked("new.txt", Added::Counted(1));
-        let facts = Git.facts(&at(&work)).expect("succeeds");
+        let facts = Git.facts(&at(&work), &BTreeMap::new()).expect("succeeds");
         assert_eq!(
             facts.changed,
             [
@@ -2632,7 +2700,7 @@ mod tests {
         std::fs::write(work.join("empty.txt"), "").expect("writes");
         std::fs::write(work.join("logo.bin"), b"\x89PNG\0\0").expect("writes");
         run_git(&work, &["checkout", "-q", "-b", "topic"]);
-        let facts = Git.facts(&at(&work)).expect("succeeds");
+        let facts = Git.facts(&at(&work), &BTreeMap::new()).expect("succeeds");
         let added = |changes: &[Change], path: &str| {
             let change = changes
                 .iter()
@@ -2687,7 +2755,7 @@ mod tests {
         std::fs::create_dir_all(&inner).expect("creates");
         run_git(&inner, &["init", "-q", "-b", "main"]);
         std::fs::write(inner.join("f.txt"), "x\n").expect("writes");
-        let facts = Git.facts(&at(&work)).expect("succeeds");
+        let facts = Git.facts(&at(&work), &BTreeMap::new()).expect("succeeds");
         assert_eq!(facts.pending.len(), 1, "the nested repo is one entry");
         for change in &facts.pending {
             assert_eq!(
@@ -2710,7 +2778,7 @@ mod tests {
         std::fs::write(work.join("a_first.log"), &lines).expect("writes");
         std::fs::write(work.join("b_second.log"), &lines).expect("writes");
         std::fs::write(work.join("c_small.txt"), "x\n").expect("writes");
-        let facts = Git.facts(&at(&work)).expect("succeeds");
+        let facts = Git.facts(&at(&work), &BTreeMap::new()).expect("succeeds");
         let kinds: Vec<_> = facts.pending.iter().map(|c| c.kind).collect();
         assert_eq!(
             kinds,
@@ -2741,7 +2809,7 @@ mod tests {
         run_git(&work, &["commit", "-q", "-m", "drop"]);
         run_git(&work, &["rm", "-q", "staged.txt"]);
         std::fs::remove_file(work.join("unstaged.txt")).expect("removes");
-        let facts = Git.facts(&at(&work)).expect("succeeds");
+        let facts = Git.facts(&at(&work), &BTreeMap::new()).expect("succeeds");
         assert_eq!(
             facts.pending_diff(),
             stat(0, 5, 2),
@@ -2777,7 +2845,7 @@ mod tests {
     }
 
     fn pending_states(dir: &Path) -> Vec<(String, FileState)> {
-        let facts = Git.facts(&at(dir)).expect("succeeds");
+        let facts = Git.facts(&at(dir), &BTreeMap::new()).expect("succeeds");
         assert_eq!(facts.dirty(), facts.pending.len());
         let mut states: Vec<_> = facts
             .pending
@@ -2840,7 +2908,9 @@ mod tests {
             ],
             "UU and UD"
         );
-        let facts = Git.facts(&at(dir.path())).expect("succeeds");
+        let facts = Git
+            .facts(&at(dir.path()), &BTreeMap::new())
+            .expect("succeeds");
         assert_eq!(facts.dirty(), 2);
     }
 
@@ -2950,7 +3020,7 @@ mod tests {
     fn a_checkout_with_no_commit_yet_shows_its_files_as_new() {
         for fetched in [false, true] {
             let (_tmp, new) = unborn(fetched);
-            let facts = Git.facts(&at(&new)).expect("reads");
+            let facts = Git.facts(&at(&new), &BTreeMap::new()).expect("reads");
             let checkout = Checkout::Branch(branch("main"));
             assert_eq!(facts.compared, Compared::NoBase { checkout });
             assert_eq!((facts.ahead, facts.behind), (0, 0));
@@ -2968,12 +3038,12 @@ mod tests {
                 }
             );
             for change in &facts.pending {
-                for base in [DiffBase::Fork, DiffBase::Head] {
-                    let diff = Git.file_diff(&at(&new), change, base).expect("reads");
-                    assert!(matches!(diff, FileDiff::Text { lines, .. } if lines.len() > 1));
-                }
+                let diff = Git.file_diff(&at(&new), change, &DiffBase::from(&facts.compared));
+                assert!(
+                    matches!(diff.expect("reads"), FileDiff::Text { lines, .. } if lines.len() > 1)
+                );
             }
-            let log = Git.branch_log(&at(&new)).expect("reads");
+            let log = Git.branch_log(&at(&new), &facts.compared).expect("reads");
             assert_eq!(log.commits, []);
             assert_eq!(log.uncommitted.len(), 2);
         }
@@ -3018,6 +3088,8 @@ mod tests {
         git(&work, &["commit", "-q", "-am", "two"]);
         std::fs::write(work.join("a.txt"), "one\ntwo\nthree\n").expect("writes");
         std::fs::write(work.join("new.txt"), "x\ny\n").expect("writes");
+        let facts = Git.facts(&at(&work), &BTreeMap::new()).expect("succeeds");
+        let fork = DiffBase::from(&facts.compared);
         let tracked = |path: &str, lines| {
             Change::tracked(path, lines, TrackedState::Unstaged(Edit::Modified))
         };
@@ -3029,7 +3101,7 @@ mod tests {
             },
         );
         let FileDiff::Text { lines, more } = Git
-            .file_diff(&at(&work), &counted, DiffBase::Fork)
+            .file_diff(&at(&work), &counted, &fork)
             .expect("succeeds")
         else {
             panic!("a text diff");
@@ -3041,7 +3113,7 @@ mod tests {
             "committed and uncommitted together"
         );
         let FileDiff::Text { lines, .. } = Git
-            .file_diff(&at(&work), &counted, DiffBase::Head)
+            .file_diff(&at(&work), &counted, &DiffBase::Head)
             .expect("succeeds")
         else {
             panic!("a text diff");
@@ -3055,25 +3127,23 @@ mod tests {
             .file_diff(
                 &at(&work),
                 &Change::untracked("new.txt", Added::Unread),
-                DiffBase::Fork,
+                &fork,
             )
             .expect("succeeds")
         else {
             panic!("a text diff");
         };
         assert_eq!(lines[1..], ["+x", "+y"]);
-        let log = Git.branch_log(&at(&work)).expect("succeeds");
+        let log = Git
+            .branch_log(&at(&work), &facts.compared)
+            .expect("succeeds");
         assert_eq!(log.commits.len(), 1);
         assert_eq!(log.commits[0].subject, "two");
         let files: Vec<&Path> = log.uncommitted.iter().map(|f| f.path.as_path()).collect();
         assert_eq!(files, [Path::new("a.txt"), Path::new("new.txt")]);
         assert_eq!(
-            Git.file_diff(
-                &at(&work),
-                &tracked("new.txt", Lines::Binary),
-                DiffBase::Fork
-            )
-            .expect("succeeds"),
+            Git.file_diff(&at(&work), &tracked("new.txt", Lines::Binary), &fork)
+                .expect("succeeds"),
             FileDiff::Binary { bytes: Some(4) }
         );
     }
@@ -4036,7 +4106,7 @@ mod tests {
             Git.head(&at(&work)).expect("reads"),
             Head::Branch(fix.clone())
         );
-        let facts = Git.facts(&at(&work)).expect("reads");
+        let facts = Git.facts(&at(&work), &BTreeMap::new()).expect("reads");
         assert_eq!(
             facts.compared,
             Compared::Branch {
@@ -4056,7 +4126,10 @@ mod tests {
             BranchBase::from(&remote_branch("main", "a1")),
         ] {
             let range = on(base, "fix");
-            assert_eq!(Git.range_log(&repo, &range).expect("reads").len(), 2);
+            assert_eq!(
+                Git.range_log(&repo, &range).expect("reads").commits.len(),
+                2
+            );
             assert_eq!(
                 paths_in(&repo, &DiffRange::Branch(range)),
                 [Path::new("fix.txt"), Path::new("more.txt")]
@@ -4079,7 +4152,7 @@ mod tests {
         );
         let range = on(BranchBase::from(&remote_branch("parent", "a1")), "child");
         assert_eq!(
-            Git.range_log(&repo, &range).expect("reads"),
+            Git.range_log(&repo, &range).expect("reads").commits,
             [Commit {
                 sha: tip,
                 subject: "write child.txt".into()
@@ -4091,6 +4164,147 @@ mod tests {
         );
     }
 
+    /// `low`, `mid` and `top`, each with a commit on top of the one before,
+    /// and `top` checked out.
+    fn stack_of_three() -> (tempfile::TempDir, PathBuf) {
+        let (tmp, _origin, work) = clone_with(&[("a.txt", "one\n")]);
+        for name in ["low", "mid", "top"] {
+            run_git(&work, &["checkout", "-q", "-b", name]);
+            commit_file(&work, &format!("{name}.txt"), "one\n");
+        }
+        (tmp, work)
+    }
+
+    fn stacks<const N: usize>(bases: [(&str, BranchBase); N]) -> BTreeMap<BranchName, BranchBase> {
+        bases.map(|(head, base)| (branch(head), base)).into()
+    }
+
+    fn subjects(work: &Path, compared: &Compared) -> Vec<String> {
+        let log = Git.branch_log(&at(work), compared).expect("reads");
+        log.commits.into_iter().map(|c| c.subject).collect()
+    }
+
+    #[test]
+    fn a_stacked_checkout_is_read_against_the_branch_under_it_with_its_uncommitted_work() {
+        let (_tmp, work) = stack_of_three();
+        std::fs::write(work.join("top.txt"), "one\ntwo\n").expect("writes");
+        std::fs::write(work.join("new.txt"), "x\n").expect("writes");
+        let mid = BranchBase::from(&local_branch("mid", "a1"));
+        run_git(&work, &["branch", "-q", "copy", "mid"]);
+        run_git(&work, &["push", "-q", "origin", "copy:only-there"]);
+        run_git(&work, &["fetch", "-q"]);
+        let on_origin = BranchBase::from(&remote_branch("only-there", "a1"));
+        let origin_main = BranchBase::from(&remote_branch("main", "a1"));
+        let gone = BranchBase::from(&local_branch("gone", "a1"));
+        let tree = run_git(&work, &["rev-parse", "HEAD^{tree}"]);
+        let root = run_git(&work, &["commit-tree", "-m", "root", &tree]);
+        run_git(&work, &["branch", "-q", "unrelated", &root]);
+        let unrelated = BranchBase::from(&local_branch("unrelated", "a1"));
+        let whole = ["write top.txt", "write mid.txt", "write low.txt"];
+        for (stacked, base, commits) in [
+            (("top", mid.clone()), &mid, &whole[..1]),
+            (("top", on_origin.clone()), &on_origin, &whole[..1]),
+            (("top", gone), &origin_main, &whole),
+            (("another", mid.clone()), &origin_main, &whole),
+            (("top", unrelated), &origin_main, &whole),
+        ] {
+            let facts = Git.facts(&at(&work), &stacks([stacked])).expect("reads");
+            assert_eq!(facts.compared.base(), Some(base));
+            assert_eq!((facts.ahead, facts.behind), (commits.len(), 0));
+            assert_eq!(subjects(&work, &facts.compared), commits);
+            assert_eq!(facts.changed.len(), commits.len() + 1);
+            assert_eq!(facts.pending.len(), 2);
+            let mut changed = facts.changed.iter();
+            let top = changed.find(|c| c.path == Path::new("top.txt"));
+            let fork = DiffBase::from(&facts.compared);
+            let FileDiff::Text { lines, .. } = Git
+                .file_diff(&at(&work), top.expect("changed"), &fork)
+                .expect("reads")
+            else {
+                panic!("expected text");
+            };
+            assert_eq!(lines[1..], ["+one", "+two"]);
+        }
+    }
+
+    #[test]
+    fn a_checkout_that_changes_branch_is_read_as_one_branch_or_the_other() {
+        let (_tmp, work) = stack_of_three();
+        let base = |name| BranchBase::from(&local_branch(name, "a1"));
+        let stacked = stacks([("mid", base("low")), ("top", base("mid"))]);
+        let top = Git.facts(&at(&work), &stacked).expect("reads").compared;
+        run_git(&work, &["checkout", "-q", "mid"]);
+        assert_eq!(subjects(&work, &top), ["write top.txt"]);
+        let facts = Git.facts(&at(&work), &stacked).expect("reads");
+        assert_eq!(
+            (facts.compared.base(), facts.ahead),
+            (Some(&base("low")), 1)
+        );
+        assert_eq!(subjects(&work, &facts.compared), ["write mid.txt"]);
+
+        run_git(&work, &["checkout", "-q", "--detach", "top"]);
+        let detached = Git.facts(&at(&work), &stacked).expect("reads").compared;
+        run_git(&work, &["checkout", "-q", "--detach", "low"]);
+        let all = ["write top.txt", "write mid.txt", "write low.txt"];
+        assert_eq!(subjects(&work, &detached), all);
+    }
+
+    #[test]
+    fn a_branch_moved_onto_the_trunk_is_read_against_it_though_its_pull_request_isnt() {
+        let (tmp, work) = stack_of_three();
+        let repo = RepoRoot::new(work.clone()).expect("absolute");
+        let mid = BranchBase::from(&local_branch("mid", "a1"));
+        let stacked = stacks([("top", mid.clone())]);
+        let range = on(mid.clone(), "top");
+        let read = || {
+            let facts = Git.facts(&at(&work), &stacked).expect("reads");
+            let log = Git.range_log(&repo, &range).expect("reads");
+            assert_eq!(log.base.as_ref(), facts.compared.base());
+            let listed: Vec<_> = log.commits.iter().map(|c| c.subject.clone()).collect();
+            assert_eq!(subjects(&work, &facts.compared), listed);
+            let files = paths_in(&repo, &DiffRange::Branch(range.clone()));
+            assert_eq!(facts.changed.len(), files.len());
+            (facts.compared.base().cloned(), listed)
+        };
+        run_git(&work, &["checkout", "-q", "mid"]);
+        run_git(&work, &["commit", "-q", "--amend", "-m", "amended"]);
+        run_git(&work, &["checkout", "-q", "top"]);
+        let both = ["write top.txt", "write mid.txt"].map(String::from);
+        assert_eq!(read(), (Some(mid), both.to_vec()));
+
+        let origin = tmp.path().join("origin");
+        commit_file(&origin, "mid.txt", "one\n");
+        commit_file(&origin, "low.txt", "one\n");
+        run_git(&work, &["fetch", "-q"]);
+        run_git(&work, &["rebase", "-q", "--onto", "origin/main", "top~1"]);
+        let trunk = BranchBase::from(&remote_branch("main", "a1"));
+        assert_eq!(read(), (Some(trunk), both[..1].to_vec()));
+    }
+
+    #[test]
+    fn a_branch_still_on_its_parent_is_read_against_it_though_both_merged_the_trunk() {
+        let (_tmp, origin, work) = clone_with(&[("a.txt", "one\n")]);
+        run_git(&work, &["checkout", "-q", "-b", "mid"]);
+        commit_file(&work, "mid.txt", "one\n");
+        let older = "alias.older=!GIT_COMMITTER_DATE='2020-01-01T00:00:00Z' git commit -q --amend --no-edit";
+        run_git(&work, &["-c", older, "older"]);
+        run_git(&work, &["branch", "-q", "top"]);
+        for (trunk, into) in [("one.txt", &["mid", "top"][..]), ("two.txt", &["top"])] {
+            commit_file(&origin, trunk, "one\n");
+            run_git(&work, &["fetch", "-q"]);
+            for branch in into {
+                run_git(&work, &["checkout", "-q", branch]);
+                run_git(
+                    &work,
+                    &["merge", "-q", "--no-ff", "-m", branch, "origin/main"],
+                );
+            }
+        }
+        let mid = BranchBase::from(&local_branch("mid", "a1"));
+        let facts = Git.facts(&at(&work), &stacks([("top", mid.clone())]));
+        assert_eq!(facts.expect("reads").compared.base(), Some(&mid));
+    }
+
     #[test]
     fn a_path_that_reads_as_a_pattern_is_only_that_file() {
         let (_tmp, _origin, work) = clone_with(&[("a.txt", "one\n")]);
@@ -4099,7 +4313,8 @@ mod tests {
         commit_file(&work, "a.rs", "a\n");
         std::fs::write(work.join("a.rs"), "a\nedited\n").expect("writes");
         let repo = RepoRoot::new(work.clone()).expect("absolute");
-        let range = DiffRange::Branch(on(BranchBase::from(&local_branch("main", "a1")), "fix"));
+        let main = BranchBase::from(&local_branch("main", "a1"));
+        let range = DiffRange::Branch(on(main.clone(), "fix"));
         let files = Git.range_changes(&repo, &range).expect("reads");
         let odd = files
             .iter()
@@ -4107,7 +4322,7 @@ mod tests {
             .expect("listed");
         assert_eq!(lines_of(&repo, &range, odd)[1..], ["+pattern"]);
         let FileDiff::Text { lines, .. } = Git
-            .file_diff(&at(&work), odd, DiffBase::Fork)
+            .file_diff(&at(&work), odd, &DiffBase::Fork(main))
             .expect("reads")
         else {
             panic!("expected text");

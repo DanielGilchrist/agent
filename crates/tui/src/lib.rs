@@ -603,7 +603,8 @@ impl Runtime {
                 name,
                 checkout,
                 events,
-            } => self.workers.inspect(name, checkout, events),
+                stacking,
+            } => self.workers.inspect(name, checkout, events, stacking),
             Effect::ReadDocument {
                 key,
                 checkout,
@@ -637,8 +638,13 @@ impl Runtime {
             Effect::ReadPullChecks { repo, pr, ticket } => {
                 self.workers.read_pull_checks(repo, pr, ticket);
             }
-            Effect::ReadRangeChanges { name, repo, range } => {
-                self.workers.read_range_changes(name, repo, range);
+            Effect::ReadRangeChanges {
+                name,
+                repo,
+                range,
+                tips,
+            } => {
+                self.workers.read_range_changes(name, repo, range, tips);
             }
             Effect::OpenUrl(url) => self.workers.open_url(url),
             Effect::Attach { name, ticket } => {

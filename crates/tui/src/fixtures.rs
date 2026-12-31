@@ -1123,6 +1123,20 @@ pub fn set_refs(m: &mut Model, root: &agent_core::paths::RepoRoot, refs: crate::
     m.refresh_branches();
 }
 
+/// `files` as what `range` had when it was read where its branches are now.
+pub fn read_range(
+    m: &mut Model,
+    agent: &SessionName,
+    range: agent_core::revision::DiffRange,
+    files: Vec<Change>,
+) {
+    let (repo, _) = m.snapshot().and_then(|s| s.entry(agent)).expect("listed");
+    let tips = m.tips(repo.key().root().expect("a repo"), &range);
+    let result = Ok(files);
+    let read = crate::track::RangeRead { tips, result };
+    m.track(agent).range_changes.insert(range, read);
+}
+
 /// Puts the cursor of [3] Branches on `branch`, which is listed.
 pub fn point_at_branch(m: &mut Model, branch: &str) {
     m.refresh_branches();

@@ -22,10 +22,9 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
-    ActivityDetail, BranchLog, BranchPullRequest, Change, ClientId, CommandOutput, Extent,
-    FileDiff, HarnessId, Hint, HostError, Log, Observation, Place, Probe, PullChecks,
-    PullRequestHead, ReadTo, Rendering, SessionInfo, Sighting, StoreError, TitleRead,
-    TranscriptStamp, Vcs,
+    ActivityDetail, BranchPullRequest, Change, ClientId, CommandOutput, Extent, FileDiff,
+    HarnessId, Hint, HostError, Log, Observation, Place, Probe, PullChecks, PullRequestHead,
+    ReadTo, Rendering, SessionInfo, Sighting, StoreError, TitleRead, TranscriptStamp, Vcs,
 };
 use agent_core::process::{CommandError, LaunchSpec};
 use agent_core::revision::DiffRange;
@@ -36,7 +35,7 @@ use crate::document::{Doc, Key, assemble};
 use crate::folders::{self, FolderRead, NoFolders};
 use crate::model::{
     CheckoutNaming, Company, Finish, Found, Inspected, Launchable, Look, Need, PromptEdit,
-    RepoChoice, RepoRefs, Ticket, starting,
+    RepoChoice, RepoRefs, Stacking, Ticket, Tips, starting,
 };
 use crate::switcher::{PullAsk, Unavailable};
 
@@ -196,6 +195,7 @@ pub enum Msg {
     RangeChanges {
         name: SessionName,
         range: DiffRange,
+        tips: Tips,
         result: Result<Vec<Change>, Cause>,
     },
     /// The harness's model named the prompt as of `edit` (or couldn't).
@@ -236,6 +236,8 @@ pub enum Msg {
     /// Git facts about an agent's checkout.
     Inspected {
         name: SessionName,
+        /// What it was asked for with.
+        stacking: Stacking,
         read: Result<Inspected, Cause>,
         /// The branches made in its worktree.
         created: Result<Vec<BranchName>, Cause>,
@@ -596,9 +598,16 @@ pub struct Workers {
 
 impl Workers {
     /// Asks for git facts about an agent's checkout.
-    /// `events` is how many the agent has reported, which the answer carries.
-    pub fn inspect(&self, name: SessionName, checkout: Checkout, events: Option<u64>) {
-        self.inspector.request(name, (checkout, events));
+    /// The answer carries `events`, how many the agent has reported, and
+    /// `stacking`.
+    pub fn inspect(
+        &self,
+        name: SessionName,
+        checkout: Checkout,
+        events: Option<u64>,
+        stacking: Stacking,
+    ) {
+        self.inspector.request(name, (checkout, events, stacking));
     }
 
     /// Asks for a document about the agent's `checkout`.
@@ -699,8 +708,14 @@ impl Workers {
         self.pull_checks.request(pr, (repo, ticket));
     }
 
-    pub fn read_range_changes(&self, name: SessionName, repo: RepoRoot, range: DiffRange) {
-        self.range_changes.request((name, range), repo);
+    pub fn read_range_changes(
+        &self,
+        name: SessionName,
+        repo: RepoRoot,
+        range: DiffRange,
+        tips: Tips,
+    ) {
+        self.range_changes.request((name, range), (repo, tips));
     }
 
     pub fn open_url(&self, link: WebLink) {
@@ -898,17 +913,17 @@ where
 }
 
 /// Reads git facts on [`INSPECTORS`] threads.
-type Inspector = Queue<SessionName, (Checkout, Option<u64>)>;
+type Inspector = Queue<SessionName, (Checkout, Option<u64>, Stacking)>;
 
 fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector> {
     spawn_readers(
         backend,
         msgs,
         INSPECTORS,
-        |backend, name, (checkout, asked_events)| {
+        |backend, name, (checkout, asked_events, stacking)| {
             let read = backend
                 .vcs
-                .facts(&checkout)
+                .facts(&checkout, &stacking.bases)
                 .map(|facts| Inspected {
                     facts,
                     real_root: std::fs::canonicalize(checkout.path()).ok(),
@@ -916,6 +931,7 @@ fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector
                 })
                 .map_err(|e| Cause::of(&e));
             vec![Msg::Inspected {
+                stacking,
                 name: name.clone(),
                 read,
                 created: created_in(backend.vcs.as_ref(), &checkout),
@@ -949,9 +965,12 @@ fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Doc
                 match &key {
                     Key::Diff(diff) => backend
                         .vcs
-                        .file_diff(&checkout, &diff.change, diff.base)
+                        .file_diff(&checkout, &diff.change, &diff.base)
                         .map(Doc::Diff),
-                    Key::Branch(_) => backend.vcs.branch_log(&checkout).map(Doc::Branch),
+                    Key::Branch(branch) => backend
+                        .vcs
+                        .branch_log(&checkout, &branch.compared)
+                        .map(Doc::Branch),
                     Key::Commit(commit) => backend
                         .vcs
                         .commit_diff(&checkout, &commit.commit.sha)
@@ -965,7 +984,7 @@ fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Doc
                     Key::Folder(folder) => Ok(Doc::Folder(assemble(&folder.files, reuse, |c| {
                         backend
                             .vcs
-                            .file_diff(&checkout, c, folder.base)
+                            .file_diff(&checkout, c, &folder.base)
                             .map_err(|e| Cause::of(&e))
                     }))),
                     Key::RangeDiff(diff) => backend
@@ -975,12 +994,7 @@ fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Doc
                     Key::RangeBranch(branch) => backend
                         .vcs
                         .range_log(&branch.repo, &branch.range)
-                        .map(|commits| {
-                            Doc::Branch(BranchLog {
-                                commits,
-                                uncommitted: Vec::new(),
-                            })
-                        }),
+                        .map(Doc::Branch),
                 }
                 .map_err(|e| Cause::of(&e));
             vec![Msg::Document { key, result }]
@@ -1328,7 +1342,7 @@ fn spawn_pull_checks_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<
     )
 }
 
-type RangeChangesReader = Queue<(SessionName, DiffRange), RepoRoot>;
+type RangeChangesReader = Queue<(SessionName, DiffRange), (RepoRoot, Tips)>;
 
 fn spawn_range_changes_readers(
     backend: &Arc<Backend>,
@@ -1338,7 +1352,7 @@ fn spawn_range_changes_readers(
         backend,
         msgs,
         GIT_READERS,
-        |backend, (name, range), repo| {
+        |backend, (name, range), (repo, tips)| {
             let result = backend
                 .vcs
                 .range_changes(&repo, range)
@@ -1346,6 +1360,7 @@ fn spawn_range_changes_readers(
             vec![Msg::RangeChanges {
                 name: name.clone(),
                 range: range.clone(),
+                tips,
                 result,
             }]
         },
@@ -3176,7 +3191,7 @@ mod tests {
         // Nothing is there, so a read is short enough for a newer one to overtake.
         let gone = Checkout::Main(RepoRoot::new("/gone".into()).expect("absolute"));
         answers_come_in_order(
-            |n| inspector.request(name.clone(), (gone.clone(), Some(n))),
+            |n| inspector.request(name.clone(), (gone.clone(), Some(n), Stacking::default())),
             || match replies.recv_timeout(PATIENCE) {
                 Ok(Msg::Inspected { read: Ok(read), .. }) => read.asked_events.expect("a number"),
                 _ => panic!("git facts"),

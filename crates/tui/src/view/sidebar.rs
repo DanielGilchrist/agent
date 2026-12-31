@@ -2045,7 +2045,7 @@ fn work_of<'m>(m: &'m Model, entry: &Entry) -> Work<'m> {
         }
         Some(Err(e)) => Work::Vacant(Vacancy::Unreadable(e.clone())),
         None => {
-            let asked = m.tracked(entry.name()).and_then(|t| t.inspection);
+            let asked = m.tracked(entry.name()).and_then(|t| t.inspection.as_ref());
             Work::Vacant(match (entry.kind(), asked) {
                 (EntryKind::NoRepo { .. }, _) => Vacancy::NoRepo,
                 (EntryKind::Orphan { .. }, _) => Vacancy::NoCheckout,
@@ -2642,6 +2642,7 @@ fn drill_panel(
         return match m
             .tracked(entry.name())
             .and_then(|t| t.range_changes.get(&range))
+            .map(|read| &read.result)
         {
             Some(Ok(range_files)) if !range_files.is_empty() => {
                 let list = m.change_list();
@@ -5752,9 +5753,9 @@ mod tests {
         );
         m.pull_checks.insert(
             pr_child_id,
-            crate::model::ChecksLoad::Loaded {
+            crate::model::ChecksLoad::Read {
                 at: m.clock.mono(),
-                result: Ok(sample_pull_checks()),
+                checks: sample_pull_checks(),
             },
         );
         (m, agent, root, head_branch, child_br)
@@ -5784,6 +5785,7 @@ mod tests {
         m.docs.loaded(
             &key,
             Ok(crate::document::Doc::Branch(BranchLog {
+                base: None,
                 commits: vec![commit("abc1234", "Child commit")],
                 uncommitted: Vec::new(),
             })),
@@ -5801,6 +5803,7 @@ mod tests {
             m.docs.loaded(
                 &key,
                 Ok(crate::document::Doc::Branch(BranchLog {
+                    base: None,
                     commits: vec![commit("abc1234", "Commit subject")],
                     uncommitted: Vec::new(),
                 })),
@@ -5816,16 +5819,18 @@ mod tests {
             base: BranchBase::from(&local_branch(head_branch.as_str(), "a1")),
             head: child_br,
         };
-        m.track(&agent).range_changes.insert(
+        crate::fixtures::read_range(
+            &mut m,
+            &agent,
             DiffRange::Branch(range.clone()),
-            Ok(vec![Change::tracked(
+            vec![Change::tracked(
                 "src/child.rs",
                 Lines::Counted {
                     added: 5,
                     removed: 1,
                 },
                 TrackedState::Committed,
-            )]),
+            )],
         );
         m.changes_drill = Some(ChangesDrill::Range {
             agent,
@@ -6518,6 +6523,7 @@ mod tests {
             events: None,
             unreported: crate::model::Unreported::default(),
             at: m.clock.mono(),
+            stacking: crate::model::Stacking::default(),
         });
         assert_eq!(changes_rows(&mut m), [" reading git…"]);
     }
@@ -8268,6 +8274,7 @@ mod tests {
         m.docs.loaded(
             &key,
             Ok(crate::document::Doc::Branch(BranchLog {
+                base: None,
                 commits: vec![commit("abc1234", "Fix the rounding")],
                 uncommitted: vec![agent_core::ports::Uncommitted {
                     path: "src/a.rs".into(),
@@ -9933,6 +9940,7 @@ mod tests {
                 m.docs.loaded(
                     &key,
                     Ok(crate::document::Doc::Branch(agent_core::ports::BranchLog {
+                        base: None,
                         commits: vec![commit("abc1234", "Fix login")],
                         uncommitted: Vec::new(),
                     })),
@@ -10185,6 +10193,7 @@ mod tests {
         m.docs.loaded(
             &key,
             Ok(Doc::Branch(BranchLog {
+                base: None,
                 commits: vec![
                     commit("abc1234", "Fix the rounding"),
                     commit("def5678", "Add tests"),
@@ -13773,6 +13782,7 @@ mod tests {
             let (key, _) = m.branch_log_key(&entry).expect("top's log");
             let _ = m.docs.request(&key);
             let log = agent_core::ports::BranchLog {
+                base: None,
                 commits: vec![commit("abc1234", "Fix login")],
                 uncommitted: Vec::new(),
             };
@@ -13799,6 +13809,10 @@ mod tests {
                 m.docs
                     .loaded(&key, Ok(crate::document::Doc::Branch(log)), now);
             }
+            page_as_it_is(m, size)
+        }
+
+        fn page_as_it_is(m: &mut Model, size: (u16, u16)) -> Vec<String> {
             let terminal = render(m, size);
             m.settle();
             let area = m.areas.terminal;
@@ -13941,7 +13955,7 @@ mod tests {
                     " main ─── cache-key ─── cache-store",
                     "          merged",
                     "",
-                    " cache-key was merged into main. This branch is still on top of it.",
+                    " cache-key was merged into main. The pull request still goes into cache-key.",
                     " ! checks failing",
                     "",
                     " nothing ahead of main",
@@ -13990,6 +14004,55 @@ mod tests {
                 page[7],
                 " ~ mid isn't fetched, so this is compared with main."
             );
+        }
+
+        #[test]
+        fn a_page_names_the_base_its_commits_were_read_against_until_others_are_read() {
+            let stack = [
+                ("low", "main", 1, READY, PASS),
+                ("top", "low", 2, READY, PASS),
+            ];
+            let mut m = on_branches("top", &stack, &[]);
+            let size = (140, 40);
+            let says = |page: &[String], base: &str| {
+                assert!(page[0].contains(&format!(" top vs {base} ")), "{page:#?}");
+                let nothing = format!(" nothing ahead of {base}");
+                assert_eq!(page.last(), Some(&nothing));
+            };
+            says(&page_of(&mut m, "top", size), "main");
+            let mut facts = crate::fixtures::unchanged();
+            facts.compared = Compared::Branch {
+                branch: branch_name("top"),
+                base: (&local_branch("low", "a1")).into(),
+            };
+            m.set_test_facts(&name("auth-refresh-2"), Ok(facts));
+            m.settle();
+            m.docs.invalidate_layout();
+            says(&page_as_it_is(&mut m, size), "main");
+            says(&page_of(&mut m, "top", size), "low");
+        }
+
+        #[test]
+        fn a_page_names_the_base_git_used_when_it_isnt_the_one_asked_for() {
+            let stack = [
+                ("low", "main", 1, READY, PASS),
+                ("top", "low", 2, READY, PASS),
+            ];
+            let mut m = on_branches("low", &stack, &[]);
+            crate::fixtures::point_at_branch(&mut m, "top");
+            m.settle();
+            let (key, _) = m.hovered_document().expect("its page");
+            assert!(m.docs.request(&key));
+            let log = agent_core::ports::BranchLog {
+                base: Some(crate::fixtures::origin_main()),
+                ..Default::default()
+            };
+            let now = m.clock.mono();
+            m.docs
+                .loaded(&key, Ok(crate::document::Doc::Branch(log)), now);
+            let page = page_of(&mut m, "top", (140, 40));
+            assert!(page[0].contains(" top vs main "), "{page:#?}");
+            assert_eq!(page.last(), Some(&" nothing ahead of main".to_string()));
         }
 
         #[test]
@@ -14097,9 +14160,9 @@ mod tests {
             let mut m = on_branches("fix", &[("fix", "main", 42, READY, PASS)], &[]);
             let pr = m.selected_branch_pr().expect("listed").pr.clone();
             assert!(drawn(&mut m)[1].ends_with("#42✓"));
-            let (at, result) = (m.clock.mono(), Ok(sample_pull_checks()));
+            let (at, checks) = (m.clock.mono(), sample_pull_checks());
             m.pull_checks
-                .insert(pr.clone(), ChecksLoad::Loaded { at, result });
+                .insert(pr.clone(), ChecksLoad::Read { at, checks });
             assert!(drawn(&mut m)[1].ends_with("#42!"));
             let page = page_of(&mut m, "fix", (140, 40)).join("\n");
             assert!(page.contains(" ! 1 check failing"), "{page}");
@@ -14141,8 +14204,8 @@ mod tests {
             crate::fixtures::point_at_branch(&mut m, "high");
             m.settle();
             let pr = m.selected_branch_pr().expect("listed").pr.clone();
-            let (at, result) = (m.clock.mono(), Ok(sample_pull_checks()));
-            m.pull_checks.insert(pr, ChecksLoad::Loaded { at, result });
+            let (at, checks) = (m.clock.mono(), sample_pull_checks());
+            m.pull_checks.insert(pr, ChecksLoad::Read { at, checks });
             render(&mut m, (100, 16));
             press(&mut m, KeyCode::Char('0'));
             let copied = |m: &mut Model| {
@@ -14548,6 +14611,7 @@ mod tests {
                 crate::worker::Msg::Document {
                     key,
                     result: Ok(Doc::Branch(agent_core::ports::BranchLog {
+                        base: None,
                         commits: vec![
                             commit("abc1234", "First commit subject"),
                             commit("def5678", "Second commit subject"),

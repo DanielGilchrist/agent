@@ -34,7 +34,7 @@ use crate::ports::{
     Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
-use crate::revision::{BranchRange, Commit, CommitSha, DiffRange};
+use crate::revision::{BranchBase, BranchRange, Commit, CommitSha, DiffRange};
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
 
 /// What the fakes did to the world, in order, so a test can assert that one
@@ -476,13 +476,17 @@ impl Vcs for FakeVcs {
         }
     }
 
-    fn facts(&self, _: &model::Checkout) -> Result<WorktreeFacts, CommandError> {
+    fn facts(
+        &self,
+        _: &model::Checkout,
+        _: &BTreeMap<BranchName, BranchBase>,
+    ) -> Result<WorktreeFacts, CommandError> {
         Ok(WorktreeFacts::unchanged(Compared::NoBase {
             checkout: Checkout::Detached("0000000".into()),
         }))
     }
 
-    fn branch_log(&self, _: &model::Checkout) -> Result<BranchLog, CommandError> {
+    fn branch_log(&self, _: &model::Checkout, _: &Compared) -> Result<BranchLog, CommandError> {
         Ok(BranchLog::default())
     }
 
@@ -510,15 +514,15 @@ impl Vcs for FakeVcs {
         })
     }
 
-    fn range_log(&self, _: &RepoRoot, _: &BranchRange) -> Result<Vec<Commit>, CommandError> {
-        Ok(Vec::new())
+    fn range_log(&self, _: &RepoRoot, _: &BranchRange) -> Result<BranchLog, CommandError> {
+        Ok(BranchLog::default())
     }
 
     fn file_diff(
         &self,
         _: &model::Checkout,
         _: &Change,
-        _: DiffBase,
+        _: &DiffBase,
     ) -> Result<FileDiff, CommandError> {
         Ok(FileDiff::Text {
             lines: Vec::new(),
