@@ -1951,8 +1951,8 @@ fn handoff_context_line(target: &crate::model::HarnessTarget) -> (Option<Line<'s
                     Span::styled("transfer ", accent()),
                     Span::raw(transfers),
                 ]),
-                SwitchMode::Fresh => {
-                    Line::styled(format!("fresh session (skipping {skips})"), dim())
+                SwitchMode::ResumeLatest => {
+                    Line::styled(format!("resume latest (skipping {skips})"), dim())
                 }
             };
             (Some(line), true)

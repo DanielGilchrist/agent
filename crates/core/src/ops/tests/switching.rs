@@ -203,7 +203,7 @@ fn an_agent_of_a_harness_that_isnt_known_switches_away_only_while_it_isnt_runnin
 #[test]
 fn a_prompt_the_agent_never_saw_goes_to_the_next_harness_and_one_it_saw_doesnt() {
     for (seen, waits) in [(false, Some("fix the tests")), (true, None)] {
-        for mode in [SwitchMode::Transfer, SwitchMode::Fresh] {
+        for mode in [SwitchMode::Transfer, SwitchMode::ResumeLatest] {
             let mut w = World::new();
             let other = w.add_harness("other");
             let at = w.agent("fix", Doing::Idle);
@@ -337,7 +337,7 @@ fn turns_to_hand_over(w: &World, at: &Startable) -> usize {
     }
 }
 
-const MODES: [SwitchMode; 2] = [SwitchMode::Transfer, SwitchMode::Fresh];
+const MODES: [SwitchMode; 2] = [SwitchMode::Transfer, SwitchMode::ResumeLatest];
 
 #[test]
 fn a_second_switch_goes_by_what_the_agent_did_after_the_first() {
@@ -388,7 +388,7 @@ fn a_second_switch_goes_by_what_the_agent_did_after_the_first() {
                 assert!(told.ends_with(ends), "{when:?}: {told}");
                 assert_eq!(launched_in, OwnConversation::NotYet, "{when:?}");
             }
-            SwitchMode::Fresh => {
+            SwitchMode::ResumeLatest => {
                 assert_eq!(told.as_deref(), waits, "{when:?}");
                 let resumes = matches!(launched_in, OwnConversation::Unrecorded { .. });
                 assert_eq!(resumes, waits.is_none(), "{when:?}");
@@ -404,7 +404,7 @@ fn the_way_back_outlives_every_switch_until_the_agent_does_something() {
         let third = w.add_harness("third");
         *w.harnesses.1[1].finds.lock().expect("lock") = Some(TranscriptRef::new("/t/found"));
         switch_and_exit(&w, &at, &other, SwitchMode::Transfer, Went::Crashed);
-        switch_and_exit(&w, &at, &third, SwitchMode::Fresh, Went::Crashed);
+        switch_and_exit(&w, &at, &third, SwitchMode::ResumeLatest, Went::Crashed);
         store(
             &w,
             "older",
@@ -428,7 +428,7 @@ fn a_conversation_that_was_only_found_is_no_work_until_the_agent_is_prompted_the
         let (w, at, other) = talking(None);
         let found = TranscriptRef::new("/t/found");
         *w.harnesses.1[0].finds.lock().expect("lock") = Some(found.clone());
-        try_switch(&w, &at, &other, SwitchMode::Fresh).expect("switches");
+        try_switch(&w, &at, &other, SwitchMode::ResumeLatest).expect("switches");
         launch_fix(&w, &at);
         if prompted {
             let user = MainEvent::Prompted(Input::User("go on".into()));
@@ -463,7 +463,13 @@ fn what_a_harness_that_never_started_would_find_is_never_handed_over() {
     let (mut w, at, other) = talking(None);
     let third = w.add_harness("third");
     launched_unrecorded(&w, &at);
-    switch_and_exit(&w, &at, &other, SwitchMode::Fresh, Went::NeverStarted);
+    switch_and_exit(
+        &w,
+        &at,
+        &other,
+        SwitchMode::ResumeLatest,
+        Went::NeverStarted,
+    );
     assert_eq!(handoff_preview(w.svc(), &at), None);
     try_switch(&w, &at, &third, SwitchMode::Transfer).expect("switches");
     assert_eq!(launch_fix(&w, &at), [""; 0]);
@@ -501,7 +507,13 @@ fn a_prompt_typed_after_a_switch_joins_what_waits_unless_that_was_seen() {
 #[test]
 fn a_prompt_typed_for_an_agent_that_would_resume_what_it_finds_starts_a_new_conversation() {
     let (w, at, other) = fix(Doing::Idle);
-    switch_and_exit(&w, &at, &other, SwitchMode::Fresh, Went::NeverStarted);
+    switch_and_exit(
+        &w,
+        &at,
+        &other,
+        SwitchMode::ResumeLatest,
+        Went::NeverStarted,
+    );
     assert_eq!(stored(&w, "fix").launches(), &Launches::ResumeLatest);
 
     let start_other = |task| start(w.svc(), &at, &w.harnesses.1[0], task);
@@ -748,7 +760,7 @@ fn switching_harnesses_with_conversation_history_hands_off_context_and_starts_fr
 }
 
 #[test]
-fn switching_a_no_repo_agent_preserves_its_task_and_supports_fresh_mode() {
+fn switching_a_no_repo_agent_preserves_its_task_and_can_resume_the_latest_conversation() {
     let mut w = World::new();
     let other = w.add_harness("other");
     let task = prompt("investigate logs");
@@ -771,7 +783,7 @@ fn switching_a_no_repo_agent_preserves_its_task_and_supports_fresh_mode() {
     let to = SwitchTo {
         harness: other.clone(),
         model: Some(model.clone()),
-        mode: SwitchMode::Fresh,
+        mode: SwitchMode::ResumeLatest,
     };
     let approval = plan_switch(w.svc(), at, Asked::ByName, to).expect("plans");
     switch_within(w.svc(), free(approval), NOW).expect("switches");

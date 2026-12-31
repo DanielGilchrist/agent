@@ -15,7 +15,7 @@ pub enum SwitchMode {
     Transfer,
     /// Do not transfer context; resume the target harness's newest unclaimed
     /// conversation in this directory if one exists and no prompt waits.
-    Fresh,
+    ResumeLatest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

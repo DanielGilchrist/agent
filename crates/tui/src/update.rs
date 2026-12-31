@@ -4280,7 +4280,7 @@ fn on_handoff_estimated(
         *estimate = crate::model::HandoffEstimate::Available(preview);
     } else {
         *estimate = crate::model::HandoffEstimate::None;
-        *mode = agent_core::handoff::SwitchMode::Fresh;
+        *mode = agent_core::handoff::SwitchMode::ResumeLatest;
     }
 }
 
@@ -4289,8 +4289,12 @@ fn toggle_switch_mode(target: &mut crate::model::HarnessTarget) {
         && matches!(estimate, crate::model::HandoffEstimate::Available(_))
     {
         *mode = match *mode {
-            agent_core::handoff::SwitchMode::Transfer => agent_core::handoff::SwitchMode::Fresh,
-            agent_core::handoff::SwitchMode::Fresh => agent_core::handoff::SwitchMode::Transfer,
+            agent_core::handoff::SwitchMode::Transfer => {
+                agent_core::handoff::SwitchMode::ResumeLatest
+            }
+            agent_core::handoff::SwitchMode::ResumeLatest => {
+                agent_core::handoff::SwitchMode::Transfer
+            }
         };
     }
 }
@@ -4390,9 +4394,9 @@ fn on_choose_model_key(
                 if matches!(estimate, crate::model::HandoffEstimate::Available(_)) {
                     *mode = match *mode {
                         agent_core::handoff::SwitchMode::Transfer => {
-                            agent_core::handoff::SwitchMode::Fresh
+                            agent_core::handoff::SwitchMode::ResumeLatest
                         }
-                        agent_core::handoff::SwitchMode::Fresh => {
+                        agent_core::handoff::SwitchMode::ResumeLatest => {
                             agent_core::handoff::SwitchMode::Transfer
                         }
                     };

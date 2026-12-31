@@ -219,7 +219,7 @@ fn switched(svc: Services<'_>, down: &Down, to: SwitchTo) -> Result<AgentRecord>
             let (old, own) = to_hand_over(svc, &record, own.clone())?;
             handed_off(svc, at, old, &own)
         }),
-        SwitchMode::Fresh => None,
+        SwitchMode::ResumeLatest => None,
     };
     Ok(record.switched(harness, handed, &own).with_model(model))
 }
