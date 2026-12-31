@@ -3999,8 +3999,8 @@ mod tests {
             for (mode, says) in [
                 (SwitchMode::Transfer, "transfer an unsent conversation"),
                 (
-                    SwitchMode::Fresh,
-                    "fresh session (skipping an unsent conversation)",
+                    SwitchMode::ResumeLatest,
+                    "resume latest (skipping an unsent conversation)",
                 ),
             ] {
                 let world = agent_core::testing::World::new();

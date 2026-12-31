@@ -639,7 +639,7 @@ fn switch_harness_model_step_toggles_mode_and_passes_model_override() {
         m.overlay,
         Overlay::HarnessPicker(crate::model::HarnessPicker {
             target: crate::model::HarnessTarget::SwitchAgent {
-                mode: agent_core::handoff::SwitchMode::Fresh,
+                mode: agent_core::handoff::SwitchMode::ResumeLatest,
                 ..
             },
             ..
