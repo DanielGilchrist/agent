@@ -573,11 +573,8 @@ fn switch_harness_key_opens_picker_for_main_checkout_and_emits_switch_repo_job()
     let effects = update(&mut m, key(KeyCode::Char('H')));
     assert!(matches!(
         m.overlay,
-        Overlay::HarnessPicker(crate::model::HarnessPicker {
-            target: crate::model::HarnessTarget::SwitchAgent {
-                mode: agent_core::handoff::SwitchMode::Transfer,
-                ..
-            },
+        Overlay::HarnessPicker(crate::model::HarnessPicker::SwitchAgent {
+            mode: agent_core::handoff::SwitchMode::Transfer,
             ..
         })
     ));
@@ -637,11 +634,8 @@ fn switch_harness_model_step_toggles_mode_and_passes_model_override() {
     update(&mut m, key(KeyCode::Tab));
     assert!(matches!(
         m.overlay,
-        Overlay::HarnessPicker(crate::model::HarnessPicker {
-            target: crate::model::HarnessTarget::SwitchAgent {
-                mode: agent_core::handoff::SwitchMode::ResumeLatest,
-                ..
-            },
+        Overlay::HarnessPicker(crate::model::HarnessPicker::SwitchAgent {
+            mode: agent_core::handoff::SwitchMode::ResumeLatest,
             ..
         })
     ));
@@ -652,12 +646,9 @@ fn switch_harness_model_step_toggles_mode_and_passes_model_override() {
     assert!(effects.is_empty());
     assert!(matches!(
         m.overlay,
-        Overlay::HarnessPicker(crate::model::HarnessPicker {
-            target: crate::model::HarnessTarget::SwitchAgent {
+        Overlay::HarnessPicker(crate::model::HarnessPicker::SwitchAgent {
                 step: crate::model::SwitchStep::ChooseModel { ref target, .. },
                 ..
-            },
-            ..
         }) if *target == agy
     ));
     // Type a model override and confirm.

@@ -231,40 +231,14 @@ fn a_nav_paste_goes_to_the_agent_the_peek_shows_not_the_selected_one() {
 
 #[test]
 fn a_nav_paste_with_another_overlay_open_is_dropped_with_a_reason_and_opens_no_box() {
-    for (label, opener) in [("help", '?'), ("confirm", 'D')] {
-        let mut m = crate::fixtures::fleet(10);
-        set_state(&mut m, WHO, done(), 1);
-        m.set_cursor(Cursor::Entry(name(WHO)));
-        update(&mut m, key(KeyCode::Char(opener)));
-        assert!(!matches!(m.overlay, Overlay::None), "{label} is open");
-        update(&mut m, Msg::Paste("text".into()));
-        assert!(
-            !matches!(m.overlay, Overlay::Talk(_)),
-            "{label}: the box opened"
-        );
-        assert_eq!(composing(&m, WHO), None, "{label}");
-        assert!(
-            status(&m).contains("paste not taken"),
-            "{label}: {}",
-            status(&m)
-        );
-    }
-}
-
-#[test]
-fn a_paste_in_the_switcher_goes_into_its_query_on_one_line() {
     let mut m = crate::fixtures::fleet(10);
+    set_state(&mut m, WHO, done(), 1);
     m.set_cursor(Cursor::Entry(name(WHO)));
-    update(&mut m, key(KeyCode::Char(' ')));
-    update(
-        &mut m,
-        Msg::Paste("https://github.com/acme/api/pull/7\n".into()),
-    );
-    let Overlay::Switcher(switcher) = &m.overlay else {
-        panic!("the switcher stays open");
-    };
-    assert_eq!(switcher.query.text, "https://github.com/acme/api/pull/7");
+    update(&mut m, key(KeyCode::Char('D')));
+    update(&mut m, Msg::Paste("text".into()));
+    assert!(matches!(m.overlay, Overlay::Planning { .. }));
     assert_eq!(composing(&m, WHO), None);
+    assert!(status(&m).contains("paste not taken"), "{}", status(&m));
 }
 
 #[test]

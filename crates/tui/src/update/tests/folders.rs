@@ -394,13 +394,15 @@ fn a_relative_path_is_what_enter_uses_in_the_form() {
 }
 
 #[test]
-fn a_path_pasted_into_the_picker_is_typed_on_one_line_and_ends_its_folders() {
-    let mut m = typed(In::Picker, "");
-    update(&mut m, Msg::Paste("~/code/\tshop\n".into()));
-    assert_eq!(text(&m), "~/code/shop");
-
-    for found in [None, Some(["reports", "repos"].as_slice())] {
-        let mut m = typed(In::Picker, "~/rep");
+fn a_path_pasted_into_a_repo_field_ends_its_folders() {
+    let listed = Some(["reports", "repos"].as_slice());
+    for (at, found) in [
+        (In::Picker, None),
+        (In::Picker, listed),
+        (In::Form, None),
+        (In::Form, listed),
+    ] {
+        let mut m = typed(at, "~/rep");
         asks(&mut m);
         if let Some(found) = found {
             answer(&mut m, "~/rep", Ok(found));

@@ -4851,17 +4851,13 @@ mod tests {
             ] {
                 let world = agent_core::testing::World::new();
                 let at = world.agent("fix", agent_core::testing::Doing::Idle);
-                let target = crate::model::HarnessTarget::SwitchAgent {
+                let picker = crate::model::HarnessPicker::SwitchAgent {
                     at: Box::new(at),
                     shown: None,
                     current: None,
                     estimate: crate::model::HandoffEstimate::Available(HandoffPreview::Waiting),
                     mode,
-                    step: crate::model::SwitchStep::ChooseHarness,
-                };
-                let picker = crate::model::HarnessPicker {
-                    target,
-                    field: crate::model::HarnessField::default(),
+                    step: crate::model::SwitchStep::ChooseHarness(crate::typed::Choice::default()),
                 };
                 let shown = screen_of(Overlay::HarnessPicker(picker), size);
                 assert!(shown.contains(says), "{says:?} at {size:?}\n{shown}");
@@ -5076,7 +5072,7 @@ mod tests {
             m.selected()
                 .and_then(|(repo, _)| repo.key().root().cloned()),
         );
-        form.name = "a".repeat(27);
+        form.name = "a".repeat(27).as_str().into();
         m.overlay = Overlay::New(Box::new(form));
         let terminal = render(&mut m, (120, 40));
         let buffer = terminal.backend().buffer();
@@ -5986,7 +5982,9 @@ mod tests {
             Overlay::Talk(Recipient::NoRepo) => (Says::Title, Overlay::Actions(name(UNSAID))),
             Overlay::Actions(_) => (
                 Says::Nothing,
-                Overlay::HarnessPicker(crate::model::HarnessPicker::default()),
+                Overlay::HarnessPicker(crate::model::HarnessPicker::NewNoRepo(
+                    crate::typed::Choice::default(),
+                )),
             ),
             Overlay::HarnessPicker(_) => {
                 let draft = CommentDraft {
@@ -6866,7 +6864,7 @@ mod tests {
             }
             Overlay::New(form) => {
                 form.focus = crate::model::Field::Repo;
-                form.repo.edit(|text| *text = path.into());
+                form.repo.paste(path);
                 form.repo.press(&tab, &m.start_dir, m.home.as_deref());
                 if let Some(found) = found {
                     form.repo.read(path.into(), found);
@@ -9437,7 +9435,7 @@ mod tests {
         let mut m = open_help(Focused::Agents);
         press(&mut m, KeyCode::Char('/'));
         press(&mut m, KeyCode::Char('k'));
-        assert!(matches!(&m.overlay, Overlay::Help(h) if h.filter == "k"));
+        assert!(matches!(&m.overlay, Overlay::Help(h) if h.filter.as_str() == "k"));
     }
 
     #[test]
@@ -9456,11 +9454,11 @@ mod tests {
         assert!(text.contains("keep filter"), "{text}");
         press(&mut m, KeyCode::Enter);
         assert!(
-            matches!(&m.overlay, Overlay::Help(h) if h.filter == "peek" && !h.typing),
+            matches!(&m.overlay, Overlay::Help(h) if h.filter.as_str() == "peek" && !h.typing),
             "the filter stays and typing stops"
         );
         press(&mut m, KeyCode::Char('j'));
-        assert!(matches!(&m.overlay, Overlay::Help(h) if h.filter == "peek"));
+        assert!(matches!(&m.overlay, Overlay::Help(h) if h.filter.as_str() == "peek"));
         for code in [KeyCode::Char('q'), KeyCode::Char('?'), KeyCode::Esc] {
             let mut m = open_help(Focused::Agents);
             press(&mut m, KeyCode::Char('x'));
@@ -9472,7 +9470,7 @@ mod tests {
         press(&mut m, KeyCode::Char('/'));
         press(&mut m, KeyCode::Char('q'));
         assert!(
-            matches!(&m.overlay, Overlay::Help(h) if h.filter == "q"),
+            matches!(&m.overlay, Overlay::Help(h) if h.filter.as_str() == "q"),
             "q is a letter while typing"
         );
     }
