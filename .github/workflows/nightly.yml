@@ -33,7 +33,7 @@ jobs:
         name: Compare main with the last nightly
         run: |
           echo "platforms=$(jq -c . .github/platforms.json)" >> "$GITHUB_OUTPUT"
-          last="$(git ls-remote origin refs/tags/nightly | cut -f1)"
+          last="$(gh release view nightly --json body --jq .body | grep -oE '[0-9a-f]{40}' || true)"
           if [ "$last" != "$GITHUB_SHA" ]; then
             echo "since=true" >> "$GITHUB_OUTPUT"
           fi
@@ -60,12 +60,18 @@ jobs:
           path: dist
           merge-multiple: true
       - run: cd dist && sha256sum agent-* > SHA256SUMS
-      - name: Replace the nightly release
+      # The tag stays on the commit it was first made for. Git refuses to fetch
+      # a tag that moved, so moving it breaks `git fetch` in every clone that
+      # has it. The notes say which commit was built.
+      - name: Replace the files of the nightly release
         run: |
-          if gh release view nightly >/dev/null 2>&1; then
-            gh release delete nightly --cleanup-tag --yes
-          fi
-          # Publishes once every file is up, so a failure leaves no tag and
+          # Publishes once every file is up, so a failure leaves a draft and
           # the next night tries again.
-          gh release create nightly dist/* --prerelease --target "$GITHUB_SHA" --title Nightly \
-            --notes "The newest build of main that passed its tests, replaced each night."
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release edit nightly --draft
+            gh release upload nightly dist/* --clobber
+          else
+            gh release create nightly dist/* --draft --prerelease --target "$GITHUB_SHA" --title Nightly
+          fi
+          gh release edit nightly --draft=false --prerelease \
+            --notes "The newest build of main that passed its tests, replaced each night. Built from $GITHUB_SHA."
