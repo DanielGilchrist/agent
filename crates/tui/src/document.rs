@@ -430,7 +430,8 @@ pub struct Documents {
     /// Whether the document on screen is a log that follows its end:
     /// scrolling up pauses it and reaching the end resumes.
     tail: Tail,
-    slot: Option<Slot>,
+    /// What the cursor is on, and since when.
+    slot: Option<(Slot, Instant)>,
     wanted: Option<Wanted>,
     requested: Vec<Key>,
     cache: Vec<Entry>,
@@ -456,8 +457,8 @@ impl Documents {
             return;
         };
         let slot = hover.slot();
-        if self.slot.as_ref() != Some(&slot) {
-            self.slot = Some(slot);
+        if self.slot.as_ref().map(|(on, _)| on) != Some(&slot) {
+            self.slot = Some((slot, now));
             self.scroll = 0;
             self.tail = match self.tail {
                 Tail::Off | Tail::Suspended => Tail::Off,
@@ -497,6 +498,13 @@ impl Documents {
                 None => wanted.waiting.or(Some(now)),
             };
         }
+    }
+
+    /// Whether the cursor has been on `hover` long enough to ask for what it
+    /// shows.
+    pub fn rested_on(&self, hover: &Hover, now: Instant) -> bool {
+        let on = self.slot.as_ref();
+        on.is_some_and(|(slot, since)| *slot == hover.slot() && now >= *since + REST)
     }
 
     /// The hovered document, once the cursor has rested on it and nothing

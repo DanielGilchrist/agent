@@ -3,16 +3,15 @@
 //! resolves to.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_core::model::{Called, Entry, EntryKind, Repo};
 use agent_core::names::{BranchName, Checkout, PullRequest, SessionName, Title};
 use agent_core::paths::RepoRoot;
-use agent_core::ports::{BranchPullRequest, Unlisted};
+use agent_core::ports::{BranchPullRequest, Heard, ListError, Unlisted};
 
-use crate::cause::Cause;
 use crate::model::{Enter, HeadLookup, Model, Query, fuzzy_match};
 
 /// How old a repo's pull requests may be before opening the switcher asks
@@ -20,6 +19,9 @@ use crate::model::{Enter, HeadLookup, Model, Query, fuzzy_match};
 pub const PULLS_STALE_ON_OPEN: Duration = Duration::from_mins(2);
 /// How often a repo's pull requests are asked for while the switcher is shut.
 pub const PULLS_REFRESH: Duration = Duration::from_mins(5);
+
+/// How soon they are asked for again when the forge couldn't be reached.
+pub const PULLS_RETRY: Duration = Duration::from_mins(1);
 
 /// What an agent can be found by. A field is added here and in the matches
 /// below, which the compiler keeps complete.
@@ -323,8 +325,8 @@ enum Repos<'a> {
     Hosting(&'a PullRequest),
 }
 
-/// The pull requests of each repo's agent branches, as last asked for, and
-/// when to ask again. A repo still being asked about keeps what it had.
+/// The pull requests of each repo's branches, as last asked for, and when to ask
+/// again. A repo still being asked about keeps what it had.
 #[derive(Debug, Default)]
 pub struct PullIndex(Forge);
 
@@ -351,7 +353,7 @@ struct Listings {
 #[derive(Debug)]
 enum Listing {
     Asking {
-        branches: BTreeSet<BranchName>,
+        asked: BTreeSet<BranchName>,
         last: Option<Listed>,
     },
     Listed(Listed),
@@ -360,16 +362,49 @@ enum Listing {
 #[derive(Debug)]
 struct Listed {
     at: Instant,
+    /// How long after `at` to ask again.
+    wait: Duration,
     /// The branches last asked about, whether or not that was answered.
     asked: BTreeSet<BranchName>,
     answer: Result<Answer, Unlisted>,
 }
 
-/// A failed ask leaves the last one that found any.
+/// What was last answered of each branch, which stays while asking about it
+/// fails.
 #[derive(Debug)]
 struct Answer {
-    about: BTreeSet<BranchName>,
+    /// Where in `found` the pull request of each branch is, if it has one.
+    about: BTreeMap<BranchName, Option<usize>>,
     found: Arc<[BranchPullRequest]>,
+}
+
+impl Answer {
+    /// What `about` and `found` say, and what `last` said of the other branches
+    /// `asked` about.
+    fn over(
+        last: Option<&Self>,
+        about: BTreeSet<BranchName>,
+        mut found: Vec<BranchPullRequest>,
+        asked: &BTreeSet<BranchName>,
+    ) -> Self {
+        let mut about: BTreeMap<_, _> = about.into_iter().map(|branch| (branch, None)).collect();
+        if let Some(last) = last {
+            for (branch, at) in &last.about {
+                if asked.contains(branch) && !about.contains_key(branch) {
+                    about.insert(branch.clone(), None);
+                    found.extend(at.map(|at| last.found[at].clone()));
+                }
+            }
+        }
+        for (at, pull) in found.iter().enumerate() {
+            let of_branch = about.entry(pull.local_branch()).or_default();
+            of_branch.get_or_insert(at);
+        }
+        Self {
+            about,
+            found: found.into(),
+        }
+    }
 }
 
 impl Listing {
@@ -389,17 +424,11 @@ impl Listing {
     }
 }
 
-/// A repo whose agents' branches are due to be asked about.
+/// The branches of a repo that are due to be asked about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullAsk {
     pub repo: RepoRoot,
     pub branches: BTreeSet<BranchName>,
-}
-
-/// An ask that failed, to say once per kind.
-pub struct Unavailable {
-    pub kind: Unlisted,
-    pub cause: Cause,
 }
 
 impl PullIndex {
@@ -433,11 +462,10 @@ impl PullIndex {
         self.listings()?.repos.get(root)
     }
 
-    /// The repos in `wanted` last answered longer ago than `max_age`, about
-    /// other branches than the ones its agents are on now, or never, now
-    /// marked as being asked about. One already being asked about isn't
-    /// asked again, since every ask is answered. None are while the forge is
-    /// disabled.
+    /// The repos in `wanted` last answered longer ago than `max_age`, or with
+    /// branches the last ask wasn't about, or never answered, now marked as
+    /// being asked about. One already being asked about isn't asked again,
+    /// since every ask is answered. None are while the forge is disabled.
     pub fn due(
         &mut self,
         wanted: impl IntoIterator<Item = PullAsk>,
@@ -453,7 +481,8 @@ impl PullIndex {
                 None => true,
                 Some(Listing::Asking { .. }) => false,
                 Some(Listing::Listed(listed)) => {
-                    now >= listed.at + max_age || listed.asked != ask.branches
+                    now >= listed.at + listed.wait.min(max_age)
+                        || !ask.branches.is_subset(&listed.asked)
                 }
             };
             if stale {
@@ -462,13 +491,8 @@ impl PullIndex {
                     Some(Listing::Asking { last, .. }) => last,
                     None => None,
                 };
-                repos.insert(
-                    ask.repo.clone(),
-                    Listing::Asking {
-                        branches: ask.branches.clone(),
-                        last,
-                    },
-                );
+                let asked = ask.branches.clone();
+                repos.insert(ask.repo.clone(), Listing::Asking { asked, last });
                 due.push(ask);
             }
         }
@@ -478,39 +502,44 @@ impl PullIndex {
     /// The forge answered for `root`. A failure is returned the first time
     /// its kind is heard, so the status bar says it once, while preserving
     /// any previously listed pull requests across transient failures.
-    pub fn answered(
-        &mut self,
-        root: RepoRoot,
-        now: Instant,
-        result: Result<Vec<BranchPullRequest>, Unavailable>,
-    ) -> Option<Unavailable> {
+    pub fn answered(&mut self, root: RepoRoot, now: Instant, heard: Heard) -> Option<ListError> {
         let Listings { repos, told } = self.listings_mut()?;
-        let Some(Listing::Asking { branches, last }) = repos.remove(&root) else {
+        let Listing::Asking { asked, last } = repos.get_mut(&root)? else {
             return None;
         };
-        let (answer, failed) = match result {
-            Ok(found) => {
-                let about = branches.clone();
-                let found = found.into();
-                (Ok(Answer { about, found }), None)
-            }
-            Err(failed) => {
-                let kept = match last.map(|l| l.answer) {
-                    Some(Ok(prev)) if !prev.found.is_empty() => Ok(prev),
-                    _ => Err(failed.kind),
-                };
-                (kept, told.insert(failed.kind).then_some(failed))
-            }
+        let (asked, last) = (std::mem::take(asked), last.take());
+        let Heard {
+            about,
+            found,
+            failed,
+        } = heard;
+        let last = last.and_then(|last| last.answer.ok());
+        let nothing_new = about.is_empty();
+        let answer = Answer::over(last.as_ref(), about, found, &asked);
+        let failure = failed.as_ref().map(|failed| failed.kind);
+        let listed = Listed {
+            at: now,
+            wait: if failure == Some(Unlisted::Unreachable) {
+                PULLS_RETRY
+            } else {
+                PULLS_REFRESH
+            },
+            asked,
+            answer: match failure {
+                Some(kind) if nothing_new && answer.found.is_empty() => Err(kind),
+                _ => Ok(answer),
+            },
         };
-        repos.insert(
-            root,
-            Listing::Listed(Listed {
-                at: now,
-                asked: branches,
-                answer,
-            }),
-        );
-        failed
+        repos.insert(root, Listing::Listed(listed));
+        failed.filter(|failed| told.insert(failed.kind))
+    }
+
+    #[cfg(test)]
+    pub fn asking(&self, root: &RepoRoot) -> BTreeSet<BranchName> {
+        match self.listing(root) {
+            Some(Listing::Asking { asked, .. }) => asked.clone(),
+            Some(Listing::Listed(_)) | None => BTreeSet::new(),
+        }
     }
 
     /// Every pull request known for `root`.
@@ -523,8 +552,7 @@ impl PullIndex {
     /// it.
     pub fn has_none_for(&self, root: &RepoRoot, branch: &BranchName) -> bool {
         let answer = self.listing(root).and_then(Listing::answer);
-        answer.is_some_and(|answer| answer.about.contains(branch))
-            && self.for_branch(root, branch).is_none()
+        answer.is_some_and(|answer| answer.about.get(branch) == Some(&None))
     }
 
     /// Why `root`'s pull requests are unavailable, when the latest check failed
@@ -542,10 +570,8 @@ impl PullIndex {
 
     /// The pull request `branch` is checked out for in `root`.
     pub fn for_branch(&self, root: &RepoRoot, branch: &BranchName) -> Option<&BranchPullRequest> {
-        self.listing(root)?
-            .found()
-            .iter()
-            .find(|found| &found.local_branch() == branch)
+        let answer = self.listing(root)?.answer()?;
+        answer.found.get((*answer.about.get(branch)?)?)
     }
 
     /// The repo whose agents have `pr`, and its entry there.
@@ -683,20 +709,23 @@ mod tests {
         let root = RepoRoot::new("/r/api".into()).expect("absolute");
         let now = Instant::now();
         let [fix, tidy, base] = ["fix", "tidy", "base"].map(|b| b.parse().expect("parses"));
-        let mut ask = |branches: &[&BranchName], result| {
-            let branches = branches.iter().copied().cloned().collect();
-            let repo = root.clone();
-            let _ = pulls.due([PullAsk { repo, branches }], now, Duration::ZERO);
-            pulls.answered(root.clone(), now, result);
+        let mut ask = |branches: &[&BranchName], heard| {
+            let ask = PullAsk {
+                repo: root.clone(),
+                branches: branches.iter().copied().cloned().collect(),
+            };
+            let _ = pulls.due([ask], now, Duration::ZERO);
+            pulls.answered(root.clone(), now, heard);
             [&fix, &tidy, &base].map(|b| pulls.has_none_for(&root, b))
         };
-        let found = vec![open(1, "fix", "t")];
-        assert_eq!(ask(&[&fix, &tidy], Ok(found)), [false, true, false]);
-        let failed = Unavailable {
-            kind: Unlisted::Unreachable,
-            cause: Cause::message("offline".into()),
+        let heard = Heard {
+            about: [fix.clone(), tidy.clone()].into(),
+            found: vec![open(1, "fix", "t")],
+            failed: None,
         };
-        let after = ask(&[&fix, &tidy, &base], Err(failed));
+        assert_eq!(ask(&[&fix, &tidy], heard), [false, true, false]);
+        let failed = crate::fixtures::unlisted(Unlisted::Unreachable, "offline");
+        let after = ask(&[&fix, &tidy, &base], failed);
         assert_eq!(after, [false, true, false]);
     }
 

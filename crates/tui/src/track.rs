@@ -273,13 +273,13 @@ pub type RangeRead = Reread<RangeFiles, Tips>;
 
 pub type CommitsRead = Reread<Vec<Commit>, Key>;
 
-/// Something that is read again and again. What was found last stays while it
-/// is read again and when that fails.
+/// Something that is read again and again. What was found last stays, with what
+/// it was asked for with, while it is read again and when that fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reread<T, A, E = Cause> {
     Asking {
         ask: A,
-        last: Option<T>,
+        last: Option<(A, T)>,
         /// Why the read before failed, until this one is answered.
         why: Option<E>,
     },
@@ -291,7 +291,7 @@ pub enum Reread<T, A, E = Cause> {
     Failed {
         at: Instant,
         ask: A,
-        last: Option<T>,
+        last: Option<(A, T)>,
         why: E,
     },
 }
@@ -306,8 +306,6 @@ pub trait Ask: PartialEq {
 
 impl Ask for Tips {}
 
-impl Ask for Ticket {}
-
 impl Ask for Key {
     /// A read that replaced another of its slot is the only one answered.
     fn answers(&self, asked: &Self) -> bool {
@@ -316,10 +314,30 @@ impl Ask for Key {
 }
 
 impl<T, A: Ask, E> Reread<T, A, E> {
-    pub fn read(&self) -> Option<&T> {
+    fn last(&self) -> Option<(&A, &T)> {
         match self {
-            Self::Asking { last, .. } | Self::Failed { last, .. } => last.as_ref(),
-            Self::Read { found, .. } => Some(found),
+            Self::Asking { last, .. } | Self::Failed { last, .. } => {
+                last.as_ref().map(|(ask, found)| (ask, found))
+            }
+            Self::Read { ask, found, .. } => Some((ask, found)),
+        }
+    }
+
+    pub fn read(&self) -> Option<&T> {
+        self.last().map(|(_, found)| found)
+    }
+
+    /// What was read last, if that was asked for with `ask`.
+    pub fn read_for(&self, ask: &A) -> Option<&T> {
+        self.last()
+            .and_then(|(of, found)| (of == ask).then_some(found))
+    }
+
+    /// When it was last answered, unless it is being asked for.
+    pub fn at(&self) -> Option<Instant> {
+        match self {
+            Self::Asking { .. } => None,
+            Self::Read { at, .. } | Self::Failed { at, .. } => Some(*at),
         }
     }
 
@@ -331,16 +349,16 @@ impl<T, A: Ask, E> Reread<T, A, E> {
         }
     }
 
-    fn ask(&self) -> &A {
+    pub fn ask(&self) -> &A {
         match self {
             Self::Asking { ask, .. } | Self::Read { ask, .. } | Self::Failed { ask, .. } => ask,
         }
     }
 
-    fn into_parts(self) -> (Option<T>, Option<E>) {
+    fn into_parts(self) -> (Option<(A, T)>, Option<E>) {
         match self {
             Self::Asking { last, why, .. } => (last, why),
-            Self::Read { found, .. } => (Some(found), None),
+            Self::Read { ask, found, .. } => (Some((ask, found)), None),
             Self::Failed { last, why, .. } => (last, Some(why)),
         }
     }

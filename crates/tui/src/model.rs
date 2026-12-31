@@ -25,9 +25,9 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path_from};
 use agent_core::ports::{
-    ActivityDetail, Branches, CallKind, Change, Checkout as CheckedOut, ClientId, DiffBase,
-    FileState, HarnessId, Observation, Place, Progress, PullChecks, Trunk, Uncommitted,
-    WorktreeFacts,
+    ActivityDetail, BranchPullRequest, Branches, CallKind, Change, Checkout as CheckedOut,
+    ChecksRollup, ClientId, DiffBase, FileState, HarnessId, Observation, Place, Progress,
+    PullChecks, Trunk, Uncommitted, WorktreeFacts,
 };
 use agent_core::predecessor::Predecessor;
 use agent_core::revision::{BaseRef, BranchBase, BranchRange, Commit, CommitSha, DiffRange};
@@ -54,8 +54,8 @@ use crate::palette::Palette;
 use crate::picker::RepoPicker;
 use crate::touched::{self, Roots, TouchedFile};
 use crate::track::{
-    BranchesFrom, CachedBranches, CachedTree, CommitsRead, Compose, Content, Facts, FactsEpoch,
-    FactsRead, RangeRead, Reread, Starting, TreeSource,
+    Ask, BranchesFrom, CachedBranches, CachedTree, CommitsRead, Compose, Content, Facts,
+    FactsEpoch, FactsRead, RangeRead, Reread, Starting, TreeSource,
 };
 pub use crate::track::{Inspected, Tracked, Watched};
 use crate::tree::{self, ChangesView, Node, TreeRow};
@@ -2924,7 +2924,26 @@ pub struct Model {
 }
 
 /// A pull request's checks and review threads.
-pub type ChecksLoad = Reread<PullChecks, Ticket, String>;
+pub type ChecksLoad = Reread<PullChecks, ListedAs, String>;
+
+/// What a pull request was listed with when its checks were asked for. They are
+/// out of date once it is listed with something else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedAs {
+    head: CommitSha,
+    rollup: Option<ChecksRollup>,
+}
+
+impl ListedAs {
+    pub fn of(pull: &BranchPullRequest) -> Self {
+        Self {
+            head: pull.head_sha.clone(),
+            rollup: pull.checks,
+        }
+    }
+}
+
+impl Ask for ListedAs {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoRefs {

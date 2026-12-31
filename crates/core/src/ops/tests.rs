@@ -2561,7 +2561,9 @@ fn pull_requests_are_not_asked_for_origins_default_branch() {
         .lock()
         .expect("lock")
         .insert(repo.clone(), Vec::new());
-    branch_pull_requests(w.svc(), &repo, &branches(&["trunk", "main", "fix"])).expect("asks");
+    let all = branches(&["trunk", "main", "fix"]);
+    let heard = branch_pull_requests(w.svc(), &repo, all.clone());
+    assert_eq!(heard.about, all, "the trunk is answered as having none");
     assert_eq!(
         *w.forge.asked.lock().expect("lock"),
         [vec![branch("fix"), branch("main")]]
@@ -2577,7 +2579,7 @@ fn with_no_default_branch_known_main_and_master_are_left_out() {
         .lock()
         .expect("lock")
         .insert(repo.clone(), Vec::new());
-    branch_pull_requests(w.svc(), &repo, &branches(&["main", "master", "fix"])).expect("asks");
+    branch_pull_requests(w.svc(), &repo, branches(&["main", "master", "fix"]));
     assert_eq!(*w.forge.asked.lock().expect("lock"), [vec![branch("fix")]]);
 }
 
@@ -2585,10 +2587,7 @@ fn with_no_default_branch_known_main_and_master_are_left_out() {
 fn only_the_default_branch_asks_the_forge_nothing() {
     let w = World::new();
     let repo = w.vcs.root.clone();
-    assert_eq!(
-        branch_pull_requests(w.svc(), &repo, &branches(&["main"])).expect("nothing to ask"),
-        []
-    );
+    branch_pull_requests(w.svc(), &repo, branches(&["main"]));
     assert!(w.forge.asked.lock().expect("lock").is_empty());
 }
 
