@@ -41,8 +41,8 @@ use crate::branches::{
 };
 use crate::cause::Cause;
 use crate::document::{
-    BranchKey, CommitKey, DiffKey, Documents, FolderKey, FolderOf, Hover, Key, RangeBranchKey,
-    RangeDiffKey, StackKey,
+    BranchKey, CommitKey, DiffKey, DiffOf, Documents, FolderKey, Hover, Key, RangeBranchKey,
+    StackKey,
 };
 use crate::folders::{PathField, place_of};
 use crate::keyspec::Sendable;
@@ -2918,7 +2918,7 @@ pub struct Model {
     pub screen: Screen,
     pub broadcast: Broadcast,
     /// Each repo's open pull requests when forge integration is enabled.
-    pub pulls: crate::switcher::ForgeIndex,
+    pub pulls: crate::switcher::PullIndex,
     pub pull_checks: HashMap<PullRequest, ChecksLoad>,
     pub repo_refs: HashMap<RepoRoot, RefsLoad>,
 }
@@ -3153,7 +3153,7 @@ impl Model {
             docs: Documents::default(),
             screen: Screen::Split,
             broadcast: Broadcast::Idle,
-            pulls: crate::switcher::ForgeIndex::default(),
+            pulls: crate::switcher::PullIndex::default(),
             pull_checks: HashMap::new(),
             repo_refs: HashMap::new(),
         }
@@ -4329,10 +4329,7 @@ impl Model {
                 content: quoting(Quote::of(&contents.entries[at].0, whose)?),
             });
         }
-        if matches!(
-            self.hover(),
-            Some(Hover::Branch(_) | Hover::RangeBranch(_) | Hover::Unbased(..))
-        ) {
+        if self.hover()?.is_branch_page() {
             let to = self.selected_entry()?.name().clone();
             let line = self.docs.lines().get(self.diff_view.cursor)?;
             let quote = match &line.kind {
@@ -4351,9 +4348,9 @@ impl Model {
     /// What is to be asked about the selected branch. None while a message is
     /// being written, which `s` opens again instead.
     fn branch_request(&self) -> Option<ReplyTo> {
-        let (Hover::Branch(_) | Hover::RangeBranch(_) | Hover::Unbased(..)) = self.hover()? else {
+        if !self.hover()?.is_branch_page() {
             return None;
-        };
+        }
         let to = self.selected_entry()?.name().clone();
         let compose = self.tracked(&to).and_then(|t| t.compose.as_ref());
         if compose.is_some_and(Compose::holds_work) {
@@ -4898,71 +4895,40 @@ impl Model {
         }
         let entry = self.selected_entry()?;
         let checkout = entry.checkout()?;
+        let name = entry.name();
+        let opened = self.opened.as_ref().filter(|_| self.panel.in_main());
+        let hover = match (opened, &self.place) {
+            (Some(opened), _) => self.opened_hover(opened, name)?,
+            (None, ChangesAt::Drilled(drill)) => {
+                self.file_hover(name, self.drill_of(drill, name)?)?
+            }
+            (None, ChangesAt::Tab(ChangesTab::Files)) => {
+                self.file_hover(name, self.in_checkout(name, DiffBase::Head)?)?
+            }
+            (None, ChangesAt::Tab(ChangesTab::Branches)) => self.branch_hover(entry)?,
+            (None, ChangesAt::Tab(ChangesTab::Commits)) => Hover::Commit(CommitKey {
+                name: name.clone(),
+                commit: self
+                    .branch_commits(entry)?
+                    .get(self.changes_row()?)?
+                    .clone(),
+            }),
+        };
+        Some((hover, checkout))
+    }
+
+    fn branch_hover(&self, entry: &Entry) -> Option<Hover> {
+        if let Some(key) = self.shown_stack(entry) {
+            return Some(Hover::WholeStack(Box::new(key)));
+        }
         let name = entry.name().clone();
-        if self.panel.in_main()
-            && let Some(opened) = &self.opened
-        {
-            return self
-                .opened_hover(opened, &name)
-                .map(|hover| (hover, checkout));
-        }
-        match &self.place {
-            ChangesAt::Drilled(drill) => self
-                .drill_hover(drill, &name)
-                .map(|hover| (hover, checkout)),
-            ChangesAt::Tab(ChangesTab::Files) => {
-                let row = self.changes_row()?;
-                let epoch = self.last_facts(&name)?.epoch;
-                let folder = self.folder_under_cursor().map(|r| r.path);
-                let hover = match (self.change_at(row), folder) {
-                    (Some(change), _) => Hover::Diff(DiffKey {
-                        name,
-                        change: change.clone(),
-                        base: DiffBase::Head,
-                        epoch,
-                    }),
-                    (None, Some(path)) => Hover::Folder(FolderKey {
-                        files: self.folder_files(&path),
-                        name,
-                        path,
-                        of: FolderOf::Checkout {
-                            base: DiffBase::Head,
-                            epoch,
-                        },
-                    }),
-                    (None, None) => return None,
-                };
-                Some((hover, checkout))
-            }
-            ChangesAt::Tab(ChangesTab::Branches) => {
-                if let Some(key) = self.shown_stack(entry) {
-                    return Some((Hover::WholeStack(Box::new(key)), checkout));
-                }
-                match self.branch_view(entry) {
-                    BranchView::Range(key) => return Some((Hover::RangeBranch(key), checkout)),
-                    BranchView::Unbased(branch, why) => {
-                        return Some((Hover::Unbased(name, branch, why), checkout));
-                    }
-                    BranchView::Missing(missing) => {
-                        return Some((Hover::Missing(name, missing), checkout));
-                    }
-                    BranchView::Finished => return Some((Hover::Finished(name), checkout)),
-                    BranchView::Head(_) => {}
-                }
-                Some((Hover::Branch(self.head_key(entry)?), checkout))
-            }
-            ChangesAt::Tab(ChangesTab::Commits) => {
-                let commits = self.branch_commits(entry)?;
-                let commit = commits.get(self.changes_row()?)?;
-                Some((
-                    Hover::Commit(CommitKey {
-                        name,
-                        commit: commit.clone(),
-                    }),
-                    checkout,
-                ))
-            }
-        }
+        Some(match self.branch_view(entry) {
+            BranchView::Range(key) => Hover::RangeBranch(key),
+            BranchView::Unbased(branch, why) => Hover::Unbased(name, branch, why),
+            BranchView::Missing(missing) => Hover::Missing(name, missing),
+            BranchView::Finished => Hover::Finished(name),
+            BranchView::Head(_) => Hover::Branch(self.head_key(entry)?),
+        })
     }
 
     fn opened_hover(&self, opened: &Opened, name: &SessionName) -> Option<Hover> {
@@ -4977,81 +4943,52 @@ impl Model {
                     path: path.clone(),
                     state: *state,
                 }),
-                base: DiffBase::Head,
-                epoch: self.last_facts(name)?.epoch,
+                of: self.in_checkout(name, DiffBase::Head)?,
             }),
         })
     }
 
-    fn drill_hover(&self, drill: &ChangesDrill, name: &SessionName) -> Option<Hover> {
-        let row = self.changes_row()?;
-        let folder = self.folder_under_cursor().map(|r| r.path);
-        let change = self.change_at(row).cloned();
+    fn in_checkout(&self, name: &SessionName, base: DiffBase) -> Option<DiffOf> {
+        let epoch = self.last_facts(name)?.epoch;
+        Some(DiffOf::Checkout { base, epoch })
+    }
+
+    fn drill_of(&self, drill: &ChangesDrill, name: &SessionName) -> Option<DiffOf> {
         match drill {
             ChangesDrill::Head { .. } => {
-                let epoch = self.last_facts(name)?.epoch;
-                let base = DiffBase::from(&self.facts(name)?.compared);
-                match (change, folder) {
-                    (Some(change), _) => Some(Hover::Diff(DiffKey {
-                        name: name.clone(),
-                        change,
-                        base,
-                        epoch,
-                    })),
-                    (None, Some(path)) => Some(Hover::Folder(FolderKey {
-                        files: self.folder_files(&path),
-                        name: name.clone(),
-                        path,
-                        of: FolderOf::Checkout { base, epoch },
-                    })),
-                    (None, None) => None,
-                }
+                self.in_checkout(name, DiffBase::from(&self.facts(name)?.compared))
             }
             ChangesDrill::Range { .. } | ChangesDrill::Commit { .. } => {
                 let (repo, range) = drill.diff_range()?;
-                let (agent, repo, tips) = (name.clone(), repo.clone(), self.tips(repo, &range));
-                let read = self.range_read(name, &range)?.read()?.read.clone();
-                match (change, folder) {
-                    (Some(change), _) => Some(Hover::RangeDiff(RangeDiffKey {
-                        agent,
-                        repo,
-                        read,
-                        tips,
-                        change,
-                    })),
-                    (None, Some(path)) => Some(Hover::Folder(FolderKey {
-                        files: self.folder_files(&path),
-                        name: agent,
-                        path,
-                        of: FolderOf::Range { repo, read, tips },
-                    })),
-                    (None, None) => None,
-                }
+                Some(DiffOf::Range {
+                    repo: repo.clone(),
+                    read: self.range_read(name, &range)?.read()?.read.clone(),
+                    tips: self.tips(repo, &range),
+                })
             }
         }
+    }
+
+    /// The file or folder under [3]'s cursor.
+    fn file_hover(&self, name: &SessionName, of: DiffOf) -> Option<Hover> {
+        let name = name.clone();
+        if let Some(change) = self.change_at(self.changes_row()?).cloned() {
+            return Some(Hover::Diff(DiffKey { name, change, of }));
+        }
+        let path = self.folder_under_cursor()?.path;
+        Some(Hover::Folder(FolderKey {
+            files: self.folder_files(&path),
+            name,
+            path,
+            of,
+        }))
     }
 
     /// The document a read has to produce for what the cursor is on, and
     /// the checkout to read it in.
     pub fn hovered_document(&self) -> Option<(Key, agent_core::model::Checkout)> {
         let (hover, checkout) = self.changes_hover()?;
-        let key = match hover {
-            Hover::Diff(key) => Key::Diff(key),
-            Hover::Branch(key) => Key::Branch(key),
-            Hover::Folder(key) => Key::Folder(key),
-            Hover::Commit(key) => Key::Commit(key),
-            Hover::RangeDiff(key) => Key::RangeDiff(key),
-            Hover::RangeBranch(key) => Key::RangeBranch(key),
-            Hover::WholeStack(_)
-            | Hover::Unbased(..)
-            | Hover::Missing(..)
-            | Hover::Finished(_)
-            | Hover::Activity(_)
-            | Hover::Subagent(..)
-            | Hover::Command(..)
-            | Hover::Repo(_) => return None,
-        };
-        Some((key, checkout))
+        Some((hover.key()?, checkout))
     }
 
     /// Which item of its panel the cursor is on, of how many, for [0]'s

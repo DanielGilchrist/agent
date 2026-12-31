@@ -37,7 +37,7 @@ use ratatui::layout::Position;
 
 use crate::branches::{BranchRow, Unbased, Work};
 use crate::cause::Cause;
-use crate::document::{Doc, Documents, Hover, Key};
+use crate::document::{DiffKey, Doc, Documents, FolderKey, Hover, Key};
 use crate::folders::{FieldPress, FolderRead, NoFolders, PathField, choosing, stepped};
 use crate::keymap::Situation;
 use crate::keyspec::Sendable;
@@ -1960,11 +1960,7 @@ fn read_document(m: &mut Model) -> Option<Effect> {
     debug_assert_eq!(due, key);
     let reuse = match &due {
         Key::Folder(folder) => m.docs.cached_diffs(folder),
-        Key::Diff(_)
-        | Key::Branch(_)
-        | Key::Commit(_)
-        | Key::RangeDiff(_)
-        | Key::RangeBranch(_) => Vec::new(),
+        Key::Diff(_) | Key::Branch(_) | Key::Commit(_) | Key::RangeBranch(_) => Vec::new(),
     };
     Some(Effect::ReadDocument {
         key: due,
@@ -2600,8 +2596,10 @@ pub fn commit_rev(m: &Model) -> Option<crate::review::Rev> {
         Some(crate::document::Hover::Commit(key)) => {
             Some(crate::review::Rev::Commit(key.commit.sha))
         }
-        Some(crate::document::Hover::RangeDiff(key)) => Some(key.read.range().clone().into()),
-        Some(crate::document::Hover::Folder(key)) => key.range().cloned().map(Into::into),
+        Some(
+            crate::document::Hover::Diff(DiffKey { of, .. })
+            | crate::document::Hover::Folder(FolderKey { of, .. }),
+        ) => of.range().cloned().map(Into::into),
         _ => None,
     }
 }
@@ -2690,20 +2688,23 @@ fn open_comment(m: &mut Model) {
     });
 }
 
+fn scroll_page(m: &mut Model, code: KeyCode) {
+    let page = m.doc_half_page() * 2;
+    m.docs.scroll_by(if code == KeyCode::PageDown {
+        page
+    } else {
+        -page
+    });
+    m.follow_page();
+}
+
 /// Keys for [0] while it reads the branch: a cursor over its commits and
 /// uncommitted files, `⏎` into one's diff and `e` on a file.
 fn branch_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
     if let (Some(crate::document::Hover::WholeStack(_)), KeyCode::Char('o')) = (m.hover(), code) {
         return Some(open_branch_pr(m));
     }
-    if !matches!(
-        m.hover(),
-        Some(
-            crate::document::Hover::Branch(_)
-                | crate::document::Hover::RangeBranch(_)
-                | crate::document::Hover::Unbased(..)
-        )
-    ) {
+    if !m.hover()?.is_branch_page() {
         return None;
     }
     if code == KeyCode::Char('o') {
@@ -2776,13 +2777,7 @@ fn branch_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
             return Some(effects);
         }
         KeyCode::PageDown | KeyCode::PageUp => {
-            let half = m.doc_half_page() * 2;
-            m.docs.scroll_by(if code == KeyCode::PageDown {
-                half
-            } else {
-                -half
-            });
-            m.follow_page();
+            scroll_page(m, code);
             return Some(effects);
         }
         _ => return None,
@@ -2817,10 +2812,7 @@ fn jump_file(m: &mut Model, direction: Direction) -> Vec<Effect> {
         Direction::Forward => "last file",
         Direction::Back => "first file",
     };
-    if matches!(
-        m.hover(),
-        Some(crate::document::Hover::Diff(_) | crate::document::Hover::RangeDiff(_))
-    ) {
+    if matches!(m.hover(), Some(crate::document::Hover::Diff(_))) {
         if !m.step_file(direction) {
             m.info(none);
         }
@@ -2841,15 +2833,7 @@ fn jump_file(m: &mut Model, direction: Direction) -> Vec<Effect> {
 /// Keys for [0] while it reads a diff: the line cursor, hunk jumps and
 /// editing at the line. `None` leaves the key to the plain document keys.
 fn diff_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
-    if !matches!(
-        m.hover(),
-        Some(
-            crate::document::Hover::Diff(_)
-                | crate::document::Hover::Folder(_)
-                | crate::document::Hover::Commit(_)
-                | crate::document::Hover::RangeDiff(_)
-        )
-    ) {
+    if !m.hover()?.is_diff() {
         return None;
     }
     let lines = m.docs.lines();
@@ -2865,13 +2849,7 @@ fn diff_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
         KeyCode::Char(']') => crate::review::hunk(lines, at, Direction::Forward),
         KeyCode::Char('[') => crate::review::hunk(lines, at, Direction::Back),
         KeyCode::PageDown | KeyCode::PageUp => {
-            let half = m.doc_half_page() * 2;
-            m.docs.scroll_by(if code == KeyCode::PageDown {
-                half
-            } else {
-                -half
-            });
-            m.follow_page();
+            scroll_page(m, code);
             return Some(Vec::new());
         }
         KeyCode::Char('c') => {
@@ -3016,13 +2994,7 @@ fn read_log(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
         }
         Step::Stayed | Step::Folded => Vec::new(),
         Step::Page => {
-            let half = m.doc_half_page() * 2;
-            m.docs.scroll_by(if code == KeyCode::PageDown {
-                half
-            } else {
-                -half
-            });
-            m.follow_page();
+            scroll_page(m, code);
             Vec::new()
         }
         Step::Follow(jump) => follow(m, jump),
@@ -3148,15 +3120,7 @@ fn on_document_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
     }
     if matches!(code, KeyCode::Esc | KeyCode::Backspace)
         && m.diff_view.anchor.is_some()
-        && matches!(
-            m.hover(),
-            Some(
-                crate::document::Hover::Diff(_)
-                    | crate::document::Hover::Folder(_)
-                    | crate::document::Hover::Commit(_)
-                    | crate::document::Hover::RangeDiff(_)
-            )
-        )
+        && m.hover().is_some_and(|hover| hover.is_diff())
     {
         m.diff_view.anchor = None;
         return Some(Vec::new());
@@ -3324,27 +3288,25 @@ fn copy_selected_commit(m: &mut Model) -> Option<Vec<Effect>> {
 }
 
 fn open_branch_url(m: &mut Model) -> Vec<Effect> {
-    if let Some(line) = m.docs.lines().get(m.diff_view.cursor) {
-        match &line.kind {
-            crate::review::LineKind::Link(url) => {
-                let url = url.clone();
-                m.info("opening PR");
-                return vec![Effect::OpenUrl(url)];
-            }
-            crate::review::LineKind::Check { url: Some(url), .. } => {
-                let url = url.clone();
-                m.info("opening check");
-                return vec![Effect::OpenUrl(url)];
-            }
-            crate::review::LineKind::Thread { url: Some(url), .. } => {
-                let url = url.clone();
-                m.info("opening thread");
-                return vec![Effect::OpenUrl(url)];
-            }
-            _ => {}
-        }
-    }
-    open_branch_pr(m)
+    use crate::review::LineKind;
+
+    let line = m.docs.lines().get(m.diff_view.cursor);
+    let link = line.and_then(|line| match &line.kind {
+        LineKind::Link(url) => Some(("opening PR", url.clone())),
+        LineKind::Check { url, .. } => Some(("opening check", url.clone()?)),
+        LineKind::Thread { url, .. } => Some(("opening thread", url.clone()?)),
+        LineKind::Header
+        | LineKind::Commit(_)
+        | LineKind::Entry(_)
+        | LineKind::Added
+        | LineKind::Removed
+        | LineKind::Context => None,
+    });
+    let Some((says, url)) = link else {
+        return open_branch_pr(m);
+    };
+    m.info(says);
+    vec![Effect::OpenUrl(url)]
 }
 
 /// The stack's page while [0] shows the whole stack and the forge has one.
@@ -5251,9 +5213,6 @@ fn request_branch_log(m: &mut Model) -> Option<Effect> {
 fn hovered_pulls(m: &Model) -> Option<(RepoRoot, Vec<PullRequest>)> {
     use crate::document::Hover;
 
-    if !m.pulls.is_enabled() {
-        return None;
-    }
     let (name, branches) = match m.hover()? {
         Hover::WholeStack(key) => {
             let branches = key.stack.branches().map(|b| b.name.clone()).collect();
@@ -5265,7 +5224,6 @@ fn hovered_pulls(m: &Model) -> Option<(RepoRoot, Vec<PullRequest>)> {
         Hover::Diff(_)
         | Hover::Folder(_)
         | Hover::Commit(_)
-        | Hover::RangeDiff(_)
         | Hover::Missing(..)
         | Hover::Finished(_)
         | Hover::Activity(_)
@@ -5330,9 +5288,6 @@ fn ask_pull_checks(m: &mut Model, repo: RepoRoot, pr: PullRequest) -> Effect {
 /// for every repo answered longer ago than `max_age`, about other branches,
 /// or never.
 fn list_pull_requests(m: &mut Model, max_age: Duration) -> Vec<Effect> {
-    if !m.pulls.is_enabled() {
-        return Vec::new();
-    }
     let Some(snapshot) = m.snapshot() else {
         return Vec::new();
     };
@@ -6846,7 +6801,13 @@ mod tests {
         with_scopes(&mut m);
         crate::fixtures::read_refs(&mut m);
         let base = |m: &Model| match m.hovered_document() {
-            Some((Key::Diff(key), _)) => key.base,
+            Some((
+                Key::Diff(DiffKey {
+                    of: crate::document::DiffOf::Checkout { base, .. },
+                    ..
+                }),
+                _,
+            )) => base,
             other => panic!("a diff, got {other:?}"),
         };
         m.enter_changes();
@@ -11548,7 +11509,7 @@ mod tests {
         assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
         assert!(matches!(
             m.hover(),
-            Some(crate::document::Hover::RangeDiff(k))
+            Some(crate::document::Hover::Diff(k))
                 if k.change.path == std::path::Path::new("src/child.rs")
         ));
         assert_eq!(
@@ -11605,8 +11566,8 @@ mod tests {
         ));
         assert!(matches!(
             m.hover(),
-            Some(crate::document::Hover::RangeDiff(k))
-                if *k.read.range() == DiffRange::Commit(sha("1111111"))
+            Some(crate::document::Hover::Diff(k))
+                if k.of.range() == Some(&DiffRange::Commit(sha("1111111")))
                     && k.change.path == std::path::Path::new("src/deleted.rs")
         ));
         // `e` refuses because src/deleted.rs is marked deleted.
@@ -14390,7 +14351,8 @@ mod tests {
             assert!(m.main_focused());
             assert!(matches!(
                 m.hover(),
-                Some(Hover::RangeDiff(k)) if k.change.path == Path::new("src/child.rs")
+                Some(Hover::Diff(k)) if k.of.range().is_some()
+                    && k.change.path == Path::new("src/child.rs")
             ));
         }
     }

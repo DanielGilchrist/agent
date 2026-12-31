@@ -2,7 +2,7 @@
 //! loaded off the UI thread, a cache of the last few, and the scroll
 //! position of the one on screen.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,11 +38,7 @@ pub const ERROR_TTL: Duration = Duration::from_secs(5);
 pub struct DiffKey {
     pub name: SessionName,
     pub change: Change,
-    /// What the diff is read against, so the same file in the other view
-    /// of [3] is another document.
-    pub base: DiffBase,
-    /// A file edited without its counts changing is a different document.
-    pub epoch: FactsEpoch,
+    pub of: DiffOf,
 }
 
 /// A folder in [3]: the files under it in the tree's order.
@@ -51,13 +47,13 @@ pub struct FolderKey {
     pub name: SessionName,
     pub path: PathBuf,
     pub files: Vec<Change>,
-    pub of: FolderOf,
+    pub of: DiffOf,
 }
 
-/// What the diffs of a folder's files are read from. A newer epoch of the
-/// facts, or a branch that moved, is another document.
+/// What the diff of a file or of a folder's files is read from. A newer epoch
+/// of the facts, or a branch that moved, is another document.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FolderOf {
+pub enum DiffOf {
     Checkout {
         base: DiffBase,
         epoch: FactsEpoch,
@@ -69,11 +65,11 @@ pub enum FolderOf {
     },
 }
 
-impl FolderKey {
+impl DiffOf {
     pub fn range(&self) -> Option<&DiffRange> {
-        match &self.of {
-            FolderOf::Checkout { .. } => None,
-            FolderOf::Range { read, .. } => Some(read.range()),
+        match self {
+            Self::Checkout { .. } => None,
+            Self::Range { read, .. } => Some(read.range()),
         }
     }
 }
@@ -142,7 +138,7 @@ pub struct BranchKey {
     pub behind: usize,
     pub dirty: usize,
     pub compared: Compared,
-    /// As in [`DiffKey`], so a swapped commit shows.
+    /// As in [`DiffOf`], so a swapped commit shows.
     pub epoch: FactsEpoch,
 }
 
@@ -152,16 +148,6 @@ pub struct BranchKey {
 pub struct CommitKey {
     pub name: SessionName,
     pub commit: Commit,
-}
-
-/// A file diff in a git ref range (`base...head`) or a single commit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RangeDiffKey {
-    pub agent: SessionName,
-    pub repo: RepoRoot,
-    pub read: ReadRange,
-    pub tips: Tips,
-    pub change: Change,
 }
 
 /// A git ref range (`base..head`) of a non-HEAD branch.
@@ -187,16 +173,26 @@ pub enum Key {
     Diff(DiffKey),
     Branch(BranchKey),
     Folder(FolderKey),
-    RangeDiff(RangeDiffKey),
     RangeBranch(RangeBranchKey),
 }
 
-/// What one read answers: an agent's file, or one of its branches. A newer
-/// read for the same slot replaces an older one that hasn't started.
-pub type Slot = (SessionName, PathBuf);
-
-fn in_range(range: &DiffRange, path: &Path) -> PathBuf {
-    PathBuf::from(format!("range:{range}:{}", path.display()))
+/// What a read, a scroll position and a line cursor belong to. A newer read of
+/// one replaces an older one that hasn't started, and moving to another starts
+/// the scroll and the cursor afresh.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Slot {
+    File(SessionName, Option<DiffRange>, PathBuf),
+    Folder(SessionName, Option<DiffRange>, PathBuf),
+    Commit(SessionName, CommitSha),
+    Head(SessionName, Checkout),
+    RangeBranch(SessionName, BranchRange),
+    WholeStack(SessionName, BranchRange),
+    Unbased(SessionName, BranchName),
+    Finished(SessionName),
+    Activity(SessionName),
+    Subagent(SessionName, AgentId),
+    Command(SessionName, TaskId),
+    Repo(RepoKey),
 }
 
 impl Key {
@@ -204,36 +200,21 @@ impl Key {
         match self {
             Self::Branch(key) => Some(key.compared.checkout()),
             Self::RangeBranch(key) => Some(Checkout::Branch(key.range.head.clone())),
-            Self::Commit(_) | Self::Diff(_) | Self::Folder(_) | Self::RangeDiff(_) => None,
+            Self::Commit(_) | Self::Diff(_) | Self::Folder(_) => None,
         }
     }
 
     pub fn slot(&self) -> Slot {
         match self {
-            Self::Diff(key) => (key.name.clone(), key.change.path.clone()),
-            Self::Branch(key) => (
-                key.name.clone(),
-                PathBuf::from(format!("head:{}", key.compared.head())),
-            ),
-            Self::Folder(key) => {
-                let path = match key.range() {
-                    Some(range) => in_range(range, &key.path),
-                    None => key.path.clone(),
-                };
-                (key.name.clone(), path)
+            Self::Diff(DiffKey { name, change, of }) => {
+                Slot::File(name.clone(), of.range().cloned(), change.path.clone())
             }
-            Self::Commit(key) => (
-                key.name.clone(),
-                PathBuf::from(format!("commit:{}", key.commit.sha)),
-            ),
-            Self::RangeDiff(key) => (
-                key.agent.clone(),
-                in_range(key.read.range(), &key.change.path),
-            ),
-            Self::RangeBranch(key) => (
-                key.agent.clone(),
-                PathBuf::from(format!("branch:{}", key.range)),
-            ),
+            Self::Folder(FolderKey { name, path, of, .. }) => {
+                Slot::Folder(name.clone(), of.range().cloned(), path.clone())
+            }
+            Self::Branch(key) => Slot::Head(key.name.clone(), key.compared.checkout()),
+            Self::Commit(key) => Slot::Commit(key.name.clone(), key.commit.sha.clone()),
+            Self::RangeBranch(key) => Slot::RangeBranch(key.agent.clone(), key.range.clone()),
         }
     }
 
@@ -243,7 +224,6 @@ impl Key {
             Self::Branch(key) => &key.name,
             Self::Folder(key) => &key.name,
             Self::Commit(key) => &key.name,
-            Self::RangeDiff(key) => &key.agent,
             Self::RangeBranch(key) => &key.agent,
         }
     }
@@ -294,8 +274,6 @@ pub enum Hover {
     Folder(FolderKey),
     /// A commit opened from the branch view.
     Commit(CommitKey),
-    /// A file diff in a git ref range.
-    RangeDiff(RangeDiffKey),
     /// A branch log in a git ref range.
     RangeBranch(RangeBranchKey),
     /// The whole stack the branch is in.
@@ -316,58 +294,37 @@ pub enum Hover {
     Repo(RepoKey),
 }
 
-/// What a scroll position belongs to, so another item starts afresh.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Item {
-    File(SessionName, PathBuf),
-    Branch(SessionName),
-    Folder(SessionName, Option<DiffRange>, PathBuf),
-    Commit(SessionName, CommitSha),
-    RangeFile(SessionName, DiffRange, PathBuf),
-    RangeBranch(SessionName, BranchRange),
-    WholeStack(SessionName, BranchRange),
-    Unbased(SessionName, BranchName),
-    Finished(SessionName),
-    Activity(SessionName),
-    Subagent(SessionName, AgentId),
-    Command(SessionName, TaskId),
-    Repo(RepoKey),
-}
-
 impl Hover {
-    fn item(&self) -> Item {
-        match self {
-            Self::Diff(key) => Item::File(key.name.clone(), key.change.path.clone()),
-            Self::Branch(key) => Item::Branch(key.name.clone()),
-            Self::Folder(key) => {
-                Item::Folder(key.name.clone(), key.range().cloned(), key.path.clone())
-            }
-            Self::Commit(key) => Item::Commit(key.name.clone(), key.commit.sha.clone()),
-            Self::RangeDiff(key) => Item::RangeFile(
-                key.agent.clone(),
-                key.read.range().clone(),
-                key.change.path.clone(),
-            ),
-            Self::RangeBranch(key) => Item::RangeBranch(key.agent.clone(), key.range.clone()),
-            Self::WholeStack(key) => Item::WholeStack(key.agent.clone(), key.stack.range.clone()),
-            Self::Unbased(name, branch, _)
-            | Self::Missing(name, MissingBranch { name: branch, .. }) => {
-                Item::Unbased(name.clone(), branch.clone())
-            }
-            Self::Finished(name) => Item::Finished(name.clone()),
-            Self::Activity(name) => Item::Activity(name.clone()),
-            Self::Subagent(name, id) => Item::Subagent(name.clone(), id.clone()),
-            Self::Command(name, id) => Item::Command(name.clone(), id.clone()),
-            Self::Repo(key) => Item::Repo(key.clone()),
-        }
+    /// Whether [0] shows a diff, whose lines take a comment.
+    pub fn is_diff(&self) -> bool {
+        matches!(self, Self::Diff(_) | Self::Folder(_) | Self::Commit(_))
     }
 
-    /// What the line cursor in it belongs to, if it has one.
-    pub fn slot(&self) -> Option<Slot> {
-        if let Self::Unbased(name, branch, _) = self {
-            return Some((name.clone(), format!("unbased:{branch}").into()));
+    pub fn is_branch_page(&self) -> bool {
+        matches!(
+            self,
+            Self::Branch(_) | Self::RangeBranch(_) | Self::Unbased(..)
+        )
+    }
+
+    pub fn slot(&self) -> Slot {
+        match self {
+            Self::Diff(key) => Key::Diff(key.clone()).slot(),
+            Self::Branch(key) => Key::Branch(key.clone()).slot(),
+            Self::Folder(key) => Key::Folder(key.clone()).slot(),
+            Self::Commit(key) => Key::Commit(key.clone()).slot(),
+            Self::RangeBranch(key) => Key::RangeBranch(key.clone()).slot(),
+            Self::WholeStack(key) => Slot::WholeStack(key.agent.clone(), key.stack.range.clone()),
+            Self::Unbased(name, branch, _)
+            | Self::Missing(name, MissingBranch { name: branch, .. }) => {
+                Slot::Unbased(name.clone(), branch.clone())
+            }
+            Self::Finished(name) => Slot::Finished(name.clone()),
+            Self::Activity(name) => Slot::Activity(name.clone()),
+            Self::Subagent(name, id) => Slot::Subagent(name.clone(), id.clone()),
+            Self::Command(name, id) => Slot::Command(name.clone(), id.clone()),
+            Self::Repo(key) => Slot::Repo(key.clone()),
         }
-        self.key().map(|key| key.slot())
     }
 
     /// The document a read has to produce for this, if it needs one.
@@ -377,7 +334,6 @@ impl Hover {
             Self::Branch(key) => Some(Key::Branch(key.clone())),
             Self::Folder(key) => Some(Key::Folder(key.clone())),
             Self::Commit(key) => Some(Key::Commit(key.clone())),
-            Self::RangeDiff(key) => Some(Key::RangeDiff(key.clone())),
             Self::RangeBranch(key) => Some(Key::RangeBranch(key.clone())),
             Self::WholeStack(_)
             | Self::Unbased(..)
@@ -474,8 +430,7 @@ pub struct Documents {
     /// Whether the document on screen is a log that follows its end:
     /// scrolling up pauses it and reaching the end resumes.
     tail: Tail,
-    /// What the scroll belongs to: moving to another item starts afresh.
-    item: Option<Item>,
+    slot: Option<Slot>,
     wanted: Option<Wanted>,
     requested: Vec<Key>,
     cache: Vec<Entry>,
@@ -500,9 +455,9 @@ impl Documents {
             };
             return;
         };
-        let item = hover.item();
-        if self.item.as_ref() != Some(&item) {
-            self.item = Some(item);
+        let slot = hover.slot();
+        if self.slot.as_ref() != Some(&slot) {
+            self.slot = Some(slot);
             self.scroll = 0;
             self.tail = match self.tail {
                 Tail::Off | Tail::Suspended => Tail::Off,
@@ -592,24 +547,13 @@ impl Documents {
         self.cache
             .iter()
             .filter_map(|e| {
-                let Ok(Doc::Diff(diff)) = e.loaded.as_ref() else {
+                let (Key::Diff(DiffKey { name, change, of }), Ok(Doc::Diff(diff))) =
+                    (&e.key, e.loaded.as_ref())
+                else {
                     return None;
                 };
-                let (name, change, same) = match (&e.key, &folder.of) {
-                    (Key::Diff(key), FolderOf::Checkout { base, epoch }) => (
-                        &key.name,
-                        &key.change,
-                        key.base == *base && key.epoch == *epoch,
-                    ),
-                    (Key::RangeDiff(key), FolderOf::Range { repo, read, tips }) => (
-                        &key.agent,
-                        &key.change,
-                        key.repo == *repo && key.read == *read && key.tips == *tips,
-                    ),
-                    _ => return None,
-                };
                 let listed = |c: &Change| c.path == change.path && c.kind == change.kind;
-                (same && *name == folder.name && folder.files.iter().any(listed))
+                (*of == folder.of && *name == folder.name && folder.files.iter().any(listed))
                     .then(|| (change.path.clone(), diff.clone()))
             })
             .collect()
@@ -803,8 +747,23 @@ mod tests {
                 Lines::Counted { added, removed: 0 },
                 TrackedState::Committed,
             ),
-            base: fork(),
-            epoch: FactsEpoch::ORIGIN,
+            of: DiffOf::Checkout {
+                base: fork(),
+                epoch: FactsEpoch::ORIGIN,
+            },
+        }
+    }
+
+    /// `path` as the commit `a1` left it.
+    fn committed(path: &str) -> DiffKey {
+        let commit = DiffRange::Commit(agent_core::testing::sha("a1"));
+        DiffKey {
+            of: DiffOf::Range {
+                repo: RepoRoot::new("/r".into()).expect("absolute"),
+                read: ReadRange::found(commit),
+                tips: Tips::default(),
+            },
+            ..key(path, 1)
         }
     }
 
@@ -866,6 +825,9 @@ mod tests {
         docs.scroll_by(7);
         docs.settle(Some(&Hover::Diff(key("a", 5))), t0);
         assert_eq!(docs.scroll, 7, "same file, new numstat line");
+        docs.settle(Some(&Hover::Diff(committed("a"))), t0);
+        assert_eq!(docs.scroll, 0, "the same file in a commit");
+        docs.scroll_by(7);
         docs.settle(Some(&Hover::Diff(key("b", 1))), t0);
         assert_eq!(docs.scroll, 0);
         docs.scroll_by(-3);
@@ -1118,23 +1080,16 @@ mod tests {
         let edited = key("d/a", 1);
         let repo = RepoRoot::new("/r".into()).expect("absolute");
         let of_commit = |sha| ReadRange::found(DiffRange::Commit(agent_core::testing::sha(sha)));
-        let committed = RangeDiffKey {
-            agent: edited.name.clone(),
-            repo: repo.clone(),
-            read: of_commit("a1"),
-            tips: Tips::default(),
-            change: change("d/a"),
-        };
         for (hover, says) in [
             (Hover::Diff(edited.clone()), "edited"),
-            (Hover::RangeDiff(committed), "committed"),
+            (Hover::Diff(committed("d/a")), "committed"),
         ] {
             docs.settle(Some(&hover), t0);
             let due = docs.due(t0 + REST).expect("due");
             docs.loaded(&due, Ok(diff(says)), t0);
         }
-        let checkout = |base, epoch| FolderOf::Checkout { base, epoch };
-        let range = |sha| FolderOf::Range {
+        let checkout = |base, epoch| DiffOf::Checkout { base, epoch };
+        let range = |sha| DiffOf::Range {
             repo: repo.clone(),
             read: of_commit(sha),
             tips: Tips::default(),

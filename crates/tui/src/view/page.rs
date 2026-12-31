@@ -32,8 +32,8 @@ use super::{
 use crate::branches::{Lost, MissingBranch, OwnedBranch, Unbased};
 use crate::cause::Cause;
 use crate::document::{
-    BranchKey, CommitKey, DiffKey, Doc, FolderDocs, FolderKey, Hover, Key, Laid, Loaded, Placed,
-    RangeBranchKey, Resolved, StackKey,
+    BranchKey, CommitKey, DiffKey, DiffOf, Doc, FolderDocs, FolderKey, Hover, Key, Laid, Loaded,
+    Placed, RangeBranchKey, Resolved, StackKey,
 };
 use crate::log::first_printable_line;
 use crate::model::{
@@ -65,6 +65,12 @@ enum Rows {
     Doc(Option<Laid>),
 }
 
+impl Default for Rows {
+    fn default() -> Self {
+        Self::Built(Vec::new())
+    }
+}
+
 /// What a document says before it's scrolled and framed.
 struct Body {
     title: Vec<Span<'static>>,
@@ -94,6 +100,14 @@ impl Body {
             entries: Vec::new(),
             nav: None,
             diff: false,
+        }
+    }
+
+    fn doc(title: Vec<Span<'static>>, rows: Rows) -> Self {
+        Self {
+            rows,
+            diff: true,
+            ..Self::built(title, Vec::new())
         }
     }
 }
@@ -140,7 +154,6 @@ pub(super) fn page(m: &Model, area: Rect, width: usize, border: Style) -> Option
         Hover::Branch(key) => branch_body(m, key, columns),
         Hover::Folder(key) => folder_body(m, key, columns, budget),
         Hover::Commit(key) => commit_body(m, key, columns),
-        Hover::RangeDiff(key) => range_diff_body(m, key, columns, budget),
         Hover::RangeBranch(key) => range_branch_body(m, key, columns),
         Hover::WholeStack(key) => whole_stack_body(m, key, columns),
         Hover::Unbased(name, branch, _) => unbased_body(m, name, branch, columns),
@@ -163,9 +176,7 @@ pub(super) fn page(m: &Model, area: Rect, width: usize, border: Style) -> Option
         Rows::Doc(Some(laid)) => &laid.lines,
         Rows::Doc(None) => m.docs.lines(),
     };
-    let diff = (body.diff && matches!(body.rows, Rows::Doc(_)))
-        .then(|| hover.slot())
-        .flatten();
+    let diff = (body.diff && matches!(body.rows, Rows::Doc(_))).then(|| hover.slot());
     let cursor = diff
         .as_ref()
         .map(|slot| m.diff_view.settled(slot, doc_lines));
@@ -376,24 +387,22 @@ fn names_in(names: &[String], room: usize) -> String {
 /// one loads, under the file's name, counts and who else changed it. Another
 /// file's diff is never shown under this one's title.
 fn diff_body(m: &Model, hover: &DiffKey, columns: usize, budget: usize) -> Body {
-    let rows = match m.docs.resolve() {
-        Resolved::Current(key, loaded) | Resolved::Stale(key, loaded) => {
-            let (key, loaded) = (key.clone(), loaded.clone());
-            Rows::Doc(m.docs.laid(&key, columns, || match loaded.as_ref() {
-                Ok(Doc::Diff(diff)) => diff_rows_info(&hover.change.path, Ok(diff), columns, 0),
-                Ok(Doc::Branch(_) | Doc::Folder(_)) => (Vec::new(), Vec::new()),
-                Err(e) => diff_rows_info(&hover.change.path, Err(e.first_line(m)), columns, 0),
-            }))
-        }
-        Resolved::Missing => Rows::Built(Vec::new()),
-    };
+    let path = &hover.change.path;
+    let rows = doc_rows(m, columns, |_, loaded| match loaded {
+        Ok(Doc::Diff(diff)) => diff_rows_info(path, Ok(diff), columns, 0),
+        Ok(Doc::Branch(_) | Doc::Folder(_)) => (Vec::new(), Vec::new()),
+        Err(e) => diff_rows_info(path, Err(e.first_line(m)), columns, 0),
+    });
     let mut counts = Vec::new();
     let shown = count_spans(hover.change.count());
     if !shown.is_empty() {
         counts.push(Span::raw(" "));
         counts.extend(shown);
     }
-    let others = others_on(m, &hover.name, &hover.change.path);
+    let others = match &hover.of {
+        DiffOf::Checkout { .. } => others_on(m, &hover.name, &hover.change.path),
+        DiffOf::Range { .. } => Vec::new(),
+    };
     let fixed = 4 + line_width(&counts);
     let path_room = budget.saturating_sub(fixed).max(12);
     let path = truncate_start(&hover.change.path.to_string_lossy(), path_room);
@@ -405,56 +414,26 @@ fn diff_body(m: &Model, hover: &DiffKey, columns: usize, budget: usize) -> Body 
         title.push(Span::styled("∩ ", warning()));
         title.push(Span::styled(names_in(&others, left), dim()));
     }
-    Body {
-        title,
-        rows,
-        tails: false,
-        loading: false,
-        pinned: Vec::new(),
-        entries: Vec::new(),
-        nav: None,
-        diff: true,
-    }
+    Body::doc(title, rows.unwrap_or_default())
 }
 
-fn range_diff_body(
+/// The rows of the document on screen, once one was read.
+fn doc_rows(
     m: &Model,
-    hover: &crate::document::RangeDiffKey,
     columns: usize,
-    budget: usize,
-) -> Body {
-    let rows = match m.docs.resolve() {
-        Resolved::Current(key, loaded) | Resolved::Stale(key, loaded) => {
-            let (key, loaded) = (key.clone(), loaded.clone());
-            Rows::Doc(m.docs.laid(&key, columns, || match loaded.as_ref() {
-                Ok(Doc::Diff(diff)) => diff_rows_info(&hover.change.path, Ok(diff), columns, 0),
-                Ok(Doc::Branch(_) | Doc::Folder(_)) => (Vec::new(), Vec::new()),
-                Err(e) => diff_rows_info(&hover.change.path, Err(e.first_line(m)), columns, 0),
-            }))
-        }
-        Resolved::Missing => Rows::Built(Vec::new()),
-    };
-    let mut counts = Vec::new();
-    let shown = count_spans(hover.change.count());
-    if !shown.is_empty() {
-        counts.push(Span::raw(" "));
-        counts.extend(shown);
-    }
-    let fixed = 4 + line_width(&counts);
-    let path_room = budget.saturating_sub(fixed).max(12);
-    let path = truncate_start(&hover.change.path.to_string_lossy(), path_room);
-    let mut title = vec![Span::raw("[0] "), Span::styled(path, bold())];
-    title.extend(counts);
-    Body {
-        title,
-        rows,
-        tails: false,
-        loading: false,
-        pinned: Vec::new(),
-        entries: Vec::new(),
-        nav: None,
-        diff: true,
-    }
+    rows: impl FnOnce(&Key, &Result<Doc, Cause>) -> (Vec<Line<'static>>, Vec<LineInfo>),
+) -> Option<Rows> {
+    let (key, loaded) = shown_doc(m)?;
+    let laid = m.docs.laid(key, columns, || rows(key, loaded));
+    Some(Rows::Doc(laid))
+}
+
+fn titled(name: impl Into<String>, about: String) -> Vec<Span<'static>> {
+    vec![
+        Span::raw("[0] "),
+        Span::styled(name.into(), bold()),
+        Span::styled(about, dim()),
+    ]
 }
 
 fn shown_doc(m: &Model) -> Option<(&Key, &Loaded)> {
@@ -470,23 +449,13 @@ fn commits_body(
     columns: usize,
     rows: impl FnOnce(&BranchLog) -> (Vec<Line<'static>>, Vec<LineInfo>),
 ) -> Body {
-    let title = vec![
-        Span::raw("[0] "),
-        Span::styled(tab.to_string(), bold()),
-        Span::styled(format!(" · {about}"), dim()),
-    ];
-    let rows = shown_doc(m).map_or(Rows::Built(Vec::new()), |(key, loaded)| {
-        Rows::Doc(m.docs.laid(key, columns, || match loaded.as_ref() {
-            Ok(Doc::Branch(log)) => rows(log),
-            Ok(Doc::Diff(_) | Doc::Folder(_)) => (Vec::new(), Vec::new()),
-            Err(e) => (vec![Line::styled(e.first_line(m), error())], Vec::new()),
-        }))
+    let rows = doc_rows(m, columns, |_, loaded| match loaded {
+        Ok(Doc::Branch(log)) => rows(log),
+        Ok(Doc::Diff(_) | Doc::Folder(_)) => (Vec::new(), Vec::new()),
+        Err(e) => (vec![Line::styled(e.first_line(m), error())], Vec::new()),
     });
-    Body {
-        rows,
-        diff: true,
-        ..Body::built(title, Vec::new())
-    }
+    let title = titled(tab, format!(" · {about}"));
+    Body::doc(title, rows.unwrap_or_default())
 }
 
 fn range_branch_body(m: &Model, hover: &RangeBranchKey, columns: usize) -> Body {
@@ -512,11 +481,7 @@ fn whole_stack_body(m: &Model, key: &StackKey, columns: usize) -> Body {
     let files = read.and_then(RangeRead::read);
     let base = files.and_then(|files| read_against(&files.read));
     let against = base.map_or_else(String::new, |base| format!(" vs {base}"));
-    let title = vec![
-        Span::raw("[0] "),
-        Span::styled("Whole stack", bold()),
-        Span::styled(format!(" · {count} branches{against}"), dim()),
-    ];
+    let title = titled("Whole stack", format!(" · {count} branches{against}"));
     let mut rows = Vec::new();
     for branch in key.stack.branches() {
         let mark: Vec<_> = branch_mark(m, Some(&key.repo), &branch.name)
@@ -603,19 +568,11 @@ fn combined_rows(branches: usize, files: &[Change], columns: usize) -> Vec<Line<
 }
 
 fn unbased_body(m: &Model, name: &SessionName, branch: &BranchName, columns: usize) -> Body {
-    let title = vec![
-        Span::raw("[0] "),
-        Span::styled(BRANCH_TAB, bold()),
-        Span::styled(format!(" · {branch}"), dim()),
-    ];
     let header = branch_header(m, name, Some(branch));
     let (mut rows, items) = header_rows(&header, None, columns);
     rows.extend(header.unsaid.map(|why| compare_row(Some(why))));
-    Body {
-        rows: Rows::Doc(Some(Laid::unread(columns, (rows, items)))),
-        diff: true,
-        ..Body::built(title, Vec::new())
-    }
+    let rows = Rows::Doc(Some(Laid::unread(columns, (rows, items))));
+    Body::doc(titled(BRANCH_TAB, format!(" · {branch}")), rows)
 }
 
 fn finished_body(m: &Model, name: &SessionName, columns: usize) -> Option<Body> {
@@ -657,47 +614,24 @@ fn compare_row(why: Option<&Unbased>) -> Line<'static> {
 /// tree's order. The list comes from the git facts already read, so it shows
 /// at once. The diffs follow when they have been read.
 fn folder_body(m: &Model, hover: &FolderKey, columns: usize, budget: usize) -> Body {
-    let rows = match m.docs.resolve() {
-        Resolved::Current(key, loaded) | Resolved::Stale(key, loaded) => {
-            let (key, loaded) = (key.clone(), loaded.clone());
-            Rows::Doc(
-                m.docs
-                    .laid(&key, columns, || match (&key, loaded.as_ref()) {
-                        (Key::Folder(folder), Ok(Doc::Folder(docs))) => {
-                            folder_rows(m, folder, Some(Ok(docs)), columns)
-                        }
-                        (Key::Folder(folder), Err(e)) => {
-                            folder_rows(m, folder, Some(Err(e)), columns)
-                        }
-                        _ => (Vec::new(), Vec::new()),
-                    }),
-            )
+    let rows = doc_rows(m, columns, |key, loaded| match (key, loaded) {
+        (Key::Folder(folder), Ok(Doc::Folder(docs))) => {
+            folder_rows(m, folder, Some(Ok(docs)), columns)
         }
-        Resolved::Missing => Rows::Built(folder_rows(m, hover, None, columns).0),
-    };
+        (Key::Folder(folder), Err(e)) => folder_rows(m, folder, Some(Err(e)), columns),
+        _ => (Vec::new(), Vec::new()),
+    });
     let total = DiffStat::of(&hover.files);
-    let mut title = vec![
-        Span::raw("[0] "),
-        Span::styled(
-            truncate_start(
-                &format!("{}/", hover.path.display()),
-                budget.saturating_sub(24).max(12),
-            ),
-            bold(),
-        ),
-        Span::styled(
-            format!(" {}", log::plural(total.files, "file", "files")),
-            dim(),
-        ),
-    ];
+    let path = format!("{}/", hover.path.display());
+    let mut title = titled(
+        truncate_start(&path, budget.saturating_sub(24).max(12)),
+        format!(" {}", log::plural(total.files, "file", "files")),
+    );
     let counts = count_spans(total.count());
     title.extend((!counts.is_empty()).then(|| Span::raw(" ")));
     title.extend(counts);
-    Body {
-        rows,
-        diff: true,
-        ..Body::built(title, Vec::new())
-    }
+    let rows = rows.unwrap_or_else(|| Rows::Built(folder_rows(m, hover, None, columns).0));
+    Body::doc(title, rows)
 }
 
 pub(super) fn count_spans(count: Count) -> Vec<Span<'static>> {
@@ -812,30 +746,20 @@ fn section_rows(
 /// A commit opened from the branch view: the files it changed, then each
 /// file's diff against its parent.
 fn commit_body(m: &Model, hover: &CommitKey, columns: usize) -> Body {
-    let rows = match m.docs.resolve() {
-        Resolved::Current(key, loaded) | Resolved::Stale(key, loaded) => {
-            let (key, loaded) = (key.clone(), loaded.clone());
-            Rows::Doc(m.docs.laid(&key, columns, || match loaded.as_ref() {
-                Ok(Doc::Folder(docs)) => {
-                    let files: Vec<Change> = docs.files.iter().map(|f| f.change.clone()).collect();
-                    section_rows(m, &files, Path::new(""), Some(Ok(docs)), columns)
-                }
-                Err(e) => section_rows(m, &[], Path::new(""), Some(Err(e)), columns),
-                Ok(_) => (Vec::new(), Vec::new()),
-            }))
+    let rows = doc_rows(m, columns, |_, loaded| match loaded {
+        Ok(Doc::Folder(docs)) => {
+            let files: Vec<Change> = docs.files.iter().map(|f| f.change.clone()).collect();
+            section_rows(m, &files, Path::new(""), Some(Ok(docs)), columns)
         }
-        Resolved::Missing => Rows::Built(Vec::new()),
-    };
-    let title = vec![
-        Span::raw("[0] "),
-        Span::styled(format!("commit {}", hover.commit.sha.short()), bold()),
-        Span::styled(format!(" {}", hover.commit.subject), dim()),
-    ];
-    Body {
-        rows,
-        diff: true,
-        ..Body::built(title, Vec::new())
-    }
+        Err(e) => section_rows(m, &[], Path::new(""), Some(Err(e)), columns),
+        Ok(_) => (Vec::new(), Vec::new()),
+    });
+    let commit = &hover.commit;
+    let title = titled(
+        format!("commit {}", commit.sha.short()),
+        format!(" {}", commit.subject),
+    );
+    Body::doc(title, rows.unwrap_or_default())
 }
 
 /// The branch: how far it is from shipping, its commits and the files not
@@ -910,37 +834,15 @@ fn pr_state_span(state: PullRequestState) -> Span<'static> {
     }
 }
 
-fn check_line(
-    glyph_span: Span<'static>,
-    name_style: Style,
-    check: &PullCheck,
-    room: usize,
-) -> Line<'static> {
-    let mut spans = vec![Span::raw(" "), glyph_span];
-    let used = 2;
-    let available = room.saturating_sub(used);
-    match check.summary.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(summary) => {
-            let name = truncate_end(&check.name, available);
-            let left =
-                available.saturating_sub(unicode_width::UnicodeWidthStr::width(name.as_str()));
-            spans.push(Span::styled(name, name_style));
-            if left > 3 {
-                let first = first_printable_line(summary).unwrap_or_default();
-                if !first.is_empty() {
-                    spans.push(Span::styled(
-                        format!("  {}", truncate_end(&first, left - 2)),
-                        dim(),
-                    ));
-                }
-            }
-        }
-        None => {
-            spans.push(Span::styled(
-                truncate_end(&check.name, available),
-                name_style,
-            ));
-        }
+fn check_line(glyph: Span<'static>, check: &PullCheck, room: usize) -> Line<'static> {
+    let room = room.saturating_sub(2);
+    let name = truncate_end(&check.name, room);
+    let left = room.saturating_sub(name.width());
+    let summary = check.summary.as_deref().and_then(first_printable_line);
+    let mut spans = vec![Span::raw(" "), glyph, Span::raw(name)];
+    if let Some(summary) = summary.filter(|_| left > 3) {
+        let summary = format!("  {}", truncate_end(&summary, left - 2));
+        spans.push(Span::styled(summary, dim()));
     }
     Line::from(spans)
 }
@@ -999,7 +901,7 @@ fn append_checks(
         };
         items.push(item((rows.len(), 1), Path::new(""), kind, &check.name));
         let glyph = Span::styled(glyph, style);
-        rows.push(check_line(glyph, Style::new(), check, room));
+        rows.push(check_line(glyph, check, room));
     }
     if let Some(pc) = last {
         append_review_threads(pc, room, rows, items);
@@ -1901,6 +1803,32 @@ mod tests {
         assert_eq!(text(Count::New(Added::Counted(0))), "new");
         assert_eq!(text(Count::New(Added::Unread)), "new");
         assert_eq!(text(Count::New(Added::Binary)), "new bin");
+    }
+
+    #[test]
+    fn only_a_file_in_the_checkout_names_who_else_changed_it() {
+        let mut m = crate::fixtures::fleet(10);
+        m.set_cursor(crate::model::Cursor::Entry(
+            "obs-layout-4".parse().expect("valid"),
+        ));
+        m.enter_changes();
+        let Some(Hover::Diff(edited)) = m.hover() else {
+            panic!("a changed file");
+        };
+        let committed = DiffKey {
+            of: DiffOf::Range {
+                repo: agent_core::paths::RepoRoot::new("/r".into()).expect("absolute"),
+                read: ReadRange::found(DiffRange::Commit(sha("a1"))),
+                tips: crate::model::Tips::default(),
+            },
+            ..edited.clone()
+        };
+        let names_others = |key| {
+            let title = diff_body(&m, &key, 80, 80).title;
+            title.iter().any(|s| s.content.contains('∩'))
+        };
+        assert!(names_others(edited));
+        assert!(!names_others(committed));
     }
 
     #[test]

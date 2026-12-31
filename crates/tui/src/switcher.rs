@@ -323,103 +323,26 @@ enum Repos<'a> {
     Hosting(&'a PullRequest),
 }
 
-/// Pull request index when forge integration is enabled, or [`Self::Disabled`]
-/// when disabled in config.
-#[derive(Debug)]
-pub enum ForgeIndex {
-    Disabled,
-    Enabled(PullIndex),
-}
-
-impl Default for ForgeIndex {
-    fn default() -> Self {
-        Self::Enabled(PullIndex::default())
-    }
-}
-
-impl ForgeIndex {
-    pub fn is_enabled(&self) -> bool {
-        matches!(self, Self::Enabled(_))
-    }
-
-    pub fn set_enabled(&mut self, enabled: bool) {
-        match (self, enabled) {
-            (Self::Enabled(_), true) | (Self::Disabled, false) => {}
-            (slot @ Self::Disabled, true) => *slot = Self::Enabled(PullIndex::default()),
-            (slot @ Self::Enabled(_), false) => *slot = Self::Disabled,
-        }
-    }
-
-    pub fn as_enabled(&self) -> Option<&PullIndex> {
-        match self {
-            Self::Disabled => None,
-            Self::Enabled(pulls) => Some(pulls),
-        }
-    }
-
-    pub fn as_enabled_mut(&mut self) -> Option<&mut PullIndex> {
-        match self {
-            Self::Disabled => None,
-            Self::Enabled(pulls) => Some(pulls),
-        }
-    }
-
-    pub fn due(
-        &mut self,
-        wanted: impl IntoIterator<Item = PullAsk>,
-        now: Instant,
-        max_age: Duration,
-    ) -> Vec<PullAsk> {
-        self.as_enabled_mut()
-            .map_or_else(Vec::new, |pulls| pulls.due(wanted, now, max_age))
-    }
-
-    pub fn answered(
-        &mut self,
-        root: RepoRoot,
-        now: Instant,
-        result: Result<Vec<BranchPullRequest>, Unavailable>,
-    ) -> Option<Unavailable> {
-        self.as_enabled_mut()?.answered(root, now, result)
-    }
-
-    pub fn all_for_repo(&self, root: &RepoRoot) -> Arc<[BranchPullRequest]> {
-        self.as_enabled()
-            .map_or_else(Arc::default, |pulls| pulls.all_for_repo(root))
-    }
-
-    pub fn unlisted(&self, root: &RepoRoot) -> Option<Unlisted> {
-        self.as_enabled()?.unlisted(root)
-    }
-
-    pub fn retain(&mut self, keep: &HashSet<RepoRoot>) {
-        if let Some(pulls) = self.as_enabled_mut() {
-            pulls.retain(keep);
-        }
-    }
-
-    pub fn for_branch(&self, root: &RepoRoot, branch: &BranchName) -> Option<&BranchPullRequest> {
-        self.as_enabled()?.for_branch(root, branch)
-    }
-
-    pub fn has_none_for(&self, root: &RepoRoot, branch: &BranchName) -> bool {
-        self.as_enabled()
-            .is_some_and(|pulls| pulls.has_none_for(root, branch))
-    }
-
-    pub fn find(&self, pr: &PullRequest) -> Option<(&RepoRoot, &BranchPullRequest)> {
-        self.as_enabled()?.find(pr)
-    }
-
-    pub fn hosts(&self, root: &RepoRoot, pr: &PullRequest) -> bool {
-        self.as_enabled().is_some_and(|p| p.hosts(root, pr))
-    }
-}
-
 /// The pull requests of each repo's agent branches, as last asked for, and
 /// when to ask again. A repo still being asked about keeps what it had.
 #[derive(Debug, Default)]
-pub struct PullIndex {
+pub struct PullIndex(Forge);
+
+/// Whether the config lets the forge be asked.
+#[derive(Debug)]
+enum Forge {
+    Enabled(Listings),
+    Disabled,
+}
+
+impl Default for Forge {
+    fn default() -> Self {
+        Self::Enabled(Listings::default())
+    }
+}
+
+#[derive(Debug, Default)]
+struct Listings {
     repos: HashMap<RepoRoot, Listing>,
     /// The kinds of failure already said, so each is said once.
     told: HashSet<Unlisted>,
@@ -480,10 +403,41 @@ pub struct Unavailable {
 }
 
 impl PullIndex {
+    pub fn is_enabled(&self) -> bool {
+        self.listings().is_some()
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if !enabled {
+            self.0 = Forge::Disabled;
+        } else if !self.is_enabled() {
+            self.0 = Forge::default();
+        }
+    }
+
+    fn listings(&self) -> Option<&Listings> {
+        match &self.0 {
+            Forge::Enabled(listings) => Some(listings),
+            Forge::Disabled => None,
+        }
+    }
+
+    fn listings_mut(&mut self) -> Option<&mut Listings> {
+        match &mut self.0 {
+            Forge::Enabled(listings) => Some(listings),
+            Forge::Disabled => None,
+        }
+    }
+
+    fn listing(&self, root: &RepoRoot) -> Option<&Listing> {
+        self.listings()?.repos.get(root)
+    }
+
     /// The repos in `wanted` last answered longer ago than `max_age`, about
     /// other branches than the ones its agents are on now, or never, now
     /// marked as being asked about. One already being asked about isn't
-    /// asked again, since every ask is answered.
+    /// asked again, since every ask is answered. None are while the forge is
+    /// disabled.
     pub fn due(
         &mut self,
         wanted: impl IntoIterator<Item = PullAsk>,
@@ -491,8 +445,11 @@ impl PullIndex {
         max_age: Duration,
     ) -> Vec<PullAsk> {
         let mut due = Vec::new();
+        let Some(Listings { repos, .. }) = self.listings_mut() else {
+            return due;
+        };
         for ask in wanted {
-            let stale = match self.repos.get(&ask.repo) {
+            let stale = match repos.get(&ask.repo) {
                 None => true,
                 Some(Listing::Asking { .. }) => false,
                 Some(Listing::Listed(listed)) => {
@@ -500,12 +457,12 @@ impl PullIndex {
                 }
             };
             if stale {
-                let last = match self.repos.remove(&ask.repo) {
+                let last = match repos.remove(&ask.repo) {
                     Some(Listing::Listed(listed)) => Some(listed),
                     Some(Listing::Asking { last, .. }) => last,
                     None => None,
                 };
-                self.repos.insert(
+                repos.insert(
                     ask.repo.clone(),
                     Listing::Asking {
                         branches: ask.branches.clone(),
@@ -527,7 +484,8 @@ impl PullIndex {
         now: Instant,
         result: Result<Vec<BranchPullRequest>, Unavailable>,
     ) -> Option<Unavailable> {
-        let Some(Listing::Asking { branches, last }) = self.repos.remove(&root) else {
+        let Listings { repos, told } = self.listings_mut()?;
+        let Some(Listing::Asking { branches, last }) = repos.remove(&root) else {
             return None;
         };
         let (answer, failed) = match result {
@@ -541,10 +499,10 @@ impl PullIndex {
                     Some(Ok(prev)) if !prev.found.is_empty() => Ok(prev),
                     _ => Err(failed.kind),
                 };
-                (kept, self.told.insert(failed.kind).then_some(failed))
+                (kept, told.insert(failed.kind).then_some(failed))
             }
         };
-        self.repos.insert(
+        repos.insert(
             root,
             Listing::Listed(Listed {
                 at: now,
@@ -557,14 +515,14 @@ impl PullIndex {
 
     /// Every pull request known for `root`.
     pub fn all_for_repo(&self, root: &RepoRoot) -> Arc<[BranchPullRequest]> {
-        let answer = self.repos.get(root).and_then(Listing::answer);
+        let answer = self.listing(root).and_then(Listing::answer);
         answer.map_or_else(Arc::default, |answer| answer.found.clone())
     }
 
     /// Whether the forge answered about `branch` and has no pull request from
     /// it.
     pub fn has_none_for(&self, root: &RepoRoot, branch: &BranchName) -> bool {
-        let answer = self.repos.get(root).and_then(Listing::answer);
+        let answer = self.listing(root).and_then(Listing::answer);
         answer.is_some_and(|answer| answer.about.contains(branch))
             && self.for_branch(root, branch).is_none()
     }
@@ -572,24 +530,19 @@ impl PullIndex {
     /// Why `root`'s pull requests are unavailable, when the latest check failed
     /// with no cached pull requests.
     pub fn unlisted(&self, root: &RepoRoot) -> Option<Unlisted> {
-        self.repos
-            .get(root)?
-            .listed()?
-            .answer
-            .as_ref()
-            .err()
-            .copied()
+        self.listing(root)?.listed()?.answer.as_ref().err().copied()
     }
 
     /// Forgets the repos `keep` doesn't name.
     pub fn retain(&mut self, keep: &HashSet<RepoRoot>) {
-        self.repos.retain(|root, _| keep.contains(root));
+        if let Some(listings) = self.listings_mut() {
+            listings.repos.retain(|root, _| keep.contains(root));
+        }
     }
 
     /// The pull request `branch` is checked out for in `root`.
     pub fn for_branch(&self, root: &RepoRoot, branch: &BranchName) -> Option<&BranchPullRequest> {
-        self.repos
-            .get(root)?
+        self.listing(root)?
             .found()
             .iter()
             .find(|found| &found.local_branch() == branch)
@@ -597,7 +550,7 @@ impl PullIndex {
 
     /// The repo whose agents have `pr`, and its entry there.
     pub fn find(&self, pr: &PullRequest) -> Option<(&RepoRoot, &BranchPullRequest)> {
-        self.repos.iter().find_map(|(root, listing)| {
+        self.listings()?.repos.iter().find_map(|(root, listing)| {
             listing
                 .found()
                 .iter()
@@ -608,7 +561,7 @@ impl PullIndex {
 
     /// Whether `root`'s pull requests show it is the repo `pr` is in.
     pub fn hosts(&self, root: &RepoRoot, pr: &PullRequest) -> bool {
-        self.repos.get(root).is_some_and(|listing| {
+        self.listing(root).is_some_and(|listing| {
             listing
                 .found()
                 .iter()

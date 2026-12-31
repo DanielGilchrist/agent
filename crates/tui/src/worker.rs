@@ -31,7 +31,7 @@ use agent_core::revision::DiffRange;
 use crossterm::event::{KeyEvent, MouseEvent};
 
 use crate::cause::Cause;
-use crate::document::{Doc, FolderOf, Key, assemble};
+use crate::document::{DiffOf, Doc, Key, assemble};
 use crate::folders::{self, FolderRead, NoFolders};
 use crate::model::{
     CheckoutNaming, Company, Finish, Found, Inspected, Launchable, Look, Need, PromptEdit,
@@ -958,12 +958,13 @@ fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Doc
         msgs,
         DOCUMENT_READERS,
         |backend, _, (checkout, key, reuse)| {
+            let file_diff = |change: &_, of: &DiffOf| match of {
+                DiffOf::Checkout { base, .. } => backend.vcs.file_diff(&checkout, change, base),
+                DiffOf::Range { repo, read, .. } => backend.vcs.range_file_diff(repo, read, change),
+            };
             let result =
                 match &key {
-                    Key::Diff(diff) => backend
-                        .vcs
-                        .file_diff(&checkout, &diff.change, &diff.base)
-                        .map(Doc::Diff),
+                    Key::Diff(diff) => file_diff(&diff.change, &diff.of).map(Doc::Diff),
                     Key::Branch(branch) => backend
                         .vcs
                         .branch_log(&checkout, &branch.compared)
@@ -979,20 +980,8 @@ fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Doc
                             }))
                         }),
                     Key::Folder(folder) => Ok(Doc::Folder(assemble(&folder.files, reuse, |c| {
-                        match &folder.of {
-                            FolderOf::Checkout { base, .. } => {
-                                backend.vcs.file_diff(&checkout, c, base)
-                            }
-                            FolderOf::Range { repo, read, .. } => {
-                                backend.vcs.range_file_diff(repo, read, c)
-                            }
-                        }
-                        .map_err(|e| Cause::of(&e))
+                        file_diff(c, &folder.of).map_err(|e| Cause::of(&e))
                     }))),
-                    Key::RangeDiff(diff) => backend
-                        .vcs
-                        .range_file_diff(&diff.repo, &diff.read, &diff.change)
-                        .map(Doc::Diff),
                     Key::RangeBranch(branch) => backend
                         .vcs
                         .range_log(&branch.repo, &branch.range)
@@ -3241,7 +3230,7 @@ mod tests {
             name: "fix".parse().expect("a name"),
             path: "src".into(),
             files: vec![crate::fixtures::modified("src/key.rs")],
-            of: FolderOf::Range {
+            of: DiffOf::Range {
                 repo: repo.clone(),
                 read: ReadRange::found(DiffRange::Commit(sha.clone())),
                 tips: Tips::default(),
