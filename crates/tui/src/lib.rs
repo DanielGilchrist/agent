@@ -632,12 +632,12 @@ impl Runtime {
             Effect::AddSource(new) => self.workers.add_source(new),
             Effect::LookUpBranch { pr, ticket } => self.workers.look_up_branch(pr, ticket),
             Effect::ListPullRequests(ask) => self.workers.list_pull_requests(ask),
-            Effect::ListRepoBranches(repo) => self.workers.list_repo_branches(repo),
+            Effect::ReadRepoRefs(repo) => self.workers.read_repo_refs(repo),
             Effect::ReadPullChecks { repo, pr } => self.workers.read_pull_checks(repo, pr),
             Effect::ReadRangeChanges { name, repo, range } => {
                 self.workers.read_range_changes(name, repo, range);
             }
-            Effect::OpenUrl(url) => Workers::open_url(url),
+            Effect::OpenUrl(url) => self.workers.open_url(url),
             Effect::Attach { name, ticket } => {
                 let spec = self.backend.services().attach(&name);
                 let result = self.connect(m, &name, spec, ticket);

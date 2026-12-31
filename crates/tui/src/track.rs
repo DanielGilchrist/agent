@@ -10,9 +10,9 @@ use agent_core::activity::{AgentId, Standing, Subagent, TaskId, TranscriptRef};
 use agent_core::model::Presence;
 use agent_core::names::{BranchName, GivenTitle};
 use agent_core::ports::{ActivityDetail, Log, ReadTo, TranscriptStamp, WorktreeFacts};
+use agent_core::revision::DiffRange;
 
 use crate::cause::Cause;
-use crate::document::DiffRange;
 use crate::log::Nav;
 use crate::model::{CheckHealth, Company, Inspection, Ticket, Unreported};
 use crate::output::OutputWatch;
@@ -146,6 +146,10 @@ pub struct Tracked {
     /// Its changed files when that activity began.
     pub baseline: Baseline,
     pub mark: crate::marks::Mark,
+    /// The branches made in its worktree, as last read.
+    pub created_branches: Vec<BranchName>,
+    /// Why they couldn't be read, until they are.
+    pub created_trouble: Option<Cause>,
     pub branch_row_selected: Option<usize>,
     pub range_changes: HashMap<DiffRange, Result<Vec<agent_core::ports::Change>, Cause>>,
 }
@@ -159,7 +163,6 @@ pub struct Inspected {
     pub real_root: Option<PathBuf>,
     /// How many events the agent had reported when the read was asked for.
     pub asked_events: Option<u64>,
-    pub created_branches: Vec<BranchName>,
 }
 
 impl Inspected {
@@ -170,7 +173,6 @@ impl Inspected {
             facts,
             real_root: None,
             asked_events: None,
-            created_branches: Vec::new(),
         }
     }
 }

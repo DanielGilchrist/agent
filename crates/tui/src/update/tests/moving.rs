@@ -449,7 +449,7 @@ fn comment(text: &str) -> crate::review::Comment {
         path: "a".into(),
         rev: None,
         at: (Some(1), None),
-        label: "1".into(),
+        spot: ":1".into(),
         quoted: Vec::new(),
         text: text.into(),
     }

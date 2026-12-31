@@ -522,7 +522,7 @@ fn fleet_facts(k: usize) -> WorktreeFacts {
         changed,
         compared: Compared::Branch {
             branch: "feature".parse().expect("parses"),
-            base: "origin/main".parse().expect("parses"),
+            base: origin_main(),
         },
     }
 }
@@ -688,6 +688,7 @@ pub fn fleet_with(
     for (name, facts) in facts_of {
         m.set_facts(&name, facts.map(crate::model::Inspected::of));
     }
+    read_refs(&mut m);
     m.revalidate();
     m.changes_view = crate::tree::ChangesView::Flat;
     m
@@ -1053,6 +1054,10 @@ pub fn pinned_main_checkouts() -> Model {
     m
 }
 
+/// Merged from a branch that was then deleted.
+pub const MERGED: agent_core::ports::PullRequestState =
+    agent_core::ports::PullRequestState::Merged(agent_core::ports::HeadSince::Gone);
+
 /// An open pull request on `acme/api`.
 pub fn open_pull_request(
     number: u64,
@@ -1087,11 +1092,51 @@ pub fn pull_request(
             branch: branch.parse().expect("parses"),
             cross_repository,
         },
+        head_sha: agent_core::testing::sha("a1"),
         base: None,
         state,
         checks: None,
         review: None,
         title: title.into(),
-        url: format!("https://github.com/acme/api/pull/{number}"),
+        url: link(&format!("https://github.com/acme/api/pull/{number}")),
+    }
+}
+
+pub fn link(url: &str) -> agent_core::names::WebLink {
+    url.parse().expect("a web link")
+}
+
+/// Gives every listed repo its refs, with no branch but the ones checked out.
+pub fn read_refs(m: &mut Model) {
+    let snapshot = m.snapshot().expect("a snapshot");
+    let roots = snapshot.repos().iter().filter_map(|r| r.key().root());
+    for root in roots.cloned().collect::<Vec<_>>() {
+        set_refs(m, &root, refs([]));
+    }
+}
+
+/// `refs` as the answer to an ask made since the last snapshot.
+pub fn set_refs(m: &mut Model, root: &agent_core::paths::RepoRoot, refs: crate::model::RepoRefs) {
+    let mut load = crate::model::RefsLoad::asked(m.snapshots);
+    load.answered(Ok(refs));
+    m.repo_refs.insert(root.clone(), load);
+}
+
+pub fn origin_main() -> agent_core::revision::BranchBase {
+    (&agent_core::testing::remote_branch("main", "a1")).into()
+}
+
+/// A repo's refs with local `branches`, and `origin/main` as its default.
+pub fn refs<'a>(branches: impl IntoIterator<Item = &'a str>) -> crate::model::RepoRefs {
+    let main = agent_core::testing::remote_branch("main", "a1");
+    crate::model::RepoRefs {
+        trunk: agent_core::ports::Trunk::OnOrigin(main.clone()),
+        branches: agent_core::ports::Branches {
+            local: branches
+                .into_iter()
+                .map(|name| agent_core::testing::local_branch(name, "a1"))
+                .collect(),
+            on_origin: vec![main],
+        },
     }
 }

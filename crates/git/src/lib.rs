@@ -1,26 +1,28 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Display;
 use std::io::ErrorKind;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_core::contents::own_repo::Stage;
 use agent_core::contents::{NestedRepo, Unsaved, Work};
 use agent_core::model::{self, Head, Worktree};
-use agent_core::names::{self, BranchName, NameError, PullRequest};
+use agent_core::names::{self, BranchName, NameError, PullRequest, WebLink};
 use agent_core::paths::{AgentWorktree, RepoRoot, Searchable, resolved};
 use agent_core::ports::{
     Added, Base, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change,
-    ChangeKind, CheckState, Checkout, ChecksRollup, Compared, DiffBase, Edit, Fetch, FileDiff,
-    FileState, Forge, Lines, ListError, LocalBranch, Maturity, PullCheck, PullChecks,
-    PullRequestHead, PullRequestState, RemoteBranch, RemoteRef, RepoWorktrees, ReviewDecision,
-    ReviewThread, TrackedState, Uncommitted, Unlisted, Vcs, WorktreeFacts, WorktreeStart,
-    reviewed_pull_request,
+    ChangeKind, CheckState, Checkout, Checks, ChecksRollup, Compared, DiffBase, Edit, Fetch,
+    FileDiff, FileState, Forge, HeadSince, Lines, ListError, LocalBranch, Maturity, Partial,
+    PullCheck, PullChecks, PullRequestHead, PullRequestState, RemoteBranch, RepoWorktrees, Rest,
+    ReviewDecision, ReviewThread, TrackedState, Trunk, Uncommitted, Unlisted, Vcs, WorktreeFacts,
+    WorktreeStart, reviewed_pull_request,
 };
 use agent_core::process::{self, Capped, CommandError};
+use agent_core::revision::{BaseRef, BranchBase, BranchRange, Commit, CommitSha, DiffRange};
 use serde_json::Value;
 
 #[cfg(test)]
@@ -87,7 +89,8 @@ impl Forge for GitHub {
     }
 }
 
-/// How long asking about a repo's branches may take.
+/// How long asking about a repo's branches, or about one pull request, may
+/// take.
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Branches asked about in one `gh api graphql` call, to keep each query
 /// well inside GitHub's limits on a query's cost.
@@ -96,48 +99,123 @@ const BRANCHES_PER_QUERY: usize = 50;
 /// the same name, so the repo's own may not be the newest.
 const PULLS_PER_BRANCH: usize = 10;
 const PULL_FIELDS: &str = "number title url state isDraft isCrossRepository headRefName \
-    baseRefName reviewDecision \
+    headRefOid headRef { target { oid } } baseRefName reviewDecision \
     commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
-const CHECKS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
-    repository(owner: $owner, name: $name) { \
-      pullRequest(number: $number) { \
-        commits(last: 1) { nodes { commit { statusCheckRollup { \
-          contexts(first: 50) { totalCount nodes { \
-            __typename \
-            ... on CheckRun { name status conclusion detailsUrl title } \
-            ... on StatusContext { context state targetUrl description } \
-          } } \
-        } } } } \
-        reviewThreads(first: 20) { nodes { \
-          isResolved path line \
-          comments(first: 1) { nodes { author { login } body url } } \
-        } } \
-      } \
-    } \
-  }";
+const CHECK_FIELDS: &str = "commits(last: 1) { nodes { commit { statusCheckRollup { \
+      contexts(first: 50) { totalCount nodes { \
+        __typename \
+        ... on CheckRun { name status conclusion detailsUrl title } \
+        ... on StatusContext { context state targetUrl description } \
+      } } \
+    } } } }";
+/// A page is as long as GitHub allows, and it can't be asked for the
+/// unresolved ones alone.
+const THREAD_FIELDS: &str = "reviewThreads(first: 100, after: $after) { \
+      totalCount pageInfo { hasNextPage endCursor } nodes { \
+        isResolved path line \
+        comments(first: 1) { nodes { author { login } body url } } \
+      } }";
+/// The most pages of review threads read of one pull request.
+const THREAD_PAGES: usize = 10;
 
 fn ask_about_checks(repo: &RepoRoot, pr: &PullRequest) -> Result<PullChecks, CommandError> {
-    let number = i32::try_from(pr.number).map_err(|_| CommandError::Parse {
+    let deadline = Instant::now() + GH_TIMEOUT;
+    let ask = |fields: &[&str], after: Option<&str>| {
+        ask_about_pull_request(repo, pr, fields, after, deadline)
+    };
+    let first = ask(&[CHECK_FIELDS, THREAD_FIELDS], None)?;
+    let checks = parse_check_contexts(&first).map_err(graphql_unreadable)?;
+    let threads = ThreadPage::of(&first).map_err(graphql_unreadable)?;
+    Ok(PullChecks {
+        checks,
+        threads: every_thread(threads, |after| {
+            ThreadPage::of(&ask(&[THREAD_FIELDS], Some(after))?).map_err(graphql_unreadable)
+        }),
+    })
+}
+
+fn graphql_unreadable(detail: String) -> CommandError {
+    CommandError::Parse {
         command: "gh api graphql".into(),
-        detail: format!("pull request number {} out of range", pr.number),
+        detail,
+    }
+}
+
+/// The `pullRequest` object GitHub answers with `fields` of `pr`, its review
+/// threads those that come after the cursor `after`.
+fn ask_about_pull_request(
+    repo: &RepoRoot,
+    pr: &PullRequest,
+    fields: &[&str],
+    after: Option<&str>,
+    deadline: Instant,
+) -> Result<Value, CommandError> {
+    let number = i32::try_from(pr.number).map_err(|_| {
+        graphql_unreadable(format!("pull request number {} out of range", pr.number))
     })?;
+    let query = format!(
+        "query($owner: String!, $name: String!, $number: Int!, $after: String) {{ \
+           repository(owner: $owner, name: $name) {{ \
+             pullRequest(number: $number) {{ {} }} }} }}",
+        fields.join(" ")
+    );
     let mut cmd = process::quiet("gh");
     cmd.current_dir(repo.path())
         .args(["api", "graphql"])
         .args(["-f", &format!("owner={}", pr.owner)])
         .args(["-f", &format!("name={}", pr.repo)])
         .args(["-F", &format!("number={number}")])
-        .args(["-f", &format!("query={CHECKS_QUERY}")]);
-    let out = process::output_within(&mut cmd, GH_TIMEOUT)?;
+        .args(["-f", &format!("query={query}")]);
+    if let Some(after) = after {
+        cmd.args(["-f", &format!("after={after}")]);
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    let out = process::output_within(&mut cmd, left)?;
     if !out.status.success() {
         return Err(gh_graphql_failed(&out));
     }
-    parse_pull_request_checks(&String::from_utf8_lossy(&out.stdout)).map_err(|detail| {
-        CommandError::Parse {
-            command: "gh api graphql".into(),
-            detail,
+    parse_pull_request(&String::from_utf8_lossy(&out.stdout)).map_err(graphql_unreadable)
+}
+
+/// `first` and the pages after it, up to [`THREAD_PAGES`] and to the first
+/// that can't be read.
+fn every_thread(
+    first: ThreadPage,
+    mut page_after: impl FnMut(&str) -> Result<ThreadPage, CommandError>,
+) -> Partial<ReviewThread> {
+    let ThreadPage {
+        threads: mut read,
+        mut received,
+        mut total,
+        mut next,
+    } = first;
+    let mut failed = None;
+    for _ in 1..THREAD_PAGES {
+        let Some(after) = next.take() else {
+            break;
+        };
+        match page_after(&after) {
+            Ok(page) => {
+                read.extend(page.threads);
+                received += page.received;
+                total = page.total;
+                next = page.next;
+            }
+            Err(e) => {
+                failed = Some(e.to_string());
+                break;
+            }
         }
-    })
+    }
+    let unread = total.saturating_sub(received);
+    Partial {
+        malformed: received - read.len(),
+        read,
+        rest: match failed {
+            Some(why) => Rest::Failed { unread, why },
+            None => Rest::capped(unread),
+        },
+    }
 }
 
 fn ask_about_branches(
@@ -170,10 +248,7 @@ fn ask_about_branches(
         }),
         Err(detail) => Err(ListError {
             kind: Unlisted::Unreadable,
-            error: CommandError::Parse {
-                command: "gh api graphql".into(),
-                detail,
-            },
+            error: graphql_unreadable(detail),
         }),
     }
 }
@@ -314,13 +389,14 @@ fn parse_pull_request_node(node: &Value) -> Result<BranchPullRequest, String> {
         .get("isDraft")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let head_sha: CommitSha = text("headRefOid")?.parse().map_err(|e| format!("{e}"))?;
     let state = match text("state")? {
         "OPEN" => PullRequestState::Open(if is_draft {
             Maturity::Draft
         } else {
             Maturity::Ready
         }),
-        "MERGED" => PullRequestState::Merged,
+        "MERGED" => PullRequestState::Merged(parse_head_since(node, &head_sha)?),
         "CLOSED" => PullRequestState::Closed,
         other => return Err(format!("unknown pull request state {other:?}")),
     };
@@ -343,11 +419,11 @@ fn parse_pull_request_node(node: &Value) -> Result<BranchPullRequest, String> {
             "PENDING" | "EXPECTED" => Some(ChecksRollup::Pending),
             _ => None,
         });
-    let url = text("url")?;
-    let pr = match url.parse() {
+    let url: WebLink = text("url")?.parse().map_err(|e| format!("{e}"))?;
+    let pr = match url.as_str().parse() {
         Ok(names::Checkout::PullRequest(pr)) => pr,
         Ok(names::Checkout::Branch(_)) | Err(_) => {
-            return Err(format!("expected a pull request link, got {url:?}"));
+            return Err(format!("expected a pull request link, got {url}"));
         }
     };
     if pr.number != number {
@@ -361,169 +437,216 @@ fn parse_pull_request_node(node: &Value) -> Result<BranchPullRequest, String> {
                 .map_err(|e: NameError| e.to_string())?,
             cross_repository,
         },
+        head_sha,
         base,
         state,
         checks,
         review,
         title: text("title")?.to_string(),
-        url: url.to_string(),
+        url,
     })
 }
 
-fn parse_pull_request_checks(text: &str) -> Result<PullChecks, String> {
-    let answer: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+/// Where the head branch of the merged pull request `node` is now, which was
+/// at `merged`.
+fn parse_head_since(node: &Value, merged: &CommitSha) -> Result<HeadSince, String> {
+    let head = node
+        .get("headRef")
+        .ok_or_else(|| format!("expected headRef in {node}"))?;
+    if head.is_null() {
+        return Ok(HeadSince::Gone);
+    }
+    let now: CommitSha = head
+        .pointer("/target/oid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("expected the head's commit in {node}"))?
+        .parse()
+        .map_err(|e| format!("{e}"))?;
+    Ok(if now == *merged {
+        HeadSince::Unmoved
+    } else {
+        HeadSince::Moved
+    })
+}
+
+fn parse_pull_request(text: &str) -> Result<Value, String> {
+    let mut answer: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if let Some(errors) = answer.get("errors").and_then(Value::as_array)
         && let Some(error) = errors.first()
     {
         return Err(format!("GitHub said {error}"));
     }
-    let pr = answer
-        .pointer("/data/repository/pullRequest")
+    answer
+        .pointer_mut("/data/repository/pullRequest")
         .filter(|v| v.is_object())
-        .ok_or_else(|| format!("no pullRequest in {text:?}"))?;
-    let (checks, total) = pr
-        .pointer("/commits/nodes/0/commit/statusCheckRollup/contexts")
-        .filter(|v| v.is_object())
-        .map(parse_check_contexts)
-        .unwrap_or_default();
-    let threads = pr
-        .get("reviewThreads")
-        .filter(|v| v.is_object())
-        .map(parse_review_threads)
-        .unwrap_or_default();
-    Ok(PullChecks {
-        checks,
-        total,
-        threads,
-    })
+        .map(Value::take)
+        .ok_or_else(|| format!("no pullRequest in {text:?}"))
 }
 
-fn parse_check_contexts(contexts: &Value) -> (Vec<PullCheck>, usize) {
-    let total = contexts
+/// The link at `key` of `node`, or none when it isn't one a browser opens.
+fn web_link(node: &Value, key: &str) -> Option<WebLink> {
+    node.get(key)?.as_str()?.parse().ok()
+}
+
+/// The nodes GitHub gave of `list`, and how many it says there are.
+fn listed(list: &Value) -> Result<(&[Value], usize), String> {
+    let nodes = list
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("expected nodes in {list}"))?;
+    let total = list
         .get("totalCount")
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0);
-    let mut checks = Vec::new();
-    if let Some(nodes) = contexts.get("nodes").and_then(Value::as_array) {
-        for node in nodes {
-            let Some(kind) = node.get("__typename").and_then(Value::as_str) else {
-                continue;
-            };
-            match kind {
-                "CheckRun" => {
-                    let Some(name) = node.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let status = node.get("status").and_then(Value::as_str).unwrap_or("");
-                    let conclusion = node.get("conclusion").and_then(Value::as_str);
-                    let state = if status == "COMPLETED" {
-                        match conclusion {
-                            Some("SUCCESS") => CheckState::Passing,
-                            Some(
-                                "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED",
-                            ) => CheckState::Failing,
-                            Some("NEUTRAL" | "SKIPPED" | "CANCELLED" | "STALE") => {
-                                CheckState::Neutral
-                            }
-                            _ => CheckState::Pending,
-                        }
-                    } else {
-                        CheckState::Pending
-                    };
-                    checks.push(PullCheck {
-                        name: name.to_string(),
-                        state,
-                        url: node
-                            .get("detailsUrl")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string),
-                        summary: node
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string),
-                    });
-                }
-                "StatusContext" => {
-                    let Some(name) = node.get("context").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let state = match node.get("state").and_then(Value::as_str) {
-                        Some("SUCCESS") => CheckState::Passing,
-                        Some("FAILURE" | "ERROR") => CheckState::Failing,
-                        _ => CheckState::Pending,
-                    };
-                    checks.push(PullCheck {
-                        name: name.to_string(),
-                        state,
-                        url: node
-                            .get("targetUrl")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string),
-                        summary: node
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string),
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-    let total = total.max(checks.len());
-    (checks, total)
+        .ok_or_else(|| format!("expected totalCount in {list}"))?;
+    Ok((nodes, total))
 }
 
-fn parse_review_threads(review_threads: &Value) -> Vec<ReviewThread> {
-    let mut threads = Vec::new();
-    if let Some(nodes) = review_threads.get("nodes").and_then(Value::as_array) {
-        for node in nodes {
-            let Some(comment) = node.pointer("/comments/nodes/0") else {
-                continue;
-            };
-            let resolved = node
-                .get("isResolved")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let path = node
-                .get("path")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
-            let line = node
-                .get("line")
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok());
-            let author = comment
-                .pointer("/author/login")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("ghost")
-                .to_string();
-            let body = comment
-                .get("body")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let url = comment
-                .get("url")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            threads.push(ReviewThread {
-                path,
-                line,
-                author,
-                body,
-                url,
-                resolved,
-            });
+/// `pr` is a `pullRequest` object. One with nothing that runs has no rollup.
+fn parse_check_contexts(pr: &Value) -> Result<Checks, String> {
+    let Some(contexts) = pr
+        .pointer("/commits/nodes/0/commit/statusCheckRollup/contexts")
+        .filter(|v| v.is_object())
+    else {
+        return Ok(Checks::default());
+    };
+    let (nodes, total) = listed(contexts)?;
+    let mut checks = Vec::new();
+    for node in nodes {
+        let Some(kind) = node.get("__typename").and_then(Value::as_str) else {
+            continue;
+        };
+        match kind {
+            "CheckRun" => {
+                let Some(name) = node.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let status = node.get("status").and_then(Value::as_str).unwrap_or("");
+                let conclusion = node.get("conclusion").and_then(Value::as_str);
+                let state = if status == "COMPLETED" {
+                    match conclusion {
+                        Some("SUCCESS") => CheckState::Passing,
+                        Some("FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED") => {
+                            CheckState::Failing
+                        }
+                        Some("NEUTRAL" | "SKIPPED" | "CANCELLED" | "STALE") => CheckState::Neutral,
+                        _ => CheckState::Pending,
+                    }
+                } else {
+                    CheckState::Pending
+                };
+                checks.push(PullCheck {
+                    name: name.to_string(),
+                    state,
+                    url: web_link(node, "detailsUrl"),
+                    summary: node
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                });
+            }
+            "StatusContext" => {
+                let Some(name) = node.get("context").and_then(Value::as_str) else {
+                    continue;
+                };
+                let state = match node.get("state").and_then(Value::as_str) {
+                    Some("SUCCESS") => CheckState::Passing,
+                    Some("FAILURE" | "ERROR") => CheckState::Failing,
+                    _ => CheckState::Pending,
+                };
+                checks.push(PullCheck {
+                    name: name.to_string(),
+                    state,
+                    url: web_link(node, "targetUrl"),
+                    summary: node
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                });
+            }
+            _ => {}
         }
+    }
+    Ok(Checks {
+        left_out: total.max(nodes.len()) - checks.len(),
+        read: checks,
+    })
+}
+
+/// One page of a pull request's review threads.
+struct ThreadPage {
+    threads: Vec<ReviewThread>,
+    /// How many GitHub gave, those that made no thread included.
+    received: usize,
+    /// On every page together.
+    total: usize,
+    /// The cursor the next page comes after, when there is one.
+    next: Option<String>,
+}
+
+impl ThreadPage {
+    /// `pr` is a `pullRequest` object.
+    fn of(pr: &Value) -> Result<Self, String> {
+        let threads = &pr["reviewThreads"];
+        let (nodes, total) = listed(threads)?;
+        let more = threads
+            .pointer("/pageInfo/hasNextPage")
+            .and_then(Value::as_bool)
+            == Some(true);
+        Ok(Self {
+            threads: parse_review_threads(nodes),
+            received: nodes.len(),
+            total,
+            next: threads
+                .pointer("/pageInfo/endCursor")
+                .and_then(Value::as_str)
+                .filter(|_| more)
+                .map(str::to_string),
+        })
+    }
+}
+
+fn parse_review_threads(nodes: &[Value]) -> Vec<ReviewThread> {
+    let mut threads = Vec::new();
+    for node in nodes {
+        let Some(comment) = node.pointer("/comments/nodes/0") else {
+            continue;
+        };
+        let resolved = node
+            .get("isResolved")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let path = node
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let line = node
+            .get("line")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        let author = comment
+            .pointer("/author/login")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ghost")
+            .to_string();
+        let body = comment
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        threads.push(ReviewThread {
+            path,
+            line,
+            author,
+            body,
+            url: web_link(comment, "url"),
+            resolved,
+        });
     }
     threads
 }
@@ -601,6 +724,13 @@ fn git(dir: &Path) -> Command {
     cmd
 }
 
+/// [`git`] for a command given paths that are files' names, not patterns.
+fn literal_git(dir: &Path) -> Command {
+    let mut cmd = git(dir);
+    cmd.arg("--literal-pathspecs");
+    cmd
+}
+
 /// Whether `url` is one git reaches another machine with. One it isn't known
 /// to, such as a path or a remote helper, isn't.
 ///
@@ -631,7 +761,7 @@ struct Against {
     /// The empty tree when HEAD has no commit yet.
     last_commit: String,
     /// `None` too when HEAD has no commit, which forked from nothing.
-    base: Option<RemoteRef>,
+    base: Option<RemoteBranch>,
 }
 
 /// Bytes left to read untracked files with.
@@ -757,9 +887,9 @@ fn parse_state(index: char, tree: char) -> FileState {
     }
 }
 
-fn parsed<T: FromStr<Err = NameError>>(cmd: &Command, raw: &str) -> Result<T, CommandError> {
+fn parsed<T: FromStr<Err: Display>>(cmd: &Command, raw: &str) -> Result<T, CommandError> {
     raw.parse()
-        .map_err(|e: NameError| parse_error(cmd, e.to_string()))
+        .map_err(|e: T::Err| parse_error(cmd, e.to_string()))
 }
 
 fn parse_error(cmd: &Command, detail: impl Into<String>) -> CommandError {
@@ -779,18 +909,84 @@ fn query(cmd: &mut Command) -> Result<bool, CommandError> {
     }
 }
 
-fn parse_branches(refs: &str) -> Branches {
+/// The whole name of a local branch. Its short one could be a tag's too, and
+/// git takes the tag.
+fn local_ref(branch: &BranchName) -> String {
+    format!("refs/heads/{branch}")
+}
+
+fn origin_ref(branch: &BranchName) -> String {
+    format!("refs/remotes/origin/{branch}")
+}
+
+fn base_ref(base: &BranchBase) -> String {
+    match base.at() {
+        BaseRef::OnOrigin(branch) => origin_ref(branch),
+        BaseRef::Local(branch) => local_ref(branch),
+    }
+}
+
+/// `git for-each-ref` output in [`REF_FORMAT`]. A name git allows and
+/// [`BranchName`] doesn't is left out.
+fn parse_branches(cmd: &Command, refs: &str) -> Result<Branches, CommandError> {
     let mut branches = Branches::default();
     for line in refs.lines() {
-        if let Some(name) = line.strip_prefix("refs/heads/") {
-            branches.local.extend(name.parse());
-        } else if let Some(name) = line.strip_prefix("refs/remotes/origin/")
+        let (tip, name) = line
+            .split_once(' ')
+            .ok_or_else(|| parse_error(cmd, format!("expected '<sha> <ref>', got {line:?}")))?;
+        let tip: CommitSha = parsed(cmd, tip)?;
+        if let Some(name) = name.strip_prefix("refs/heads/") {
+            let name = name.parse().ok();
+            branches
+                .local
+                .extend(name.map(|name| LocalBranch::found(name, tip)));
+        } else if let Some(name) = name.strip_prefix("refs/remotes/origin/")
             && name != "HEAD"
         {
-            branches.on_origin.extend(name.parse());
+            let name = name.parse().ok();
+            branches
+                .on_origin
+                .extend(name.map(|name| RemoteBranch::found(name, tip)));
         }
     }
-    branches
+    Ok(branches)
+}
+
+const REF_FORMAT: &str = "--format=%(objectname) %(refname)";
+
+/// The command that shows `range` as a diff written in `format`.
+fn range_diff(dir: &Path, range: &DiffRange, format: &[&str]) -> Command {
+    let mut cmd = literal_git(dir);
+    match range {
+        DiffRange::Branch(BranchRange { base, head }) => cmd
+            .args(["diff", "--no-renames", "--no-ext-diff"])
+            .args(format)
+            .arg(format!("{}...{}", base_ref(base), local_ref(head))),
+        DiffRange::Commit(sha) => cmd
+            .args(["diff-tree", "--root", "--no-commit-id", "-r"])
+            .args([
+                "--diff-merges=first-parent",
+                "--no-renames",
+                "--no-ext-diff",
+            ])
+            .args(format)
+            .arg(sha.as_str()),
+    };
+    cmd.arg("--");
+    cmd
+}
+
+/// `git log` output in the format [`Git::log`] asks for.
+fn parse_log(cmd: &Command, out: &str) -> Result<Vec<Commit>, CommandError> {
+    out.lines()
+        .map(|line| {
+            let (sha, subject) = line.split_once(' ').unwrap_or((line, ""));
+            Ok(Commit {
+                sha: parsed(cmd, sha)?,
+                subject: subject.to_string(),
+            })
+        })
+        .collect()
 }
 
 fn parse_repo_worktrees(porcelain: &str) -> Result<RepoWorktrees, String> {
@@ -832,17 +1028,31 @@ fn parse_worktrees(porcelain: &str) -> Result<Vec<Worktree>, String> {
 
 impl Git {
     fn head_at(dir: &Path) -> Result<Head, CommandError> {
+        let Some(on) = Self::symbolic_ref(dir, "HEAD")? else {
+            return Ok(Head::Detached);
+        };
+        on.strip_prefix("refs/heads/")
+            .ok_or_else(|| "it is no branch".to_string())
+            .and_then(|name| name.parse().map_err(|e: NameError| e.to_string()))
+            .map(Head::Branch)
+            .map_err(|why| CommandError::Parse {
+                command: "git symbolic-ref HEAD".into(),
+                detail: format!("HEAD is on {on}: {why}"),
+            })
+    }
+
+    /// The whole name of the ref the symbolic ref `name` points at. `None`
+    /// when it is no symbolic ref. Git's own `--short` keeps part of the
+    /// prefix when a tag has the name.
+    fn symbolic_ref(dir: &Path, name: &str) -> Result<Option<String>, CommandError> {
         let mut cmd = git(dir);
-        cmd.args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+        cmd.args(["symbolic-ref", "--quiet", name]);
         let out = process::output(&mut cmd)?;
         match out.status.code() {
-            Some(0) => {
-                let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                name.parse()
-                    .map(Head::Branch)
-                    .map_err(|e: agent_core::names::NameError| parse_error(&cmd, e.to_string()))
-            }
-            Some(1) => Ok(Head::Detached),
+            Some(0) => Ok(Some(
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            )),
+            Some(1) => Ok(None),
             _ => Err(process::failed(&cmd, &out)),
         }
     }
@@ -914,7 +1124,7 @@ impl Git {
         ) else {
             return Ok(unmerged);
         };
-        if merge != format!("refs/heads/{branch}") || remote == "." {
+        if merge != local_ref(branch) || remote == "." {
             return Ok(unmerged);
         }
         let mut ls = git(repo.path());
@@ -923,7 +1133,7 @@ impl Git {
             "--exit-code",
             "--heads",
             &remote,
-            branch.as_str(),
+            &local_ref(branch),
         ]);
         let out = process::output(&mut ls)?;
         match out.status.code() {
@@ -933,7 +1143,10 @@ impl Git {
         }
         let tracking = format!("refs/remotes/{remote}/{branch}");
         if Self::resolves(repo.path(), &tracking)?
-            && Self::count(repo.path(), &[&format!("{tracking}..{branch}")])? == 0
+            && Self::count(
+                repo.path(),
+                &[&format!("{tracking}..{}", local_ref(branch))],
+            )? == 0
         {
             return Ok(BranchState::Safe);
         }
@@ -946,8 +1159,8 @@ impl Git {
         dir: &Path,
         branch: &BranchName,
     ) -> Result<Option<LocalBranch>, CommandError> {
-        let found = Self::resolves(dir, &format!("refs/heads/{branch}"))?;
-        Ok(found.then(|| LocalBranch::found(branch.clone())))
+        let tip = Self::tip(dir, &local_ref(branch))?;
+        Ok(tip.map(|tip| LocalBranch::found(branch.clone(), tip)))
     }
 
     /// The log of the worktree's own HEAD, oldest first.
@@ -962,7 +1175,7 @@ impl Git {
 
     /// `branch`'s log, oldest first, empty when it has no commit.
     fn branch_log(dir: &Path, branch: &BranchName) -> Result<Vec<reflog::Entry>, CommandError> {
-        let reference = format!("refs/heads/{branch}");
+        let reference = local_ref(branch);
         if Self::resolves(dir, &reference)? {
             Self::reflog(dir, &reference)
         } else {
@@ -997,18 +1210,37 @@ impl Git {
     }
 
     fn checkout(dir: &Path) -> Result<Checkout, CommandError> {
-        let mut cmd = git(dir);
-        cmd.args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
-        let out = process::output(&mut cmd)?;
-        if out.status.success() {
-            let name = String::from_utf8_lossy(&out.stdout);
-            return parsed(&cmd, name.trim()).map(Checkout::Branch);
+        if let Head::Branch(branch) = Self::head_at(dir)? {
+            return Ok(Checkout::Branch(branch));
         }
         let mut cmd = git(dir);
         cmd.args(["rev-parse", "--short", "HEAD"]);
         Ok(Checkout::Detached(
             process::run(&mut cmd)?.trim().to_string(),
         ))
+    }
+
+    /// The commit the ref named in full by `reference` is at, if there is one.
+    fn tip(dir: &Path, reference: &str) -> Result<Option<CommitSha>, CommandError> {
+        let mut cmd = git(dir);
+        cmd.args(["rev-parse", "--verify", "--quiet", reference]);
+        let out = process::output(&mut cmd)?;
+        match out.status.code() {
+            Some(0) => parsed(&cmd, String::from_utf8_lossy(&out.stdout).trim()).map(Some),
+            Some(1) => Ok(None),
+            _ => Err(process::failed(&cmd, &out)),
+        }
+    }
+
+    /// The newest commits of `head` that `base` doesn't have.
+    fn log(dir: &Path, base: &str, head: &str) -> Result<Vec<Commit>, CommandError> {
+        let mut cmd = git(dir);
+        cmd.args(["log", "--format=%H %s", "--no-show-signature"])
+            .args(["--no-color", "--max-count=500"])
+            .arg(format!("{base}..{head}"))
+            .arg("--");
+        let out = process::run(&mut cmd)?;
+        parse_log(&cmd, &out)
     }
 
     fn resolves(dir: &Path, reference: &str) -> Result<bool, CommandError> {
@@ -1031,24 +1263,22 @@ impl Git {
         })
     }
 
+    fn on_origin(dir: &Path, branch: &BranchName) -> Result<Option<RemoteBranch>, CommandError> {
+        let tip = Self::tip(dir, &origin_ref(branch))?;
+        Ok(tip.map(|tip| RemoteBranch::found(branch.clone(), tip)))
+    }
+
     /// Origin's default branch, as seen from `dir` (any of the repo's
     /// worktrees: refs are shared). `origin/HEAD` can name one that is gone.
-    fn default_base(dir: &Path) -> Result<Option<RemoteRef>, CommandError> {
-        let mut cmd = git(dir);
-        cmd.args([
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ]);
-        let out = process::output(&mut cmd)?;
-        let named = String::from_utf8_lossy(&out.stdout);
-        let named = out.status.success().then(|| named.trim());
-        for candidate in named.into_iter().chain(["origin/main", "origin/master"]) {
-            let mut cmd = git(dir);
-            cmd.args(["rev-parse", "--verify", "--quiet", candidate]);
-            if query(&mut cmd)? {
-                return parsed(&cmd, candidate).map(Some);
+    fn default_base(dir: &Path) -> Result<Option<RemoteBranch>, CommandError> {
+        let named: Option<BranchName> = Self::symbolic_ref(dir, "refs/remotes/origin/HEAD")?
+            .and_then(|target| target.strip_prefix("refs/remotes/origin/")?.parse().ok());
+        let usual = ["main", "master"]
+            .into_iter()
+            .filter_map(|name| name.parse().ok());
+        for candidate in named.into_iter().chain(usual) {
+            if let Some(found) = Self::on_origin(dir, &candidate)? {
+                return Ok(Some(found));
             }
         }
         Ok(None)
@@ -1097,16 +1327,16 @@ impl Git {
     }
 
     /// Where HEAD forked from `base`.
-    fn fork_point(dir: &Path, base: &RemoteRef) -> Result<String, CommandError> {
+    fn fork_point(dir: &Path, base: &RemoteBranch) -> Result<String, CommandError> {
         let mut cmd = git(dir);
-        cmd.args(["merge-base", "HEAD", base.as_str()]);
+        cmd.args(["merge-base", "HEAD", &origin_ref(base.name())]);
         Ok(process::run(&mut cmd)?.trim().to_string())
     }
 
     /// The files changed since the fork point from `base`, committed or not.
     fn fork_changes(
         dir: &Path,
-        base: &RemoteRef,
+        base: &RemoteBranch,
         status: &Status,
     ) -> Result<Vec<Change>, CommandError> {
         let fork = Self::fork_point(dir, base)?;
@@ -1114,13 +1344,13 @@ impl Git {
     }
 
     /// How many commits `base` is `(behind, ahead)` of HEAD's.
-    fn compare(dir: &Path, base: &RemoteRef) -> Result<(usize, usize), CommandError> {
+    fn compare(dir: &Path, base: &RemoteBranch) -> Result<(usize, usize), CommandError> {
         let mut cmd = git(dir);
         cmd.args([
             "rev-list",
             "--left-right",
             "--count",
-            &format!("{base}...HEAD"),
+            &format!("{}...HEAD", origin_ref(base.name())),
         ]);
         let counts = process::run(&mut cmd)?;
         counts
@@ -1193,24 +1423,27 @@ impl Vcs for Git {
             WorktreeStart::DefaultBase(base) => {
                 cmd.arg("--detach").arg(at.path());
                 match base {
-                    Base::DefaultBranch(branch) => cmd.arg(branch.as_str()),
+                    Base::DefaultBranch(branch) => cmd.arg(origin_ref(branch.name())),
                     Base::Head => cmd.arg("HEAD"),
                 };
             }
             WorktreeStart::Branch(local) => {
+                // Given its whole name, git detaches the worktree at the
+                // branch's commit. The short one is the branch, whatever tag
+                // has it too.
                 cmd.arg(at.path()).arg(local.name().as_str());
             }
             WorktreeStart::TrackRemote(remote) => {
                 let branch = remote.name();
                 cmd.args(["-b", branch.as_str()])
                     .arg(at.path())
-                    .arg(format!("origin/{branch}"));
+                    .arg(origin_ref(branch));
             }
             WorktreeStart::AtRemote(remote) => {
                 let branch = remote.name();
                 cmd.args(["--no-track", "-B", branch.as_str()])
                     .arg(at.path())
-                    .arg(format!("origin/{branch}"));
+                    .arg(origin_ref(branch));
             }
         }
         let out = process::output_within(&mut cmd, CHECKOUT_TIMEOUT)?;
@@ -1229,11 +1462,12 @@ impl Vcs for Git {
         let mut cmd = git(repo.path());
         cmd.args([
             "for-each-ref",
-            "--format=%(refname)",
+            REF_FORMAT,
             "refs/heads",
             "refs/remotes/origin",
         ]);
-        Ok(parse_branches(&process::run(&mut cmd)?))
+        let refs = process::run(&mut cmd)?;
+        parse_branches(&cmd, &refs)
     }
 
     fn local_branch(
@@ -1249,21 +1483,20 @@ impl Vcs for Git {
         repo: &RepoRoot,
         branch: &BranchName,
     ) -> Result<Option<RemoteBranch>, CommandError> {
-        let found = Self::resolves(repo.path(), &format!("refs/remotes/origin/{branch}"))?;
-        Ok(found.then(|| RemoteBranch::found(branch.clone())))
+        Self::on_origin(repo.path(), branch)
     }
 
     fn fetch(&self, repo: &RepoRoot, what: &Fetch) -> Result<(), CommandError> {
         let mut cmd = git(repo.path());
-        let into = what.branch();
+        let into = origin_ref(&what.branch());
         let from = match what {
-            Fetch::Branch(branch) => format!("refs/heads/{branch}"),
+            Fetch::Branch(branch) => local_ref(branch),
             Fetch::PullRequest(number) => format!("refs/pull/{number}/head"),
         };
         // An explicit refspec lands the tracking branch even in a clone
         // whose configured refspec doesn't cover it (`--single-branch`).
         cmd.args(["fetch", "-q", "origin"])
-            .arg(format!("+{from}:refs/remotes/origin/{into}"));
+            .arg(format!("+{from}:{into}"));
         let out = process::output_within(&mut cmd, CHECKOUT_TIMEOUT)?;
         if out.status.success()
             || String::from_utf8_lossy(&out.stderr).contains("couldn't find remote ref")
@@ -1286,7 +1519,14 @@ impl Vcs for Git {
         let Some(base) = Self::default_base(repo.path())? else {
             return Ok(BranchState::Unknown);
         };
-        let ahead = Self::count(repo.path(), &[&format!("{base}..{branch}")])?;
+        let ahead = Self::count(
+            repo.path(),
+            &[&format!(
+                "{}..{}",
+                origin_ref(base.name()),
+                local_ref(branch)
+            )],
+        )?;
         match NonZeroUsize::new(ahead) {
             None => Ok(BranchState::Safe),
             Some(ahead) => Self::upstream_state(repo, branch, ahead),
@@ -1356,7 +1596,7 @@ impl Vcs for Git {
         let status = Status::read(worktree, Self::status(worktree)?);
         let Against { last_commit, base } = Self::against(worktree)?;
         let pending = Self::pending(worktree, &last_commit, &status)?;
-        let compared = Compared::of(Self::checkout(worktree)?, base.clone());
+        let compared = Compared::of(Self::checkout(worktree)?, base.as_ref());
         let Some(base) = base else {
             return Ok(WorktreeFacts {
                 changed: pending.clone(),
@@ -1383,15 +1623,8 @@ impl Vcs for Git {
                 uncommitted,
             });
         };
-        let mut cmd = git(worktree);
-        cmd.args(["log", "--oneline", "--no-decorate", "--max-count=500"])
-            .arg(format!("{base}..HEAD"));
-        let commits = process::run(&mut cmd)?
-            .lines()
-            .map(str::to_string)
-            .collect();
         Ok(BranchLog {
-            commits,
+            commits: Self::log(worktree, &origin_ref(base.name()), "HEAD")?,
             uncommitted,
         })
     }
@@ -1399,19 +1632,11 @@ impl Vcs for Git {
     fn commit_diff(
         &self,
         checkout: &model::Checkout,
-        sha: &str,
+        sha: &CommitSha,
     ) -> Result<Vec<(Change, FileDiff)>, CommandError> {
         let worktree = checkout.path();
-        let mut cmd = git(worktree);
-        cmd.args([
-            "show",
-            "--no-color",
-            "--no-ext-diff",
-            "--format=",
-            "-m",
-            "--first-parent",
-        ])
-        .arg(sha);
+        let commit = DiffRange::Commit(sha.clone());
+        let mut cmd = range_diff(worktree, &commit, &["--patch", "--no-color"]);
         match process::output_capped(&mut cmd, DIFF_TIMEOUT, DIFF_BYTES * 4)? {
             Capped::Whole(out) if !out.status.success() => Err(process::failed(&cmd, &out)),
             Capped::Whole(out) => Ok(split_commit(&String::from_utf8_lossy(&out.stdout), false)),
@@ -1430,7 +1655,7 @@ impl Vcs for Git {
         let binary = || FileDiff::Binary {
             bytes: std::fs::metadata(worktree.join(path)).ok().map(|m| m.len()),
         };
-        let mut cmd = git(worktree);
+        let mut cmd = literal_git(worktree);
         cmd.args(["diff", "--no-color", "--no-ext-diff"]);
         let untracked = match change.kind {
             ChangeKind::Tracked {
@@ -1487,115 +1712,35 @@ impl Vcs for Git {
         ))
     }
 
-    fn trunk(&self, repo: &RepoRoot) -> Result<Option<RemoteRef>, CommandError> {
-        Self::default_base(repo.path())
-    }
-
-    fn local_branches(&self, repo: &RepoRoot) -> Result<Vec<BranchName>, CommandError> {
-        let mut cmd = git(repo.path());
-        cmd.args(["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
-        let out = process::run(&mut cmd)?;
-        Ok(out.lines().filter_map(|line| line.parse().ok()).collect())
+    fn trunk(&self, repo: &RepoRoot) -> Result<Trunk, CommandError> {
+        Self::default_base(repo.path()).map(Trunk::from)
     }
 
     fn range_changes(
         &self,
         repo: &RepoRoot,
-        base: &str,
-        head: &str,
+        range: &DiffRange,
     ) -> Result<Vec<Change>, CommandError> {
-        let mut cmd = git(repo.path());
-        cmd.args(["diff", "--numstat", "--no-renames", "-z"])
-            .arg(format!("{base}...{head}"));
-        let out = process::run(&mut cmd)?;
+        let out = process::run(&mut range_diff(repo.path(), range, &["--numstat", "-z"]))?;
         Ok(parse_numstat(&out))
-    }
-
-    fn range_log(
-        &self,
-        repo: &RepoRoot,
-        base: &str,
-        head: &str,
-    ) -> Result<Vec<String>, CommandError> {
-        let mut cmd = git(repo.path());
-        cmd.args(["log", "--oneline", "--no-decorate", "--max-count=500"])
-            .arg(format!("{base}..{head}"));
-        Ok(process::run(&mut cmd)?
-            .lines()
-            .map(str::to_string)
-            .collect())
     }
 
     fn range_file_diff(
         &self,
         repo: &RepoRoot,
-        base: &str,
-        head: &str,
+        range: &DiffRange,
         change: &Change,
     ) -> Result<FileDiff, CommandError> {
-        if matches!(
-            change.kind,
-            ChangeKind::Tracked {
-                lines: Lines::Binary,
-                ..
-            }
-        ) {
+        if change.lines() == Lines::Binary {
             return Ok(FileDiff::Binary { bytes: None });
         }
-        let mut cmd = git(repo.path());
-        cmd.args(["diff", "--no-color", "--no-ext-diff"])
-            .arg(format!("{base}...{head}"))
-            .arg("--")
-            .arg(change.path.as_path());
+        let mut cmd = range_diff(repo.path(), range, &["--patch", "--no-color"]);
+        cmd.arg(&change.path);
         run_capped_diff(&mut cmd, false, || FileDiff::Binary { bytes: None })
     }
 
-    fn commit_changes(&self, repo: &RepoRoot, sha: &str) -> Result<Vec<Change>, CommandError> {
-        let mut cmd = git(repo.path());
-        cmd.args([
-            "diff-tree",
-            "--root",
-            "--no-commit-id",
-            "-r",
-            "--numstat",
-            "--no-renames",
-            "-z",
-            "-m",
-            "--first-parent",
-        ])
-        .arg(sha);
-        let out = process::run(&mut cmd)?;
-        Ok(parse_numstat(&out))
-    }
-
-    fn commit_file_diff(
-        &self,
-        repo: &RepoRoot,
-        sha: &str,
-        change: &Change,
-    ) -> Result<FileDiff, CommandError> {
-        if matches!(
-            change.kind,
-            ChangeKind::Tracked {
-                lines: Lines::Binary,
-                ..
-            }
-        ) {
-            return Ok(FileDiff::Binary { bytes: None });
-        }
-        let mut cmd = git(repo.path());
-        cmd.args([
-            "show",
-            "--no-color",
-            "--no-ext-diff",
-            "--format=",
-            "-m",
-            "--first-parent",
-        ])
-        .arg(sha)
-        .arg("--")
-        .arg(change.path.as_path());
-        run_capped_diff(&mut cmd, false, || FileDiff::Binary { bytes: None })
+    fn range_log(&self, repo: &RepoRoot, range: &BranchRange) -> Result<Vec<Commit>, CommandError> {
+        Self::log(repo.path(), &base_ref(&range.base), &local_ref(&range.head))
     }
 }
 
@@ -1696,7 +1841,7 @@ fn git_header_path(rest: &str) -> Option<String> {
     header_path(second, "b/")
 }
 
-/// The path a file's chunk of `git show` output is about.
+/// The path a file's chunk of a commit's diff is about.
 fn chunk_path(chunk: &[&str]) -> Option<String> {
     let first_of = |prefix: &str, strip: &str| {
         chunk
@@ -1704,12 +1849,11 @@ fn chunk_path(chunk: &[&str]) -> Option<String> {
             .find_map(|l| l.strip_prefix(prefix).and_then(|r| header_path(r, strip)))
     };
     first_of("+++ ", "b/")
-        .or_else(|| first_of("rename to ", ""))
         .or_else(|| first_of("--- ", "a/"))
         .or_else(|| git_header_path(chunk[0].strip_prefix("diff --git ")?))
 }
 
-/// The per-file diffs in `git show` output, in git's order, with their
+/// The per-file diffs in a commit's diff, in git's order, with their
 /// counts. A `cut` output ended in the middle of its last file.
 fn split_commit(out: &str, cut: bool) -> Vec<(Change, FileDiff)> {
     let mut chunks: Vec<Vec<&str>> = Vec::new();
@@ -1772,7 +1916,7 @@ fn parse_diff(out: &str, keep: usize, cut: bool) -> Option<FileDiff> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::ports::Readiness;
+    use agent_core::testing::{local_branch, remote_branch, sha};
 
     fn at(dir: &Path) -> model::Checkout {
         model::Checkout::Main(RepoRoot::new(dir.to_path_buf()).expect("absolute"))
@@ -1784,7 +1928,7 @@ mod tests {
 
     fn node(number: u64, branch: &str, state: &str, cross: bool) -> String {
         format!(
-            r#"{{"number":{number},"title":"T {number}","url":"https://github.com/acme/api/pull/{number}","state":"{state}","isCrossRepository":{cross},"headRefName":"{branch}"}}"#
+            r#"{{"number":{number},"title":"T {number}","url":"https://github.com/acme/api/pull/{number}","state":"{state}","isCrossRepository":{cross},"headRefName":"{branch}","headRefOid":"{number:0>40}","headRef":null}}"#
         )
     }
 
@@ -1876,7 +2020,7 @@ mod tests {
             "b0":{"nodes":[{
                 "number":41,"title":"OAuth","url":"https://github.com/acme/api/pull/41",
                 "state":"OPEN","isDraft":true,"isCrossRepository":false,
-                "headRefName":"feat/oauth","baseRefName":"feat/base",
+                "headRefName":"feat/oauth","headRefOid":"a100000000000000000000000000000000000000","baseRefName":"feat/base",
                 "reviewDecision":"CHANGES_REQUESTED",
                 "additions":120,"deletions":45,
                 "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}
@@ -1884,7 +2028,7 @@ mod tests {
             "b1":{"nodes":[{
                 "number":42,"title":"Old draft","url":"https://github.com/acme/api/pull/42",
                 "state":"CLOSED","isDraft":true,"isCrossRepository":false,
-                "headRefName":"feat/old","baseRefName":"main",
+                "headRefName":"feat/old","headRefOid":"b200000000000000000000000000000000000000","baseRefName":"main",
                 "reviewDecision":null,
                 "commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}
             }]}
@@ -1894,6 +2038,7 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].state, PullRequestState::Open(Maturity::Draft));
         assert_eq!(found[0].base, Some(branch("feat/base")));
+        assert_eq!(found[0].head_sha, sha("a1"));
         assert_eq!(found[0].review, Some(ReviewDecision::ChangesRequested));
         assert_eq!(found[0].checks, Some(ChecksRollup::Failing));
         assert_eq!(
@@ -1911,35 +2056,41 @@ mod tests {
             "nodes":[
                 {"__typename":"CheckRun","name":"test-unit","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://ci/1","title":"2 failed"},
                 {"__typename":"CheckRun","name":"clippy","status":"IN_PROGRESS","conclusion":null,"detailsUrl":"","title":""},
-                {"__typename":"CheckRun","name":"docs","status":"COMPLETED","conclusion":"SKIPPED","detailsUrl":null,"title":null},
+                {"__typename":"CheckRun","name":"docs","status":"COMPLETED","conclusion":"SKIPPED","detailsUrl":"file:///Applications/Calculator.app","title":null},
                 {"__typename":"StatusContext","context":"deploy","state":"SUCCESS","targetUrl":"https://ci/2","description":"ok"},
                 {"__typename":"StatusContext","context":"empty-url","state":"PENDING","targetUrl":"","description":""}
             ]
         }}}}]}}}}}"#;
-        let parsed = parse_pull_request_checks(text).expect("parses");
-        assert_eq!(parsed.total, 52);
-        assert_eq!(parsed.checks.len(), 5);
-        assert_eq!(parsed.checks[0].state, CheckState::Failing);
-        assert_eq!(parsed.checks[0].url.as_deref(), Some("https://ci/1"));
-        assert_eq!(parsed.checks[0].summary.as_deref(), Some("2 failed"));
-        assert_eq!(parsed.checks[1].state, CheckState::Pending);
-        assert_eq!(parsed.checks[1].url, None, "empty detailsUrl is filtered");
-        assert_eq!(parsed.checks[2].state, CheckState::Neutral);
-        assert_eq!(parsed.checks[3].state, CheckState::Passing);
-        assert_eq!(parsed.checks[3].url.as_deref(), Some("https://ci/2"));
-        assert_eq!(parsed.checks[4].state, CheckState::Pending);
-        assert_eq!(parsed.checks[4].url, None, "empty targetUrl is filtered");
-        assert_eq!(parsed.threads, Vec::new());
+        let pr = parse_pull_request(text).expect("parses");
+        let checks = parse_check_contexts(&pr).expect("parses");
+        assert_eq!((checks.total(), checks.left_out), (52, 47));
+        let read: Vec<_> = checks
+            .read
+            .iter()
+            .map(|c| (c.state, c.url.as_ref().map(WebLink::as_str)))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (CheckState::Failing, Some("https://ci/1")),
+                (CheckState::Pending, None),
+                (CheckState::Neutral, None),
+                (CheckState::Passing, Some("https://ci/2")),
+                (CheckState::Pending, None),
+            ],
+            "a link that is empty or no web link is none"
+        );
+        assert_eq!(checks.read[0].summary.as_deref(), Some("2 failed"));
     }
 
     #[test]
-    fn parse_pull_request_checks_rejects_graphql_errors_and_missing_pull_request() {
+    fn a_pull_request_answer_with_graphql_errors_or_no_pull_request_is_refused() {
         let with_errors = r#"{"errors":[{"type":"FORBIDDEN","message":"rate limited"}],"data":{"repository":{"pullRequest":null}}}"#;
-        let err = parse_pull_request_checks(with_errors).expect_err("GraphQL error must fail");
+        let err = parse_pull_request(with_errors).expect_err("GraphQL error must fail");
         assert!(err.contains("rate limited"));
 
         let missing_pr = r#"{"data":{"repository":{"pullRequest":null}}}"#;
-        let err = parse_pull_request_checks(missing_pr).expect_err("missing pullRequest must fail");
+        let err = parse_pull_request(missing_pr).expect_err("missing pullRequest must fail");
         assert!(err.contains("no pullRequest"));
     }
 
@@ -1948,6 +2099,7 @@ mod tests {
         let text = r#"{"data":{"repository":{"pullRequest":{
             "commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]},
             "reviewThreads":{
+                "totalCount":2,
                 "nodes":[
                     {
                         "isResolved":false,
@@ -1964,18 +2116,17 @@ mod tests {
                 ]
             }
         }}}}"#;
-        let parsed = parse_pull_request_checks(text).expect("parses");
-        assert_eq!(parsed.checks, Vec::new());
-        assert_eq!(parsed.total, 0);
+        let pr = parse_pull_request(text).expect("parses");
+        assert_eq!(parse_check_contexts(&pr), Ok(Checks::default()));
         assert_eq!(
-            parsed.threads,
+            ThreadPage::of(&pr).expect("parses").threads,
             vec![
                 ReviewThread {
                     path: Some(PathBuf::from("src/lib.rs")),
                     line: Some(42),
                     author: "alice".into(),
                     body: "Fix this race".into(),
-                    url: Some("https://github.com/acme/api/pull/1#discussion_r1".into()),
+                    url: Some(link("https://github.com/acme/api/pull/1#discussion_r1")),
                     resolved: false,
                 },
                 ReviewThread {
@@ -1983,11 +2134,128 @@ mod tests {
                     line: None,
                     author: "ghost".into(),
                     body: "Already handled".into(),
-                    url: Some("https://github.com/acme/api/pull/1#discussion_r2".into()),
+                    url: Some(link("https://github.com/acme/api/pull/1#discussion_r2")),
                     resolved: true,
                 },
             ]
         );
+    }
+
+    fn link(url: &str) -> WebLink {
+        url.parse().expect("parses")
+    }
+
+    fn thread_page(from: usize, count: usize, total: usize, next: Option<&str>) -> ThreadPage {
+        let nodes: Vec<String> = (from..from + count)
+            .map(|i| {
+                format!(
+                    r#"{{"isResolved":true,"path":"a.rs","line":{i},"comments":{{"nodes":[{{"body":"b"}}]}}}}"#
+                )
+            })
+            .collect();
+        let text = format!(
+            r#"{{"reviewThreads":{{"totalCount":{total},"pageInfo":{{"hasNextPage":{},"endCursor":"{}"}},"nodes":[{}]}}}}"#,
+            next.is_some(),
+            next.unwrap_or("end"),
+            nodes.join(",")
+        );
+        ThreadPage::of(&serde_json::from_str(&text).expect("JSON")).expect("parses")
+    }
+
+    #[test]
+    fn every_page_of_review_threads_is_read_and_those_past_the_last_are_counted() {
+        let mut asked = Vec::new();
+        let threads = every_thread(thread_page(1, 100, 130, Some("c1")), |after| {
+            asked.push(after.to_string());
+            Ok(thread_page(101, 30, 130, None))
+        });
+        assert_eq!(asked, ["c1"]);
+        assert_eq!((threads.read.len(), threads.rest), (130, Rest::None));
+
+        let mut pages = 1;
+        let threads = every_thread(thread_page(1, 1, 5000, Some("c")), |_| {
+            pages += 1;
+            Ok(thread_page(1, 1, 5000, Some("c")))
+        });
+        assert_eq!(pages, THREAD_PAGES);
+        assert_eq!(threads.rest, Rest::capped(5000 - THREAD_PAGES));
+    }
+
+    #[test]
+    fn a_page_of_threads_that_cant_be_read_leaves_those_before_it_and_says_why() {
+        let mut asked = 0;
+        let threads = every_thread(thread_page(1, 100, 300, Some("c1")), |_| {
+            asked += 1;
+            if asked == 1 {
+                Ok(thread_page(101, 100, 300, Some("c2")))
+            } else {
+                Err(graphql_unreadable("timed out".into()))
+            }
+        });
+        assert_eq!(asked, 2);
+        assert_eq!(threads.read.len(), 200);
+        let Rest::Failed { unread, why } = threads.rest else {
+            panic!("{:?}", threads.rest);
+        };
+        assert_eq!(unread, 100);
+        assert!(why.contains("timed out"), "{why}");
+    }
+
+    #[test]
+    fn a_page_that_cant_be_read_is_a_failure_though_as_many_came_as_there_are() {
+        let threads = every_thread(thread_page(1, 100, 100, Some("c1")), |_| {
+            Err(graphql_unreadable("timed out".into()))
+        });
+        assert_eq!((threads.read.len(), threads.total()), (100, 100));
+        assert!(threads.failure().is_some());
+    }
+
+    #[test]
+    fn a_list_that_doesnt_say_how_long_it_is_is_unreadable() {
+        let pr = serde_json::json!({
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": []}}}}]},
+            "reviewThreads": {"nodes": []},
+        });
+        assert!(parse_check_contexts(&pr).is_err());
+        assert!(ThreadPage::of(&pr).is_err());
+    }
+
+    #[test]
+    fn a_node_that_makes_nothing_is_counted_in_the_total() {
+        let pr = serde_json::json!({
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                "totalCount": 3,
+                "nodes": [{"__typename": "CheckRun"}, {"__typename": "StatusContext", "context": "ci"}],
+            }}}}]},
+            "reviewThreads": {"totalCount": 4, "nodes": [{"comments": {"nodes": []}}]},
+        });
+        let checks = parse_check_contexts(&pr).expect("parses");
+        assert_eq!((checks.read.len(), checks.total()), (1, 3));
+        let threads = every_thread(ThreadPage::of(&pr).expect("parses"), |_| panic!("one page"));
+        assert_eq!(
+            (threads.read.len(), threads.total(), threads.rest),
+            (0, 4, Rest::capped(3))
+        );
+    }
+
+    #[test]
+    fn a_merged_pull_request_says_where_its_head_branch_is_now() {
+        let merged = |head: &str| {
+            let node = node(7, "fix", "MERGED", false);
+            let text = node.replace(r#""headRef":null"#, head);
+            let node: Value = serde_json::from_str(&text).expect("JSON");
+            parse_pull_request_node(&node).map(|pull| pull.state)
+        };
+        let at = |oid: &str| format!(r#""headRef":{{"target":{{"oid":"{oid:0>40}"}}}}"#);
+        for (head, since) in [
+            (r#""headRef":null"#.to_string(), HeadSince::Gone),
+            (at("7"), HeadSince::Unmoved),
+            (at("8"), HeadSince::Moved),
+        ] {
+            assert_eq!(merged(&head), Ok(PullRequestState::Merged(since)), "{head}");
+        }
+        assert!(merged(r#""other":null"#).is_err());
+        assert!(merged(r#""headRef":{"target":{}}"#).is_err());
     }
 
     #[test]
@@ -2031,7 +2299,7 @@ mod tests {
 
     #[test]
     fn a_node_whose_link_disagrees_with_its_number_is_unreadable() {
-        let text = r#"{"data":{"repository":{"b0":{"nodes":[{"number":8,"title":"t","url":"https://github.com/acme/api/pull/7","state":"OPEN","isCrossRepository":false,"headRefName":"fix"}]}}}}"#;
+        let text = r#"{"data":{"repository":{"b0":{"nodes":[{"number":8,"title":"t","url":"https://github.com/acme/api/pull/7","state":"OPEN","isCrossRepository":false,"headRefName":"fix","headRefOid":"a100000000000000000000000000000000000000"}]}}}}"#;
         assert!(parse_branch_pull_requests(text, &[branch("fix")]).is_err());
     }
 
@@ -2141,7 +2409,7 @@ mod tests {
         let main: BranchName = "main".parse().expect("parses");
         assert_eq!(
             Git.local_branch(&repo, &main).expect("succeeds"),
-            Some(LocalBranch::found(main.clone()))
+            Some(local_branch("main", &run_git(&dir, &["rev-parse", "HEAD"])))
         );
         assert_eq!(
             Git.local_branch(&repo, &"nope".parse().expect("parses"))
@@ -2162,7 +2430,7 @@ mod tests {
         let run = run_git;
         let compared = || Git.facts(&at(&work)).expect("succeeds").compared;
         let branch = |name: &str| -> BranchName { name.parse().expect("parses") };
-        let base = || -> RemoteRef { "origin/main".parse().expect("parses") };
+        let base = || BranchBase::from(&remote_branch("main", "a1"));
         assert_eq!(
             compared(),
             Compared::Trunk {
@@ -2212,7 +2480,7 @@ mod tests {
             facts.compared,
             Compared::Trunk {
                 branch: "main".parse().expect("parses"),
-                base: "origin/main".parse().expect("parses")
+                base: BranchBase::from(&remote_branch("main", "a1"))
             }
         );
         std::fs::write(work.join("new.txt"), "x\n").expect("writes");
@@ -2305,20 +2573,36 @@ mod tests {
         run_git(&origin, &["branch", "feature/x"]);
         run_git(&work, &["fetch", "-q"]);
         run_git(&work, &["branch", "mine"]);
-        let repo = RepoRoot::new(work).expect("absolute");
+        let repo = RepoRoot::new(work.clone()).expect("absolute");
         let branches = Git.branches(&repo).expect("lists");
-        let names = |list: Vec<agent_core::names::BranchName>| -> Vec<String> {
-            list.iter().map(ToString::to_string).collect()
-        };
-        assert_eq!(names(branches.local), ["main", "mine"]);
-        assert_eq!(names(branches.on_origin), ["feature/x", "main"]);
+        let tip = run_git(&work, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            branches.local,
+            [local_branch("main", &tip), local_branch("mine", &tip)]
+        );
+        assert_eq!(
+            branches.on_origin,
+            [
+                remote_branch("feature/x", &tip),
+                remote_branch("main", &tip)
+            ]
+        );
     }
 
     #[test]
     fn parse_branches_skips_names_git_allows_but_branch_names_refuse() {
-        let parsed = parse_branches(
-            "refs/heads/ok\nrefs/heads/a b\nrefs/remotes/origin/HEAD\nrefs/remotes/origin/up\nrefs/tags/t\n",
-        );
+        let names = [
+            "heads/ok",
+            "heads/a b",
+            "remotes/origin/HEAD",
+            "remotes/origin/up",
+        ];
+        let refs = names
+            .iter()
+            .map(|name| format!("{} refs/{name}\n", sha("a1")))
+            .collect::<Vec<_>>()
+            .concat();
+        let parsed = parse_branches(&git(Path::new("/")), &refs).expect("parses");
         assert_eq!(parsed.local.len(), 1);
         assert_eq!(parsed.on_origin.len(), 1);
     }
@@ -2549,7 +2833,7 @@ mod tests {
             "UU and UD"
         );
         let facts = Git.facts(&at(dir.path())).expect("succeeds");
-        assert!(matches!(facts.readiness(), Readiness::Dirty { .. }));
+        assert_eq!(facts.dirty(), 2);
     }
 
     #[test]
@@ -2625,7 +2909,12 @@ mod tests {
         for unborn in ["z", "mine/z"] {
             run_git(worktree.path(), &["checkout", "-q", "--orphan", unborn]);
             let created = Git.created_branches(&worktree).expect("reads");
-            assert_eq!(created, [LocalBranch::found(branch("mine"))]);
+            assert_eq!(
+                created,
+                [Git.local_branch(&root, &branch("mine"))
+                    .expect("asks")
+                    .expect("one")]
+            );
             let age = Git.branch_age(&worktree, &branch(unborn)).expect("reads");
             assert_eq!(age, BranchAge::Unproven);
         }
@@ -2677,7 +2966,7 @@ mod tests {
                 }
             }
             let log = Git.branch_log(&at(&new)).expect("reads");
-            assert_eq!(log.commits, [] as [String; 0]);
+            assert_eq!(log.commits, []);
             assert_eq!(log.uncommitted.len(), 2);
         }
     }
@@ -2702,9 +2991,10 @@ mod tests {
         let (tmp, new) = unborn(true);
         run_git(&new, &gone);
         let base = Git.base(&root(&new)).expect("asks").expect("one");
-        let main: RemoteRef = "origin/main".parse().expect("parses");
+        let main = Git.remote_branch(&root(&new), &branch("main"));
+        let main = main.expect("asks").expect("fetched");
         assert_eq!(base, Base::DefaultBranch(main.clone()));
-        assert_eq!(Git.trunk(&root(&new)).expect("asks"), Some(main));
+        assert_eq!(Git.trunk(&root(&new)).expect("asks"), Trunk::OnOrigin(main));
         let layout = agent_core::paths::Layout::new(tmp.path().join("w")).expect("absolute");
         let worktree = layout.worktree(&root(&new), "fix".parse().expect("parses"));
         Git.add_worktree(&root(&new), &worktree, &WorktreeStart::DefaultBase(base))
@@ -2766,7 +3056,7 @@ mod tests {
         assert_eq!(lines[1..], ["+x", "+y"]);
         let log = Git.branch_log(&at(&work)).expect("succeeds");
         assert_eq!(log.commits.len(), 1);
-        assert!(log.commits[0].ends_with(" two"), "{:?}", log.commits);
+        assert_eq!(log.commits[0].subject, "two");
         let files: Vec<&Path> = log.uncommitted.iter().map(|f| f.path.as_path()).collect();
         assert_eq!(files, [Path::new("a.txt"), Path::new("new.txt")]);
         assert_eq!(
@@ -3479,12 +3769,11 @@ mod tests {
     }
 
     #[test]
-    fn commit_paths_survive_quoting_tabs_deletions_and_renames() {
+    fn commit_paths_survive_quoting_tabs_and_deletions() {
         let out = concat!(
             "diff --git \"a/q\\\"x.rs\" \"b/q\\\"x.rs\"\n--- \"a/q\\\"x.rs\"\n+++ \"b/q\\\"x.rs\"\n@@ -1 +1 @@\n-a\n+b\n",
             "diff --git a/my file.rs b/my file.rs\n--- a/my file.rs\t\n+++ b/my file.rs\t\n@@ -1 +1 @@\n-a\n+b\n",
             "diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"\ndeleted file mode 100644\n--- \"a/caf\\303\\251.rs\"\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n",
-            "diff --git a/old.rs b/new name.rs\nsimilarity index 100%\nrename from old.rs\nrename to new name.rs\n",
             "diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n",
             "diff --git a/dir b/x b/dir b/x\nold mode 100644\nnew mode 100755\n",
         );
@@ -3498,7 +3787,6 @@ mod tests {
                 PathBuf::from("q\"x.rs"),
                 PathBuf::from("my file.rs"),
                 PathBuf::from("caf\u{e9}.rs"),
-                PathBuf::from("new name.rs"),
                 PathBuf::from("mode.sh"),
                 PathBuf::from("dir b/x"),
             ]
@@ -3523,60 +3811,299 @@ mod tests {
         );
     }
 
+    fn commit_file(dir: &Path, name: &str, text: &str) -> CommitSha {
+        std::fs::write(dir.join(name), text).expect("writes");
+        run_git(dir, &["--literal-pathspecs", "add", name]);
+        run_git(dir, &["commit", "-q", "-m", &format!("write {name}")]);
+        head_sha(dir)
+    }
+
+    fn head_sha(dir: &Path) -> CommitSha {
+        let sha = run_git(dir, &["rev-parse", "HEAD"]);
+        sha.parse().expect("a sha")
+    }
+
+    fn paths_in(repo: &RepoRoot, range: &DiffRange) -> Vec<PathBuf> {
+        let changes = Git.range_changes(repo, range).expect("reads");
+        changes.into_iter().map(|c| c.path).collect()
+    }
+
+    fn lines_of(repo: &RepoRoot, range: &DiffRange, change: &Change) -> Vec<String> {
+        match Git.range_file_diff(repo, range, change).expect("reads") {
+            FileDiff::Text { lines, .. } => lines,
+            FileDiff::Binary { .. } => panic!("expected text"),
+        }
+    }
+
+    fn on(base: BranchBase, head: &str) -> BranchRange {
+        BranchRange {
+            base,
+            head: branch(head),
+        }
+    }
+
     #[test]
-    fn commit_changes_and_file_diff_work_on_root_and_child_commits() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sh = |script: &str| {
-            let out = Command::new("sh")
-                .args(["-c", script])
-                .current_dir(dir.path())
-                .output()
-                .expect("sh");
-            assert!(
-                out.status.success(),
-                "{script}: {}",
-                String::from_utf8_lossy(&out.stderr)
+    fn a_commits_files_are_what_it_changed_from_nothing_or_from_its_parent() {
+        let (_tmp, origin, _) = clone_with(&[("a.txt", "hello\n")]);
+        let repo = RepoRoot::new(origin.clone()).expect("absolute");
+        let root = DiffRange::Commit(head_sha(&origin));
+        let files = Git.range_changes(&repo, &root).expect("reads");
+        assert_eq!(paths_in(&repo, &root), [Path::new("a.txt")]);
+        assert_eq!(lines_of(&repo, &root, &files[0])[1..], ["+hello"]);
+
+        let second = DiffRange::Commit(commit_file(&origin, "a.txt", "hello\nworld\n"));
+        let files = Git.range_changes(&repo, &second).expect("reads");
+        assert_eq!(paths_in(&repo, &second), [Path::new("a.txt")]);
+        assert_eq!(
+            lines_of(&repo, &second, &files[0])[1..],
+            [" hello", "+world"]
+        );
+    }
+
+    #[test]
+    fn a_merge_commit_shows_only_what_it_brought_to_its_first_parent() {
+        let (_tmp, _origin, work) = clone_with(&[("a.txt", "one\n")]);
+        run_git(&work, &["checkout", "-q", "-b", "side"]);
+        commit_file(&work, "side.txt", "side\n");
+        run_git(&work, &["checkout", "-q", "main"]);
+        commit_file(&work, "main.txt", "main\n");
+        run_git(&work, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+        let sha = head_sha(&work);
+        let repo = RepoRoot::new(work.clone()).expect("absolute");
+        let merge = DiffRange::Commit(sha.clone());
+        let files = Git.range_changes(&repo, &merge).expect("reads");
+        assert_eq!(paths_in(&repo, &merge), [Path::new("side.txt")]);
+        assert_eq!(lines_of(&repo, &merge, &files[0])[1..], ["+side"]);
+        let whole = Git.commit_diff(&at(&work), &sha).expect("reads");
+        let whole: Vec<_> = whole.iter().map(|(c, _)| c.path.as_path()).collect();
+        assert_eq!(whole, [Path::new("side.txt")]);
+    }
+
+    #[test]
+    fn a_commit_that_renames_a_file_reads_the_same_whole_and_file_by_file() {
+        let (_tmp, _origin, work) = clone_with(&[("old.txt", "one\ntwo\nthree\n")]);
+        for (key, value) in [
+            ("diff.renames", "copies"),
+            ("diff.noprefix", "true"),
+            ("diff.mnemonicPrefix", "true"),
+            ("color.diff", "always"),
+        ] {
+            run_git(&work, &["config", key, value]);
+        }
+        run_git(&work, &["mv", "old.txt", "new.txt"]);
+        run_git(&work, &["commit", "-q", "-m", "rename"]);
+        let sha = head_sha(&work);
+        let repo = RepoRoot::new(work.clone()).expect("absolute");
+        let whole = Git.commit_diff(&at(&work), &sha).expect("reads");
+        let range = DiffRange::Commit(sha);
+        let listed = Git.range_changes(&repo, &range).expect("reads");
+        let changes: Vec<Change> = whole.iter().map(|(change, _)| change.clone()).collect();
+        assert_eq!(changes, listed);
+        assert_eq!(listed.len(), 2);
+        for (change, diff) in &whole {
+            let alone = Git.range_file_diff(&repo, &range, change).expect("reads");
+            assert_eq!(diff, &alone, "{change:?}");
+        }
+    }
+
+    #[test]
+    fn a_head_on_something_that_is_no_branch_is_unreadable() {
+        let (_tmp, _origin, work) = clone_with(&[("a.txt", "one\n")]);
+        run_git(&work, &["update-ref", "refs/other/x", "HEAD"]);
+        run_git(&work, &["symbolic-ref", "HEAD", "refs/other/x"]);
+        assert!(Git.head(&at(&work)).is_err());
+    }
+
+    #[test]
+    fn a_default_branch_that_isnt_origins_leaves_the_usual_ones() {
+        let (_tmp, _origin, work) = clone_with(&[("a.txt", "one\n")]);
+        run_git(
+            &work,
+            &["update-ref", "refs/remotes/upstream/develop", "HEAD"],
+        );
+        let repo = RepoRoot::new(work.clone()).expect("absolute");
+        let main = Git.remote_branch(&repo, &branch("main")).expect("reads");
+        for elsewhere in ["refs/heads/main", "refs/remotes/upstream/develop"] {
+            run_git(
+                &work,
+                &["symbolic-ref", "refs/remotes/origin/HEAD", elsewhere],
             );
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
+            assert_eq!(
+                Git.trunk(&repo).expect("reads"),
+                main.clone().into(),
+                "{elsewhere}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_branch_is_gone_from_its_remote_though_one_ending_in_its_name_is_there() {
+        let (_tmp, origin, work) = clone_with(&[("a.txt", "one\n")]);
+        run_git(&work, &["checkout", "-q", "-b", "fix"]);
+        commit_file(&work, "fix.txt", "fix\n");
+        run_git(&work, &["push", "-q", "-u", "origin", "fix"]);
+        run_git(&origin, &["branch", "team/fix"]);
+        run_git(&origin, &["branch", "-D", "fix"]);
+        let repo = RepoRoot::new(work).expect("absolute");
+        assert_eq!(
+            Git.branch_state(&repo, &branch("fix")).expect("reads"),
+            BranchState::Safe
+        );
+    }
+
+    #[test]
+    fn a_worktree_is_made_from_the_branch_and_not_from_a_tag_of_its_name() {
+        let (tmp, origin, work) = clone_with(&[("a.txt", "one\n")]);
+        let main = head_sha(&origin);
+        for name in ["tracked", "reviewed"] {
+            run_git(&origin, &["branch", name]);
+        }
+        run_git(&work, &["fetch", "-q"]);
+        run_git(&work, &["branch", "local"]);
+        commit_file(&work, "b.txt", "two\n");
+        for tag in ["local", "origin/main", "origin/tracked", "origin/reviewed"] {
+            run_git(&work, &["tag", tag]);
+        }
+        let repo = RepoRoot::new(work.clone()).expect("absolute");
+        let layout = agent_core::paths::Layout::new(tmp.path().join("made")).expect("absolute");
+        let remote = |name: &str| {
+            let found = Git.remote_branch(&repo, &branch(name)).expect("asks");
+            found.expect("on origin")
         };
-        let commit = "git -c user.name=t -c user.email=t@t commit -q -m";
-        sh(&format!(
-            "git init -q -b main && printf 'hello\\n' > a.txt && git add a.txt && {commit} root"
-        ));
-        let root_sha = sh("git rev-parse HEAD");
-        sh(&format!(
-            "printf 'hello\\nworld\\n' > a.txt && printf 'new\\n' > b.txt && git add -A && {commit} second"
-        ));
-        let second_sha = sh("git rev-parse HEAD");
-
-        let repo = RepoRoot::new(dir.path().to_path_buf()).expect("repo root");
-
-        let root_files = Git.commit_changes(&repo, &root_sha).expect("root changes");
-        assert_eq!(root_files.len(), 1);
-        assert_eq!(root_files[0].path, PathBuf::from("a.txt"));
-        let root_diff = Git
-            .commit_file_diff(&repo, &root_sha, &root_files[0])
-            .expect("root file diff");
-        match root_diff {
-            FileDiff::Text { lines, .. } => {
-                assert!(lines.iter().any(|l| l == "+hello"), "{lines:?}");
-            }
-            FileDiff::Binary { .. } => panic!("expected text diff"),
+        let local = Git.local_branch(&repo, &branch("local")).expect("asks");
+        let on = |name: &str| Head::Branch(branch(name));
+        for (name, start, head) in [
+            (
+                "base",
+                WorktreeStart::DefaultBase(Git.base(&repo).expect("asks").expect("a base")),
+                Head::Detached,
+            ),
+            (
+                "local",
+                WorktreeStart::Branch(local.expect("there")),
+                on("local"),
+            ),
+            (
+                "tracked",
+                WorktreeStart::TrackRemote(remote("tracked")),
+                on("tracked"),
+            ),
+            (
+                "reviewed",
+                WorktreeStart::AtRemote(remote("reviewed")),
+                on("reviewed"),
+            ),
+        ] {
+            let made = layout.worktree(&repo, name.parse().expect("a name"));
+            Git.add_worktree(&repo, &made, &start).expect(name);
+            assert_eq!(head_sha(made.path()), main, "{name}");
+            let checkout = model::Checkout::Agent(made);
+            assert_eq!(Git.head(&checkout).expect("reads"), head, "{name}");
         }
+        let merge = run_git(&work, &["config", "branch.tracked.merge"]);
+        assert_eq!(merge, "refs/heads/tracked");
+    }
 
-        let second_files = Git
-            .commit_changes(&repo, &second_sha)
-            .expect("second changes");
-        let paths: Vec<_> = second_files.iter().map(|c| c.path.clone()).collect();
-        assert_eq!(paths, [PathBuf::from("a.txt"), PathBuf::from("b.txt")]);
-        let a_diff = Git
-            .commit_file_diff(&repo, &second_sha, &second_files[0])
-            .expect("second file diff");
-        match a_diff {
-            FileDiff::Text { lines, .. } => {
-                assert!(lines.iter().any(|l| l == "+world"), "{lines:?}");
+    #[test]
+    fn a_tag_with_a_branchs_name_is_never_taken_for_the_branch() {
+        let (_tmp, _origin, work) = clone_with(&[("a.txt", "one\n")]);
+        run_git(&work, &["checkout", "-q", "-b", "fix"]);
+        run_git(&work, &["tag", "fix"]);
+        commit_file(&work, "fix.txt", "fix\n");
+        let tip = commit_file(&work, "more.txt", "more\n");
+        run_git(&work, &["tag", "main"]);
+        run_git(&work, &["tag", "origin/main"]);
+
+        let repo = RepoRoot::new(work.clone()).expect("absolute");
+        let fix = branch("fix");
+        let found = Git.local_branch(&repo, &fix).expect("asks");
+        assert_eq!(found, Some(local_branch("fix", tip.as_str())));
+        let listed = Git.branches(&repo).expect("lists").local;
+        assert_eq!(
+            listed.iter().map(LocalBranch::name).collect::<Vec<_>>(),
+            [&fix, &branch("main")]
+        );
+        assert_eq!(listed[0].tip(), &tip);
+        assert_eq!(
+            Git.head(&at(&work)).expect("reads"),
+            Head::Branch(fix.clone())
+        );
+        let facts = Git.facts(&at(&work)).expect("reads");
+        assert_eq!(
+            facts.compared,
+            Compared::Branch {
+                branch: fix.clone(),
+                base: BranchBase::from(&remote_branch("main", "a1"))
             }
-            FileDiff::Binary { .. } => panic!("expected text diff"),
+        );
+        assert_eq!((facts.ahead, facts.changed.len()), (2, 2));
+        assert_eq!(
+            Git.branch_state(&repo, &fix).expect("reads"),
+            BranchState::Unmerged {
+                ahead: NonZeroUsize::new(2).expect("two")
+            }
+        );
+        for base in [
+            BranchBase::from(&local_branch("main", "a1")),
+            BranchBase::from(&remote_branch("main", "a1")),
+        ] {
+            let range = on(base, "fix");
+            assert_eq!(Git.range_log(&repo, &range).expect("reads").len(), 2);
+            assert_eq!(
+                paths_in(&repo, &DiffRange::Branch(range)),
+                [Path::new("fix.txt"), Path::new("more.txt")]
+            );
         }
+    }
+
+    #[test]
+    fn a_base_only_on_origin_is_read_from_there() {
+        let (_tmp, origin, work) = clone_with(&[("a.txt", "one\n")]);
+        run_git(&origin, &["checkout", "-q", "-b", "parent"]);
+        commit_file(&origin, "parent.txt", "parent\n");
+        run_git(&work, &["fetch", "-q"]);
+        run_git(&work, &["checkout", "-q", "-b", "child", "origin/parent"]);
+        let tip = commit_file(&work, "child.txt", "child\n");
+        let repo = RepoRoot::new(work).expect("absolute");
+        assert_eq!(
+            Git.local_branch(&repo, &branch("parent")).expect("asks"),
+            None
+        );
+        let range = on(BranchBase::from(&remote_branch("parent", "a1")), "child");
+        assert_eq!(
+            Git.range_log(&repo, &range).expect("reads"),
+            [Commit {
+                sha: tip,
+                subject: "write child.txt".into()
+            }]
+        );
+        assert_eq!(
+            paths_in(&repo, &DiffRange::Branch(range)),
+            [Path::new("child.txt")]
+        );
+    }
+
+    #[test]
+    fn a_path_that_reads_as_a_pattern_is_only_that_file() {
+        let (_tmp, _origin, work) = clone_with(&[("a.txt", "one\n")]);
+        run_git(&work, &["checkout", "-q", "-b", "fix"]);
+        commit_file(&work, "[ab].rs", "pattern\n");
+        commit_file(&work, "a.rs", "a\n");
+        std::fs::write(work.join("a.rs"), "a\nedited\n").expect("writes");
+        let repo = RepoRoot::new(work.clone()).expect("absolute");
+        let range = DiffRange::Branch(on(BranchBase::from(&local_branch("main", "a1")), "fix"));
+        let files = Git.range_changes(&repo, &range).expect("reads");
+        let odd = files
+            .iter()
+            .find(|c| c.path == Path::new("[ab].rs"))
+            .expect("listed");
+        assert_eq!(lines_of(&repo, &range, odd)[1..], ["+pattern"]);
+        let FileDiff::Text { lines, .. } = Git
+            .file_diff(&at(&work), odd, DiffBase::Fork)
+            .expect("reads")
+        else {
+            panic!("expected text");
+        };
+        assert_eq!(lines[1..], ["+pattern"]);
     }
 }

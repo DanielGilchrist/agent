@@ -23,18 +23,19 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path_from};
 use agent_core::ports::{
-    ActivityDetail, CallKind, Change, ClientId, FileState, HarnessId, Observation, Place, Progress,
-    PullChecks, Uncommitted, WorktreeFacts,
+    ActivityDetail, Branches, CallKind, Change, ClientId, FileState, HarnessId, Observation, Place,
+    Progress, PullChecks, Trunk, Uncommitted, WorktreeFacts,
 };
 use agent_core::predecessor::Predecessor;
+use agent_core::revision::{BranchRange, Commit, CommitSha, DiffRange};
 use agent_core::sentence::Sentence;
 use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal, truncate_end};
 use ratatui::layout::Rect;
 
+use crate::branches::Unbased;
 use crate::cause::Cause;
 use crate::document::{
-    BranchKey, CommitKey, DiffKey, DiffRange, Documents, FolderKey, Hover, Key, RangeBranchKey,
-    RangeDiffKey,
+    BranchKey, CommitKey, DiffKey, Documents, FolderKey, Hover, Key, RangeBranchKey, RangeDiffKey,
 };
 use crate::folders::{PathField, place_of};
 use crate::keyspec::Sendable;
@@ -328,20 +329,24 @@ impl ChangesTab {
 /// When `[3]` has drilled into a branch, stack, or commit's changed file tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangesDrill {
-    Branch {
+    /// What is checked out, uncommitted files included.
+    Head {
+        agent: SessionName,
+        label: String,
+        return_row: usize,
+    },
+    /// A branch or stack that isn't.
+    Range {
         agent: SessionName,
         repo: RepoRoot,
-        base: String,
-        tip: String,
+        range: BranchRange,
         label: String,
-        is_head: bool,
         return_row: usize,
     },
     Commit {
         agent: SessionName,
         repo: RepoRoot,
-        sha: String,
-        short: String,
+        sha: CommitSha,
         return_row: usize,
     },
 }
@@ -349,36 +354,34 @@ pub enum ChangesDrill {
 impl ChangesDrill {
     pub fn agent(&self) -> &SessionName {
         match self {
-            Self::Branch { agent, .. } | Self::Commit { agent, .. } => agent,
+            Self::Head { agent, .. } | Self::Range { agent, .. } | Self::Commit { agent, .. } => {
+                agent
+            }
         }
     }
 
     pub fn label(&self) -> &str {
         match self {
-            Self::Branch { label, .. } => label,
-            Self::Commit { short, .. } => short,
+            Self::Head { label, .. } | Self::Range { label, .. } => label,
+            Self::Commit { sha, .. } => sha.short(),
         }
     }
 
     pub fn return_row(&self) -> usize {
         match self {
-            Self::Branch { return_row, .. } | Self::Commit { return_row, .. } => *return_row,
+            Self::Head { return_row, .. }
+            | Self::Range { return_row, .. }
+            | Self::Commit { return_row, .. } => *return_row,
         }
     }
 
-    pub fn diff_range(&self) -> Option<DiffRange> {
+    /// The range its files are read from, and the repo to read it in. The
+    /// checkout's own files come with its facts.
+    pub fn diff_range(&self) -> Option<(&RepoRoot, DiffRange)> {
         match self {
-            Self::Branch { is_head: true, .. } => None,
-            Self::Branch {
-                is_head: false,
-                base,
-                tip,
-                ..
-            } => Some(DiffRange::Range {
-                base: base.clone(),
-                head: tip.clone(),
-            }),
-            Self::Commit { sha, .. } => Some(DiffRange::Commit { sha: sha.clone() }),
+            Self::Head { .. } => None,
+            Self::Range { repo, range, .. } => Some((repo, DiffRange::Branch(range.clone()))),
+            Self::Commit { repo, sha, .. } => Some((repo, DiffRange::Commit(sha.clone()))),
         }
     }
 }
@@ -2628,7 +2631,7 @@ fn lead(visibility: Visibility, repo: &Repo) -> &Entry {
 /// uncommitted file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opened {
-    Commit { sha: String, subject: String },
+    Commit(Commit),
     File { path: PathBuf, state: FileState },
 }
 
@@ -2848,7 +2851,7 @@ pub struct Model {
     /// Each repo's open pull requests when forge integration is enabled.
     pub pulls: crate::switcher::ForgeIndex,
     pub pull_checks: HashMap<PullRequest, ChecksLoad>,
-    pub repo_branches: HashMap<RepoRoot, Vec<BranchName>>,
+    pub repo_refs: HashMap<RepoRoot, RefsLoad>,
 }
 
 /// Lazy loading state for a pull request's individual CI checks.
@@ -2861,14 +2864,122 @@ pub enum ChecksLoad {
     },
 }
 
-/// A non-HEAD branch or stack selected for `entry`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectedRange {
-    pub repo: RepoRoot,
-    pub base: String,
-    pub head: String,
-    pub label: String,
-    pub pr: Option<PullRequest>,
+pub struct RepoRefs {
+    pub trunk: Trunk,
+    pub branches: Branches,
+}
+
+/// A repo's refs, from when they are first asked for. What was read stays
+/// while they are asked for again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefsLoad {
+    /// How many snapshots had loaded when they were last asked for.
+    asked_at: u64,
+    read: RefsRead,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefsRead {
+    Never(RefsAsk),
+    Read {
+        refs: RepoRefs,
+        again: Option<RefsAsk>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefsAsk {
+    /// `after` is why the ask before this one failed, if it did.
+    Asking {
+        after: Option<Cause>,
+    },
+    Failed(Cause),
+}
+
+/// What an answer about a repo's refs says that wasn't known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefsNews {
+    Changed,
+    Failed(Cause),
+}
+
+impl RefsLoad {
+    pub fn asked(snapshots: u64) -> Self {
+        Self {
+            asked_at: snapshots,
+            read: RefsRead::Never(RefsAsk::Asking { after: None }),
+        }
+    }
+
+    /// Whether to ask again now that `snapshots` have loaded: once for each
+    /// newer one, and not while an ask is unanswered.
+    #[must_use]
+    pub fn ask_again(&mut self, snapshots: u64) -> bool {
+        let asking = matches!(self.ask(), Some(RefsAsk::Asking { .. }));
+        if asking || snapshots <= self.asked_at {
+            return false;
+        }
+        let after = self.trouble().cloned();
+        self.asked_at = snapshots;
+        self.set_ask(RefsAsk::Asking { after });
+        true
+    }
+
+    pub fn answered(&mut self, result: Result<RepoRefs, Cause>) -> Option<RefsNews> {
+        match result {
+            Ok(refs) => {
+                let changed = self.refs() != Some(&refs);
+                self.read = RefsRead::Read { refs, again: None };
+                changed.then_some(RefsNews::Changed)
+            }
+            Err(why) => {
+                let known = self.trouble() == Some(&why);
+                self.set_ask(RefsAsk::Failed(why.clone()));
+                (!known).then_some(RefsNews::Failed(why))
+            }
+        }
+    }
+
+    pub fn refs(&self) -> Option<&RepoRefs> {
+        match &self.read {
+            RefsRead::Never(_) => None,
+            RefsRead::Read { refs, .. } => Some(refs),
+        }
+    }
+
+    /// Why they couldn't be read, until they are.
+    pub fn trouble(&self) -> Option<&Cause> {
+        match self.ask()? {
+            RefsAsk::Asking { after } => after.as_ref(),
+            RefsAsk::Failed(why) => Some(why),
+        }
+    }
+
+    fn ask(&self) -> Option<&RefsAsk> {
+        match &self.read {
+            RefsRead::Never(ask) => Some(ask),
+            RefsRead::Read { again, .. } => again.as_ref(),
+        }
+    }
+
+    fn set_ask(&mut self, ask: RefsAsk) {
+        match &mut self.read {
+            RefsRead::Never(last) => *last = ask,
+            RefsRead::Read { again, .. } => *again = Some(ask),
+        }
+    }
+}
+
+/// What the selected row of `[3] Branches` shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchView {
+    /// What is checked out.
+    Head,
+    /// Another branch, or a stack.
+    Range(RangeBranchKey),
+    /// Another branch, with nothing to compare it with.
+    Unbased(BranchName, Unbased),
 }
 
 impl Model {
@@ -2949,15 +3060,23 @@ impl Model {
             broadcast: Broadcast::Idle,
             pulls: crate::switcher::ForgeIndex::default(),
             pull_checks: HashMap::new(),
-            repo_branches: HashMap::new(),
+            repo_refs: HashMap::new(),
         }
     }
 
+    pub fn repo_refs(&self, root: &RepoRoot) -> Option<&RepoRefs> {
+        self.repo_refs.get(root)?.refs()
+    }
+
+    /// None until the repo's refs are read.
     pub fn branch_rows(&self, entry: &Entry) -> Vec<crate::branches::BranchRow> {
         let Some((repo, _)) = self.snapshot().and_then(|s| s.entry(entry.name())) else {
             return Vec::new();
         };
         let Some(root) = repo.key().root() else {
+            return Vec::new();
+        };
+        let Some(refs) = self.repo_refs(root) else {
             return Vec::new();
         };
         let head = entry
@@ -2978,44 +3097,17 @@ impl Model {
                         } => None,
                     })
             });
-        let created: &[BranchName] = if matches!(entry.kind(), EntryKind::Agent { .. }) {
-            self.agents
-                .get(entry.name())
-                .and_then(|t| t.facts.as_ref())
-                .and_then(|f| f.result.as_ref().ok())
-                .map_or(&[][..], |i| &i.created_branches)
-        } else {
-            &[]
-        };
-        let local = self.repo_branches.get(root).map_or(&[][..], Vec::as_slice);
+        let created: &[BranchName] = self
+            .tracked(entry.name())
+            .map_or(&[], |t| &t.created_branches);
         let other_heads: HashSet<BranchName> = repo
             .entries()
             .iter()
             .filter(|e| e.name() != entry.name())
             .filter_map(|e| e.head().and_then(agent_core::model::Head::branch).cloned())
             .collect();
-        let trunk = self
-            .facts(entry.name())
-            .and_then(Result::ok)
-            .and_then(|f| f.compared.base())
-            .and_then(|b| b.as_str().strip_prefix("origin/"))
-            .or_else(|| {
-                repo.entries().iter().find_map(|e| {
-                    self.facts(e.name())
-                        .and_then(Result::ok)
-                        .and_then(|f| f.compared.base())
-                        .and_then(|b| b.as_str().strip_prefix("origin/"))
-                })
-            })
-            .or_else(|| {
-                repo.entries()
-                    .iter()
-                    .find(|e| e.is_main())
-                    .and_then(|e| e.head().and_then(agent_core::model::Head::branch))
-                    .map(BranchName::as_str)
-            });
         let repo_pulls = self.pulls.all_for_repo(root);
-        crate::branches::build_rows(head, created, local, &other_heads, trunk, repo_pulls)
+        crate::branches::build_rows(head, created, refs, &other_heads, repo_pulls)
     }
 
     pub fn selected_branch_index(
@@ -3052,44 +3144,51 @@ impl Model {
             .unwrap_or(0)
     }
 
-    pub fn selected_range(&self, entry: &Entry) -> Option<SelectedRange> {
-        let (repo, _) = self.snapshot()?.entry(entry.name())?;
-        let root = repo.key().root()?;
+    pub fn branch_view(&self, entry: &Entry) -> BranchView {
         let rows = self.branch_rows(entry);
         let idx = self.selected_branch_index(entry, &rows);
-        match rows.get(idx)? {
-            crate::branches::BranchRow::Branch(b) if b.is_head => None,
-            crate::branches::BranchRow::Stack {
-                open_count,
-                base,
-                tip,
-            } => Some(SelectedRange {
+        self.repo_root(entry)
+            .zip(rows.get(idx))
+            .map_or(BranchView::Head, |(root, row)| {
+                self.view_of(entry, root, row)
+            })
+    }
+
+    fn repo_root(&self, entry: &Entry) -> Option<&RepoRoot> {
+        self.snapshot()?.entry(entry.name())?.0.key().root()
+    }
+
+    fn view_of(
+        &self,
+        entry: &Entry,
+        root: &RepoRoot,
+        row: &crate::branches::BranchRow,
+    ) -> BranchView {
+        let key = |range: BranchRange, label, pr| {
+            BranchView::Range(RangeBranchKey {
+                agent: entry.name().clone(),
                 repo: root.clone(),
-                base: base.clone(),
-                head: tip.as_str().to_string(),
-                label: format!("stack ({open_count})"),
-                pr: None,
-            }),
-            crate::branches::BranchRow::Branch(b) => {
-                let trunk_ref = self
-                    .facts(entry.name())
-                    .and_then(Result::ok)
-                    .and_then(|f| f.compared.base())
-                    .map_or_else(|| "origin/main".to_string(), |r| r.as_str().to_string());
-                let base = b
-                    .diff_base
-                    .as_ref()
-                    .map_or(trunk_ref, |d| d.as_str().to_string());
-                let head = b.name.as_str().to_string();
-                let pr = self.pulls.for_branch(root, &b.name).map(|p| p.pr.clone());
-                Some(SelectedRange {
-                    repo: root.clone(),
-                    base,
-                    head: head.clone(),
-                    label: head,
-                    pr,
-                })
+                range,
+                label,
+                pr,
+            })
+        };
+        match row {
+            crate::branches::BranchRow::Branch(b) if b.is_head => BranchView::Head,
+            crate::branches::BranchRow::Stack { open_count, range } => {
+                key(range.clone(), format!("stack ({open_count})"), None)
             }
+            crate::branches::BranchRow::Branch(b) => match b.standing.base() {
+                Ok(base) => key(
+                    BranchRange {
+                        base: base.clone(),
+                        head: b.name.clone(),
+                    },
+                    b.name.to_string(),
+                    self.pulls.for_branch(root, &b.name).map(|p| p.pr.clone()),
+                ),
+                Err(why) => BranchView::Unbased(b.name.clone(), why.clone()),
+            },
         }
     }
 
@@ -3138,18 +3237,19 @@ impl Model {
         }
         match &self.changes_drill {
             None => self.changes_tab == ChangesTab::Files,
-            Some(ChangesDrill::Branch { is_head, .. }) => *is_head,
-            Some(ChangesDrill::Commit { .. }) => false,
+            Some(ChangesDrill::Head { .. }) => true,
+            Some(ChangesDrill::Range { .. } | ChangesDrill::Commit { .. }) => false,
         }
     }
 
     fn tree_source(&self) -> TreeSource {
         match &self.changes_drill {
             None => TreeSource::Uncommitted,
-            Some(ChangesDrill::Branch { is_head: true, .. }) => TreeSource::HeadBranch,
             Some(drill) => drill
                 .diff_range()
-                .map_or(TreeSource::HeadBranch, TreeSource::Range),
+                .map_or(TreeSource::HeadBranch, |(_, range)| {
+                    TreeSource::Range(range)
+                }),
         }
     }
 
@@ -3486,13 +3586,13 @@ impl Model {
             return &[];
         };
         match &self.changes_drill {
-            Some(ChangesDrill::Branch { is_head: true, .. }) => match self.facts(entry.name()) {
+            Some(ChangesDrill::Head { .. }) => match self.facts(entry.name()) {
                 Some(Ok(facts)) => &facts.changed,
                 Some(Err(_)) | None => &[],
             },
             Some(drill) => drill
                 .diff_range()
-                .and_then(|range| {
+                .and_then(|(_, range)| {
                     self.tracked(entry.name())?
                         .range_changes
                         .get(&range)?
@@ -3594,13 +3694,15 @@ impl Model {
             return None;
         };
         let entry = self.selected_entry()?.clone();
-        let (repo, _) = self.snapshot()?.entry(entry.name())?;
-        let root = repo.key().root()?.clone();
-        let (drill, fetch) = match self.changes_tab {
+        let root = self.repo_root(&entry)?;
+        let drill = match self.changes_tab {
             ChangesTab::Files => return None,
             ChangesTab::Branches => self.build_branch_drill(&entry, root, file)?,
             ChangesTab::Commits => self.build_commit_drill(&entry, root, file)?,
         };
+        let fetch = drill
+            .diff_range()
+            .map(|(root, range)| (root.clone(), range));
         self.changes_drill = Some(drill);
         self.panel = Panel::Changes { file: 0 };
         self.opened = None;
@@ -3608,100 +3710,51 @@ impl Model {
         fetch
     }
 
+    /// `None` for a branch with nothing to compare it with.
     fn build_branch_drill(
         &self,
         entry: &Entry,
-        root: RepoRoot,
+        root: &RepoRoot,
         file: usize,
-    ) -> Option<(ChangesDrill, Option<(RepoRoot, DiffRange)>)> {
-        let agent = entry.name().clone();
+    ) -> Option<ChangesDrill> {
         let rows = self.branch_rows(entry);
         let return_row = file.min(rows.len().checked_sub(1)?);
-        let row = rows.into_iter().nth(return_row)?;
-        Some(match row {
-            crate::branches::BranchRow::Stack {
-                open_count,
-                base,
-                tip,
-            } => {
-                let head = tip.as_str().to_string();
-                let range = DiffRange::Range {
-                    base: base.clone(),
-                    head: head.clone(),
-                };
-                (
-                    ChangesDrill::Branch {
-                        agent,
-                        repo: root.clone(),
-                        base,
-                        tip: head,
-                        label: format!("stack ({open_count})"),
-                        is_head: false,
-                        return_row,
-                    },
-                    Some((root, range)),
-                )
-            }
-            crate::branches::BranchRow::Branch(b) => {
-                let trunk_ref = self
-                    .facts(entry.name())
-                    .and_then(Result::ok)
-                    .and_then(|f| f.compared.base())
-                    .map_or_else(|| "origin/main".to_string(), |r| r.as_str().to_string());
-                let base = b
-                    .diff_base
-                    .as_ref()
-                    .map_or(trunk_ref, |d| d.as_str().to_string());
-                let tip = b.name.as_str().to_string();
-                let fetch = (!b.is_head).then(|| {
-                    (
-                        root.clone(),
-                        DiffRange::Range {
-                            base: base.clone(),
-                            head: tip.clone(),
-                        },
-                    )
-                });
-                (
-                    ChangesDrill::Branch {
-                        agent,
-                        repo: root,
-                        base,
-                        tip: tip.clone(),
-                        label: tip,
-                        is_head: b.is_head,
-                        return_row,
-                    },
-                    fetch,
-                )
-            }
-        })
+        let row = rows.get(return_row)?;
+        if let crate::branches::BranchRow::Branch(b) = row
+            && b.is_head
+        {
+            return Some(ChangesDrill::Head {
+                agent: entry.name().clone(),
+                label: b.name.to_string(),
+                return_row,
+            });
+        }
+        match self.view_of(entry, root, row) {
+            BranchView::Range(key) => Some(ChangesDrill::Range {
+                agent: key.agent,
+                repo: key.repo,
+                range: key.range,
+                label: key.label,
+                return_row,
+            }),
+            BranchView::Head | BranchView::Unbased(..) => None,
+        }
     }
 
     fn build_commit_drill(
         &self,
         entry: &Entry,
-        root: RepoRoot,
+        root: &RepoRoot,
         file: usize,
-    ) -> Option<(ChangesDrill, Option<(RepoRoot, DiffRange)>)> {
+    ) -> Option<ChangesDrill> {
         let commits = self.branch_commits(entry)?;
         let return_row = file.min(commits.len().checked_sub(1)?);
-        let commit = commits.get(return_row)?;
-        let (sha, _) = commit.split_once(' ').unwrap_or((commit, ""));
-        let short: String = sha.chars().take(7).collect();
-        let range = DiffRange::Commit {
-            sha: sha.to_string(),
-        };
-        Some((
-            ChangesDrill::Commit {
-                agent: entry.name().clone(),
-                repo: root.clone(),
-                sha: sha.to_string(),
-                short,
-                return_row,
-            },
-            Some((root, range)),
-        ))
+        Some(ChangesDrill::Commit {
+            agent: entry.name().clone(),
+            repo: root.clone(),
+            sha: commits.get(return_row)?.sha.clone(),
+            return_row,
+        })
     }
 
     /// Pops `[3]`'s drill-down back to `Branches` or `Commits`, restoring the
@@ -3752,7 +3805,7 @@ impl Model {
         let len = self
             .selected_entry()
             .and_then(|e| self.branch_commits(e))
-            .map_or(0, <[String]>::len);
+            .map_or(0, <[Commit]>::len);
         let clamped = row.min(len.saturating_sub(1));
         self.set_changes_file(clamped);
     }
@@ -3760,18 +3813,10 @@ impl Model {
     pub fn branch_log_key(&self, entry: &Entry) -> Option<(Key, agent_core::model::Checkout)> {
         let checkout = entry.checkout()?;
         let name = entry.name().clone();
-        if let Some(range) = self.selected_range(entry) {
-            return Some((
-                Key::RangeBranch(RangeBranchKey {
-                    agent: name,
-                    repo: range.repo,
-                    base: range.base,
-                    head: range.head,
-                    label: range.label,
-                    pr: range.pr,
-                }),
-                checkout,
-            ));
+        match self.branch_view(entry) {
+            BranchView::Range(key) => return Some((Key::RangeBranch(key), checkout)),
+            BranchView::Unbased(..) => return None,
+            BranchView::Head => {}
         }
         let epoch = self.tracked(&name)?.facts.as_ref()?.epoch;
         let Some(Ok(facts)) = self.facts(&name) else {
@@ -3790,7 +3835,7 @@ impl Model {
         ))
     }
 
-    pub fn branch_commits(&self, entry: &Entry) -> Option<&[String]> {
+    pub fn branch_commits(&self, entry: &Entry) -> Option<&[Commit]> {
         let (key, _) = self.branch_log_key(entry)?;
         match self.docs.get(&key)?.as_ref() {
             Ok(crate::document::Doc::Branch(log)) => Some(log.commits.as_slice()),
@@ -3877,7 +3922,7 @@ impl Model {
             ChangesTab::Commits => self
                 .selected_entry()
                 .and_then(|e| self.branch_commits(e))
-                .map_or(0, <[String]>::len),
+                .map_or(0, <[Commit]>::len),
         }
     }
 
@@ -4461,28 +4506,11 @@ impl Model {
             self.changes_tab = ChangesTab::Files;
             self.changes_drill = None;
         } else if in_branch {
-            let Some((repo, entry)) = self.snapshot().and_then(|s| s.entry(&name)) else {
-                return Err(Missing::File(file.to_path_buf()));
-            };
-            let Some(root) = repo.key().root().cloned() else {
-                return Err(Missing::File(file.to_path_buf()));
-            };
-            let base = facts
-                .compared
-                .base()
-                .map_or_else(|| "origin/main".to_string(), |r| r.as_str().to_string());
-            let tip = entry
-                .head()
-                .and_then(agent_core::model::Head::branch)
-                .map_or_else(|| "HEAD".to_string(), |b| b.as_str().to_string());
+            let label = facts.compared.head().to_string();
             self.changes_tab = ChangesTab::Branches;
-            self.changes_drill = Some(ChangesDrill::Branch {
+            self.changes_drill = Some(ChangesDrill::Head {
                 agent: name.clone(),
-                repo: root,
-                base,
-                tip: tip.clone(),
-                label: tip,
-                is_head: true,
+                label,
                 return_row: 0,
             });
         } else {
@@ -4706,18 +4734,12 @@ impl Model {
                 Some((hover, checkout))
             }
             ChangesTab::Branches => {
-                if let Some(range) = self.selected_range(entry) {
-                    return Some((
-                        Hover::RangeBranch(RangeBranchKey {
-                            agent: name,
-                            repo: range.repo,
-                            base: range.base,
-                            head: range.head,
-                            label: range.label,
-                            pr: range.pr,
-                        }),
-                        checkout,
-                    ));
+                match self.branch_view(entry) {
+                    BranchView::Range(key) => return Some((Hover::RangeBranch(key), checkout)),
+                    BranchView::Unbased(branch, why) => {
+                        return Some((Hover::Unbased(name, branch, why), checkout));
+                    }
+                    BranchView::Head => {}
                 }
                 let epoch = self.tracked(&name)?.facts.as_ref()?.epoch;
                 let Some(Ok(facts)) = self.facts(&name) else {
@@ -4738,12 +4760,10 @@ impl Model {
             ChangesTab::Commits => {
                 let commits = self.branch_commits(entry)?;
                 let commit = commits.get(file.min(commits.len().checked_sub(1)?))?;
-                let (sha, subject) = commit.split_once(' ').unwrap_or((commit, ""));
                 Some((
                     Hover::Commit(CommitKey {
                         name,
-                        sha: sha.to_string(),
-                        subject: subject.to_string(),
+                        commit: commit.clone(),
                     }),
                     checkout,
                 ))
@@ -4754,10 +4774,9 @@ impl Model {
     fn opened_hover(&self, opened: &Opened, name: &SessionName) -> Option<Hover> {
         let epoch = self.tracked(name)?.facts.as_ref()?.epoch;
         Some(match opened {
-            Opened::Commit { sha, subject } => Hover::Commit(CommitKey {
+            Opened::Commit(commit) => Hover::Commit(CommitKey {
                 name: name.clone(),
-                sha: sha.clone(),
-                subject: subject.clone(),
+                commit: commit.clone(),
             }),
             Opened::File { path, state } => Hover::Diff(DiffKey {
                 name: name.clone(),
@@ -4776,7 +4795,7 @@ impl Model {
         let folder = self.folder_under_cursor().map(|r| r.path);
         let change = self.change_at(row).cloned();
         match drill {
-            ChangesDrill::Branch { is_head: true, .. } => {
+            ChangesDrill::Head { .. } => {
                 let epoch = self.tracked(name)?.facts.as_ref()?.epoch;
                 match (change, folder) {
                     (Some(change), _) => Some(Hover::Diff(DiffKey {
@@ -4795,32 +4814,15 @@ impl Model {
                     (None, None) => None,
                 }
             }
-            ChangesDrill::Branch {
-                repo,
-                base,
-                tip,
-                label,
-                is_head: false,
-                ..
-            } => Some(Hover::RangeDiff(RangeDiffKey {
-                agent: name.clone(),
-                repo: repo.clone(),
-                range: DiffRange::Range {
-                    base: base.clone(),
-                    head: tip.clone(),
-                },
-                change: change?,
-                rev: label.clone(),
-            })),
-            ChangesDrill::Commit {
-                repo, sha, short, ..
-            } => Some(Hover::RangeDiff(RangeDiffKey {
-                agent: name.clone(),
-                repo: repo.clone(),
-                range: DiffRange::Commit { sha: sha.clone() },
-                change: change?,
-                rev: short.clone(),
-            })),
+            ChangesDrill::Range { .. } | ChangesDrill::Commit { .. } => {
+                let (repo, range) = drill.diff_range()?;
+                Some(Hover::RangeDiff(RangeDiffKey {
+                    agent: name.clone(),
+                    repo: repo.clone(),
+                    range,
+                    change: change?,
+                }))
+            }
         }
     }
 
@@ -4835,9 +4837,11 @@ impl Model {
             Hover::Commit(key) => Key::Commit(key),
             Hover::RangeDiff(key) => Key::RangeDiff(key),
             Hover::RangeBranch(key) => Key::RangeBranch(key),
-            Hover::Activity(_) | Hover::Subagent(..) | Hover::Command(..) | Hover::Repo(_) => {
-                return None;
-            }
+            Hover::Unbased(..)
+            | Hover::Activity(_)
+            | Hover::Subagent(..)
+            | Hover::Command(..)
+            | Hover::Repo(_) => return None,
         };
         Some((key, checkout))
     }
@@ -4873,7 +4877,10 @@ impl Model {
     /// Whether [0] shows a document that scrolls, as opposed to the
     /// terminal or a repo's summary.
     pub fn shows_document(&self) -> bool {
-        !matches!(self.hover(), None | Some(Hover::Repo(_)))
+        !matches!(
+            self.hover(),
+            None | Some(Hover::Repo(_) | Hover::Unbased(..))
+        )
     }
 
     /// Whether the terminal is being looked at: [0] shows it, or the peek

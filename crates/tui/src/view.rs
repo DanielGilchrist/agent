@@ -756,7 +756,7 @@ fn pull_spans(p: &BranchPullRequest, number: Style) -> Vec<Span<'static>> {
     let state = match p.state {
         PullRequestState::Open(agent_core::ports::Maturity::Ready) => None,
         PullRequestState::Open(agent_core::ports::Maturity::Draft) => Some(" draft"),
-        PullRequestState::Merged => Some(" merged"),
+        PullRequestState::Merged(_) => Some(" merged"),
         PullRequestState::Closed => Some(" closed"),
     };
     std::iter::once(Span::styled(format!(" #{}", p.pr.number), number))
@@ -4139,7 +4139,7 @@ fn talk_rows(
                 Span::styled(" ✎ ", warning()),
                 Span::styled(
                     truncate_end(
-                        &format!("{}  {}", comment.label, comment.text),
+                        &format!("{}  {}", comment.label(), comment.text),
                         room.saturating_sub(2),
                     ),
                     dim(),
