@@ -526,10 +526,11 @@ fn parse_check_contexts(pr: &Value) -> Result<Checks, String> {
                 let state = if status == "COMPLETED" {
                     match conclusion {
                         Some("SUCCESS") => CheckState::Passing,
-                        Some("FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED") => {
-                            CheckState::Failing
-                        }
-                        Some("NEUTRAL" | "SKIPPED" | "CANCELLED" | "STALE") => CheckState::Neutral,
+                        Some(
+                            "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED"
+                            | "CANCELLED",
+                        ) => CheckState::Failing,
+                        Some("NEUTRAL" | "SKIPPED") => CheckState::Neutral,
                         _ => CheckState::Pending,
                     }
                 } else {
@@ -2057,13 +2058,15 @@ mod tests {
                 {"__typename":"CheckRun","name":"test-unit","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://ci/1","title":"2 failed"},
                 {"__typename":"CheckRun","name":"clippy","status":"IN_PROGRESS","conclusion":null,"detailsUrl":"","title":""},
                 {"__typename":"CheckRun","name":"docs","status":"COMPLETED","conclusion":"SKIPPED","detailsUrl":"file:///Applications/Calculator.app","title":null},
+                {"__typename":"CheckRun","name":"e2e","status":"COMPLETED","conclusion":"CANCELLED","detailsUrl":"","title":null},
+                {"__typename":"CheckRun","name":"old","status":"COMPLETED","conclusion":"STALE","detailsUrl":"","title":null},
                 {"__typename":"StatusContext","context":"deploy","state":"SUCCESS","targetUrl":"https://ci/2","description":"ok"},
                 {"__typename":"StatusContext","context":"empty-url","state":"PENDING","targetUrl":"","description":""}
             ]
         }}}}]}}}}}"#;
         let pr = parse_pull_request(text).expect("parses");
         let checks = parse_check_contexts(&pr).expect("parses");
-        assert_eq!((checks.total(), checks.left_out), (52, 47));
+        assert_eq!((checks.total(), checks.left_out), (52, 45));
         let read: Vec<_> = checks
             .read
             .iter()
@@ -2075,6 +2078,8 @@ mod tests {
                 (CheckState::Failing, Some("https://ci/1")),
                 (CheckState::Pending, None),
                 (CheckState::Neutral, None),
+                (CheckState::Failing, None),
+                (CheckState::Pending, None),
                 (CheckState::Passing, Some("https://ci/2")),
                 (CheckState::Pending, None),
             ],

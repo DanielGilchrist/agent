@@ -14,6 +14,7 @@ mod output;
 mod palette;
 mod picker;
 pub mod probe;
+mod pulls;
 mod review;
 mod switcher;
 mod touched;
@@ -633,7 +634,9 @@ impl Runtime {
             Effect::LookUpBranch { pr, ticket } => self.workers.look_up_branch(pr, ticket),
             Effect::ListPullRequests(ask) => self.workers.list_pull_requests(ask),
             Effect::ReadRepoRefs(repo) => self.workers.read_repo_refs(repo),
-            Effect::ReadPullChecks { repo, pr } => self.workers.read_pull_checks(repo, pr),
+            Effect::ReadPullChecks { repo, pr, ticket } => {
+                self.workers.read_pull_checks(repo, pr, ticket);
+            }
             Effect::ReadRangeChanges { name, repo, range } => {
                 self.workers.read_range_changes(name, repo, range);
             }

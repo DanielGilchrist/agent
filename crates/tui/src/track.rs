@@ -14,9 +14,9 @@ use agent_core::ports::{
 };
 use agent_core::revision::DiffRange;
 
-use crate::branches::{BranchFolds, BranchSpot, BranchTree};
+use crate::branches::{BranchFolds, BranchSpot, BranchTree, Request};
 use crate::cause::Cause;
-use crate::log::Nav;
+use crate::log::{Nav, Quote};
 use crate::model::{CheckHealth, Company, Inspection, RepoRefs, Ticket, Unreported};
 use crate::output::OutputWatch;
 use crate::touched::Baseline;
@@ -45,11 +45,11 @@ pub struct FactsRead {
 }
 
 impl Compose {
-    /// Whether dropping it would lose something: text, or a message the
-    /// worker may or may not have typed.
+    /// Whether dropping it would lose something: what the user wrote, or a
+    /// message the worker may or may not have typed.
     pub fn holds_work(&self) -> bool {
         match self {
-            Self::Editing { text, .. } => !text.is_blank(),
+            Self::Editing(content) => content.holds_work(),
             Self::Sending { .. } => true,
         }
     }
@@ -74,17 +74,87 @@ pub struct CachedTree {
     pub rows: Arc<Vec<TreeRow>>,
 }
 
-/// What the user has typed for an agent that hasn't been typed into it.
-pub enum Compose {
-    Editing {
-        quote: Option<crate::log::Quote>,
+/// What a message box holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Content {
+    Written {
+        quote: Option<Quote>,
         text: Message,
     },
+    /// The user has typed nothing into it.
+    Asked(Request),
+}
+
+impl Default for Content {
+    fn default() -> Self {
+        Self::Written {
+            quote: None,
+            text: Message::default(),
+        }
+    }
+}
+
+impl Content {
+    pub fn quote(&self) -> Option<&Quote> {
+        match self {
+            Self::Written { quote, .. } => quote.as_ref(),
+            Self::Asked(request) => Some(&request.quote),
+        }
+    }
+
+    pub fn text(&self) -> &Message {
+        match self {
+            Self::Written { text, .. } | Self::Asked(Request { text, .. }) => text,
+        }
+    }
+
+    /// `change` says whether it changed the text, which makes a request the
+    /// user's own.
+    pub fn edit(&mut self, change: impl FnOnce(&mut Message) -> bool) {
+        match self {
+            Self::Written { text, .. } => {
+                change(text);
+            }
+            Self::Asked(Request { quote, text, .. }) => {
+                if change(text) {
+                    *self = Self::Written {
+                        quote: Some(quote.clone()),
+                        text: std::mem::take(text),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Opens the box over this with `new`. What the user wrote stays, under
+    /// the quote of `new`.
+    pub fn reopen(&mut self, new: Self) {
+        match (self, new) {
+            (Self::Written { quote, text }, Self::Written { quote: new, .. })
+                if !text.is_blank() =>
+            {
+                *quote = new;
+            }
+            (Self::Written { text, .. }, Self::Asked(_)) if !text.is_blank() => {}
+            (this, new) => *this = new,
+        }
+    }
+
+    fn holds_work(&self) -> bool {
+        match self {
+            Self::Written { text, .. } => !text.is_blank(),
+            Self::Asked(_) => false,
+        }
+    }
+}
+
+/// What the box for an agent holds that hasn't been typed into it.
+pub enum Compose {
+    Editing(Content),
     /// With the worker, which answers for `ticket`. The comments are the
     /// review it carries, given back to the draft if it isn't typed.
     Sending {
-        quote: Option<crate::log::Quote>,
-        text: Message,
+        content: Content,
         comments: Vec<crate::review::Comment>,
         ticket: Ticket,
     },

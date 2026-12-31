@@ -23,7 +23,7 @@ Three panels are stacked on the left and one fills the right.
 | [1] | The agents, in four tabs: inbox, all agents by repo, one repo, pinned |
 | [2] | The selected agent's activity, subagents and background commands, in two tabs: activity and commands |
 | [3] | Its git work, in three tabs: files (uncommitted working-tree files), branches (owned branches as they were started from each other, with their pull requests) and commits (live git log). In branches or commits, `⏎` drills into that target's changed file tree (`[3] ← <target>`) and `Esc` or `Backspace` pops back; `0` focuses [0]. An agent with no repo has none |
-| [0] | What the cursor in the focused panel is on: a terminal, an activity, a transcript, a branch inspector, or a diff |
+| [0] | What the cursor in the focused panel is on: a terminal, an activity, a transcript, a branch, the finished branches, or a diff |
 
 `⏎` stays inside the TUI (never opening an external browser); `o` opens URLs explicitly.
 
@@ -34,6 +34,8 @@ Three panels are stacked on the left and one fills the right.
 - A group in [1] that doesn't fit folds until the cursor enters it. One collapsed with `-` stays collapsed until `=` expands it, across restarts of the TUI, and only the row the cursor is on shows in it.
 - [3] Branches is a tree that grows from the trunk. A stack is a straight list under its lowest branch, and arms hang under the name of a branch only where two or more start from it. `*` marks what is checked out. Finished branches (merged or closed) fold into one last row, newest first, but one stays in the tree while something open is on top of it or it is checked out. A branch that an open one is on and that isn't the agent's has a dim row of its own. On it `⏎` says in the status line why it isn't one of the agent's, and [0] says so too.
 - When the branches don't fit, stacks the cursor isn't in fold to `▸ name +1  1!`: the lowest branch, how many are on top of it, then how many need work (`!`) and how many have checks running (`~`), or `✓` when all pass. `-` and `=` fold and expand the stack or the finished branches the cursor is in. The cursor stays on its branch, not its row.
+- [0] for a branch has its pull request, then why it has its mark in words, then the checks and review threads that need work, then its commits. The tree in [3] shows what it is stacked on, so [0] doesn't. Only when the branch under it was merged, closed, deleted or isn't fetched does [0] draw where it sits, with what became of that one under its name, and say what is wrong and what follows. On the finished row it lists the finished branches.
+- Where something is wrong, [0] only says it. What can be done about it is in the footer: `s ask agent to move it`, or to fetch what it is on. `s` then opens the message box with the problem quoted and the request written, and nothing is sent until `⏎`. A request that wasn't edited goes when the box closes. While a message is being written, `s` opens that one and the footer says `send`.
 - The agent's terminal keeps its size whatever [0] shows. Only the window size and the full width keys resize it.
 - The sidebar hides on a narrow screen so the agent gets the width. Everything has to work at 80x24.
 - Boxes are for panels and overlays. Inside them, use space and single rules.

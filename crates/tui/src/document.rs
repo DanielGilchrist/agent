@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use agent_core::activity::{AgentId, TaskId};
 use agent_core::model::RepoKey;
-use agent_core::names::{BranchName, PullRequest, SessionName};
+use agent_core::names::{BranchName, SessionName};
 use agent_core::paths::RepoRoot;
 use agent_core::ports::{BranchLog, Change, Compared, DiffBase, FileDiff};
 use agent_core::revision::{BranchRange, Commit, CommitSha, DiffRange};
@@ -148,7 +148,6 @@ pub struct RangeBranchKey {
     pub repo: RepoRoot,
     pub range: BranchRange,
     pub label: String,
-    pub pr: Option<PullRequest>,
 }
 
 /// A document read off the UI thread.
@@ -256,6 +255,8 @@ pub enum Hover {
     Unbased(SessionName, BranchName, Unbased),
     /// A branch another is on, which isn't the agent's.
     Missing(SessionName, MissingBranch),
+    /// The row the finished branches fold into.
+    Finished(SessionName),
     /// [2]'s activity row.
     Activity(SessionName),
     /// A subagent row in [2].
@@ -276,6 +277,7 @@ enum Item {
     RangeFile(SessionName, DiffRange, PathBuf),
     RangeBranch(SessionName, BranchRange),
     Unbased(SessionName, BranchName),
+    Finished(SessionName),
     Activity(SessionName),
     Subagent(SessionName, AgentId),
     Command(SessionName, TaskId),
@@ -299,11 +301,20 @@ impl Hover {
             | Self::Missing(name, MissingBranch { name: branch, .. }) => {
                 Item::Unbased(name.clone(), branch.clone())
             }
+            Self::Finished(name) => Item::Finished(name.clone()),
             Self::Activity(name) => Item::Activity(name.clone()),
             Self::Subagent(name, id) => Item::Subagent(name.clone(), id.clone()),
             Self::Command(name, id) => Item::Command(name.clone(), id.clone()),
             Self::Repo(key) => Item::Repo(key.clone()),
         }
+    }
+
+    /// What the line cursor in it belongs to, if it has one.
+    pub fn slot(&self) -> Option<Slot> {
+        if let Self::Unbased(name, branch, _) = self {
+            return Some((name.clone(), Some(format!("unbased:{branch}").into())));
+        }
+        self.key().map(|key| key.slot())
     }
 
     /// The document a read has to produce for this, if it needs one.
@@ -317,6 +328,7 @@ impl Hover {
             Self::RangeBranch(key) => Some(Key::RangeBranch(key.clone())),
             Self::Unbased(..)
             | Self::Missing(..)
+            | Self::Finished(_)
             | Self::Activity(_)
             | Self::Subagent(..)
             | Self::Command(..)
@@ -365,10 +377,22 @@ enum Tail {
 
 /// A document's rows at a width, with the diff lines behind them.
 pub struct Laid {
-    key: Box<Key>,
+    /// None for rows from the model, which every frame builds again.
+    key: Option<Box<Key>>,
     width: usize,
     pub rows: Vec<Line<'static>>,
     pub lines: Vec<LineInfo>,
+}
+
+impl Laid {
+    pub fn unread(width: usize, (rows, lines): (Vec<Line<'static>>, Vec<LineInfo>)) -> Self {
+        Self {
+            key: None,
+            width,
+            rows,
+            lines,
+        }
+    }
 }
 
 /// Where a document sits in its room, and whether its log follows its end.
@@ -591,7 +615,7 @@ impl Documents {
         }
         let (rows, lines) = build();
         Some(Laid {
-            key: Box::new(key.clone()),
+            key: Some(Box::new(key.clone())),
             width,
             rows,
             lines,
@@ -599,7 +623,7 @@ impl Documents {
     }
 
     pub fn keep(&mut self, laid: Laid) {
-        self.rows = Some((*laid.key, laid.width, laid.rows));
+        self.rows = laid.key.map(|key| (*key, laid.width, laid.rows));
         self.lines = laid.lines;
     }
 

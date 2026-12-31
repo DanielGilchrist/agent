@@ -3859,8 +3859,8 @@ fn draw_talk(frame: &mut Frame<'_>, m: &Model, to: &SessionName) {
     let compose = m.tracked(to).and_then(|t| t.compose.as_ref());
     let empty = Message::default();
     let (quote, text, sending) = match compose {
-        Some(Compose::Editing { quote, text }) => (quote.as_ref(), text, false),
-        Some(Compose::Sending { text, .. }) => (None, text, true),
+        Some(Compose::Editing(content)) => (content.quote(), content.text(), false),
+        Some(Compose::Sending { content, .. }) => (None, content.text(), true),
         None => (None, &empty, false),
     };
     let draft = m.draft(to);

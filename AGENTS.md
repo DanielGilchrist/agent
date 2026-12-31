@@ -96,7 +96,9 @@ Boundaries:
 - How branches are stacked comes only from their pull requests, through `BranchTree::build`, never from the order they are listed in. A round is cut under its first branch by name. The tree of each agent is kept in `Tracked`, built in `settle` when what it is built from changes, and everything reads that one. `BranchTree::list` gives the rows for what is folded and the room there is, and the cursor is kept as a `BranchSpot`, from which `Panel::Changes` gets its row.
 - A branch that an open one is on and that isn't the agent's is a `MissingBranch`, which says why and has no range, so it is shown and can't be drilled into or counted. It is there only under something open. The pull requests of such branches are asked for too, since only they say whether one was merged or closed and what is under it.
 - Only the forge says a branch was deleted (`HeadSince::Gone`), never a ref that is missing. What was on a deleted branch is read against the next one down that wasn't. One that is neither deleted nor here can't be compared with.
-- A restack is asked for only once the merged parent's head was deleted (`MergedParent::Deleted`). A parent that was merged and is still there is only said.
+- What became of the branch another is on is its `Lost`, which only `BranchTree::build` makes. The word in [3], what [0] says and the `Request` that `s` writes all come from it. A parent that was merged and is still there is only said, so it has no `Request`. A branch goes onto the next one down that was neither closed nor deleted.
+- What `s` does and what the footer says it does both come from `Model.reply`. What a message box holds is its `Content`: what the user wrote and its quote (`Written`), or a request whole (`Asked`), which the first edit makes `Written`. So another request or quote replaces all of one, and never what the user wrote.
+- `pulls::reasons` is the one answer to why a pull request has its mark. The mark in [3] and the words in [0] both come from it, by the checks once they were read and the forge's rollup until then. Checks that were read are dropped when a listing has another head or rollup.
 
 Launching, stopping and removing:
 
