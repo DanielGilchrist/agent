@@ -16,8 +16,8 @@ use crate::document::Hover;
 use crate::keyspec::Sendable;
 use crate::marks::Mark;
 use crate::model::{
-    ActivityTab, ChangesDrill, ChangesList, ChangesTab, Fold, LEAVE_PAUSED, MOVE_HERE, Model,
-    Panel, Reach, Tab, Underway, Visibility,
+    ActivityTab, ChangesAt, ChangesDrill, ChangesList, ChangesTab, Fold, LEAVE_PAUSED, MOVE_HERE,
+    Model, Panel, Reach, Tab, Underway, Visibility,
 };
 use crate::track::Content;
 use crate::tree::{ChangesView, Node};
@@ -122,10 +122,8 @@ pub struct Situation {
     pub next_tab: &'static str,
     /// What `]` names while [2] has the keys.
     pub next_activity_tab: &'static str,
-    /// Which tab [3] is on.
-    pub changes_tab: ChangesTab,
-    /// Whether the files [3] has drilled into can be edited, while it has.
-    pub changes_drilled: Option<Avail>,
+    /// Where [3] is.
+    pub changes_at: ChangesAt,
     /// True when [3]'s file list is on the checked-out HEAD.
     pub changes_on_head: bool,
     /// What `]` names while [3] has the keys.
@@ -384,14 +382,8 @@ impl Situation {
         )
     }
 
-    fn changes_lists_files(&self) -> bool {
-        self.changes_drilled.is_some() || self.changes_tab == ChangesTab::Files
-    }
-
     fn lists_branches(&self) -> bool {
-        self.lists_changes()
-            && self.changes_drilled.is_none()
-            && self.changes_tab == ChangesTab::Branches
+        self.lists_changes() && self.changes_at.is(ChangesTab::Branches)
     }
 
     /// What `⏎` does in [3] when it lists branches or commits.
@@ -433,10 +425,8 @@ impl Situation {
             Ctx::Changes | Ctx::Main if self.reading == Reading::WholeStack(Avail::Offered) => {
                 Some("open stack")
             }
-            Ctx::Changes => (self.changes_drilled.is_none()
-                && self.changes_tab == ChangesTab::Branches
-                && self.branch_has_pr())
-            .then_some("open PR"),
+            Ctx::Changes => (self.changes_at.is(ChangesTab::Branches) && self.branch_has_pr())
+                .then_some("open PR"),
             Ctx::Main => match self.reading {
                 Reading::Branch(BranchRow::Link) => Some("open PR"),
                 Reading::Branch(BranchRow::Check { has_url: true }) => Some("open check"),
@@ -531,7 +521,7 @@ impl Situation {
             _ if m.peeking() => Ctx::Peek,
             Panel::Agents => Ctx::Agents,
             Panel::Agent { .. } => Ctx::Activity,
-            Panel::Changes { .. } => Ctx::Changes,
+            Panel::Changes => Ctx::Changes,
             Panel::Main(..) => Ctx::Main,
         };
         let selected = m.selected();
@@ -566,13 +556,9 @@ impl Situation {
                 ActivityTab::Activity => "tab: activity",
                 ActivityTab::Commands => "tab: commands",
             },
-            changes_tab: m.changes_tab(),
-            changes_drilled: m.changes_drill().map(|drill| match drill {
-                ChangesDrill::Head { .. } | ChangesDrill::Commit { .. } => Avail::Offered,
-                ChangesDrill::Range { .. } => Avail::Absent,
-            }),
+            changes_at: m.place().clone(),
             changes_on_head: m.changes_on_head(),
-            next_changes_tab: match m.changes_tab().next() {
+            next_changes_tab: match m.place().tab().next() {
                 ChangesTab::Files => "tab: files",
                 ChangesTab::Branches => "tab: branches",
                 ChangesTab::Commits => "tab: commits",
@@ -987,7 +973,7 @@ pub const BINDINGS: &[Binding] = &[
         LISTS,
         RankBy(|s| (s.hover() || s.drill_label().is_some()).then_some(9)),
         By(|s| {
-            if s.ctx == Ctx::Changes && !s.changes_lists_files() {
+            if s.ctx == Ctx::Changes && !s.changes_at.lists_files() {
                 return s.drill_label();
             }
             match s.folder() {
@@ -1053,9 +1039,11 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["e"],
         Ctxs::of(&[Ctx::Changes]),
-        RankBy(|s| (s.changes_lists_files() && (s.file_row() || s.folder().is_some())).then_some(7)),
+        RankBy(|s| (s.changes_at.lists_files() && (s.file_row() || s.folder().is_some())).then_some(7)),
         By(|s| {
-            if !s.changes_lists_files() || s.changes_drilled == Some(Avail::Absent) {
+            if !s.changes_at.lists_files()
+                || matches!(s.changes_at.drill(), Some(ChangesDrill::Range { .. }))
+            {
                 return None;
             }
             match (s.file_row(), s.folder()) {
@@ -1069,9 +1057,9 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["`"],
         Ctxs::of(&[Ctx::Changes]),
-        RankBy(|s| (s.lists_changes() && s.changes_lists_files()).then_some(3)),
+        RankBy(|s| (s.lists_changes() && s.changes_at.lists_files()).then_some(3)),
         By(|s| {
-            (s.lists_changes() && s.changes_lists_files()).then_some(
+            (s.lists_changes() && s.changes_at.lists_files()).then_some(
                 if s.changes_view == ChangesView::Tree {
                     "flat"
                 } else {
@@ -1086,7 +1074,7 @@ pub const BINDINGS: &[Binding] = &[
         Ctxs::of(&[Ctx::Changes]),
         Hidden,
         By(|s| {
-            (s.lists_changes() && s.changes_lists_files() && s.changes_view == ChangesView::Tree)
+            (s.lists_changes() && s.changes_at.lists_files() && s.changes_view == ChangesView::Tree)
                 .then_some("fold all / unfold all")
         }),
         "Collapse every folder in [3], or expand them all.",
@@ -1109,10 +1097,10 @@ pub const BINDINGS: &[Binding] = &[
         &["y"],
         Ctxs::of(&[Ctx::Changes]),
         RankBy(|s| {
-            (s.changes_drilled.is_none() && s.changes_tab == ChangesTab::Commits && s.diff()).then_some(5)
+            (s.changes_at.is(ChangesTab::Commits) && s.diff()).then_some(5)
         }),
         By(|s| {
-            (s.changes_drilled.is_none() && s.changes_tab == ChangesTab::Commits && s.diff())
+            (s.changes_at.is(ChangesTab::Commits) && s.diff())
                 .then_some("copy sha")
         }),
         "Copy the selected commit's sha to the clipboard.",
@@ -1216,8 +1204,7 @@ pub const BINDINGS: &[Binding] = &[
                 Ctx::Activity => place == Some(WorkPlace::OwnFolder) && !s.subagent_row(),
                 Ctx::Changes => {
                     (place == Some(WorkPlace::OwnFolder) && !s.subagent_row())
-                        || (s.changes_drilled.is_none()
-                            && s.changes_tab == ChangesTab::Branches
+                        || (s.changes_at.is(ChangesTab::Branches)
                             && s.branch_is_head())
                 }
                 Ctx::Main => {
@@ -1260,8 +1247,8 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["[", "]"],
         Ctxs::of(&[Ctx::Changes]),
-        RankBy(|s| (s.lists_changes() && s.changes_drilled.is_none()).then_some(4)),
-        By(|s| (s.lists_changes() && s.changes_drilled.is_none()).then_some(s.next_changes_tab)),
+        RankBy(|s| (s.lists_changes() && s.changes_at.drill().is_none()).then_some(4)),
+        By(|s| (s.lists_changes() && s.changes_at.drill().is_none()).then_some(s.next_changes_tab)),
         "Cycle [3]'s tabs: Files (uncommitted working-tree files), Branches (owned branches as they were started from each other, with PR status) and Commits (commits on the selected branch).",
     ),
     Binding::new(
@@ -1732,8 +1719,7 @@ mod tests {
             reply: Quoting::No,
             next_tab: "tab: agents",
             next_activity_tab: "tab: commands",
-            changes_tab: ChangesTab::Files,
-            changes_drilled: None,
+            changes_at: ChangesAt::default(),
             changes_on_head: true,
             next_changes_tab: "tab: branches",
             marked: None,
@@ -2042,10 +2028,10 @@ mod tests {
     #[test]
     fn changes_offers_no_tab_tree_or_folds_for_an_agent_with_no_repo() {
         let mut m = crate::fixtures::fleet_beside(5, &["stats"]);
-        m.panel = crate::model::Panel::Changes { file: 0 };
+        m.enter_changes();
         let offered = |m: &mut Model, agent: &str| {
             m.set_cursor(crate::model::Cursor::Entry(crate::fixtures::name(agent)));
-            m.panel = crate::model::Panel::Changes { file: 0 };
+            m.enter_changes();
             m.changes_view = ChangesView::Tree;
             let s = Situation::of(m);
             let labels = BINDINGS.iter().filter_map(|b| b.label_in(&s));

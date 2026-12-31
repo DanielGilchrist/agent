@@ -36,9 +36,10 @@ use super::{
 use crate::branches::{self, Arm, Away, BranchRow, BranchTree, Heading, OwnedBranch, Room};
 use crate::cause::Cause;
 use crate::model::{
-    ActivityHit, ActivityRow, ActivityTab, AgentStatus, BranchView, ChangesDrill, ChangesTab,
-    Commands, Cursor, Doing, Drawn, Extent, Failure, FirstLine, Fold, ListScroll, Listed, Mention,
-    Model, Panel as Focused, Placement, Presence, Pulse, Row, Spot, Target, Underway, WorkRoom,
+    ActivityHit, ActivityRow, ActivityTab, AgentStatus, BranchView, ChangesAt, ChangesDrill,
+    ChangesTab, Commands, Cursor, Doing, Drawn, Extent, Failure, FirstLine, Fold, ListScroll,
+    Listed, Mention, Model, Panel as Focused, Placement, Presence, Pulse, Row, Spot, Target,
+    Underway, WorkRoom,
 };
 use crate::pulls::{self, Reason};
 use crate::track::RangeRead;
@@ -412,7 +413,7 @@ impl<'m> Deck<'m> {
     fn new(m: &'m Model, snapshot: &'m Snapshot, inner: usize, rows: usize) -> Self {
         let mut changed_by: HashMap<_, Vec<_>> = HashMap::new();
         for (repo, entry) in snapshot.entries() {
-            if let Some(Ok(facts)) = m.facts(entry.name()) {
+            if let Some(facts) = m.facts(entry.name()) {
                 for change in &facts.changed {
                     changed_by
                         .entry((repo.key(), change.path.as_path()))
@@ -695,7 +696,7 @@ impl<'m> Deck<'m> {
     /// Files this agent changed that others in its repo changed too, with
     /// the others that changed each.
     fn overlaps(&self, repo: &Repo, entry: &Entry) -> HashMap<PathBuf, Vec<&'m Entry>> {
-        let Some(Ok(mine)) = self.m.facts(entry.name()) else {
+        let Some(mine) = self.m.facts(entry.name()) else {
             return HashMap::new();
         };
         mine.changed
@@ -722,7 +723,7 @@ impl<'m> Deck<'m> {
     ) -> ActivityRows {
         let Some(commands) = &list.commands else {
             return ActivityRows::Listed {
-                lines: vec![Line::styled("no background commands", dim())],
+                lines: vec![Line::styled(NO_COMMANDS, dim())],
                 hits: Vec::new(),
                 count: Count::EMPTY,
                 cursor: keys.map(|(_, row)| ActivityCursor {
@@ -776,7 +777,7 @@ impl<'m> Deck<'m> {
         let list = m.activity_list();
         let keys = match m.panel.list() {
             Listed::Agent { offset, row } => Some((offset, row.clone())),
-            Listed::Agents | Listed::Changes { .. } => None,
+            Listed::Agents | Listed::Changes => None,
         };
         let on = keys.as_ref().map(|_| list.cursor());
         if m.activity_tab() == ActivityTab::Commands {
@@ -1312,7 +1313,11 @@ fn window(total: usize, rows: usize, cursor: Option<usize>) -> (usize, usize) {
 enum ChangesTitle {
     /// An agent with no repo has nothing for the tabs to list.
     NoRepo,
-    Files(Option<Counted>),
+    Files {
+        /// How many of them another agent changed too.
+        shared: usize,
+        foot: Option<Foot>,
+    },
     Branches,
     Commits {
         of: Option<String>,
@@ -1322,12 +1327,6 @@ enum ChangesTitle {
         beside: Beside,
         foot: Option<Foot>,
     },
-}
-
-struct Counted {
-    total: DiffStat,
-    /// How many of them another agent changed too.
-    shared: usize,
 }
 
 enum Foot {
@@ -1653,7 +1652,7 @@ fn focused_panel(panel: &Focused) -> usize {
     match panel.list() {
         Listed::Agents => 0,
         Listed::Agent { .. } => 1,
-        Listed::Changes { .. } => 2,
+        Listed::Changes => 2,
     }
 }
 
@@ -1793,21 +1792,22 @@ fn changes_content_rows(m: &Model, entry: &Entry) -> usize {
     if matches!(entry.kind(), EntryKind::NoRepo { .. }) {
         return 1;
     }
-    if let Some(drill) = m.changes_drill() {
-        let range = drill.diff_range();
-        let read = range.and_then(|(_, range)| m.range_read(entry.name(), &range));
-        let failed = read.and_then(RangeRead::why).is_some();
-        return m.change_list().len().max(1) + usize::from(failed);
-    }
-    match m.changes_tab() {
-        ChangesTab::Files => m.change_list().len().max(1),
-        ChangesTab::Branches => m.branch_list_in(entry, Room::Any).height().max(1),
-        ChangesTab::Commits => m.branch_commits(entry).map_or(1, |c| c.len().max(1)),
+    let failed = match m.place() {
+        ChangesAt::Tab(ChangesTab::Files) => m.facts_trouble(entry.name()),
+        ChangesAt::Tab(ChangesTab::Branches) => {
+            return m.branch_list_in(entry, Room::Any).height().max(1);
+        }
+        ChangesAt::Tab(ChangesTab::Commits) => m.commits_trouble(entry),
+        ChangesAt::Drilled(drill) => drill_read(m, entry, drill).failed,
+    };
+    match m.change_rows() {
+        0 => 1,
+        rows => rows + usize::from(failed.is_some()),
     }
 }
 
 fn sidebar_content_rows(m: &Model, list_rows: usize, entry: &Entry) -> [usize; 3] {
-    let activity = m.activity_list().count().max(1);
+    let activity = m.activity_list().height().max(1);
     let changes = changes_content_rows(m, entry);
     [list_rows.max(1), activity, changes]
 }
@@ -2011,27 +2011,16 @@ fn more_row(hidden: NonZeroUsize, width: usize) -> Line<'static> {
 
 /// What [3] has to show: the files and readiness, or the reason it has no
 /// row to put a cursor on.
-enum Work<'a> {
-    Facts {
-        facts: &'a WorktreeFacts,
-        files: Files,
-    },
-    Vacant(Vacancy<'a>),
-}
-
-/// A listing of at least one file.
-struct Files(std::sync::Arc<Vec<TreeRow>>);
-
-impl Files {
-    fn new(list: std::sync::Arc<Vec<TreeRow>>) -> Option<Self> {
-        (!list.is_empty()).then_some(Self(list))
-    }
+enum Work {
+    /// At least one.
+    Files(std::sync::Arc<Vec<TreeRow>>),
+    Vacant(Vacancy),
 }
 
 /// Why [3] has nothing to list, so it can say.
-enum Vacancy<'a> {
+enum Vacancy {
     /// The facts were read and the tab lists nothing.
-    NoChanges(&'a WorktreeFacts),
+    NoChanges,
     /// The facts were asked for and haven't come back.
     Reading,
     /// It has a checkout and nothing has asked for its facts yet.
@@ -2042,10 +2031,10 @@ enum Vacancy<'a> {
     Unreadable(Cause),
 }
 
-impl Vacancy<'_> {
+impl Vacancy {
     fn why(&self, m: &Model) -> String {
         match self {
-            Self::NoChanges(_) => "no changes".to_string(),
+            Self::NoChanges => "no changes".to_string(),
             Self::Reading => "reading git…".to_string(),
             Self::NotRead => "git not read yet".to_string(),
             Self::NoCheckout => "no checkout".to_string(),
@@ -2056,17 +2045,15 @@ impl Vacancy<'_> {
 }
 
 /// What [3] has to say about the selected agent's uncommitted files.
-fn work_of<'m>(m: &'m Model, entry: &Entry) -> Work<'m> {
-    match m.facts(entry.name()) {
-        Some(Ok(facts)) => {
-            let list = m.change_list();
-            match Files::new(list) {
-                Some(files) => Work::Facts { facts, files },
-                None => Work::Vacant(Vacancy::NoChanges(facts)),
-            }
-        }
-        Some(Err(e)) => Work::Vacant(Vacancy::Unreadable(e.clone())),
-        None => {
+fn work_of(m: &Model, entry: &Entry) -> Work {
+    let list = m.change_list();
+    if !list.is_empty() {
+        return Work::Files(list);
+    }
+    match (m.facts_trouble(entry.name()), m.facts(entry.name())) {
+        (Some(why), _) => Work::Vacant(Vacancy::Unreadable(why.clone())),
+        (None, Some(_)) => Work::Vacant(Vacancy::NoChanges),
+        (None, None) => {
             let asked = m.tracked(entry.name()).and_then(|t| t.inspection.as_ref());
             Work::Vacant(match (entry.kind(), asked) {
                 (EntryKind::NoRepo { .. }, _) => Vacancy::NoRepo,
@@ -2138,9 +2125,11 @@ fn lower_panels(
         Some(a) => (Some(a.panel), a.count, a.rows, a.first, a.focus),
         None => (None, Count::EMPTY, Vec::new(), None, None),
     };
-    let (changes, changes_count, change_rows, changes_focus) = match changes {
-        Some(c) => (Some((c.panel, c.title)), c.count, c.rows, c.focus),
-        None => (None, Count::EMPTY, Vec::new(), None),
+    let changes_focus =
+        (changes.is_some() && deck.m.panel.list() == Listed::Changes).then_some(Focused::Changes);
+    let (changes, changes_count, change_rows) = match changes {
+        Some(c) => (Some((c.panel, c.title)), c.count, c.rows),
+        None => (None, Count::EMPTY, Vec::new()),
     };
     Lower {
         agent,
@@ -2162,9 +2151,7 @@ fn lower_panels(
 /// What to look at first in what is checked out, beside its name when there
 /// is room.
 fn checked_out_facts(m: &Model, entry: &Entry) -> Option<Span<'static>> {
-    let Some(Ok(facts)) = m.facts(entry.name()) else {
-        return None;
-    };
+    let facts = m.facts(entry.name())?;
     if facts.dirty() > 0 {
         Some(Span::styled(format!("dirty {}", facts.dirty()), warning()))
     } else if facts.ahead > 0 {
@@ -2359,8 +2346,6 @@ fn vacant_panel(deck: &Deck<'_>, area: Rect, why: String, title: ChangesTitle) -
         title,
         count: Count::EMPTY,
         rows: Vec::new(),
-        focus: matches!(deck.m.panel.list(), Listed::Changes { .. })
-            .then_some(Focused::Changes { file: 0 }),
     }
 }
 
@@ -2368,32 +2353,117 @@ fn git_says(m: &Model, why: &Cause) -> String {
     format!("git: {}", gist_of(&why.says(m)).0)
 }
 
+const NO_COMMANDS: &str = "no background commands";
+const NO_ACTIVITY: &str = "no activity recorded";
+
+/// Why [2] or [3], whichever has the keys, has nothing to open.
+pub(crate) fn vacancy(m: &Model) -> Option<String> {
+    let (repo, entry) = m.selected()?;
+    let entry = entry?;
+    match m.panel.list() {
+        Listed::Agents => None,
+        Listed::Agent { .. } if m.activity(entry.name()).is_none() => Some(NO_ACTIVITY.into()),
+        Listed::Agent { .. } => m
+            .activity_list()
+            .selected_spot()
+            .is_none()
+            .then(|| NO_COMMANDS.into()),
+        Listed::Changes if matches!(entry.kind(), EntryKind::NoRepo { .. }) => {
+            Some(Vacancy::NoRepo.why(m))
+        }
+        Listed::Changes if m.change_rows() > 0 => None,
+        Listed::Changes => Some(match m.place() {
+            ChangesAt::Tab(ChangesTab::Files) => match work_of(m, entry) {
+                Work::Files(_) => return None,
+                Work::Vacant(vacancy) => vacancy.why(m),
+            },
+            ChangesAt::Tab(ChangesTab::Branches) => no_branches(m, repo, entry),
+            ChangesAt::Tab(ChangesTab::Commits) => no_commits(m, entry),
+            ChangesAt::Drilled(drill) => {
+                let DrillRead { total, failed, .. } = drill_read(m, entry, drill);
+                no_drilled_files(m, total, failed)
+            }
+        }),
+    }
+}
+
+fn no_commits(m: &Model, entry: &Entry) -> String {
+    match (m.commits_trouble(entry), m.branch_view(entry)) {
+        (Some(cause), _) => git_says(m, cause),
+        (None, BranchView::Unbased(_, why)) => why.to_string(),
+        (None, BranchView::Missing(missing)) => missing.to_string(),
+        (None, BranchView::Head(_) | BranchView::Range(_) | BranchView::Finished) => {
+            let read = m.branch_commits(entry).is_some();
+            if read {
+                "no commits"
+            } else {
+                "reading commits…"
+            }
+            .to_string()
+        }
+    }
+}
+
+fn no_branches(m: &Model, repo: &Repo, entry: &Entry) -> String {
+    let unread = repo.key().root().filter(|root| m.repo_refs(root).is_none());
+    match (entry.kind(), unread) {
+        (EntryKind::Orphan { .. }, _) => "no checkout".to_string(),
+        (_, None) => "no branches".to_string(),
+        (_, Some(root)) => match m
+            .repo_refs
+            .get(root)
+            .and_then(crate::model::RefsLoad::trouble)
+        {
+            Some(cause) => git_says(m, cause),
+            None => "reading branches…".to_string(),
+        },
+    }
+}
+
+fn no_drilled_files(m: &Model, total: Option<DiffStat>, failed: Option<&Cause>) -> String {
+    match (failed, total) {
+        (Some(cause), _) => git_says(m, cause),
+        (None, Some(_)) => "no changes".to_string(),
+        (None, None) => "reading git…".to_string(),
+    }
+}
+
+/// The list `draw` draws, over why it couldn't be read again when it `failed`.
+/// `title` is given that instead when there is no room for the row.
+fn over_failure(
+    deck: &Deck<'_>,
+    area: Rect,
+    failed: Option<&Cause>,
+    title: impl FnOnce(Option<String>) -> ChangesTitle,
+    draw: impl FnOnce(Rect, ChangesTitle) -> ChangesPanel,
+) -> ChangesPanel {
+    let failed = failed.map(|cause| git_says(deck.m, cause));
+    let (row, foot) = if usize::from(area.height) <= PANEL_MIN {
+        (None, failed)
+    } else {
+        (failed, None)
+    };
+    let listed = Rect {
+        height: area.height - u16::from(row.is_some()),
+        ..area
+    };
+    let mut drawn = draw(listed, title(foot));
+    drawn.panel.area = area;
+    let row = row.map(|why| worktree_row(Line::raw(why), deck.content));
+    drawn.panel.lines.extend(row);
+    drawn
+}
+
 fn commits_panel(deck: &Deck<'_>, entry: &Entry, area: Rect, title: ChangesTitle) -> ChangesPanel {
     let m = deck.m;
     let inside = usize::from(area.height).saturating_sub(2);
     let nav = sidebar_focused(m);
-    let focused = matches!(m.panel.list(), Listed::Changes { .. });
-    let Some(commits) = m.branch_commits(entry) else {
-        let why = match (m.branch_log_error(entry), m.branch_view(entry)) {
-            (Some(cause), _) => git_says(m, cause),
-            (None, BranchView::Unbased(_, why)) => why.to_string(),
-            (None, BranchView::Missing(missing)) => missing.to_string(),
-            (None, BranchView::Head | BranchView::Range(_) | BranchView::Finished) => {
-                "reading commits…".to_string()
-            }
-        };
-        return vacant_panel(deck, area, why, title);
-    };
+    let focused = matches!(m.panel.list(), Listed::Changes);
+    let commits = m.branch_commits(entry).unwrap_or_default();
     if commits.is_empty() {
-        return vacant_panel(deck, area, "no commits".into(), title);
+        return vacant_panel(deck, area, no_commits(m, entry), title);
     }
-    let (selected_idx, focus) = match m.panel.list() {
-        Listed::Changes { file } => {
-            let clamped = file.min(commits.len() - 1);
-            (clamped, Some(Focused::Changes { file: clamped }))
-        }
-        _ => (0, None),
-    };
+    let selected_idx = m.changes_row().unwrap_or(0);
     let all: Vec<Line<'static>> = commits
         .iter()
         .enumerate()
@@ -2424,7 +2494,6 @@ fn commits_panel(deck: &Deck<'_>, entry: &Entry, area: Rect, title: ChangesTitle
         title,
         count: Count::of(selected_idx + 1, total),
         rows,
-        focus,
     }
 }
 
@@ -2439,23 +2508,11 @@ fn branches_tab_panel(
     let inside = usize::from(area.height).saturating_sub(2);
     let list = m.branch_list_in(entry, Room::Rows(inside));
     if list.rows.is_empty() {
-        let unread = repo.key().root().filter(|root| m.repo_refs(root).is_none());
-        let why = match (entry.kind(), unread) {
-            (EntryKind::Orphan { .. }, _) => "no checkout".to_string(),
-            (_, None) => "no branches".to_string(),
-            (_, Some(root)) => match m
-                .repo_refs
-                .get(root)
-                .and_then(crate::model::RefsLoad::trouble)
-            {
-                Some(cause) => git_says(m, cause),
-                None => "reading branches…".to_string(),
-            },
-        };
+        let why = no_branches(m, repo, entry);
         return vacant_panel(deck, area, why, title);
     }
     let nav = sidebar_focused(m);
-    let focused = matches!(m.panel.list(), Listed::Changes { .. });
+    let focused = matches!(m.panel.list(), Listed::Changes);
     let root = repo.key().root();
     let heading = list.heading.as_ref().map(|heading| {
         let said = match heading {
@@ -2503,7 +2560,6 @@ fn branches_tab_panel(
         title,
         count: Count::of(list.at + 1, list.rows.len()),
         rows,
-        focus: focused.then_some(Focused::Changes { file: list.at }),
     }
 }
 
@@ -2550,7 +2606,7 @@ fn activity_panel(detail: ActivityRows, area: Rect) -> ActivityPanel {
             }
         }
         ActivityRows::Vacant => ActivityPanel {
-            panel: pad(area, vec![Line::styled("no activity recorded", dim())]),
+            panel: pad(area, vec![Line::styled(NO_ACTIVITY, dim())]),
             count: Count::EMPTY,
             rows: Vec::new(),
             first: None,
@@ -2559,15 +2615,13 @@ fn activity_panel(detail: ActivityRows, area: Rect) -> ActivityPanel {
     }
 }
 
-/// [3] as drawn: its panel and title, the screen row of each of its rows
-/// with the index it stands for, and where the focus is when the keys are
-/// on it.
+/// [3] as drawn: its panel and title, and the screen row of each of its rows
+/// with the index it stands for.
 struct ChangesPanel {
     panel: Panel,
     title: ChangesTitle,
     count: Count,
     rows: Vec<(u16, usize)>,
-    focus: Option<Focused>,
 }
 
 fn changes_list_panel(
@@ -2580,18 +2634,8 @@ fn changes_list_panel(
 ) -> ChangesPanel {
     let inside = usize::from(area.height).saturating_sub(2);
     let total = list.len();
-    let (cursor, focus) = match m.panel.list() {
-        Listed::Changes { file } => {
-            let row = file.min(total.saturating_sub(1));
-            (Some(row), Some(Focused::Changes { file: row }))
-        }
-        _ => (None, None),
-    };
-    let count = if total == 0 {
-        Count::EMPTY
-    } else {
-        Count::of(cursor.unwrap_or(0) + 1, total)
-    };
+    let cursor = m.changes_row();
+    let count = Count::of(cursor.unwrap_or(0) + 1, total);
     let top = area.y + 1;
     let (first, listed) = window(total, inside, cursor);
     let rows = (0..listed)
@@ -2603,7 +2647,34 @@ fn changes_list_panel(
         title,
         count,
         rows,
-        focus,
+    }
+}
+
+/// What was read of the files [3] has drilled into.
+struct DrillRead<'a> {
+    total: Option<DiffStat>,
+    base: Option<String>,
+    failed: Option<&'a Cause>,
+}
+
+fn drill_read<'a>(m: &'a Model, entry: &Entry, drill: &ChangesDrill) -> DrillRead<'a> {
+    let Some((_, range)) = drill.diff_range() else {
+        let read = m.facts(entry.name());
+        return DrillRead {
+            total: read.map(WorktreeFacts::diff),
+            base: read.and_then(|facts| {
+                let base = facts.compared.base()?;
+                Some(base_name(base, facts.compared.head()))
+            }),
+            failed: m.facts_trouble(entry.name()),
+        };
+    };
+    let read = m.range_read(entry.name(), &range);
+    let files = read.and_then(RangeRead::read);
+    DrillRead {
+        total: files.map(|read| DiffStat::of(&read.files)),
+        base: files.and_then(|files| read_against(&files.read)),
+        failed: read.and_then(RangeRead::why),
     }
 }
 
@@ -2615,66 +2686,33 @@ fn drill_panel(
     area: Rect,
 ) -> ChangesPanel {
     let m = deck.m;
-    let (total, base, failed) = match drill.diff_range() {
-        Some((_, range)) => {
-            let read = m.range_read(entry.name(), &range);
-            let files = read.and_then(RangeRead::files);
-            (
-                files.map(|read| DiffStat::of(&read.files)),
-                files.and_then(|files| read_against(&files.read)),
-                read.and_then(RangeRead::why),
-            )
-        }
-        None => match m.facts(entry.name()) {
-            Some(Ok(facts)) => {
-                let base = facts.compared.base();
-                let base = base.map(|base| base_name(base, facts.compared.head()));
-                (Some(facts.diff()), base, None)
-            }
-            Some(Err(cause)) => (None, None, Some(cause)),
-            None => (None, None, None),
-        },
-    };
+    let DrillRead {
+        total,
+        base,
+        failed,
+    } = drill_read(m, entry, drill);
     let beside = match drill {
         ChangesDrill::Commit { commit, .. } => Beside::Subject(commit.subject.clone()),
         ChangesDrill::Head { .. } | ChangesDrill::Range { .. } => {
             base.map_or(Beside::Nothing, Beside::ComparedWith)
         }
     };
-    let title = |foot| ChangesTitle::Drill {
-        label: drill.label().to_string(),
+    let title = |failed: Option<String>| ChangesTitle::Drill {
+        label: m.drill_label(drill),
         beside,
-        foot,
+        foot: failed.map(Foot::Failed).or(total.map(Foot::Total)),
     };
-    let failed = failed.map(|cause| git_says(m, cause));
-    let foot = total.map(Foot::Total);
     if total.is_none_or(|total| total.files == 0) {
-        let empty = if total.is_some() {
-            "no changes"
-        } else {
-            "reading git…"
-        };
-        let why = failed.unwrap_or_else(|| empty.to_string());
-        return vacant_panel(deck, area, why, title(foot));
+        return vacant_panel(deck, area, no_drilled_files(m, total, failed), title(None));
     }
-    let (failed, foot) = match failed {
-        Some(why) if usize::from(area.height) <= PANEL_MIN => (None, Some(Foot::Failed(why))),
-        failed => (failed, foot),
-    };
     let shared = match drill {
         ChangesDrill::Head { .. } => deck.overlaps(repo, entry),
         ChangesDrill::Range { .. } | ChangesDrill::Commit { .. } => HashMap::new(),
     };
     let list = m.change_list();
-    let listed = Rect {
-        height: area.height - u16::from(failed.is_some()),
-        ..area
-    };
-    let mut drawn = changes_list_panel(m, &list, &shared, deck.content, listed, title(foot));
-    drawn.panel.area = area;
-    let failed = failed.map(|why| worktree_row(Line::raw(why), deck.content));
-    drawn.panel.lines.extend(failed);
-    drawn
+    over_failure(deck, area, failed, title, |area, title| {
+        changes_list_panel(m, &list, &shared, deck.content, area, title)
+    })
 }
 
 fn changes_panel(deck: &Deck<'_>, repo: &Repo, entry: &Entry, area: Rect) -> ChangesPanel {
@@ -2682,39 +2720,35 @@ fn changes_panel(deck: &Deck<'_>, repo: &Repo, entry: &Entry, area: Rect) -> Cha
     if matches!(entry.kind(), EntryKind::NoRepo { .. }) {
         return vacant_panel(deck, area, "no repo".into(), ChangesTitle::NoRepo);
     }
-    if let Some(drill) = m.changes_drill() {
-        return drill_panel(deck, repo, entry, drill, area);
-    }
-    match m.changes_tab() {
-        ChangesTab::Branches => branches_tab_panel(deck, repo, entry, area, ChangesTitle::Branches),
-        ChangesTab::Commits => {
-            let of = m.commits_of(entry);
-            commits_panel(deck, entry, area, ChangesTitle::Commits { of })
+    match m.place() {
+        ChangesAt::Drilled(drill) => drill_panel(deck, repo, entry, drill, area),
+        ChangesAt::Tab(ChangesTab::Branches) => {
+            branches_tab_panel(deck, repo, entry, area, ChangesTitle::Branches)
         }
-        ChangesTab::Files => {
+        ChangesAt::Tab(ChangesTab::Commits) => {
+            let of = m.commits_of(entry).map(|of| of.head().to_string());
+            let title = |failed: Option<String>| ChangesTitle::Commits { of: failed.or(of) };
+            let listed = m.change_rows() > 0;
+            let failed = m.commits_trouble(entry).filter(|_| listed);
+            over_failure(deck, area, failed, title, |area, title| {
+                commits_panel(deck, entry, area, title)
+            })
+        }
+        ChangesAt::Tab(ChangesTab::Files) => {
             let shared = deck.overlaps(repo, entry);
-            let counted = |facts: &WorktreeFacts| {
-                ChangesTitle::Files(Some(Counted {
-                    total: facts.pending_diff(),
-                    shared: shared.len(),
-                }))
+            let total = m.facts(entry.name()).map(WorktreeFacts::pending_diff);
+            let title = |failed: Option<String>| ChangesTitle::Files {
+                shared: shared.len(),
+                foot: failed.map(Foot::Failed).or(total.map(Foot::Total)),
             };
             match work_of(m, entry) {
-                Work::Facts { facts, files } => {
-                    let title = counted(facts);
-                    changes_list_panel(m, &files.0, &shared, deck.content, area, title)
+                Work::Files(list) => {
+                    let failed = m.facts_trouble(entry.name());
+                    over_failure(deck, area, failed, title, |area, title| {
+                        changes_list_panel(m, &list, &shared, deck.content, area, title)
+                    })
                 }
-                Work::Vacant(vacancy) => {
-                    let title = match &vacancy {
-                        Vacancy::NoChanges(facts) => counted(facts),
-                        Vacancy::NoRepo => ChangesTitle::NoRepo,
-                        Vacancy::Reading
-                        | Vacancy::NotRead
-                        | Vacancy::NoCheckout
-                        | Vacancy::Unreadable(_) => ChangesTitle::Files(None),
-                    };
-                    vacant_panel(deck, area, vacancy.why(m), title)
-                }
+                Work::Vacant(vacancy) => vacant_panel(deck, area, vacancy.why(m), title(None)),
             }
         }
     }
@@ -2836,17 +2870,24 @@ fn thousands(n: usize) -> String {
 /// What [3]'s bottom border says on the left in `room` columns.
 fn changes_foot(changes: &ChangesTitle, room: usize) -> Vec<Span<'static>> {
     match changes {
-        ChangesTitle::Files(Some(Counted { total, .. }))
+        ChangesTitle::Files {
+            foot: Some(Foot::Total(total)),
+            ..
+        }
         | ChangesTitle::Drill {
             foot: Some(Foot::Total(total)),
             ..
         } if total.files > 0 => total_spans(*total, room),
         ChangesTitle::Commits { of: Some(said) }
+        | ChangesTitle::Files {
+            foot: Some(Foot::Failed(said)),
+            ..
+        }
         | ChangesTitle::Drill {
             foot: Some(Foot::Failed(said)),
             ..
         } if room > 0 => vec![Span::styled(truncate_end(said, room), dim())],
-        ChangesTitle::Files(_)
+        ChangesTitle::Files { .. }
         | ChangesTitle::Drill { .. }
         | ChangesTitle::Commits { .. }
         | ChangesTitle::Branches
@@ -2892,9 +2933,9 @@ pub(super) fn others_on(m: &Model, name: &SessionName, path: &Path) -> Vec<Strin
     repo.entries()
         .iter()
         .filter(|e| e.name() != name)
-        .filter(|e| match m.facts(e.name()) {
-            Some(Ok(facts)) => facts.changed.iter().any(|c| c.path == path),
-            _ => false,
+        .filter(|e| {
+            let facts = m.facts(e.name());
+            facts.is_some_and(|facts| facts.changed.iter().any(|c| c.path == path))
         })
         .map(|e| e.label().to_string())
         .collect()
@@ -2978,10 +3019,9 @@ fn changes_title_spans(
         ChangesTitle::NoRepo => vec![Span::raw("[3] "), Span::styled("Files", selected)],
         ChangesTitle::Branches => tabs(ChangesTab::Branches),
         ChangesTitle::Commits { .. } => tabs(ChangesTab::Commits),
-        ChangesTitle::Files(counted) => {
+        ChangesTitle::Files { shared, .. } => {
             let mut title = tabs(ChangesTab::Files);
-            let shared = counted.as_ref().map(|counted| counted.shared);
-            if let Some(shared) = shared.filter(|shared| *shared > 0) {
+            if *shared > 0 {
                 title.push(Span::styled(format!("  ∩ {shared}"), warning()));
             }
             title
@@ -3021,7 +3061,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, area: Rect, border: Style, 
     };
     let agents = matches!(m.panel, Focused::Agents);
     let agent = matches!(m.panel.list(), Listed::Agent { .. });
-    let files = matches!(m.panel.list(), Listed::Changes { .. });
+    let files = matches!(m.panel.list(), Listed::Changes);
     let title = sidebar_title(m, tab_of(agents), usize::from(area.width).saturating_sub(4));
     let corner = sidebar_count(
         m,
@@ -3039,7 +3079,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, m: &Model, area: Rect, border: Style, 
             .agent
             .as_ref()
             .map_or(0, |p| usize::from(p.area.height)),
-        Focused::Changes { .. } => laid
+        Focused::Changes => laid
             .changes
             .as_ref()
             .map_or(0, |(p, _)| usize::from(p.area.height)),
@@ -3190,11 +3230,7 @@ mod tests {
                 ),
                 1,
             ),
-            (
-                Focused::Changes { file: 0 },
-                Focused::Main(Origin::Changes { file: 0 }, None),
-                2,
-            ),
+            (Focused::Changes, Focused::Main(Origin::Changes, None), 2),
         ];
 
         for (panel, main, expected_idx) in cases {
@@ -3236,7 +3272,7 @@ mod tests {
         let mut with_changes = fleet(8);
         let who2 = name("payroll-fix-3");
         with_changes.set_cursor(Cursor::Entry(who2));
-        with_changes.panel = Focused::Changes { file: 1 };
+        with_changes.enter_changes_at(1);
         let laid_c = laid(&mut with_changes, (120, 48));
         assert_eq!(laid_c.agent_count, Count::of(1, 1));
         assert!(laid_c.changes_count.total >= 2);
@@ -3288,12 +3324,16 @@ mod tests {
 
     fn total(title: &ChangesTitle) -> Option<DiffStat> {
         match title {
-            ChangesTitle::Files(counted) => counted.as_ref().map(|counted| counted.total),
-            ChangesTitle::Drill {
+            ChangesTitle::Files {
+                foot: Some(Foot::Total(total)),
+                ..
+            }
+            | ChangesTitle::Drill {
                 foot: Some(Foot::Total(total)),
                 ..
             } => Some(*total),
-            ChangesTitle::Drill { .. }
+            ChangesTitle::Files { .. }
+            | ChangesTitle::Drill { .. }
             | ChangesTitle::NoRepo
             | ChangesTitle::Branches
             | ChangesTitle::Commits { .. } => None,
@@ -3511,15 +3551,12 @@ mod tests {
         let mut m = fleet(10);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
         m.changes_view = crate::tree::ChangesView::Flat;
-        let Some(Ok(read)) = m
-            .track(&name("obs-layout-4"))
-            .facts
-            .as_mut()
-            .map(|f| &mut f.result)
+        let Some(crate::track::FactsRead::Read(read)) =
+            m.track(&name("obs-layout-4")).facts.as_mut()
         else {
             panic!("facts")
         };
-        let facts = &mut read.facts;
+        let facts = &mut read.inspected.facts;
         facts.ahead = 24;
         facts.compared = Compared::Branch {
             branch: branch_name("fix"),
@@ -3531,8 +3568,8 @@ mod tests {
         // First pass: Files (uncommitted). Second pass: drilled into HEAD branch.
         for pass in 0..2 {
             if pass == 1 {
-                m.changes_tab = ChangesTab::Branches;
-                m.panel = Focused::Changes { file: 0 };
+                m.show_tab(ChangesTab::Branches);
+                m.enter_changes();
                 let _ = m.drill_into_selected();
             }
             let laid = laid(&mut m, (200, 50));
@@ -3577,25 +3614,22 @@ mod tests {
         let mut m = fleet(10);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
         m.changes_view = crate::tree::ChangesView::Flat;
-        let Some(Ok(read)) = m
-            .track(&name("obs-layout-4"))
-            .facts
-            .as_mut()
-            .map(|f| &mut f.result)
+        let Some(crate::track::FactsRead::Read(read)) =
+            m.track(&name("obs-layout-4")).facts.as_mut()
         else {
             panic!("facts")
         };
-        read.facts.compared = Compared::Branch {
+        read.inspected.facts.compared = Compared::Branch {
             branch: branch_name("fix"),
             base: crate::fixtures::origin_main(),
         };
-        read.facts.changed = vec![edited.clone(), new_file.clone()];
-        read.facts.pending = vec![new_file, empty_file];
+        read.inspected.facts.changed = vec![edited.clone(), new_file.clone()];
+        read.inspected.facts.pending = vec![new_file, empty_file];
         let mut totals = Vec::new();
         for pass in 0..2 {
             if pass == 1 {
-                m.changes_tab = ChangesTab::Branches;
-                m.panel = Focused::Changes { file: 0 };
+                m.show_tab(ChangesTab::Branches);
+                m.enter_changes();
                 let _ = m.drill_into_selected();
             }
             let laid = laid(&mut m, (200, 50));
@@ -3795,13 +3829,7 @@ mod tests {
 
     #[test]
     fn every_size_and_fleet_fits_its_column() {
-        let panels = || {
-            [
-                Focused::Agents,
-                Focused::activity(),
-                Focused::Changes { file: 0 },
-            ]
-        };
+        let panels = || [Focused::Agents, Focused::activity(), Focused::Changes];
         for size in SIZES {
             for (agents, folders) in FLEETS
                 .into_iter()
@@ -3824,7 +3852,7 @@ mod tests {
                     let focused_lower = match laid.focus {
                         Focused::Agents | Focused::Main(..) => None,
                         Focused::Agent { .. } => Some(1),
-                        Focused::Changes { .. } => Some(2),
+                        Focused::Changes => Some(2),
                     };
                     let mut y = column.y;
                     for (i, panel) in panels.into_iter().enumerate() {
@@ -4068,7 +4096,7 @@ mod tests {
         let places = [
             (Focused::Agents, None),
             (Focused::activity(), None),
-            (Focused::Changes { file: 0 }, None),
+            (Focused::Changes, None),
             (document, None),
             (Focused::Agents, Some(Mode::Nav)),
             (Focused::Agents, Some(Mode::Agent)),
@@ -4088,7 +4116,7 @@ mod tests {
                 for git in ["Branches", "Commits", "no checkout"] {
                     assert!(!shown.contains(git), "{git}: {shown}");
                 }
-                if matches!(panel, Focused::Changes { .. }) {
+                if matches!(panel, Focused::Changes) {
                     for key in ["tab:", "flat", "tree"] {
                         assert!(!shown.contains(key), "{key}: {shown}");
                     }
@@ -4106,7 +4134,7 @@ mod tests {
                     .iter()
                     .any(|hint| hint.keys == "e" && hint.label == "edit folder");
                 let context = format!("{panel:?}, {connected:?}, {size:?}\n{shown}");
-                if matches!(panel, Focused::Agent { .. } | Focused::Changes { .. }) {
+                if matches!(panel, Focused::Agent { .. } | Focused::Changes) {
                     assert!(offered, "{context}");
                 }
             }
@@ -4202,8 +4230,8 @@ mod tests {
             for (focus, at) in [
                 (Focused::Agents, Some("[1]")),
                 (Focused::activity(), Some("[2]")),
-                (Focused::Changes { file: 0 }, Some("[3]")),
-                (Focused::Main(Origin::Changes { file: 0 }, None), None),
+                (Focused::Changes, Some("[3]")),
+                (Focused::Main(Origin::Changes, None), None),
             ] {
                 m.panel = focus;
                 let terminal = render(&mut m, (200, 50));
@@ -4443,10 +4471,7 @@ mod tests {
         m.set_cursor(Cursor::Entry(name("rate-limit-1")));
         let first = laid(&mut m, (200, 50));
         let (panel, changes) = first.changes.as_ref().expect("[3] shows");
-        assert!(matches!(
-            changes,
-            ChangesTitle::Files(Some(Counted { shared: 1, .. }))
-        ));
+        assert!(matches!(changes, ChangesTitle::Files { shared: 1, .. }));
         let flow = panel
             .lines
             .iter()
@@ -5695,7 +5720,6 @@ mod tests {
     ) -> (
         Model,
         SessionName,
-        agent_core::paths::RepoRoot,
         agent_core::names::BranchName,
         agent_core::names::BranchName,
     ) {
@@ -5762,14 +5786,13 @@ mod tests {
                 pr_child,
             ]),
         );
-        m.pull_checks.insert(
-            pr_child_id,
-            crate::model::ChecksLoad::Read {
-                at: m.clock.mono(),
-                checks: sample_pull_checks(),
-            },
-        );
-        (m, agent, root, head_branch, child_br)
+        let read = crate::model::ChecksLoad::Read {
+            at: m.clock.mono(),
+            ask: m.ticket(),
+            found: sample_pull_checks(),
+        };
+        m.pull_checks.insert(pr_child_id, read);
+        (m, agent, head_branch, child_br)
     }
 
     fn palette_tab_and_branch_surfaces(palette: crate::palette::Palette) -> Vec<Model> {
@@ -5783,14 +5806,14 @@ mod tests {
         surfaces.push(m);
 
         let (mut m, ..) = palette_branch_base(palette);
-        m.changes_tab = ChangesTab::Branches;
-        m.panel = Focused::Changes { file: 2 };
+        m.show_tab(ChangesTab::Branches);
+        m.enter_changes_at(2);
         surfaces.push(m);
 
         let (mut m, ..) = palette_branch_base(palette);
-        m.changes_tab = ChangesTab::Branches;
-        m.panel = Focused::Changes { file: 3 };
-        m.set_branch_row(3);
+        m.show_tab(ChangesTab::Branches);
+        m.enter_changes_at(3);
+        m.set_changes_row(3);
         let key = m.hovered_document().expect("range branch doc").0;
         let _ = m.docs.request(&key);
         m.docs.loaded(
@@ -5806,26 +5829,14 @@ mod tests {
         surfaces.push(m);
 
         let (mut m, ..) = palette_branch_base(palette);
-        m.changes_tab = ChangesTab::Commits;
-        m.panel = Focused::Changes { file: 0 };
-        let entry = m.selected_entry().expect("entry").clone();
-        if let Some((key, _)) = m.branch_log_key(&entry) {
-            let _ = m.docs.request(&key);
-            m.docs.loaded(
-                &key,
-                Ok(crate::document::Doc::Branch(BranchLog {
-                    base: None,
-                    commits: vec![commit("abc1234", "Commit subject")],
-                    uncommitted: Vec::new(),
-                })),
-                m.clock.mono(),
-            );
-        }
+        m.show_tab(ChangesTab::Commits);
+        m.enter_changes();
+        crate::fixtures::read_commits(&mut m, vec![commit("abc1234", "Commit subject")]);
         surfaces.push(m);
 
         let (mut m, agent, ..) = palette_branch_base(palette);
-        m.changes_tab = ChangesTab::Branches;
-        m.panel = Focused::Changes { file: 0 };
+        m.show_tab(ChangesTab::Branches);
+        m.enter_changes();
         m.settle();
         press(&mut m, KeyCode::Char('S'));
         let Some(crate::document::Hover::WholeStack(key)) = m.hover() else {
@@ -5835,8 +5846,8 @@ mod tests {
         crate::fixtures::read_range(&mut m, &agent, DiffRange::Branch(key.stack.range), files);
         surfaces.push(m);
 
-        let (mut m, agent, root, head_branch, child_br) = palette_branch_base(palette);
-        m.changes_tab = ChangesTab::Branches;
+        let (mut m, agent, head_branch, child_br) = palette_branch_base(palette);
+        m.show_tab(ChangesTab::Branches);
         let range = BranchRange {
             base: BranchBase::from(&local_branch(head_branch.as_str(), "a1")),
             head: child_br,
@@ -5854,14 +5865,9 @@ mod tests {
                 TrackedState::Committed,
             )],
         );
-        m.changes_drill = Some(ChangesDrill::Range {
-            agent,
-            repo: root,
-            range,
-            of: crate::model::RangeOf::Branch,
-        });
-        m.panel = Focused::Changes { file: 0 };
-        m.refresh_tree();
+        m.enter_changes();
+        crate::fixtures::point_at_branch(&mut m, "stack-child");
+        m.drill_into_selected();
         surfaces.push(m);
 
         surfaces
@@ -6046,11 +6052,7 @@ mod tests {
                 m
             }),
         ];
-        let panels = [
-            Focused::Agents,
-            Focused::activity(),
-            Focused::Changes { file: 0 },
-        ];
+        let panels = [Focused::Agents, Focused::activity(), Focused::Changes];
         for (state, build) in states {
             for panel in &panels {
                 for key in probed_keys() {
@@ -6555,10 +6557,25 @@ mod tests {
         let mut m = fleet(8);
         let who = name("payroll-fix-3");
         m.set_cursor(Cursor::Entry(who.clone()));
-        m.panel = Focused::Changes { file: 1 };
+        m.enter_changes_at(1);
         m.set_test_facts(&who, Ok(crate::fixtures::unchanged()));
         let laid = laid(&mut m, (80, 40));
-        assert_eq!(laid.focus, Focused::Changes { file: 0 });
+        assert_eq!(laid.focus, Focused::Changes);
+    }
+
+    #[test]
+    fn a_failure_with_nothing_listed_asks_for_one_row() {
+        let mut m = fleet(8);
+        let who = name("auth-refresh-2");
+        m.set_cursor(Cursor::Entry(who.clone()));
+        m.set_test_facts(&who, Ok(crate::fixtures::unchanged()));
+        m.set_test_facts(&who, Err(Cause::message("fatal: not a repo".into())));
+        for tab in [ChangesTab::Files, ChangesTab::Commits] {
+            m.show_tab(tab);
+            assert_eq!(changes_rows(&mut m), [" git: fatal: not a repo"]);
+            let entry = m.selected_entry().expect("an agent");
+            assert_eq!(changes_content_rows(&m, entry), 1);
+        }
     }
 
     #[test]
@@ -6566,6 +6583,7 @@ mod tests {
         let mut m = fleet(8);
         let who = name("auth-refresh-2");
         m.set_cursor(Cursor::Entry(who.clone()));
+        m.track(&who).facts = None;
         m.set_test_facts(&who, Err(Cause::message("fatal: not a repo".into())));
         assert_eq!(changes_rows(&mut m), [" git: fatal: not a repo"]);
     }
@@ -6590,7 +6608,7 @@ mod tests {
             let mut m = fleet(8);
             m.show_view(Tab::Overview);
             m.set_cursor(Cursor::Entry(name("payroll-fix-3")));
-            m.changes_tab = ChangesTab::Branches;
+            m.show_tab(ChangesTab::Branches);
             let laid = laid(&mut m, (80, height));
             let Some((panel, _)) = laid.changes.as_ref() else {
                 continue;
@@ -6642,6 +6660,7 @@ mod tests {
 
         let mut m = fleet(8);
         m.set_cursor(Cursor::Entry(name("rate-limit-1")));
+        m.track(&name("rate-limit-1")).facts = None;
         m.set_facts(
             &name("rate-limit-1"),
             Err(Cause::message("fatal: not a repo\nmore".into())),
@@ -6689,13 +6708,10 @@ mod tests {
     fn a_hidden_panel_hands_focus_back_to_the_list() {
         let mut m = fleet(8);
         m.set_cursor(Cursor::Entry(name("rate-limit-1")));
-        m.panel = Focused::Changes { file: 9 };
+        m.enter_changes_at(9);
         let clamped = laid(&mut m, (200, 50));
-        assert_eq!(
-            clamped.focus,
-            Focused::Changes { file: 0 },
-            "one file, so the last row"
-        );
+        assert_eq!(clamped.focus, Focused::Changes);
+        assert_eq!(m.changes_row(), Some(0), "one file, so the last row");
         let short = laid(&mut m, (80, 9));
         assert!(short.changes.is_none(), "no room for [3]");
         assert_eq!(short.focus, Focused::Agents);
@@ -8029,7 +8045,7 @@ mod tests {
             render(&mut m, (100, 30));
             m.areas.terminal
         };
-        m.panel = Focused::Changes { file: 0 };
+        m.enter_changes();
         let key = due_after_rest(&mut m);
         m.docs.loaded(
             &key,
@@ -8089,7 +8105,7 @@ mod tests {
     fn an_asking_agent_opens_a_banner_over_its_diff_and_a_focused_document_takes_the_border() {
         let mut m = fleet(10);
         m.set_cursor(Cursor::Entry(name("rate-limit-9")));
-        m.panel = Focused::Changes { file: 1 };
+        m.enter_changes_at(1);
         let key = due_after_rest(&mut m);
         m.docs.loaded(
             &key,
@@ -8290,8 +8306,8 @@ mod tests {
         use agent_core::ports::BranchLog;
         let mut m = fleet(10);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
-        m.changes_tab = ChangesTab::Branches;
-        m.panel = Focused::Changes { file: 0 };
+        m.show_tab(ChangesTab::Branches);
+        m.enter_changes();
         let key = due_after_rest(&mut m);
         m.docs.loaded(
             &key,
@@ -8325,10 +8341,7 @@ mod tests {
             rows[0]
         );
         assert!(!rows.iter().any(|r| r.contains("[1]")), "no sidebar");
-        assert!(
-            matches!(m.panel, Focused::Changes { file: 0 }),
-            "the focus survives"
-        );
+        assert!(matches!(m.panel, Focused::Changes), "the focus survives");
     }
 
     fn click(m: &mut Model, x: u16, y: u16, kind: crossterm::event::MouseEventKind) {
@@ -8356,15 +8369,15 @@ mod tests {
         assert_eq!(row, 1);
         click(&mut m, 5, y, left());
         assert_eq!(
-            m.panel,
-            Focused::Changes { file: 1 },
+            crate::fixtures::on_changes_row(&m),
+            Some(1),
             "[3] has the keys on that file"
         );
         assert!(matches!(m.hover(), Some(crate::document::Hover::Diff(_))));
         click(&mut m, 5, y, crossterm::event::MouseEventKind::ScrollDown);
         assert_eq!(
-            m.panel,
-            Focused::Changes { file: 2 },
+            crate::fixtures::on_changes_row(&m),
+            Some(2),
             "the wheel moves the cursor a row"
         );
 
@@ -8416,7 +8429,7 @@ mod tests {
     fn clicks_after_the_panel_scrolls_land_on_the_drawn_row() {
         let mut m = fleet(10);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
-        m.panel = Focused::Changes { file: 3 };
+        m.enter_changes_at(3);
         render(&mut m, (100, 11));
         let rows = m.areas.change_rows.clone();
         assert!(
@@ -8425,14 +8438,14 @@ mod tests {
         );
         let (y, row) = rows[1];
         click(&mut m, 5, y, left());
-        assert_eq!(m.panel, Focused::Changes { file: row });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(row));
     }
 
     #[test]
     fn the_peek_floats_over_a_dimmed_screen_without_resizing_the_pty() {
         let mut m = fleet(10);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
-        m.panel = Focused::Changes { file: 1 };
+        m.enter_changes_at(1);
         let area = {
             render(&mut m, (100, 30));
             m.areas.terminal
@@ -8624,11 +8637,7 @@ mod tests {
 
     #[test]
     fn the_repos_hint_shows_only_where_it_pushes_no_other_hint_out() {
-        for panel in [
-            Focused::Agents,
-            Focused::activity(),
-            Focused::Changes { file: 0 },
-        ] {
+        for panel in [Focused::Agents, Focused::activity(), Focused::Changes] {
             let mut m = fleet(10);
             m.set_cursor(Cursor::Entry(name("obs-layout-4")));
             m.panel = panel;
@@ -8649,11 +8658,7 @@ mod tests {
 
     #[test]
     fn the_footer_ranks_hints_fits_what_it_can_and_never_repeats() {
-        for panel in [
-            Focused::Agents,
-            Focused::activity(),
-            Focused::Changes { file: 0 },
-        ] {
+        for panel in [Focused::Agents, Focused::activity(), Focused::Changes] {
             let mut counts = Vec::new();
             for size in [(80, 24), (100, 30), (200, 50)] {
                 let mut m = fleet(10);
@@ -8689,11 +8694,7 @@ mod tests {
     fn an_error_or_a_warning_is_shown_before_any_hint_but_keys_at_every_size() {
         let failed = "obs-layout-4 didn't start: no such program";
         for size in SIZES {
-            for panel in [
-                Focused::Agents,
-                Focused::activity(),
-                Focused::Changes { file: 0 },
-            ] {
+            for panel in [Focused::Agents, Focused::activity(), Focused::Changes] {
                 let mut m = fleet(10);
                 m.set_cursor(Cursor::Entry(name("obs-layout-4")));
                 m.panel = panel;
@@ -9283,11 +9284,7 @@ mod tests {
 
     #[test]
     fn no_repo_pushes_no_hint_but_the_repo_pickers_out_of_a_full_footer() {
-        for panel in [
-            Focused::Agents,
-            Focused::activity(),
-            Focused::Changes { file: 0 },
-        ] {
+        for panel in [Focused::Agents, Focused::activity(), Focused::Changes] {
             let footer = |width| {
                 let mut m = fleet(10);
                 m.set_cursor(Cursor::Entry(name("obs-layout-4")));
@@ -9618,7 +9615,7 @@ mod tests {
         for (panel, title) in [
             (Focused::Agents, "[1] Agents"),
             (Focused::activity(), "[2] Activity"),
-            (Focused::Changes { file: 0 }, "[3] Changes"),
+            (Focused::Changes, "[3] Changes"),
         ] {
             let mut m = open_help(panel);
             let text = screen(&render(&mut m, (100, 30))).join("\n");
@@ -9736,15 +9733,12 @@ mod tests {
         let mut m = fleet(10);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
         m.changes_view = crate::tree::ChangesView::Tree;
-        let Some(Ok(read)) = m
-            .track(&name("obs-layout-4"))
-            .facts
-            .as_mut()
-            .map(|f| &mut f.result)
+        let Some(crate::track::FactsRead::Read(read)) =
+            m.track(&name("obs-layout-4")).facts.as_mut()
         else {
             panic!("facts")
         };
-        let facts = &mut read.facts;
+        let facts = &mut read.inspected.facts;
         facts.changed = [
             ("crates/tui/src/lib.rs", 2, 1),
             ("crates/tui/src/model.rs", 10, 2),
@@ -9797,7 +9791,7 @@ mod tests {
     #[test]
     fn a_folder_in_main_lists_the_files_under_it_with_counts() {
         let mut m = tree_fleet();
-        m.panel = Focused::Changes { file: 0 };
+        m.enter_changes();
         let text = screen(&render(&mut m, (140, 40))).join("\n");
         assert!(text.contains("[0] crates/tui/src/"), "{text}");
         assert!(text.contains("3 files"), "{text}");
@@ -9813,7 +9807,7 @@ mod tests {
         use crate::document::{Doc, FolderDocs, FolderFile};
         use agent_core::ports::FileDiff;
         let mut m = tree_fleet();
-        m.panel = Focused::Changes { file: 0 };
+        m.enter_changes();
         m.settle();
         let before = screen(&render(&mut m, (140, 40))).join("\n");
         assert!(
@@ -9949,28 +9943,17 @@ mod tests {
         let contexts: [(Ctx, fn() -> Model); 10] = [
             (Ctx::Agents, tree_fleet),
             (Ctx::Activity, || in_panel(Focused::activity())),
-            (Ctx::Changes, || in_panel(Focused::Changes { file: 0 })),
+            (Ctx::Changes, || in_panel(Focused::Changes)),
             (Ctx::Changes, || {
-                let mut m = in_panel(Focused::Changes { file: 0 });
-                m.changes_tab = ChangesTab::Branches;
+                let mut m = in_panel(Focused::Changes);
+                m.show_tab(ChangesTab::Branches);
                 m.settle();
                 m
             }),
             (Ctx::Changes, || {
-                let mut m = in_panel(Focused::Changes { file: 0 });
-                m.changes_tab = ChangesTab::Commits;
-                let entry = m.selected_entry().expect("an agent").clone();
-                let (key, _) = m.branch_log_key(&entry).expect("branch log key");
-                let _ = m.docs.request(&key);
-                m.docs.loaded(
-                    &key,
-                    Ok(crate::document::Doc::Branch(agent_core::ports::BranchLog {
-                        base: None,
-                        commits: vec![commit("abc1234", "Fix login")],
-                        uncommitted: Vec::new(),
-                    })),
-                    m.clock.mono(),
-                );
+                let mut m = in_panel(Focused::Changes);
+                m.show_tab(ChangesTab::Commits);
+                crate::fixtures::read_commits(&mut m, vec![commit("abc1234", "Fix login")]);
                 m.settle();
                 m
             }),
@@ -9984,9 +9967,9 @@ mod tests {
                 ))
             }),
             (Ctx::Main, || {
-                let mut m = in_panel(Focused::Changes { file: 0 });
-                m.changes_tab = ChangesTab::Branches;
-                m.panel = Focused::Main(Origin::Changes { file: 0 }, None);
+                let mut m = in_panel(Focused::Changes);
+                m.show_tab(ChangesTab::Branches);
+                m.panel = Focused::Main(Origin::Changes, None);
                 m
             }),
             (Ctx::Main, on_a_loaded_diff),
@@ -10054,7 +10037,7 @@ mod tests {
         use crate::document::Doc;
         use agent_core::ports::FileDiff;
         let mut m = tree_fleet();
-        m.panel = Focused::Changes { file: 2 };
+        m.enter_changes_at(2);
         let key = due_after_rest(&mut m);
         m.docs.loaded(
             &key,
@@ -10212,8 +10195,8 @@ mod tests {
         use crossterm::event::KeyCode;
         let mut m = fleet(10);
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
-        m.changes_tab = ChangesTab::Branches;
-        m.panel = Focused::Changes { file: 0 };
+        m.show_tab(ChangesTab::Branches);
+        m.enter_changes();
         let key = due_after_rest(&mut m);
         m.docs.loaded(
             &key,
@@ -10324,10 +10307,7 @@ mod tests {
         assert!(!m.main_focused());
 
         let mut m = on_a_loaded_diff();
-        let file = |m: &Model| match m.panel.list() {
-            Listed::Changes { file } => file,
-            other => panic!("[3] has the keys: {other:?}"),
-        };
+        let file = |m: &Model| m.changes_row().expect("[3] has the keys");
         let before = file(&m);
         press(&mut m, KeyCode::Char('J'));
         assert_ne!(file(&m), before, "J moves [3]'s cursor to the next file");
@@ -10364,7 +10344,7 @@ mod tests {
         let (y, row) = m.areas.change_rows[2];
         assert_eq!(row, 2);
         click(&mut m, 5, y, left());
-        assert_eq!(m.panel, Focused::Changes { file: 2 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(2));
         assert_eq!(
             m.change_row(2).map(|r| r.label),
             Some("sidebar.rs".to_string())
@@ -10374,13 +10354,13 @@ mod tests {
         click(&mut m, 5, y, left());
         assert!(matches!(m.hover(), Some(crate::document::Hover::Folder(_))));
         click(&mut m, 5, y, crossterm::event::MouseEventKind::ScrollDown);
-        assert_eq!(m.panel, Focused::Changes { file: 1 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(1));
     }
 
     #[test]
     fn a_folded_folder_shows_a_closed_arrow_and_the_rows_below_move_up() {
         let mut m = tree_fleet();
-        m.panel = Focused::Changes { file: 0 };
+        m.enter_changes();
         crate::update::update(
             &mut m,
             crate::worker::Msg::Key(crossterm::event::KeyEvent::new(
@@ -11350,6 +11330,21 @@ mod tests {
             m.point_at_row(|_, _| 0);
             let text = page(&mut m, (140, 40)).join("\n");
             assert!(text.contains("delegating · ↳3 · ⌁1"), "{text}");
+        }
+
+        #[test]
+        fn a_list_with_commands_asks_for_as_many_rows_as_it_draws() {
+            let mut m = fleet(10);
+            let commands = [listed("c1", "ls"), listed("c2", "pwd")];
+            run_commands(&mut m, "docs-sweep-6", &commands, FOUR_MINUTES);
+            m.set_cursor(Cursor::Entry(name("docs-sweep-6")));
+            m.panel = Focused::activity();
+            for tab in [ActivityTab::Activity, ActivityTab::Commands] {
+                m.activity_tab = tab;
+                let drawn = agent_lines(&laid(&mut m, (140, 90))).len();
+                let entry = m.selected_entry().expect("an agent");
+                assert_eq!(sidebar_content_rows(&m, 1, entry)[1], drawn, "{tab:?}");
+            }
         }
 
         #[test]
@@ -13181,7 +13176,7 @@ mod tests {
             let mut m = stacked_branch_model();
             let (repo, _) = m.selected().expect("selected");
             let root = repo.key().root().expect("root").clone();
-            m.changes_tab = crate::model::ChangesTab::Branches;
+            m.show_tab(crate::model::ChangesTab::Branches);
             let asking = RefsLoad::asked(1);
             let mut failed = asking.clone();
             failed.answered(Err(Cause::message("git timed out\nand more".into())));
@@ -13210,8 +13205,8 @@ mod tests {
             ] {
                 let state = PullRequestState::Merged(since);
                 let mut m = stacked_branch_model_on(state);
-                m.changes_tab = ChangesTab::Branches;
-                m.panel = Focused::Changes { file: 0 };
+                m.show_tab(ChangesTab::Branches);
+                m.enter_changes();
                 let shown = screen(&render(&mut m, (120, 50)));
                 let row = shown.iter().find(|row| row.contains("─ stack-base"));
                 assert!(
@@ -13283,14 +13278,14 @@ mod tests {
         #[test]
         fn branches_tab_expands_on_focus() {
             let mut m = stacked_branch_model();
-            m.changes_tab = ChangesTab::Branches;
+            m.show_tab(ChangesTab::Branches);
 
             for size in [(80, 24), (120, 48)] {
                 let col_h = usize::from(size.1 - 1);
                 for (panel, expected_idx) in [
                     (Focused::Agents, 0),
                     (Focused::activity(), 1),
-                    (Focused::Changes { file: 0 }, 2),
+                    (Focused::Changes, 2),
                 ] {
                     m.panel = panel.clone();
                     render(&mut m, size);
@@ -13360,8 +13355,8 @@ mod tests {
                 })
                 .collect();
             m.pulls.answered(root, now, Ok(pulls));
-            m.changes_tab = ChangesTab::Branches;
-            m.panel = Focused::Changes { file: 0 };
+            m.show_tab(ChangesTab::Branches);
+            m.enter_changes();
             m.settle();
             m
         }
@@ -13534,7 +13529,7 @@ mod tests {
                     "     old-parser       #29 closed",
                 ]
             );
-            assert!(m.changes_drill().is_none());
+            assert!(m.place().drill().is_none());
             press(&mut m, KeyCode::Char('j'));
             assert_eq!(m.selected_branch_pr().map(|pr| pr.pr.number), Some(31));
             press(&mut m, KeyCode::Char('-'));
@@ -13563,7 +13558,7 @@ mod tests {
             press(&mut m, KeyCode::Char('-'));
             press(&mut m, KeyCode::Enter);
             assert_eq!(drawn(&mut m).len(), 7);
-            assert!(m.changes_drill().is_none(), "⏎ only expands it");
+            assert!(m.place().drill().is_none(), "⏎ only expands it");
         }
 
         #[test]
@@ -13593,7 +13588,7 @@ mod tests {
             let above = [&SPLIT[..], &[("a-new-one", "cache-key", 60, READY, PASS)]].concat();
             let mut m = on_branches("forecast-cache", &above, &["a-new-one"]);
             crate::fixtures::point_at_branch(&mut m, "auth-login");
-            let was = m.panel.clone();
+            let was = m.changes_row();
             let (repo, _) = m.selected().expect("selected");
             let root = repo.key().root().expect("root").clone();
             let refs = crate::fixtures::refs(above.iter().map(|b| b.0));
@@ -13601,7 +13596,7 @@ mod tests {
             m.settle();
             let row = m.selected_branch_row().expect("a row");
             assert_eq!(row.name(), Some(&branch_name("auth-login")));
-            assert_ne!(m.panel, was, "a row went in above it");
+            assert_ne!(m.changes_row(), was, "a row went in above it");
         }
 
         #[test]
@@ -13701,7 +13696,7 @@ mod tests {
                     crate::update::Effect::OpenUrl(url) if url.as_str().ends_with("/pull/41")
                 )));
                 press(&mut m, KeyCode::Enter);
-                assert!(m.changes_drill().is_none());
+                assert!(m.place().drill().is_none());
                 assert_eq!(status(&m), Some(why));
             }
         }
@@ -13797,24 +13792,14 @@ mod tests {
             };
             let mut m = on_branches("top", &branches, &["low"]);
             for (branch, offered) in [("low", None), ("high", None), ("top", Some("files"))] {
-                m.changes_tab = ChangesTab::Branches;
+                m.show_tab(ChangesTab::Branches);
                 crate::fixtures::point_at_branch(&mut m, branch);
                 assert_eq!(enter(&m).as_deref(), offered, "{branch}");
                 press(&mut m, KeyCode::Char(']'));
-                assert_eq!(m.changes_tab(), ChangesTab::Commits);
+                assert_eq!(m.place().tab(), ChangesTab::Commits);
                 assert_eq!(enter(&m), None, "{branch}'s commits aren't read");
             }
-            let entry = m.selected_entry().expect("an agent").clone();
-            let (key, _) = m.branch_log_key(&entry).expect("top's log");
-            let _ = m.docs.request(&key);
-            let log = agent_core::ports::BranchLog {
-                base: None,
-                commits: vec![commit("abc1234", "Fix login")],
-                uncommitted: Vec::new(),
-            };
-            let now = m.clock.mono();
-            m.docs
-                .loaded(&key, Ok(crate::document::Doc::Branch(log)), now);
+            crate::fixtures::read_commits(&mut m, vec![commit("abc1234", "Fix login")]);
             m.settle();
             assert_eq!(enter(&m).as_deref(), Some("files"), "a commit has some");
         }
@@ -14191,8 +14176,12 @@ mod tests {
             let pr = m.selected_branch_pr().expect("listed").pr.clone();
             assert!(drawn(&mut m)[1].ends_with("#42✓"));
             let (at, checks) = (m.clock.mono(), sample_pull_checks());
-            m.pull_checks
-                .insert(pr.clone(), ChecksLoad::Read { at, checks });
+            let load = ChecksLoad::Read {
+                at,
+                ask: m.ticket(),
+                found: checks,
+            };
+            m.pull_checks.insert(pr.clone(), load);
             assert!(drawn(&mut m)[1].ends_with("#42!"));
             let page = page_of(&mut m, "fix", (140, 40)).join("\n");
             assert!(page.contains(" ! 1 check failing"), "{page}");
@@ -14411,8 +14400,8 @@ mod tests {
                 };
                 assert!(reads(&tick(&mut m)), "for the page");
                 assert!(!reads(&press(&mut m, KeyCode::Enter)), "asked already");
-                let drill = m.changes_drill().expect("drilled");
-                assert_eq!(drill.label(), "whole stack");
+                let drill = m.place().drill().expect("drilled");
+                assert_eq!(m.drill_label(drill), "whole stack");
                 press(&mut m, KeyCode::Esc);
                 assert_eq!(title(&mut m), shown);
                 assert_eq!(m.selected_branch_row(), spot);
@@ -14598,7 +14587,8 @@ mod tests {
             }
             press(m, KeyCode::Enter);
             let (_, range) = m
-                .changes_drill()
+                .place()
+                .drill()
                 .expect("drilled")
                 .diff_range()
                 .expect("a range");
@@ -14641,8 +14631,8 @@ mod tests {
                     m.set_test_facts(&name("auth-refresh-2"), Ok(facts));
                     match list {
                         "uncommitted" => {
-                            m.changes_tab = ChangesTab::Files;
-                            m.panel = Focused::Changes { file: 0 };
+                            m.show_tab(ChangesTab::Files);
+                            m.enter_changes();
                         }
                         "head" => drop(press(&mut m, KeyCode::Enter)),
                         _ => {
@@ -14746,9 +14736,9 @@ mod tests {
         fn commits_say_which_branch_they_are_of() {
             let mut m = on_branches("forecast-cache", &SPLIT, &["auth-login"]);
             for branch in ["forecast-cache", "cache-store", "fix-timezone"] {
-                m.changes_tab = ChangesTab::Branches;
+                m.show_tab(ChangesTab::Branches);
                 crate::fixtures::point_at_branch(&mut m, branch);
-                m.changes_tab = ChangesTab::Commits;
+                m.show_tab(ChangesTab::Commits);
                 for size in SIZES {
                     let foot = foot_of_changes(&mut m, size);
                     assert!(foot.starts_with(&format!("╰ {branch} ─")), "{foot}");
@@ -14809,7 +14799,8 @@ mod tests {
                 assert!(top(&mut m).contains(&format!("{label} ─")));
 
                 let (_, asked) = m
-                    .changes_drill()
+                    .place()
+                    .drill()
                     .and_then(ChangesDrill::diff_range)
                     .expect("a range");
                 let files = vec![crate::fixtures::modified("src/key.rs")];
@@ -14837,13 +14828,11 @@ mod tests {
         #[test]
         fn a_drilled_commit_has_its_subject_in_the_title() {
             let mut m = on_branches("forecast-cache", &SPLIT, &[]);
-            let (repo, _) = m.selected().expect("selected");
-            m.changes_drill = Some(ChangesDrill::Commit {
-                agent: name("auth-refresh-2"),
-                repo: repo.key().root().expect("root").clone(),
-                commit: commit("1634607", "Write the file in one rename"),
-                return_row: 0,
-            });
+            m.show_tab(ChangesTab::Commits);
+            m.enter_changes();
+            let subject = "Write the file in one rename";
+            crate::fixtures::read_commits(&mut m, vec![commit("1634607", subject)]);
+            m.drill_into_selected();
             for (size, says) in [
                 ((200, 50), "[3] ← 1634607 Write the file in one rename ─"),
                 ((80, 24), "[3] ← 1634607 Write the"),
@@ -15009,7 +14998,12 @@ mod tests {
             m.settle();
             let pr = m.selected_branch_pr().expect("listed").pr.clone();
             let (at, checks) = (m.clock.mono(), sample_pull_checks());
-            m.pull_checks.insert(pr, ChecksLoad::Read { at, checks });
+            let load = ChecksLoad::Read {
+                at,
+                ask: m.ticket(),
+                found: checks,
+            };
+            m.pull_checks.insert(pr, load);
             render(&mut m, (100, 16));
             press(&mut m, KeyCode::Char('0'));
             let copied = |m: &mut Model| {
@@ -15177,9 +15171,9 @@ mod tests {
             use crate::model::Origin;
 
             let mut m = stacked_branch_model();
-            m.changes_tab = ChangesTab::Branches;
+            m.show_tab(ChangesTab::Branches);
             press(&mut m, KeyCode::Char('3'));
-            assert!(matches!(m.panel, Focused::Changes { .. }));
+            assert!(matches!(m.panel, Focused::Changes));
             // `0` focuses [0] Branch Inspector.
             let zero_effects = press(&mut m, KeyCode::Char('0'));
             assert!(
@@ -15188,15 +15182,12 @@ mod tests {
                     .any(|e| matches!(e, crate::update::Effect::OpenUrl(_))),
                 "0 must never open a browser"
             );
-            assert!(matches!(
-                m.panel,
-                Focused::Main(Origin::Changes { .. }, None)
-            ));
+            assert!(matches!(m.panel, Focused::Main(Origin::Changes, None)));
             press(&mut m, KeyCode::Esc);
-            assert!(matches!(m.panel, Focused::Changes { .. }));
+            assert!(matches!(m.panel, Focused::Changes));
 
             press(&mut m, KeyCode::Char('G'));
-            assert_eq!(m.panel, Focused::Changes { file: 2 });
+            assert_eq!(crate::fixtures::on_changes_row(&m), Some(2));
             assert!(matches!(
                 m.hover(),
                 Some(crate::document::Hover::RangeBranch(_))
@@ -15218,12 +15209,12 @@ mod tests {
                     .any(|e| matches!(e, crate::update::Effect::OpenUrl(_))),
                 "Enter must never open a browser"
             );
-            assert!(m.changes_drill().is_some());
+            assert!(m.place().drill().is_some());
             assert!(top_of_changes(&mut m, (120, 45)).contains("[3] ← stack-tip ─"));
             // Esc pops back to Branches at row 2.
             press(&mut m, KeyCode::Esc);
-            assert!(m.changes_drill().is_none());
-            assert_eq!(m.panel, Focused::Changes { file: 2 });
+            assert!(m.place().drill().is_none());
+            assert_eq!(crate::fixtures::on_changes_row(&m), Some(2));
         }
 
         #[test]
@@ -15340,21 +15331,21 @@ mod tests {
 
         #[test]
         fn changes_tabs_toggle_commits_preview_preserves_branch_and_gates_o() {
-            use crate::document::{Doc, Hover};
+            use crate::document::Hover;
             use crate::model::Origin;
             use crate::update::Effect;
 
             let mut m = stacked_branch_model();
-            m.changes_tab = ChangesTab::Branches;
+            m.show_tab(ChangesTab::Branches);
             press(&mut m, KeyCode::Char('3'));
             // Select the last branch row (stack-tip, index 2) before switching to Commits.
             press(&mut m, KeyCode::Char('G'));
-            assert_eq!(m.panel, Focused::Changes { file: 2 });
+            assert_eq!(crate::fixtures::on_changes_row(&m), Some(2));
 
             // Switch to Commits tab with ']'; emits ReadDocument for the selected range log.
             let switch_effects = press(&mut m, KeyCode::Char(']'));
-            assert_eq!(m.changes_tab(), ChangesTab::Commits);
-            assert_eq!(m.panel, Focused::Changes { file: 0 });
+            assert_eq!(m.place().tab(), ChangesTab::Commits);
+            assert_eq!(m.panel, Focused::Changes);
             assert!(
                 switch_effects
                     .iter()
@@ -15371,22 +15362,11 @@ mod tests {
             assert_eq!(laid_loading.changes_count, Count::EMPTY);
 
             // Deliver two commits for the selected branch.
-            let entry = m.selected_entry().expect("an agent").clone();
-            let (key, _) = m.branch_log_key(&entry).expect("branch log key");
-            crate::update::update(
-                &mut m,
-                crate::worker::Msg::Document {
-                    key,
-                    result: Ok(Doc::Branch(agent_core::ports::BranchLog {
-                        base: None,
-                        commits: vec![
-                            commit("abc1234", "First commit subject"),
-                            commit("def5678", "Second commit subject"),
-                        ],
-                        uncommitted: Vec::new(),
-                    })),
-                },
-            );
+            let commits = [
+                commit("abc1234", "First commit subject"),
+                commit("def5678", "Second commit subject"),
+            ];
+            crate::fixtures::read_commits(&mut m, commits.into());
 
             let laid_commits = laid(&mut m, (120, 45));
             let lines = texts(&laid_commits.changes.as_ref().expect("[3] drawn").0.lines);
@@ -15421,7 +15401,7 @@ mod tests {
 
             // Moving 'j' updates Hover::Commit to the second commit.
             press(&mut m, KeyCode::Char('j'));
-            assert_eq!(m.panel, Focused::Changes { file: 1 });
+            assert_eq!(crate::fixtures::on_changes_row(&m), Some(1));
             assert!(matches!(
                 m.hover(),
                 Some(Hover::Commit(ref c)) if c.commit.sha == sha("def5678")
@@ -15438,14 +15418,15 @@ mod tests {
 
             // `0` enters [0] on the commit diff, Esc returns to [3] Commits at row 1.
             press(&mut m, KeyCode::Char('0'));
-            assert_eq!(m.panel, Focused::Main(Origin::Changes { file: 1 }, None));
+            assert_eq!(m.panel, Focused::Main(Origin::Changes, None));
+            assert_eq!(m.changes_row(), Some(1));
             press(&mut m, KeyCode::Esc);
-            assert_eq!(m.panel, Focused::Changes { file: 1 });
+            assert_eq!(crate::fixtures::on_changes_row(&m), Some(1));
 
             // Switching back to Branches preserves the previously selected branch (row 2).
             press(&mut m, KeyCode::Char('['));
-            assert_eq!(m.changes_tab(), ChangesTab::Branches);
-            assert_eq!(m.panel, Focused::Changes { file: 2 });
+            assert_eq!(m.place().tab(), ChangesTab::Branches);
+            assert_eq!(crate::fixtures::on_changes_row(&m), Some(2));
         }
     }
 }

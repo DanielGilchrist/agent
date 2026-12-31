@@ -129,7 +129,7 @@ fn it_opens_only_on_an_agent_with_no_repo_while_none_are_marked() {
     m.set_cursor(Cursor::Entry(name("payroll-fix-3")));
     assert!(press(&mut m, KeyCode::Char('M')).is_empty());
     assert!(matches!(m.overlay, Overlay::None) && m.status.is_none());
-    for panel in [Panel::Agents, Panel::activity(), Panel::Changes { file: 0 }] {
+    for panel in [Panel::Agents, Panel::activity(), Panel::Changes] {
         let mut m = selected();
         m.panel = panel;
         press(&mut m, KeyCode::Char('M'));

@@ -37,13 +37,13 @@ use ratatui::layout::Position;
 
 use crate::branches::{BranchRow, Unbased, Work};
 use crate::cause::Cause;
-use crate::document::{Documents, ERROR_TTL, Hover, Key};
+use crate::document::{Doc, Documents, Hover, Key};
 use crate::folders::{FieldPress, FolderRead, NoFolders, PathField, choosing, stepped};
 use crate::keymap::Situation;
 use crate::keyspec::Sendable;
 use crate::log::{EntryKey, Nav};
 use crate::model::{
-    ActivityRow, Answer, Areas, Arrival, Blocked, ChangesDrill, ChangesList, ChangesTab,
+    ActivityRow, Answer, Areas, Arrival, Blocked, ChangesAt, ChangesDrill, ChangesList, ChangesTab,
     CheckHealth, Checked, ChecksLoad, CommentDraft, Company, Confirm, Cursor, DirCheck, Direction,
     Drawn, Edge, Enter, Entering, Errand, Field, FirstField, FirstLine, Focus, Fold, Follow,
     FormKind, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing, Launchable, Listed,
@@ -61,7 +61,8 @@ use crate::switcher::{
 };
 use crate::touched::Baseline;
 use crate::track::{
-    Compose, Content, Found, ImagePaste, Probed, RangeRead, Seen, Starting, TitleReading, Titled,
+    CommitsRead, Compose, Content, Found, ImagePaste, Probed, RangeRead, Seen, Starting,
+    TitleReading, Titled,
 };
 use crate::tree::ChangesView;
 use crate::typed::{Columns, Message};
@@ -427,7 +428,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             read,
             created,
         } => on_inspected(m, &name, &stacking, read, created),
-        Msg::Document { key, result } => no_effect(|| m.docs.loaded(&key, result, m.clock.mono())),
+        Msg::Document { key, result } => no_effect(|| on_document(m, key, result)),
         Msg::Activity { name, detail } => no_effect(|| on_activity(m, &name, detail)),
         Msg::CommandOutput(read) => no_effect(|| on_command_output(m, read)),
         Msg::Probed {
@@ -460,6 +461,23 @@ fn on_subagent(
 fn on_focus(m: &mut Model, focus: TerminalFocus) -> Vec<Effect> {
     m.terminal = focus;
     Vec::new()
+}
+
+/// The commits of a branch are kept for [3] too, whichever asked.
+fn on_document(m: &mut Model, key: Key, result: Result<Doc, Cause>) {
+    let at = m.clock.mono();
+    m.docs.loaded(&key, result.clone(), at);
+    let found = match result {
+        Ok(Doc::Branch(log)) => Ok(log.commits),
+        Ok(Doc::Diff(_) | Doc::Folder(_)) => return,
+        Err(why) => Err(why),
+    };
+    let Some(of) = key.commits_of() else {
+        return;
+    };
+    if let Some(tracked) = m.agents.get_mut(key.name()) {
+        CommitsRead::answer(&mut tracked.commits, of, key, at, found);
+    }
 }
 
 /// Git facts about an agent's checkout were read, unless it is no longer
@@ -1141,10 +1159,8 @@ fn clamp_panel(m: &mut Model) {
             },
             None => Panel::Agents,
         },
-        Listed::Changes { file } if !m.areas.changes_panel.is_empty() => Panel::Changes {
-            file: file.min(m.change_rows().saturating_sub(1)),
-        },
-        Listed::Changes { .. } => Panel::Agents,
+        Listed::Changes if !m.areas.changes_panel.is_empty() => return,
+        Listed::Changes => Panel::Agents,
     };
     m.panel = std::mem::replace(&mut m.panel, Panel::Agents).with_list(list);
 }
@@ -1900,10 +1916,7 @@ fn baseline_since(
     before: Option<&Activity>,
     now: &Activity,
 ) -> Baseline {
-    let read = m
-        .tracked(name)
-        .and_then(|t| t.facts.as_ref())
-        .and_then(|r| r.result.as_ref().ok());
+    let read = m.last_facts(name).map(|facts| &facts.inspected);
     let current = read.is_some_and(|r| {
         r.asked_events.is_some_and(|asked| {
             before.is_none_or(|before| asked >= before.events) && asked <= now.prompt_event
@@ -2176,7 +2189,7 @@ fn inspect(m: &mut Model) -> Vec<Effect> {
         .entries()
         .filter_map(|(_, entry)| {
             let events = m.activity(entry.name()).map(|a| a.events);
-            let failing = matches!(m.facts(entry.name()), Some(Err(_)));
+            let failing = m.facts_trouble(entry.name()).is_some();
             let tracked = m.tracked(entry.name());
             let unreported = tracked.map_or_default(|t| t.unreported);
             let stacking = m.stacking(entry);
@@ -3112,7 +3125,7 @@ fn on_panel_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
     match m.panel.list() {
         Listed::Agents => agents_key(m, code),
         Listed::Agent { .. } => activity_key(m, code),
-        Listed::Changes { .. } => changes_key(m, code),
+        Listed::Changes => changes_key(m, code),
     }
 }
 
@@ -3152,12 +3165,7 @@ fn on_document_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
         m.diff_view.owner = None;
         return Some(Vec::new());
     }
-    if matches!(code, KeyCode::Esc | KeyCode::Backspace)
-        && let Some(mut spot) = m.panel.back().cloned()
-    {
-        m.changes_tab = spot.tab;
-        m.changes_drill = spot.drill.take().map(|b| *b);
-        m.panel = spot.panel();
+    if matches!(code, KeyCode::Esc | KeyCode::Backspace) && m.return_to_activity() {
         return Some(Vec::new());
     }
     if let Some(effects) = read_log(m, code)
@@ -3187,7 +3195,7 @@ fn on_document_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
 /// The keys that move the keys between the panels.
 fn focus_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
     if matches!(code, KeyCode::Esc | KeyCode::Backspace)
-        && matches!(m.panel.list(), Listed::Changes { .. })
+        && matches!(m.panel.list(), Listed::Changes)
         && m.pop_drill()
     {
         return Some(Vec::new());
@@ -3195,7 +3203,7 @@ fn focus_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
     match (code, m.panel.list()) {
         (
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('1'),
-            Listed::Agent { .. } | Listed::Changes { .. },
+            Listed::Agent { .. } | Listed::Changes,
         ) => {
             m.panel = Panel::Agents;
         }
@@ -3220,8 +3228,7 @@ fn focus_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
             m.info(Missing::Room.to_string());
         }
         (KeyCode::Char('3'), _) => {
-            m.panel = Panel::Changes { file: 0 };
-            m.sync_branch_row();
+            m.enter_changes();
             return Some(request_branch_log(m).into_iter().collect());
         }
         _ => return None,
@@ -3284,8 +3291,28 @@ fn set_group(m: &mut Model, to: Fold) -> Vec<Effect> {
 fn activity_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
     match code {
         KeyCode::Enter | KeyCode::Char('0') if m.hover().is_some() => Some(open_document(m)),
+        KeyCode::Enter => {
+            say_why_nothing_opens(m);
+            Some(Vec::new())
+        }
         KeyCode::Char('e') => edit_transcript(m),
         _ => None,
+    }
+}
+
+/// `⏎` in [2] or [3] never goes on to the agent.
+fn say_why_nothing_opens(m: &mut Model) {
+    let hovered = || match m.hover()? {
+        Hover::Unbased(_, branch, Unbased::NoBase) => {
+            Some(format!("{branch} has no base to compare with"))
+        }
+        Hover::Unbased(_, _, why @ Unbased::Unfetched(_)) => Some(why.to_string()),
+        Hover::Missing(_, missing) => Some(missing.to_string()),
+        _ => None,
+    };
+    let why = crate::view::vacancy(m).or_else(hovered);
+    if let Some(why) = why {
+        m.info(why);
     }
 }
 
@@ -3348,22 +3375,44 @@ fn is_deleted_in_worktree(state: FileState) -> bool {
     )
 }
 
-fn edit_drilled_item(m: &mut Model) -> Option<Vec<Effect>> {
-    let drill = m.changes_drill.as_ref()?;
-    if let ChangesDrill::Range { range, .. } = drill {
-        let head = range.head.clone();
-        m.info(format!("check out {head} to edit its files"));
+fn edit_needs_checkout(branch: &BranchName) -> String {
+    format!("check out {branch} to edit its files")
+}
+
+/// Why git can't read the checkout whose files [3] lists.
+fn checkout_trouble(m: &Model) -> Option<String> {
+    match m.place() {
+        ChangesAt::Tab(ChangesTab::Files) | ChangesAt::Drilled(ChangesDrill::Head { .. }) => {
+            let why = m.facts_trouble(m.selected_entry()?.name())?;
+            Some(why.first_line(m))
+        }
+        ChangesAt::Tab(ChangesTab::Branches | ChangesTab::Commits)
+        | ChangesAt::Drilled(ChangesDrill::Range { .. } | ChangesDrill::Commit { .. }) => None,
+    }
+}
+
+fn edit_listed(m: &mut Model) -> Option<Vec<Effect>> {
+    if let Some(why) = checkout_trouble(m) {
+        m.error(why);
+        return Some(Vec::new());
+    }
+    if let Some(ChangesDrill::Range { range, .. }) = m.place().drill() {
+        let why = edit_needs_checkout(&range.head);
+        m.info(why);
         return Some(Vec::new());
     }
     if let Some(folder) = m.folder_under_cursor() {
         let root = m.selected_entry()?.path()?.to_path_buf();
         return Some(vec![Effect::Edit(Open::Checkout(root.join(&folder.path)))]);
     }
+    if m.place().drill().is_none() {
+        let (root, file) = m.file_under_cursor()?;
+        return Some(vec![Effect::Edit(Open::File { root, file })]);
+    }
     let (root, change) = m.change_under_cursor()?;
     let deleted_in_pending = m
         .selected_entry()
         .and_then(|e| m.facts(e.name()))
-        .and_then(Result::ok)
         .is_some_and(|facts| {
             facts
                 .pending
@@ -3395,9 +3444,9 @@ fn switch_shows(m: &mut Model) {
 }
 
 fn changes_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
-    if !m.changes_lists_files() {
+    if !m.place().lists_files() {
         return match code {
-            KeyCode::Char(c @ ('-' | '=')) if m.changes_tab == ChangesTab::Branches => {
+            KeyCode::Char(c @ ('-' | '=')) if m.place().is(ChangesTab::Branches) => {
                 let (to, nothing) = match c {
                     '-' => (Fold::Closed, "nothing to collapse here"),
                     _ => (Fold::Open, "nothing to expand here"),
@@ -3409,12 +3458,12 @@ fn changes_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
                 }
                 Some(Vec::new())
             }
-            KeyCode::Char('S') if m.changes_tab == ChangesTab::Branches => {
+            KeyCode::Char('S') if m.place().is(ChangesTab::Branches) => {
                 switch_shows(m);
                 Some(Vec::new())
             }
             KeyCode::Enter => {
-                if m.changes_tab == ChangesTab::Branches
+                if m.place().is(ChangesTab::Branches)
                     && !matches!(m.hover(), Some(Hover::WholeStack(_)))
                     && let Some(BranchRow::Stack { .. } | BranchRow::Finished { .. }) =
                         m.selected_branch_row()
@@ -3430,27 +3479,31 @@ fn changes_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
                             .collect(),
                     );
                 }
-                if m.changes_drill.is_some() {
-                    return Some(Vec::new());
+                if m.place().drill().is_none() {
+                    say_why_nothing_opens(m);
                 }
-                let why = match m.hover()? {
-                    Hover::Unbased(_, branch, Unbased::NoBase) => {
-                        format!("{branch} has no base to compare with")
-                    }
-                    Hover::Unbased(_, _, why @ Unbased::Unfetched(_)) => why.to_string(),
-                    Hover::Missing(_, missing) => missing.to_string(),
-                    _ => return None,
-                };
-                m.info(why);
                 Some(Vec::new())
             }
             KeyCode::Char('0') if m.hover().is_some() => Some(open_document(m)),
-            KeyCode::Char('o') if m.changes_tab == ChangesTab::Branches => Some(open_branch_pr(m)),
-            KeyCode::Char('y') if m.changes_tab == ChangesTab::Commits => copy_selected_commit(m),
+            KeyCode::Char('o') if m.place().is(ChangesTab::Branches) => Some(open_branch_pr(m)),
+            KeyCode::Char('y') if m.place().is(ChangesTab::Commits) => copy_selected_commit(m),
             KeyCode::Char('e')
                 if m.selected_entry().is_some_and(|e| e.checkout().is_some())
-                    && !(m.changes_tab == ChangesTab::Branches && m.branch_is_head()) =>
+                    && !(m.place().is(ChangesTab::Branches) && m.branch_is_head()) =>
             {
+                let why = match m.selected_branch_row() {
+                    _ if m.place().is(ChangesTab::Commits) => crate::view::vacancy(m)
+                        .unwrap_or_else(|| {
+                            "a commit has no file to edit · ⏎ lists its files".to_string()
+                        }),
+                    Some(BranchRow::Missing(missing, _)) => missing.to_string(),
+                    Some(row) => match row.name() {
+                        Some(branch) => edit_needs_checkout(branch),
+                        None => "no branch here to edit".to_string(),
+                    },
+                    None => "no branch to edit".to_string(),
+                };
+                m.info(why);
                 Some(Vec::new())
             }
             _ => None,
@@ -3465,27 +3518,11 @@ fn changes_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
             m.info("the flat list has no folders · ` shows the tree");
         }
         KeyCode::Char(c @ ('-' | '=')) => m.fold_all(c == '-'),
-        KeyCode::Char('e') if m.changes_drill.is_some() => return edit_drilled_item(m),
-        KeyCode::Char('e') if m.folder_under_cursor().is_some() => {
-            let root = m
-                .selected_entry()
-                .and_then(|e| e.path())
-                .map(Path::to_path_buf);
-            let folder = m.folder_under_cursor().map(|r| r.path);
-            let Some(dir) = root.zip(folder).map(|(root, folder)| root.join(folder)) else {
-                m.info("that folder is gone from the checkout");
-                return Some(Vec::new());
-            };
-            return Some(vec![Effect::Edit(Open::Checkout(dir))]);
-        }
         KeyCode::Enter | KeyCode::Char('0') if m.hover().is_some() => {
             return Some(open_document(m));
         }
-        KeyCode::Char('e') => {
-            return m
-                .file_under_cursor()
-                .map(|(root, file)| vec![Effect::Edit(Open::File { root, file })]);
-        }
+        KeyCode::Char('e') => return edit_listed(m),
+        KeyCode::Enter => say_why_nothing_opens(m),
         _ => return None,
     }
     Some(Vec::new())
@@ -3493,8 +3530,8 @@ fn changes_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
 
 fn has_tabs(m: &Model) -> bool {
     matches!(m.panel, Panel::Agents | Panel::Agent { .. })
-        || (matches!(m.panel, Panel::Changes { .. })
-            && m.changes_drill.is_none()
+        || (matches!(m.panel, Panel::Changes)
+            && m.place().drill().is_none()
             && m.changes_list() == ChangesList::Files)
 }
 
@@ -3508,7 +3545,7 @@ fn cycle_tab(m: &mut Model, direction: Direction) -> Vec<Effect> {
             m.toggle_activity_tab();
             Vec::new()
         }
-        Panel::Changes { .. } => {
+        Panel::Changes => {
             m.cycle_changes_tab(direction);
             request_branch_log(m).into_iter().collect()
         }
@@ -3557,7 +3594,7 @@ fn panel_focusable(m: &Model, slot: Slot) -> bool {
 fn cycle_panel(m: &mut Model, direction: Direction) -> Vec<Effect> {
     let current = match m.panel.list() {
         Listed::Agent { .. } => Slot::Activity,
-        Listed::Changes { .. } => Slot::Changes,
+        Listed::Changes => Slot::Changes,
         Listed::Agents => Slot::Agents,
     };
     let step = match direction {
@@ -3678,7 +3715,7 @@ fn half_page(m: &mut Model, direction: Direction) {
         Direction::Back => -1,
     };
     match m.panel {
-        Panel::Changes { .. } | Panel::Agent { .. } | Panel::Main(..) => {
+        Panel::Changes | Panel::Agent { .. } | Panel::Main(..) => {
             m.docs.scroll_by(sign * m.doc_half_page());
             if m.main_focused() {
                 m.follow_page();
@@ -3801,8 +3838,8 @@ fn focus_right(m: &mut Model) -> Vec<Effect> {
     }
     match &m.panel {
         Panel::Agents => enter_selected(m),
-        Panel::Agent { .. } | Panel::Changes { .. } if m.hover().is_some() => open_document(m),
-        Panel::Agent { .. } | Panel::Changes { .. } | Panel::Main(..) => Vec::new(),
+        Panel::Agent { .. } | Panel::Changes if m.hover().is_some() => open_document(m),
+        Panel::Agent { .. } | Panel::Changes | Panel::Main(..) => Vec::new(),
     }
 }
 
@@ -3940,7 +3977,7 @@ fn run_action(m: &mut Model, target: &SessionName, action: &Action) -> Vec<Effec
     let called = m.called(target);
     // A checkout git can't read is as good as gone, which only the worker
     // may check for.
-    let readable = !matches!(m.facts(entry.name()), Some(Err(_)));
+    let readable = m.facts_trouble(entry.name()).is_none();
     let ctx = Context {
         name: entry.name(),
         path: entry.path().filter(|_| readable),
@@ -5142,29 +5179,11 @@ fn on_pull_checks(
 ) {
     let at = m.clock.mono();
     let result = result.map_err(|why| why.first_line(m));
-    let Some(load) = m.pull_checks.get_mut(pr) else {
-        return;
-    };
-    let ChecksLoad::Asking {
-        ticket: asked,
-        last,
-        ..
-    } = load
-    else {
-        return;
-    };
-    if *asked != ticket {
-        return;
+    let asked = m.pull_checks.get(pr);
+    if matches!(asked, Some(ChecksLoad::Asking { ask, .. }) if *ask == ticket) {
+        m.docs.invalidate_layout();
+        ChecksLoad::answer(&mut m.pull_checks, pr.clone(), ticket, at, result);
     }
-    *load = match result {
-        Ok(checks) => ChecksLoad::Read { at, checks },
-        Err(why) => ChecksLoad::Failed {
-            at,
-            last: last.take(),
-            why,
-        },
-    };
-    m.docs.invalidate_layout();
 }
 
 fn on_range_changes(
@@ -5175,24 +5194,12 @@ fn on_range_changes(
     result: Result<RangeFiles, Cause>,
 ) {
     let at = m.clock.mono();
-    let Some(tracked) = m.agents.get_mut(name) else {
-        return;
-    };
-    let Some(read) = tracked.range_changes.get_mut(range) else {
-        return;
-    };
-    let RangeRead::Asking { last, .. } = read else {
-        return;
-    };
-    *read = match result {
-        Ok(files) => RangeRead::Read { tips, files },
-        Err(why) => RangeRead::Failed {
-            at,
-            last: last.take(),
-            why,
-        },
-    };
-    tracked.tree = None;
+    if let Some(tracked) = m.agents.get_mut(name)
+        && tracked.range_changes.contains_key(range)
+    {
+        RangeRead::answer(&mut tracked.range_changes, range.clone(), tips, at, result);
+        tracked.tree = None;
+    }
 }
 
 fn request_range_changes_for(m: &mut Model, repo: RepoRoot, range: DiffRange) -> Option<Effect> {
@@ -5200,21 +5207,7 @@ fn request_range_changes_for(m: &mut Model, repo: RepoRoot, range: DiffRange) ->
     let tips = m.tips(&repo, &range);
     let now = m.clock.mono();
     let reads = &mut m.track(&name).range_changes;
-    let (last, why) = match reads.remove(&range) {
-        None => (None, None),
-        Some(RangeRead::Read { tips: at, files }) if at != tips => (Some(files), None),
-        Some(RangeRead::Failed { at, last, why })
-            if now.saturating_duration_since(at) >= ERROR_TTL =>
-        {
-            (last, Some(why))
-        }
-        Some(read) => {
-            reads.insert(range, read);
-            return None;
-        }
-    };
-    reads.insert(range.clone(), RangeRead::Asking { last, why });
-    Some(Effect::ReadRangeChanges {
+    RangeRead::due(reads, range.clone(), tips.clone(), now).then_some(Effect::ReadRangeChanges {
         name,
         repo,
         range,
@@ -5223,7 +5216,7 @@ fn request_range_changes_for(m: &mut Model, repo: RepoRoot, range: DiffRange) ->
 }
 
 fn request_range_changes(m: &mut Model) -> Option<Effect> {
-    let (repo, range) = match (&m.changes_drill, m.hover()) {
+    let (repo, range) = match (m.place().drill(), m.hover()) {
         (Some(drill), _) => {
             let (repo, range) = drill.diff_range()?;
             (repo.clone(), range)
@@ -5235,12 +5228,18 @@ fn request_range_changes(m: &mut Model) -> Option<Effect> {
 }
 
 fn request_branch_log(m: &mut Model) -> Option<Effect> {
-    if m.changes_drill.is_some() || m.changes_tab != ChangesTab::Commits {
+    if !m.place().is(ChangesTab::Commits) {
         return None;
     }
     let entry = m.selected_entry()?;
+    let name = entry.name().clone();
     let (key, checkout) = m.branch_log_key(entry)?;
-    m.docs.request(&key).then_some(Effect::ReadDocument {
+    let (of, now) = (key.commits_of()?, m.clock.mono());
+    if !CommitsRead::due(&mut m.track(&name).commits, of, key.clone(), now) {
+        return None;
+    }
+    m.docs.request(&key);
+    Some(Effect::ReadDocument {
         key,
         checkout,
         reuse: Vec::new(),
@@ -5308,7 +5307,9 @@ fn needs_checks(m: &Model, pr: &PullRequest) -> bool {
         Some(ChecksLoad::Failed { at, .. }) => {
             now.saturating_duration_since(*at) >= PULL_CHECKS_ERROR_TTL
         }
-        Some(ChecksLoad::Read { at, checks }) => {
+        Some(ChecksLoad::Read {
+            at, found: checks, ..
+        }) => {
             let age = now.saturating_duration_since(*at);
             let failed = checks.threads.failure().is_some();
             (failed && age >= PULL_CHECKS_ERROR_TTL)
@@ -5319,11 +5320,8 @@ fn needs_checks(m: &Model, pr: &PullRequest) -> bool {
 
 fn ask_pull_checks(m: &mut Model, repo: RepoRoot, pr: PullRequest) -> Effect {
     let ticket = m.ticket();
-    let load = m.pull_checks.get(&pr);
-    let last = load.and_then(ChecksLoad::read).cloned();
-    let why = load.and_then(ChecksLoad::why).cloned();
-    m.pull_checks
-        .insert(pr.clone(), ChecksLoad::Asking { ticket, last, why });
+    let load = ChecksLoad::asking(m.pull_checks.remove(&pr), ticket);
+    m.pull_checks.insert(pr.clone(), load);
     m.docs.invalidate_layout();
     Effect::ReadPullChecks { repo, pr, ticket }
 }
@@ -5413,7 +5411,7 @@ fn on_pull_requests(
         let changed =
             was.is_some_and(|was| (&was.head_sha, was.checks) != (&pr.head_sha, pr.checks));
         let load = m.pull_checks.get(&pr.pr);
-        let pending = matches!(load, Some(ChecksLoad::Read { checks, .. }) if has_pending(checks));
+        let pending = matches!(load, Some(ChecksLoad::Read { found, .. }) if has_pending(found));
         if !changed && !pending {
             continue;
         }
@@ -5930,7 +5928,7 @@ fn on_lower_panel(
     if !clicked {
         let focused = match m.panel {
             Panel::Agent { .. } => over_agent,
-            Panel::Changes { .. } => over_changes,
+            Panel::Changes => over_changes,
             Panel::Agents | Panel::Main(..) => false,
         };
         if focused && !typing {
@@ -5951,21 +5949,14 @@ fn on_lower_panel(
         return Some(Vec::new());
     }
     let row = row_at(&m.areas.change_rows, mouse.row);
-    if !m.changes_lists_files() && m.changes_tab == ChangesTab::Branches {
-        m.panel = Panel::Changes { file: 0 };
-        match row {
-            Some(row) => m.set_branch_row(row),
-            None => m.sync_branch_row(),
-        }
-        return Some(Vec::new());
+    if m.panel.list() == Listed::Changes {
+        m.panel.leave_document();
+    } else {
+        m.enter_changes();
     }
-    let file = match m.panel.list() {
-        Listed::Changes { file } => file,
-        Listed::Agents | Listed::Agent { .. } => 0,
-    };
-    m.panel = Panel::Changes {
-        file: row.unwrap_or(file),
-    };
+    if let Some(row) = row {
+        m.set_changes_row(row);
+    }
     Some(Vec::new())
 }
 
@@ -6099,7 +6090,7 @@ fn on_mouse(m: &mut Model, mouse: MouseEvent) -> Vec<Effect> {
 
 #[cfg(test)]
 mod tests {
-    use crate::track::{LOG_REFRESH, LOG_SLOW_REFRESH, PROBE_EVERY};
+    use crate::track::{LOG_REFRESH, LOG_SLOW_REFRESH, PROBE_EVERY, TreeSource};
 
     use crate::model::{Found, Unsent};
 
@@ -6107,7 +6098,7 @@ mod tests {
     use agent_core::discover::{Observation, assemble};
     use agent_core::paths::{Layout, RepoRoot};
     use agent_core::ports::{Identity, RepoWorktrees, SessionInfo, SessionStatus};
-    use agent_core::revision::{BranchBase, BranchRange};
+    use agent_core::revision::{BranchBase, BranchRange, Commit};
     use agent_core::testing::{commit, local_branch, remote_branch, sha};
     use crossterm::event::KeyEvent;
 
@@ -6140,9 +6131,10 @@ mod tests {
         for view in [ChangesView::Tree, ChangesView::Flat] {
             for pressed in ['`', '-', '='] {
                 let mut m = crate::fixtures::exited_with_no_repo("stats", "pull stats");
-                m.panel = Panel::Changes { file: 0 };
+                m.enter_changes();
                 m.changes_view = view;
-                let folded = HashSet::from([PathBuf::from("src")]);
+                let src = HashSet::from([PathBuf::from("src")]);
+                let folded = HashMap::from([(TreeSource::Uncommitted, src)]);
                 m.track(&name("stats")).collapsed = folded.clone();
                 update(&mut m, key(KeyCode::Char(pressed)));
                 let context = format!("{view:?} {pressed}");
@@ -6753,20 +6745,20 @@ mod tests {
         let mut m = model(&[]);
         m.changes_view = ChangesView::Tree;
         with_paths(&mut m, &PATHS);
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
         assert_eq!(tree_labels(&m)[0], "a");
-        m.panel = Panel::Changes { file: 8 };
+        m.enter_changes_at(8);
         assert_eq!(tree_labels(&m)[8], "top.rs");
         update(&mut m, key(KeyCode::Char('`')));
         assert_eq!(m.changes_view, ChangesView::Flat);
         assert_eq!(
-            m.panel,
-            Panel::Changes { file: 3 },
+            crate::fixtures::on_changes_row(&m),
+            Some(3),
             "the cursor stays on top.rs"
         );
         update(&mut m, key(KeyCode::Char('`')));
         assert_eq!(m.changes_view, ChangesView::Tree);
-        assert_eq!(m.panel, Panel::Changes { file: 8 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(8));
     }
 
     fn with_scopes(m: &mut Model) {
@@ -6798,24 +6790,24 @@ mod tests {
         let mut m = model(&[]);
         m.changes_view = ChangesView::Flat;
         with_scopes(&mut m);
-        assert_eq!(m.changes_tab, ChangesTab::Files);
+        assert_eq!(m.place().tab(), ChangesTab::Files);
         assert_eq!(tree_labels(&m), ["a/hot.rs"], "only uncommitted files");
         assert_eq!(m.changes().len(), 1);
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
         update(&mut m, key(KeyCode::Char(']')));
-        assert_eq!(m.changes_tab, ChangesTab::Branches);
+        assert_eq!(m.place().tab(), ChangesTab::Branches);
         update(&mut m, key(KeyCode::Char(']')));
-        assert_eq!(m.changes_tab, ChangesTab::Commits);
+        assert_eq!(m.place().tab(), ChangesTab::Commits);
         update(&mut m, key(KeyCode::Char(']')));
-        assert_eq!(m.changes_tab, ChangesTab::Files);
+        assert_eq!(m.place().tab(), ChangesTab::Files);
         update(&mut m, key(KeyCode::Char('[')));
-        assert_eq!(m.changes_tab, ChangesTab::Commits);
+        assert_eq!(m.place().tab(), ChangesTab::Commits);
         update(&mut m, key(KeyCode::Char('[')));
-        assert_eq!(m.changes_tab, ChangesTab::Branches);
+        assert_eq!(m.place().tab(), ChangesTab::Branches);
         update(&mut m, key(KeyCode::Char('1')));
         update(&mut m, key(KeyCode::Char('3')));
         assert_eq!(
-            m.changes_tab,
+            m.place().tab(),
             ChangesTab::Branches,
             "refocusing keeps the tab"
         );
@@ -6839,11 +6831,11 @@ mod tests {
         let mut m = model(&[]);
         m.changes_view = ChangesView::Flat;
         with_scopes(&mut m);
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
         update(&mut m, key(KeyCode::Char(']')));
         update(&mut m, key(KeyCode::Char('[')));
-        assert_eq!(m.changes_tab, ChangesTab::Files);
-        assert_eq!(m.panel, Panel::Changes { file: 0 });
+        assert_eq!(m.place().tab(), ChangesTab::Files);
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
     }
 
     #[test]
@@ -6857,7 +6849,7 @@ mod tests {
             Some((Key::Diff(key), _)) => key.base,
             other => panic!("a diff, got {other:?}"),
         };
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
         assert_eq!(base(&m), DiffBase::Head);
         update(&mut m, key(KeyCode::Char(']')));
         update(&mut m, key(KeyCode::Enter));
@@ -6869,7 +6861,7 @@ mod tests {
         let mut m = model(&[]);
         m.changes_view = ChangesView::Tree;
         with_paths(&mut m, &PATHS);
-        m.panel = Panel::Changes { file: 1 };
+        m.enter_changes_at(1);
         assert_eq!(
             tree_labels(&m),
             [
@@ -6886,8 +6878,8 @@ mod tests {
         );
         update(&mut m, key(KeyCode::Enter));
         assert_eq!(
-            m.panel,
-            Panel::Changes { file: 1 },
+            crate::fixtures::on_changes_row(&m),
+            Some(1),
             "Enter folds instead of opening [0]"
         );
         assert_eq!(
@@ -6896,7 +6888,7 @@ mod tests {
         );
         update(&mut m, key(KeyCode::Enter));
         assert_eq!(tree_labels(&m).len(), 9);
-        m.panel = Panel::Changes { file: 2 };
+        m.enter_changes_at(2);
         update(&mut m, key(KeyCode::Enter));
         assert!(
             matches!(m.panel, Panel::Main(..)),
@@ -6909,12 +6901,12 @@ mod tests {
         let mut m = model(&[]);
         m.changes_view = ChangesView::Tree;
         with_paths(&mut m, &PATHS);
-        m.panel = Panel::Changes { file: 2 };
+        m.enter_changes_at(2);
         update(&mut m, key(KeyCode::Char('-')));
         assert_eq!(tree_labels(&m), ["a", "z/deep/er", "top.rs"]);
         assert_eq!(
-            m.panel,
-            Panel::Changes { file: 0 },
+            crate::fixtures::on_changes_row(&m),
+            Some(0),
             "the cursor goes to the folder holding its row"
         );
         with_paths(&mut m, &["a/b/one.rs", "new/file.rs", "top.rs"]);
@@ -6926,13 +6918,16 @@ mod tests {
         update(&mut m, key(KeyCode::Char('=')));
         assert_eq!(tree_labels(&m).len(), 5);
         let other = name("api");
-        assert!(m.tracked(&other).is_none_or(|t| t.collapsed.is_empty()));
+        assert!(
+            m.tracked(&other)
+                .is_none_or(|t| t.collapsed(&TreeSource::Uncommitted).is_empty())
+        );
     }
 
     fn closed(m: &Model) -> Vec<String> {
         m.tracked(&name("fix"))
             .into_iter()
-            .flat_map(|t| &t.collapsed)
+            .flat_map(|t| t.collapsed(&TreeSource::Uncommitted))
             .map(|p| p.to_string_lossy().into_owned())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -6944,7 +6939,7 @@ mod tests {
         let mut m = model(&[]);
         m.changes_view = ChangesView::Tree;
         with_paths(&mut m, &["a/b/c/x.rs", "top.rs"]);
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
         update(&mut m, key(KeyCode::Enter));
         assert_eq!(tree_labels(&m), ["a/b/c", "top.rs"]);
         assert_eq!(closed(&m), ["a/b/c"]);
@@ -6964,7 +6959,7 @@ mod tests {
         let mut m = model(&[]);
         m.changes_view = ChangesView::Tree;
         with_paths(&mut m, &["a/b/c/x.rs", "a/y.rs"]);
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
         update(&mut m, key(KeyCode::Enter));
         assert_eq!(closed(&m), ["a"]);
         with_paths(&mut m, &["a/b/c/x.rs"]);
@@ -6974,7 +6969,7 @@ mod tests {
             crate::tree::Node::Folder { open: false },
             "the outer folder was closed"
         );
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
         update(&mut m, key(KeyCode::Enter));
         assert!(closed(&m).is_empty(), "{:?}", closed(&m));
         assert_eq!(tree_labels(&m), ["a/b/c", "x.rs"]);
@@ -6985,7 +6980,7 @@ mod tests {
         let mut m = model(&[]);
         m.changes_view = ChangesView::Tree;
         with_paths(&mut m, &["a/b/c/x.rs", "top.rs"]);
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
         update(&mut m, key(KeyCode::Char('-')));
         assert_eq!(closed(&m), ["a", "a/b", "a/b/c"]);
         with_paths(&mut m, &["a/b/c/x.rs", "a/b/y.rs", "top.rs"]);
@@ -7057,14 +7052,11 @@ mod tests {
         let mut m = model(&[]);
         m.changes_view = ChangesView::Tree;
         with_paths(&mut m, &["a/b/x.rs", "top.rs"]);
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
+        m.settle();
         with_paths(&mut m, &["a/b/x.rs", "a/y.rs", "top.rs"]);
         assert_eq!(
-            m.change_row(match m.panel {
-                Panel::Changes { file } => file,
-                _ => unreachable!(),
-            })
-            .map(|r| r.label),
+            m.folder_under_cursor().map(|r| r.label),
             Some("b".into()),
             "the chain split and the cursor stays on the same folder, a/b"
         );
@@ -7077,7 +7069,7 @@ mod tests {
         with_paths(&mut m, &PATHS);
         let first = m.change_list();
         assert!(std::sync::Arc::ptr_eq(&first, &m.change_list()));
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
         m.toggle_folder();
         m.settle();
         let folded = m.change_list();
@@ -7101,19 +7093,19 @@ mod tests {
         let mut m = model(&[]);
         m.changes_view = ChangesView::Tree;
         with_paths(&mut m, &PATHS);
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
         let first = m.change_list();
         m.toggle_folder();
         let folded = m.change_list();
         assert!(!std::sync::Arc::ptr_eq(&first, &folded));
         assert!(std::sync::Arc::ptr_eq(&folded, &m.change_list()));
         m.fold_all(false);
+        m.settle();
         let opened = m.change_list();
         assert!(std::sync::Arc::ptr_eq(&opened, &m.change_list()));
         with_paths(&mut m, &PATHS);
-        let reread = m.change_list();
-        assert!(std::sync::Arc::ptr_eq(&reread, &m.change_list()));
         m.settle();
+        let reread = m.change_list();
         assert!(std::sync::Arc::ptr_eq(&reread, &m.change_list()));
     }
 
@@ -7132,7 +7124,7 @@ mod tests {
     fn dash_in_the_flat_list_says_there_are_no_folders() {
         let mut m = model(&[]);
         with_paths(&mut m, &PATHS);
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
         update(&mut m, key(KeyCode::Char('-')));
         assert!(
             m.status
@@ -7146,7 +7138,7 @@ mod tests {
         let mut m = model(&[]);
         m.changes_view = ChangesView::Tree;
         with_paths(&mut m, &PATHS);
-        m.panel = Panel::Changes { file: 0 };
+        m.enter_changes();
         assert!(m.file_under_cursor().is_none());
         assert!(
             matches!(m.hover(), Some(crate::document::Hover::Folder(k)) if k.path == std::path::Path::new("a"))
@@ -7156,7 +7148,7 @@ mod tests {
             matches!(effects.as_slice(), [Effect::Edit(Open::Checkout(dir))] if dir.ends_with("a")),
             "the runner reports a folder missing from disk"
         );
-        m.panel = Panel::Changes { file: 2 };
+        m.enter_changes_at(2);
         assert!(m.file_under_cursor().is_some());
     }
 
@@ -7168,7 +7160,7 @@ mod tests {
         update(&mut m, key(KeyCode::Char('2')));
         assert_eq!(m.panel, Panel::activity());
         update(&mut m, key(KeyCode::Char('3')));
-        assert_eq!(m.panel, Panel::Changes { file: 0 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
         assert!(update(&mut m, key(KeyCode::Esc)).is_empty());
         assert_eq!(
             m.panel,
@@ -7181,13 +7173,13 @@ mod tests {
         with_changes(&mut m, 0);
         update(&mut m, key(KeyCode::Char('3')));
         assert_eq!(
-            m.panel,
-            Panel::Changes { file: 0 },
+            crate::fixtures::on_changes_row(&m),
+            Some(0),
             "[3] takes focus even with nothing to list"
         );
         update(&mut m, key(KeyCode::Char('j')));
         update(&mut m, key(KeyCode::Char('k')));
-        assert_eq!(m.panel, Panel::Changes { file: 0 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
     }
 
     #[test]
@@ -7200,16 +7192,16 @@ mod tests {
             update(&mut m, key(KeyCode::Char('j')));
         }
         assert_eq!(
-            m.panel,
-            Panel::Changes { file: 2 },
+            crate::fixtures::on_changes_row(&m),
+            Some(2),
             "the cursor stops at the last file"
         );
         assert_eq!(selected(&m).as_deref(), Some("fix"), "the selection stays");
         update(&mut m, key(KeyCode::Char('g')));
-        assert_eq!(m.panel, Panel::Changes { file: 0 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
         update(&mut m, key(KeyCode::Char('G')));
         update(&mut m, key(KeyCode::Char('k')));
-        assert_eq!(m.panel, Panel::Changes { file: 1 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(1));
         let effects = update(&mut m, key(KeyCode::Char('e')));
         assert!(
             matches!(effects.as_slice(), [Effect::Edit(Open::File { root, file })] if root.ends_with("w/api/fix") && file == std::path::Path::new("src/f1.rs")),
@@ -7257,11 +7249,11 @@ mod tests {
         update(&mut m, key(KeyCode::Tab));
         assert_eq!(m.panel, Panel::activity());
         update(&mut m, key(KeyCode::Tab));
-        assert_eq!(m.panel, Panel::Changes { file: 0 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
         update(&mut m, key(KeyCode::Tab));
         assert_eq!(m.panel, Panel::Agents);
         update(&mut m, key(KeyCode::BackTab));
-        assert_eq!(m.panel, Panel::Changes { file: 0 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
         update(&mut m, key(KeyCode::BackTab));
         assert_eq!(m.panel, Panel::activity());
     }
@@ -7274,11 +7266,11 @@ mod tests {
         update(&mut m, key(KeyCode::Char('l')));
         assert_eq!(m.panel, Panel::activity());
         update(&mut m, key(KeyCode::Char('l')));
-        assert_eq!(m.panel, Panel::Changes { file: 0 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
         update(&mut m, key(KeyCode::Char('l')));
         assert_eq!(m.panel, Panel::Agents);
         update(&mut m, key(KeyCode::Char('h')));
-        assert_eq!(m.panel, Panel::Changes { file: 0 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
         update(&mut m, key(KeyCode::Char('h')));
         assert_eq!(m.panel, Panel::activity());
         m.panel = Panel::Main(
@@ -7289,7 +7281,7 @@ mod tests {
             None,
         );
         update(&mut m, key(KeyCode::Char('l')));
-        assert_eq!(m.panel, Panel::Changes { file: 0 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
     }
 
     #[test]
@@ -7309,7 +7301,11 @@ mod tests {
         let mut m = model(&[]);
         with_changes(&mut m, 3);
         update(&mut m, key(KeyCode::Tab));
-        assert_eq!(m.panel, Panel::Changes { file: 0 }, "no activity recorded");
+        assert_eq!(
+            crate::fixtures::on_changes_row(&m),
+            Some(0),
+            "no activity recorded"
+        );
         update(&mut m, key(KeyCode::Tab));
         assert_eq!(m.panel, Panel::Agents);
         with_changes(&mut m, 0);
@@ -7335,8 +7331,8 @@ mod tests {
             None,
         );
         update(&mut m, key(KeyCode::Tab));
-        assert_eq!(m.panel, Panel::Changes { file: 0 });
-        m.panel = Panel::Main(crate::model::Origin::Changes { file: 0 }, None);
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
+        m.panel = Panel::Main(crate::model::Origin::Changes, None);
         update(&mut m, key(KeyCode::Tab));
         assert_eq!(m.panel, Panel::Agents);
     }
@@ -10231,10 +10227,7 @@ mod tests {
     #[test]
     fn a_result_for_an_agent_that_was_never_asked_about_is_dropped() {
         let mut m = crate::fixtures::fleet(10);
-        let facts = match m.facts(&name("obs-layout-4")) {
-            Some(Ok(facts)) => facts.clone(),
-            _ => panic!("facts"),
-        };
+        let facts = m.facts(&name("obs-layout-4")).expect("read").clone();
         let stranger = name("removed-agent");
         update(
             &mut m,
@@ -10421,7 +10414,7 @@ mod tests {
         m.set_cursor(Cursor::Entry(name("obs-layout-4")));
         assert_eq!(diff_reads(tick(&mut m)), [""; 0], "[3] isn't focused");
         update(&mut m, key(KeyCode::Char('3')));
-        assert!(matches!(m.panel, Panel::Changes { file: 0 }));
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
         assert_eq!(
             diff_reads(tick(&mut m)),
             [""; 0],
@@ -10446,7 +10439,7 @@ mod tests {
         assert_eq!(m.docs.scroll, 0);
         update(&mut m, key_with(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert_eq!(m.docs.scroll, 5, "half a page of [0], not of the list");
-        assert!(matches!(m.panel, Panel::Changes { file: 0 }));
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
         update(&mut m, key_with(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert_eq!(m.docs.scroll, 0);
 
@@ -10521,7 +10514,7 @@ mod tests {
             m.docs.scroll, 2,
             "j scrolls the document, not the file list"
         );
-        assert!(matches!(m.panel.list(), Listed::Changes { file: 0 }));
+        assert!(matches!(m.panel.list(), Listed::Changes));
         update(&mut m, key(KeyCode::Char('G')));
         assert_eq!(m.docs.scroll, usize::MAX);
         update(&mut m, key(KeyCode::Char('g')));
@@ -10531,10 +10524,11 @@ mod tests {
 
         update(&mut m, key(KeyCode::Esc));
         assert!(!m.main_focused());
-        assert!(matches!(m.panel, Panel::Changes { file: 0 }), "back to [3]");
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0), "back to [3]");
         update(&mut m, key(KeyCode::Char('j')));
-        assert!(
-            matches!(m.panel, Panel::Changes { file: 1 }),
+        assert_eq!(
+            crate::fixtures::on_changes_row(&m),
+            Some(1),
             "j moves the files again"
         );
         update(&mut m, key(KeyCode::Esc));
@@ -10557,7 +10551,7 @@ mod tests {
         update(&mut m, key(KeyCode::Enter));
         update(&mut m, key(KeyCode::Char('3')));
         assert!(!m.main_focused(), "choosing a panel leaves the document");
-        assert!(matches!(m.panel, Panel::Changes { .. }));
+        assert!(matches!(m.panel, Panel::Changes));
     }
 
     #[test]
@@ -10619,7 +10613,7 @@ mod tests {
         update(&mut m, key(KeyCode::Char('3')));
         assert!(matches!(m.hover(), Some(crate::document::Hover::Diff(_))));
         update(&mut m, key(KeyCode::Char(']')));
-        assert_eq!(m.changes_tab, ChangesTab::Branches);
+        assert_eq!(m.place().tab(), ChangesTab::Branches);
         assert!(matches!(m.hover(), Some(crate::document::Hover::Branch(_))));
         assert_eq!(
             tick(&mut m)
@@ -10645,12 +10639,15 @@ mod tests {
 
         update(&mut m, key(KeyCode::Enter));
         assert!(
-            m.changes_drill().is_some(),
+            m.place().drill().is_some(),
             "Enter drills into branch files"
         );
         assert!(matches!(m.hover(), Some(crate::document::Hover::Diff(_))));
         update(&mut m, key(KeyCode::Char('G')));
-        assert!(matches!(m.panel, Panel::Changes { file } if file == m.change_rows() - 1));
+        assert_eq!(
+            crate::fixtures::on_changes_row(&m),
+            Some(m.change_rows() - 1)
+        );
     }
 
     fn stacked_branch_fixture() -> Model {
@@ -10783,7 +10780,7 @@ mod tests {
         let (mut m, root) = unfetched_parent_fixture();
         assert!(m.hovered_document().is_none());
         update(&mut m, key(KeyCode::Enter));
-        assert!(m.changes_drill().is_none());
+        assert!(m.place().drill().is_none());
 
         assert!(asks_for_refs_with_a_snapshot(&mut m, &root));
         let mut refs = m.repo_refs(&root).cloned().expect("refs");
@@ -10802,7 +10799,7 @@ mod tests {
             )),
             "its files are read"
         );
-        assert!(m.changes_drill().is_some());
+        assert!(m.place().drill().is_some());
     }
 
     #[test]
@@ -10812,8 +10809,8 @@ mod tests {
             .selected()
             .and_then(|(r, _)| r.key().root().cloned())
             .expect("repo root");
-        m.changes_tab = ChangesTab::Branches;
-        m.panel = Panel::Changes { file: 0 };
+        m.show_tab(ChangesTab::Branches);
+        m.enter_changes();
         crate::fixtures::point_at_branch(&mut m, "feature-child");
         let files_asked = |m: &mut Model| {
             let mut effects = tick_at(m, m.clock).into_iter();
@@ -10891,8 +10888,8 @@ mod tests {
             ),
         ] {
             let mut m = stacked_branch_fixture();
-            m.changes_tab = ChangesTab::Branches;
-            m.panel = Panel::Changes { file: 0 };
+            m.show_tab(ChangesTab::Branches);
+            m.enter_changes();
             crate::fixtures::point_at_branch(&mut m, "feature-child");
             let pr = m.selected_branch_pr().expect("a pull request").pr.clone();
             let threads = Partial {
@@ -10905,7 +10902,15 @@ mod tests {
                 threads,
             };
             let at = m.clock.mono();
-            m.pull_checks.insert(pr, ChecksLoad::Read { at, checks });
+            let ticket = m.ticket();
+            m.pull_checks.insert(
+                pr,
+                ChecksLoad::Read {
+                    at,
+                    ask: ticket,
+                    found: checks,
+                },
+            );
             let early = m.clock.after(PULL_CHECKS_ERROR_TTL / 2);
             m.clock = early;
             assert!(request_pull_checks(&mut m).is_empty(), "{rest:?}");
@@ -10978,8 +10983,12 @@ mod tests {
             let root = repo.key().root().expect("repo root").clone();
             let pr = m.pulls.all_for_repo(&root)[0].pr.clone();
             let (at, checks) = (m.clock.mono(), checks_of(state));
-            m.pull_checks
-                .insert(pr.clone(), ChecksLoad::Read { at, checks });
+            let load = ChecksLoad::Read {
+                at,
+                ask: m.ticket(),
+                found: checks,
+            };
+            m.pull_checks.insert(pr.clone(), load);
             list_again(&mut m, &root, change);
             let has = m.pull_checks.contains_key(&pr);
             assert_eq!(has, kept, "{what} changed, {state:?}");
@@ -11044,8 +11053,8 @@ mod tests {
             (PullRequestState::Closed(HeadSince::Unmoved), false),
         ] {
             let mut m = stacked_branch_fixture();
-            m.changes_tab = ChangesTab::Branches;
-            m.panel = Panel::Changes { file: 0 };
+            m.show_tab(ChangesTab::Branches);
+            m.enter_changes();
             let (repo, _) = m.selected().expect("selected");
             let root = repo.key().root().expect("repo root").clone();
             list_again(&mut m, &root, |pr| pr.state = state);
@@ -11063,8 +11072,8 @@ mod tests {
         use agent_core::ports::ChecksRollup;
 
         let mut m = stacked_branch_fixture();
-        m.changes_tab = ChangesTab::Branches;
-        m.panel = Panel::Changes { file: 0 };
+        m.show_tab(ChangesTab::Branches);
+        m.enter_changes();
         crate::fixtures::point_at_branch(&mut m, "feature-child");
         m.settle();
         let page = m.hovered_document().expect("its page").0;
@@ -11076,7 +11085,15 @@ mod tests {
         let root = repo.key().root().expect("repo root").clone();
         let pr = m.selected_branch_pr().expect("a pull request").pr.clone();
         let (at, checks) = (m.clock.mono(), checks_of(CheckState::Pending));
-        m.pull_checks.insert(pr, ChecksLoad::Read { at, checks });
+        let ticket = m.ticket();
+        m.pull_checks.insert(
+            pr,
+            ChecksLoad::Read {
+                at,
+                ask: ticket,
+                found: checks,
+            },
+        );
         let on_check = |m: &mut Model| {
             let backend = ratatui::backend::TestBackend::new(120, 40);
             let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
@@ -11210,7 +11227,7 @@ mod tests {
             },
         );
         let facts = m.facts(&crate::fixtures::name("auth")).expect("read");
-        let compared = &facts.expect("readable").compared;
+        let compared = &facts.compared;
         let base = compared.base().expect("compared");
         format!("{}..{base}", compared.head())
     }
@@ -11264,7 +11281,7 @@ mod tests {
                 created: Ok(Vec::new()),
             },
         );
-        assert!(matches!(m.facts(&name("auth")), Some(Ok(_))));
+        assert!(m.facts_trouble(&name("auth")).is_none());
     }
 
     #[test]
@@ -11272,8 +11289,8 @@ mod tests {
     {
         let (mut m, _) = on_a_stack();
         m.set_cursor(Cursor::Entry(name("auth")));
-        m.changes_tab = ChangesTab::Branches;
-        m.panel = Panel::Changes { file: 0 };
+        m.show_tab(ChangesTab::Branches);
+        m.enter_changes();
         let asked = asks_facts_with(&mut m).expect("asked");
         let low = BranchBase::from(&local_branch("low", "a1"));
         facts_read(&mut m, &asked, "mid", low);
@@ -11354,8 +11371,8 @@ mod tests {
         let pull = make_test_pr(42, child.clone(), "elsewhere", open);
         answer_pulls(&mut m, &root, vec![pull]);
         m.track(&agent).created_branches = vec![child.clone()];
-        m.changes_tab = ChangesTab::Branches;
-        m.panel = Panel::Changes { file: 0 };
+        m.show_tab(ChangesTab::Branches);
+        m.enter_changes();
         crate::fixtures::point_at_branch(&mut m, "feature-child");
         (m, root)
     }
@@ -11446,8 +11463,8 @@ mod tests {
         crate::fixtures::set_refs(&mut m, &root, refs);
         m.track(&agent).facts = None;
         m.track(&agent).created_branches = vec!["loose".parse().expect("valid")];
-        m.changes_tab = ChangesTab::Branches;
-        m.panel = Panel::Changes { file: 0 };
+        m.show_tab(ChangesTab::Branches);
+        m.enter_changes();
         crate::fixtures::point_at_branch(&mut m, "loose");
         assert!(matches!(
             m.hover(),
@@ -11464,7 +11481,7 @@ mod tests {
         assert!(shown.contains("nothing to compare with"), "{shown}");
 
         update(&mut m, key(KeyCode::Enter));
-        assert!(m.changes_drill().is_none());
+        assert!(m.place().drill().is_none());
         assert_eq!(
             m.status.as_ref().map(|s| s.text.as_str()),
             Some("loose has no base to compare with")
@@ -11477,7 +11494,7 @@ mod tests {
 
         // On HEAD branch document: Enter on Link must NOT emit OpenUrl; explicit `o` does.
         m.size = ratatui::layout::Rect::new(0, 0, 120, 40);
-        m.changes_tab = ChangesTab::Branches;
+        m.show_tab(ChangesTab::Branches);
         update(&mut m, key(KeyCode::Char('3')));
         assert!(matches!(m.hover(), Some(crate::document::Hover::Branch(_))));
         let branch_key = m.hovered_document().expect("branch doc").0;
@@ -11525,10 +11542,10 @@ mod tests {
         assert!(!m.branch_is_head());
         update(&mut m, key(KeyCode::Enter));
         assert!(matches!(
-            m.changes_drill(),
-            Some(drill @ ChangesDrill::Range { .. }) if drill.label() == "feature-child"
+            m.place().drill(),
+            Some(drill @ ChangesDrill::Range { .. }) if m.drill_label(drill) == "feature-child"
         ));
-        assert_eq!(m.panel, Panel::Changes { file: 0 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(0));
         assert!(matches!(
             m.hover(),
             Some(crate::document::Hover::RangeDiff(k))
@@ -11552,8 +11569,8 @@ mod tests {
 
         // Esc pops drill back to Branches on the same row.
         update(&mut m, key(KeyCode::Esc));
-        assert!(m.changes_drill().is_none());
-        assert_eq!(m.panel, Panel::Changes { file: 1 });
+        assert!(m.place().drill().is_none());
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(1));
     }
 
     #[test]
@@ -11561,26 +11578,13 @@ mod tests {
         use agent_core::ports::{Change, Lines, TrackedState};
         let mut m = stacked_branch_fixture();
         let agent = name("obs-layout-4");
-        m.changes_tab = ChangesTab::Commits;
+        m.show_tab(ChangesTab::Commits);
         update(&mut m, key(KeyCode::Char('3')));
-        let entry = m.selected_entry().expect("entry").clone();
-        let (branch_key, _) = m.branch_log_key(&entry).expect("branch log key");
-        let _ = m.docs.request(&branch_key);
-        m.docs.loaded(
-            &branch_key,
-            Ok(crate::document::Doc::Branch(agent_core::ports::BranchLog {
-                base: None,
-                commits: vec![
-                    commit("b8f2928", "Add OAuth login"),
-                    commit("1111111", "Initial setup"),
-                ],
-                uncommitted: Vec::new(),
-            })),
-            m.clock.mono(),
-        );
+        let commits = [("b8f2928", "Add OAuth login"), ("1111111", "Initial setup")];
+        crate::fixtures::read_commits(&mut m, commits.map(|(sha, of)| commit(sha, of)).into());
         m.settle();
         update(&mut m, key(KeyCode::Char('j')));
-        assert_eq!(m.panel, Panel::Changes { file: 1 });
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(1));
         crate::fixtures::read_range(
             &mut m,
             &agent,
@@ -11596,12 +11600,8 @@ mod tests {
         );
         update(&mut m, key(KeyCode::Enter));
         assert!(matches!(
-            m.changes_drill(),
-            Some(ChangesDrill::Commit {
-                commit: of,
-                return_row: 1,
-                ..
-            }) if of.sha == sha("1111111")
+            m.place().drill(),
+            Some(ChangesDrill::Commit { commit: of, .. }) if of.sha == sha("1111111")
         ));
         assert!(matches!(
             m.hover(),
@@ -11618,8 +11618,8 @@ mod tests {
         );
         // Esc pops back to Commits at row 1.
         update(&mut m, key(KeyCode::Esc));
-        assert!(m.changes_drill().is_none());
-        assert_eq!(m.panel, Panel::Changes { file: 1 });
+        assert!(m.place().drill().is_none());
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(1));
     }
 
     #[test]
@@ -11734,7 +11734,7 @@ mod tests {
         let mut m = stacked_branch_fixture();
         m.pulls.set_enabled(false);
         assert!(list_pull_requests(&mut m, Duration::ZERO).is_empty());
-        m.changes_tab = ChangesTab::Branches;
+        m.show_tab(ChangesTab::Branches);
         update(&mut m, key(KeyCode::Char('3')));
         assert!(request_pull_checks(&mut m).is_empty());
         assert!(m.selected_branch_pr().is_none());
@@ -11808,11 +11808,13 @@ mod tests {
                 pr41_obj,
             ]),
         );
+        let ask = m.ticket();
         m.pull_checks.insert(
             pr41,
             ChecksLoad::Read {
                 at: m.clock.mono(),
-                checks: PullChecks {
+                ask,
+                found: PullChecks {
                     checks: Checks {
                         left_out: 0,
                         read: vec![PullCheck {
@@ -11836,7 +11838,7 @@ mod tests {
             },
         );
         m.size = ratatui::layout::Rect::new(0, 0, 120, 40);
-        m.changes_tab = ChangesTab::Branches;
+        m.show_tab(ChangesTab::Branches);
         update(&mut m, key(KeyCode::Char('3')));
         let branch_key = m.hovered_document().expect("branch doc").0;
         let rested = m.clock.after(crate::document::REST);
@@ -11931,9 +11933,9 @@ mod tests {
         update(&mut m, key(KeyCode::Char('3')));
         update(&mut m, key(KeyCode::Char('+')));
         assert_eq!(m.screen, Screen::Full);
-        assert!(matches!(m.panel, Panel::Changes { .. }), "the focus stays");
+        assert!(matches!(m.panel, Panel::Changes), "the focus stays");
         update(&mut m, key(KeyCode::Char('j')));
-        assert!(matches!(m.panel, Panel::Changes { file: 1 }));
+        assert_eq!(crate::fixtures::on_changes_row(&m), Some(1));
         update(&mut m, key(KeyCode::Char('_')));
         assert_eq!(m.screen, Screen::Split);
     }
@@ -12748,15 +12750,13 @@ mod tests {
         let mut m = crate::fixtures::fleet(10);
         let kept = name("auth-refresh-2");
         let gone = name("removed-agent");
-        let facts = match m.facts(&name("obs-layout-4")) {
-            Some(Ok(facts)) => facts.clone(),
-            _ => panic!("facts"),
-        };
+        let facts = m.facts(&name("obs-layout-4")).expect("read").clone();
         for who in [&kept, &gone] {
             m.set_test_facts(who, Ok(facts.clone()));
             let now = m.clock;
             let tracked = m.track(who);
-            tracked.collapsed.insert("src".into());
+            let closed = HashSet::from(["src".into()]);
+            tracked.collapsed.insert(TreeSource::Uncommitted, closed);
             tracked.draft = vec![drafted("a.rs", "+x")];
             tracked.inspection = Some(Inspection {
                 events: None,
@@ -12825,15 +12825,12 @@ mod tests {
     #[test]
     fn epochs_never_repeat_for_an_agent_removed_and_recreated() {
         let mut m = crate::fixtures::fleet(10);
-        let facts = match m.facts(&name("obs-layout-4")) {
-            Some(Ok(facts)) => facts.clone(),
-            _ => panic!("facts"),
-        };
+        let facts = m.facts(&name("obs-layout-4")).expect("read").clone();
         let again = name("removed-agent");
         m.set_test_facts(&again, Ok(facts.clone()));
         let epoch = |m: &Model| {
             m.tracked(&again)
-                .and_then(|t| t.facts.as_ref())
+                .and_then(|t| t.facts.as_ref()?.last())
                 .expect("read")
                 .epoch
         };
@@ -13877,8 +13874,530 @@ mod tests {
         );
     }
 
+    mod reading_again {
+        use super::*;
+        use crate::document::Doc;
+        use crate::fixtures::{log, modified, point_at_branch, read_commits};
+        use agent_core::ports::{Change, Compared, WorktreeFacts};
+
+        const WHO: &str = "obs-layout-4";
+
+        fn drawn(m: &mut Model) -> String {
+            let backend = ratatui::backend::TestBackend::new(140, 48);
+            let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+            resized(m, ratatui::layout::Rect::new(0, 0, 140, 48));
+            crate::view::paint(&mut terminal, m, &[]).expect("draws");
+            terminal.backend().to_string()
+        }
+
+        /// `files` changed and uncommitted with `branch` checked out.
+        fn on(branch: &str, files: &[Change]) -> WorktreeFacts {
+            WorktreeFacts {
+                pending: files.to_vec(),
+                changed: files.to_vec(),
+                ..WorktreeFacts::unchanged(Compared::Branch {
+                    branch: branch.parse().expect("valid"),
+                    base: crate::fixtures::origin_main(),
+                })
+            }
+        }
+
+        fn on_feature(files: &[Change]) -> WorktreeFacts {
+            on("feature", files)
+        }
+
+        fn failed() -> Cause {
+            Cause::message("git timed out".into())
+        }
+
+        fn status(m: &Model) -> Option<&str> {
+            m.status.as_ref().map(|s| s.text.as_str())
+        }
+
+        /// Git answers another ask for the facts, which is then drawn.
+        fn facts_again(m: &mut Model, read: Result<WorktreeFacts, Cause>) {
+            let at = m.clock.mono();
+            let created = Ok(m.track(&name(WHO)).created_branches.clone());
+            m.track(&name(WHO)).inspection = Some(Inspection {
+                events: None,
+                unreported: crate::model::Unreported::default(),
+                at,
+                stacking: Stacking::default(),
+            });
+            let answer = Msg::Inspected {
+                name: name(WHO),
+                stacking: Stacking::default(),
+                read: read.map(Inspected::of),
+                created,
+            };
+            update(m, answer);
+            drawn(m);
+        }
+
+        /// A snapshot lists the agent with `branch` checked out.
+        fn listed_on(m: &mut Model, branch: &str) {
+            let path = "/w/helpcentre0/obs-layout-4";
+            let observation = Observation {
+                sessions: agent_core::testing::standing(vec![crate::fixtures::live(WHO, path)]),
+                repos: vec![(
+                    root("/src/helpcentre0"),
+                    RepoWorktrees {
+                        main: wt("/src/helpcentre0"),
+                        linked: vec![crate::fixtures::on_branch(path, branch)],
+                    },
+                )],
+                ..Observation::default()
+            };
+            let layout = Layout::new("/w".into()).expect("absolute");
+            let limit = agent_core::testing::NAME_LIMIT;
+            let snapshot = assemble(&observation, &layout, &[], limit).0;
+            update(m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
+            drawn(m);
+        }
+
+        fn refs_are(m: &mut Model, branches: &[&str]) {
+            let (repo, _) = m.selected().expect("selected");
+            let root = repo.key().root().expect("a repo").clone();
+            let refs = crate::fixtures::refs(branches.iter().copied());
+            crate::fixtures::set_refs(m, &root, refs);
+            drawn(m);
+        }
+
+        fn log_asks(m: &mut Model) -> Vec<Key> {
+            let effects = tick_at(m, m.clock).into_iter();
+            effects
+                .filter_map(|e| match e {
+                    Effect::ReadDocument { key, .. } => key.commits_of().map(|_| key),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn first() -> Commit {
+            commit("aaa1111", "First")
+        }
+
+        fn second() -> Commit {
+            commit("bbb2222", "Second")
+        }
+
+        fn on_sha(m: &Model) -> Option<String> {
+            match m.hover()? {
+                Hover::Commit(key) => Some(key.commit.sha.to_string()),
+                _ => None,
+            }
+        }
+
+        /// [3] Commits with the cursor on the second of two.
+        fn on_the_second_commit() -> Model {
+            let mut m = stacked_branch_fixture();
+            update(&mut m, key(KeyCode::Char('3')));
+            m.show_tab(ChangesTab::Commits);
+            facts_again(&mut m, Ok(on_feature(&[])));
+            assert_eq!(log_asks(&mut m).len(), 1);
+            read_commits(&mut m, vec![first(), second()]);
+            update(&mut m, key(KeyCode::Char('j')));
+            drawn(&mut m);
+            m
+        }
+
+        #[test]
+        fn the_commits_the_cursor_and_the_page_stay_while_they_are_read_again() {
+            let mut m = on_the_second_commit();
+            update(&mut m, key(KeyCode::Char('0')));
+            let stays = |m: &mut Model, row: usize, what: &str| {
+                drawn(m);
+                assert_eq!(on_sha(m), Some(second().sha.to_string()), "{what}");
+                assert_eq!(m.changes_row(), Some(row), "{what}");
+                assert!(m.main_focused(), "{what}");
+            };
+            facts_again(&mut m, Ok(on_feature(&[])));
+            stays(&mut m, 1, "the facts were read");
+            assert_eq!(log_asks(&mut m).len(), 1, "for the new facts");
+            assert_eq!(log_asks(&mut m).len(), 0, "once");
+            read_commits(&mut m, vec![commit("ccc3333", "New"), first(), second()]);
+            stays(&mut m, 2, "there is one above it");
+
+            facts_again(&mut m, Err(failed()));
+            stays(&mut m, 2, "the facts couldn't be read");
+            facts_again(&mut m, Ok(on_feature(&[])));
+            let key = log_asks(&mut m).remove(0);
+            let result = Err(failed());
+            update(&mut m, Msg::Document { key, result });
+            stays(&mut m, 2, "the commits couldn't be read");
+            assert!(drawn(&mut m).contains("git: git timed out"));
+            assert_eq!(log_asks(&mut m).len(), 0, "not at once");
+            m.clock = m.clock.after(crate::document::ERROR_TTL);
+            assert_eq!(log_asks(&mut m).len(), 1);
+        }
+
+        #[test]
+        fn reading_many_commits_takes_no_list_away() {
+            let mut m = on_the_second_commit();
+            for i in 0..40 {
+                let key = Key::Commit(crate::document::CommitKey {
+                    name: name(WHO),
+                    commit: commit(&format!("{i:07}"), "One"),
+                });
+                assert!(m.docs.request(&key));
+                let result = Ok(Doc::Folder(crate::document::FolderDocs::default()));
+                update(&mut m, Msg::Document { key, result });
+            }
+            drawn(&mut m);
+            assert_eq!(on_sha(&m), Some(second().sha.to_string()));
+            assert_eq!(log_asks(&mut m).len(), 0, "they are still known");
+        }
+
+        #[test]
+        fn escape_from_a_commit_goes_to_its_row_when_there_are_new_ones_above_it() {
+            let mut m = on_the_second_commit();
+            update(&mut m, key(KeyCode::Enter));
+            assert!(m.place().drill().is_some());
+            facts_again(&mut m, Ok(on_feature(&[])));
+            read_commits(&mut m, vec![commit("ccc3333", "New"), first(), second()]);
+            update(&mut m, key(KeyCode::Esc));
+            drawn(&mut m);
+            assert_eq!(on_sha(&m), Some(second().sha.to_string()));
+        }
+
+        #[test]
+        fn the_commits_of_a_branch_are_answered_though_another_was_checked_out_since() {
+            let mut m = on_the_second_commit();
+            facts_again(&mut m, Ok(on_feature(&[])));
+            let before = log_asks(&mut m).remove(0);
+            facts_again(&mut m, Ok(on("other", &[])));
+            let after = log_asks(&mut m).remove(0);
+            assert_ne!(before.slot(), after.slot(), "one would replace the other");
+            for (key, commit) in [(after, second()), (before, first())] {
+                let result = Ok(log(vec![commit]));
+                update(&mut m, Msg::Document { key, result });
+            }
+            drawn(&mut m);
+            assert_eq!(on_sha(&m), Some(second().sha.to_string()));
+            facts_again(&mut m, Ok(on_feature(&[])));
+            assert_eq!(on_sha(&m), Some(first().sha.to_string()));
+        }
+
+        #[test]
+        fn the_commit_being_read_stays_when_another_branch_is_checked_out() {
+            type Step = fn(&mut Model);
+            let facts: Step = |m| facts_again(m, Ok(on("other", &[])));
+            let snapshot: Step = |m| listed_on(m, "other");
+            for steps in [[facts, snapshot], [snapshot, facts]] {
+                let mut m = stacked_branch_fixture();
+                listed_on(&mut m, "feature");
+                refs_are(&mut m, &["feature", "feature-child", "other"]);
+                m.track(&name(WHO)).created_branches = vec!["feature".parse().expect("valid")];
+                facts_again(&mut m, Ok(on_feature(&[])));
+                for pressed in ['3', ']', ']'] {
+                    update(&mut m, key(KeyCode::Char(pressed)));
+                }
+                assert!(m.place().is(ChangesTab::Commits));
+                read_commits(&mut m, vec![first(), second()]);
+                for pressed in ['j', '0'] {
+                    update(&mut m, key(KeyCode::Char(pressed)));
+                }
+                for step in steps {
+                    step(&mut m);
+                    assert_eq!(on_sha(&m), Some(second().sha.to_string()));
+                    assert!(m.main_focused());
+                    let of = |key: Key| key.commits_of().map(|of| of.head().to_string());
+                    for asked in log_asks(&mut m) {
+                        assert_eq!(of(asked).as_deref(), Some("feature"));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_late_failure_against_an_older_base_takes_nothing_from_the_commits_read_since() {
+            let mut m = stacked_branch_fixture();
+            facts_again(&mut m, Ok(on_feature(&[])));
+            update(&mut m, key(KeyCode::Char('3')));
+            m.show_tab(ChangesTab::Branches);
+            point_at_branch(&mut m, "feature-child");
+            m.show_tab(ChangesTab::Commits);
+            let newer = log_asks(&mut m).remove(0);
+            let mut older = newer.clone();
+            match &mut older {
+                Key::RangeBranch(key) => key.range.base = crate::fixtures::origin_main(),
+                other => panic!("not a branch that isn't checked out: {other:?}"),
+            }
+            let late = |m: &mut Model| {
+                let (key, result) = (older.clone(), Err(failed()));
+                update(m, Msg::Document { key, result });
+                assert!(!drawn(m).contains("git timed out"));
+            };
+            late(&mut m);
+            let result = Ok(log(vec![first()]));
+            update(&mut m, Msg::Document { key: newer, result });
+            late(&mut m);
+            assert_eq!(on_sha(&m), Some(first().sha.to_string()));
+        }
+
+        #[test]
+        fn commits_are_forgotten_with_what_they_are_of() {
+            let mut m = on_the_second_commit();
+            refs_are(&mut m, &["feature", "feature-child"]);
+            assert_eq!(m.track(&name(WHO)).commits.len(), 1);
+            for sha in ["aaa1111", "bbb2222"] {
+                let compared = Compared::Detached {
+                    sha: sha.into(),
+                    base: crate::fixtures::origin_main(),
+                };
+                facts_again(&mut m, Ok(WorktreeFacts::unchanged(compared)));
+                read_commits(&mut m, vec![first()]);
+                assert_eq!(m.track(&name(WHO)).commits.len(), 2, "feature and {sha}");
+            }
+            refs_are(&mut m, &["feature-child"]);
+            assert_eq!(m.track(&name(WHO)).commits.len(), 1, "feature was deleted");
+        }
+
+        fn on_path(m: &Model) -> Option<PathBuf> {
+            match m.hover()? {
+                Hover::Diff(key) => Some(key.change.path),
+                _ => None,
+            }
+        }
+
+        #[test]
+        fn the_file_being_read_stays_while_git_cant_read_the_checkout() {
+            for tab in [ChangesTab::Files, ChangesTab::Branches] {
+                let files = [modified("a.rs"), modified("b.rs")];
+                let mut m = stacked_branch_fixture();
+                facts_again(&mut m, Ok(on_feature(&files)));
+                update(&mut m, key(KeyCode::Char('3')));
+                m.show_tab(tab);
+                m.settle();
+                if tab == ChangesTab::Branches {
+                    update(&mut m, key(KeyCode::Enter));
+                    assert!(m.place().drill().is_some());
+                }
+                for pressed in ['j', '0'] {
+                    update(&mut m, key(KeyCode::Char(pressed)));
+                }
+                let stays = |m: &Model, row| {
+                    assert_eq!(on_path(m), Some("b.rs".into()), "{tab:?}");
+                    assert_eq!(m.changes_row(), Some(row), "{tab:?}");
+                    assert!(m.main_focused(), "{tab:?}");
+                };
+                facts_again(&mut m, Err(failed()));
+                stays(&m, 1);
+                let shown = drawn(&mut m);
+                assert!(shown.contains("a.rs") && shown.contains("git: git timed out"));
+
+                let files = [modified("a.rs"), modified("aa.rs"), modified("b.rs")];
+                facts_again(&mut m, Ok(on_feature(&files)));
+                stays(&m, 2);
+                assert!(!drawn(&mut m).contains("git timed out"));
+            }
+        }
+
+        #[test]
+        fn the_cursor_stays_near_a_file_that_goes_from_an_open_folder() {
+            let files = [
+                "crates/core/src/a.rs",
+                "crates/tui/src/b.rs",
+                "crates/tui/src/c.rs",
+            ];
+            let mut m = stacked_branch_fixture();
+            facts_again(&mut m, Ok(on_feature(&files.map(modified))));
+            for pressed in ['3', '`'] {
+                update(&mut m, key(KeyCode::Char(pressed)));
+            }
+            while on_path(&m) != Some(files[2].into()) {
+                let row = m.changes_row();
+                update(&mut m, key(KeyCode::Char('j')));
+                assert_ne!(m.changes_row(), row, "c.rs is listed");
+            }
+            facts_again(&mut m, Ok(on_feature(&[files[0], files[1]].map(modified))));
+            assert_eq!(on_path(&m), Some(files[1].into()));
+        }
+
+        #[test]
+        fn e_edits_nothing_in_a_checkout_git_cant_read() {
+            for tab in [ChangesTab::Files, ChangesTab::Branches] {
+                let mut m = stacked_branch_fixture();
+                facts_again(&mut m, Ok(on_feature(&[modified("a.rs")])));
+                update(&mut m, key(KeyCode::Char('3')));
+                m.show_tab(tab);
+                m.settle();
+                if tab == ChangesTab::Branches {
+                    update(&mut m, key(KeyCode::Enter));
+                }
+                facts_again(&mut m, Err(failed()));
+                assert_eq!(on_path(&m), Some("a.rs".into()), "{tab:?}");
+                assert!(
+                    update(&mut m, key(KeyCode::Char('e'))).is_empty(),
+                    "{tab:?}"
+                );
+                assert_eq!(status(&m), Some("git timed out"), "{tab:?}");
+            }
+        }
+
+        #[test]
+        fn the_cursor_comes_back_to_its_file_when_nothing_was_listed_for_a_while() {
+            let mut m = stacked_branch_fixture();
+            facts_again(
+                &mut m,
+                Ok(on_feature(&[modified("a.rs"), modified("b.rs")])),
+            );
+            for pressed in ['3', 'j'] {
+                update(&mut m, key(KeyCode::Char(pressed)));
+            }
+            facts_again(&mut m, Ok(on_feature(&[])));
+            assert_eq!(on_path(&m), None);
+            let files = [modified("a.rs"), modified("aa.rs"), modified("b.rs")];
+            facts_again(&mut m, Ok(on_feature(&files)));
+            assert_eq!(on_path(&m), Some("b.rs".into()));
+        }
+
+        fn enter_says(m: &mut Model) -> Option<&str> {
+            m.status = None;
+            let (panel, at) = (m.panel.clone(), m.place().clone());
+            let effects = update(m, key(KeyCode::Enter));
+            assert!(effects.is_empty(), "{at:?}");
+            assert_eq!(m.pane.session(), None, "{at:?}");
+            assert_eq!(m.panel, panel, "{at:?}");
+            status(m)
+        }
+
+        #[test]
+        fn enter_where_nothing_is_listed_says_why_and_never_enters_the_agent() {
+            let mut m = stacked_branch_fixture();
+            update(&mut m, key(KeyCode::Char('2')));
+            m.toggle_activity_tab();
+            assert_eq!(enter_says(&mut m), Some("no background commands"));
+
+            update(&mut m, key(KeyCode::Char('3')));
+            facts_again(&mut m, Ok(on_feature(&[])));
+            assert_eq!(enter_says(&mut m), Some("no changes"));
+            facts_again(&mut m, Err(failed()));
+            assert_eq!(enter_says(&mut m), Some("git: git timed out"));
+            facts_again(&mut m, Ok(on_feature(&[])));
+
+            m.show_tab(ChangesTab::Commits);
+            assert_eq!(enter_says(&mut m), Some("reading commits…"));
+            read_commits(&mut m, Vec::new());
+            assert_eq!(enter_says(&mut m), Some("no commits"));
+
+            m.show_tab(ChangesTab::Branches);
+            m.settle();
+            update(&mut m, key(KeyCode::Enter));
+            assert!(m.place().drill().is_some());
+            assert_eq!(enter_says(&mut m), Some("no changes"));
+
+            m.show_tab(ChangesTab::Branches);
+            m.repo_refs.clear();
+            m.settle();
+            assert_eq!(enter_says(&mut m), Some("reading branches…"));
+        }
+
+        #[test]
+        fn e_on_a_branch_that_isnt_checked_out_or_a_commit_says_why_it_edits_nothing() {
+            let mut m = stacked_branch_fixture();
+            facts_again(&mut m, Ok(on_feature(&[])));
+            update(&mut m, key(KeyCode::Char('3')));
+            m.show_tab(ChangesTab::Commits);
+            assert!(update(&mut m, key(KeyCode::Char('e'))).is_empty());
+            assert_eq!(status(&m), Some("reading commits…"));
+
+            let mut m = on_the_second_commit();
+            assert!(update(&mut m, key(KeyCode::Char('e'))).is_empty());
+            assert_eq!(
+                status(&m),
+                Some("a commit has no file to edit · ⏎ lists its files")
+            );
+            m.show_tab(ChangesTab::Branches);
+            point_at_branch(&mut m, "feature-child");
+            assert!(update(&mut m, key(KeyCode::Char('e'))).is_empty());
+            assert_eq!(
+                status(&m),
+                Some("check out feature-child to edit its files")
+            );
+        }
+
+        #[test]
+        fn the_files_of_what_is_checked_out_are_under_its_name_when_that_changes() {
+            let mut m = stacked_branch_fixture();
+            update(&mut m, key(KeyCode::Char('3')));
+            m.show_tab(ChangesTab::Branches);
+            m.settle();
+            update(&mut m, key(KeyCode::Enter));
+            assert!(!drawn(&mut m).contains("← other"));
+            facts_again(&mut m, Ok(on("other", &[])));
+            assert!(drawn(&mut m).contains("← other"));
+            facts_again(&mut m, Err(failed()));
+            assert!(drawn(&mut m).contains("← other"));
+        }
+
+        #[test]
+        fn folders_stay_closed_in_the_list_they_were_closed_in() {
+            let files = [modified("lib/b.rs"), modified("src/a.rs")];
+            let mut m = stacked_branch_fixture();
+            m.changes_view = ChangesView::Tree;
+            facts_again(&mut m, Ok(on_feature(&files)));
+            update(&mut m, key(KeyCode::Char('3')));
+            update(&mut m, key(KeyCode::Char('-')));
+            assert_eq!(m.change_rows(), 2);
+
+            m.show_tab(ChangesTab::Branches);
+            m.settle();
+            update(&mut m, key(KeyCode::Enter));
+            assert_eq!(m.change_rows(), 4, "open among the files of the branch");
+            for pressed in ['-', '='] {
+                update(&mut m, key(KeyCode::Char(pressed)));
+            }
+            update(&mut m, key(KeyCode::Esc));
+            m.show_tab(ChangesTab::Files);
+            m.settle();
+            assert_eq!(m.change_rows(), 2);
+
+            facts_again(&mut m, Err(failed()));
+            facts_again(&mut m, Ok(on_feature(&files)));
+            assert_eq!(m.change_rows(), 2, "a read that failed opens none");
+        }
+
+        #[test]
+        fn the_file_being_read_stays_when_the_files_of_its_branch_are_read_again() {
+            let mut m = stacked_branch_fixture();
+            let root = m.selected().and_then(|(r, _)| r.key().root().cloned());
+            let root = root.expect("repo root");
+            update(&mut m, key(KeyCode::Char('3')));
+            m.show_tab(ChangesTab::Branches);
+            point_at_branch(&mut m, "feature-child");
+            update(&mut m, key(KeyCode::Enter));
+            update(&mut m, key(KeyCode::Char('0')));
+            drawn(&mut m);
+
+            let mut refs = m.repo_refs(&root).cloned().expect("refs");
+            refs.branches.local[1] = local_branch("feature-child", "b2");
+            crate::fixtures::set_refs(&mut m, &root, refs);
+            let ask = tick(&mut m).into_iter().find_map(|e| match e {
+                Effect::ReadRangeChanges { range, tips, .. } => Some((range, tips)),
+                _ => None,
+            });
+            let (range, tips) = ask.expect("asked again");
+            let files = vec![modified("src/a.rs"), modified("src/child.rs")];
+            let answer = Msg::RangeChanges {
+                name: name(WHO),
+                range: range.clone(),
+                tips,
+                result: Ok(crate::fixtures::range_files(range, files)),
+            };
+            update(&mut m, answer);
+            drawn(&mut m);
+            assert!(m.main_focused());
+            assert!(matches!(
+                m.hover(),
+                Some(Hover::RangeDiff(k)) if k.change.path == Path::new("src/child.rs")
+            ));
+        }
+    }
+
     mod links {
         use super::*;
+        use crate::branches::BranchSpot;
         use crate::document::Hover;
         use crate::fixtures::{facts, modified};
         use crate::log::fixtures::{activity_of, bash, delegate, done, edit, said};
@@ -13994,12 +14513,11 @@ mod tests {
             let mut m = reading(delegating_log(None));
             m.set_test_facts(&who(), Ok(facts(Vec::new(), vec![modified("src/a.rs")])));
             let spot = spot_of(&m).expect("on the activity");
-            assert_eq!(spot.tab, ChangesTab::Files);
-            assert!(spot.drill.is_none());
+            assert!(spot.place.is(ChangesTab::Files));
             on_entry(&mut m, EDIT_CALL);
             update(&mut m, key(KeyCode::Enter));
-            assert_eq!(m.changes_tab, ChangesTab::Branches);
-            assert!(m.changes_drill().is_some());
+            assert_eq!(m.place().tab(), ChangesTab::Branches);
+            assert!(m.place().drill().is_some());
             assert_eq!(
                 m.file_under_cursor().map(|(_, file)| file),
                 Some(PathBuf::from("src/a.rs")),
@@ -14010,9 +14528,54 @@ mod tests {
             update(&mut m, key(KeyCode::Esc));
             assert!(matches!(m.hover(), Some(Hover::Activity(_))));
             assert_eq!(spot_of(&m), Some(spot));
-            assert_eq!(m.changes_tab, ChangesTab::Files, "the tab [3] had");
-            assert!(m.changes_drill().is_none());
+            assert_eq!(m.place().tab(), ChangesTab::Files, "the tab [3] had");
+            assert!(m.place().drill().is_none());
             assert_eq!(cursor(&m), Some(EDIT_CALL));
+        }
+
+        #[test]
+        fn escape_from_a_committed_file_leaves_the_cursor_on_the_branch_it_was_on() {
+            let mut m = reading(delegating_log(None));
+            m.set_test_facts(&who(), Ok(facts(Vec::new(), vec![modified("src/a.rs")])));
+            let child = BranchSpot::Branch("feature-child".parse().expect("valid"));
+            m.track(&who()).branch_spot = Some(child.clone());
+            on_entry(&mut m, EDIT_CALL);
+            update(&mut m, key(KeyCode::Enter));
+            assert_eq!(m.place().tab(), ChangesTab::Branches);
+            assert_eq!(m.track(&who()).branch_spot, None);
+            update(&mut m, key(KeyCode::Esc));
+            assert_eq!(m.track(&who()).branch_spot, Some(child));
+        }
+
+        #[test]
+        fn escape_from_a_committed_file_goes_back_to_the_whole_stack_3_was_on() {
+            let mut m = stacked_branch_fixture();
+            let mut on_other = facts(Vec::new(), vec![modified("src/a.rs")]);
+            on_other.compared = agent_core::ports::Compared::Branch {
+                branch: "other".parse().expect("valid"),
+                base: crate::fixtures::origin_main(),
+            };
+            m.set_test_facts(&who(), Ok(on_other));
+            m.track(&who()).created_branches = ["feature", "feature-child"]
+                .map(|b| b.parse().expect("valid"))
+                .to_vec();
+            m.set_activity(&who(), Ok(Some(activity_of(delegating_log(None)))));
+            for pressed in ['3', ']'] {
+                update(&mut m, key(KeyCode::Char(pressed)));
+            }
+            crate::fixtures::point_at_branch(&mut m, "feature-child");
+            update(&mut m, key(KeyCode::Char('S')));
+            assert!(matches!(m.hover(), Some(Hover::WholeStack(_))));
+            for pressed in ['2', '0'] {
+                update(&mut m, key(KeyCode::Char(pressed)));
+            }
+            on_entry(&mut m, EDIT_CALL);
+            update(&mut m, key(KeyCode::Enter));
+            assert!(m.place().drill().is_some());
+            for pressed in [KeyCode::Esc, KeyCode::Char('3')] {
+                update(&mut m, key(pressed));
+            }
+            assert!(matches!(m.hover(), Some(Hover::WholeStack(_))));
         }
 
         #[test]
@@ -14020,14 +14583,19 @@ mod tests {
             let mut m = reading(delegating_log(None));
             m.changes_view = ChangesView::Tree;
             m.set_test_facts(&who(), Ok(facts(vec![modified("src/a.rs")], Vec::new())));
-            m.track(&who()).collapsed.insert(PathBuf::from("src"));
+            let closed = HashSet::from([PathBuf::from("src")]);
+            let tracked = m.track(&who());
+            tracked.collapsed.insert(TreeSource::Uncommitted, closed);
             on_entry(&mut m, EDIT_CALL);
             update(&mut m, key(KeyCode::Enter));
             assert_eq!(
                 m.file_under_cursor().map(|(_, file)| file),
                 Some(PathBuf::from("src/a.rs"))
             );
-            assert!(m.tracked(&who()).is_some_and(|t| t.collapsed.is_empty()));
+            assert!(
+                m.tracked(&who())
+                    .is_some_and(|t| t.collapsed(&TreeSource::Uncommitted).is_empty())
+            );
         }
 
         #[test]

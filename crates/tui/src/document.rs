@@ -10,7 +10,7 @@ use agent_core::activity::{AgentId, TaskId};
 use agent_core::model::RepoKey;
 use agent_core::names::{BranchName, SessionName};
 use agent_core::paths::RepoRoot;
-use agent_core::ports::{BranchLog, Change, Compared, DiffBase, FileDiff};
+use agent_core::ports::{BranchLog, Change, Checkout, Compared, DiffBase, FileDiff};
 use agent_core::revision::{BranchRange, Commit, CommitSha, DiffRange, ReadRange};
 use ratatui::text::Line;
 
@@ -191,37 +191,48 @@ pub enum Key {
     RangeBranch(RangeBranchKey),
 }
 
-/// What one read answers: an agent's file, or its branch. A newer read for
-/// the same slot replaces an older one that hasn't started.
-pub type Slot = (SessionName, Option<PathBuf>);
+/// What one read answers: an agent's file, or one of its branches. A newer
+/// read for the same slot replaces an older one that hasn't started.
+pub type Slot = (SessionName, PathBuf);
 
 fn in_range(range: &DiffRange, path: &Path) -> PathBuf {
     PathBuf::from(format!("range:{range}:{}", path.display()))
 }
 
 impl Key {
+    pub fn commits_of(&self) -> Option<Checkout> {
+        match self {
+            Self::Branch(key) => Some(key.compared.checkout()),
+            Self::RangeBranch(key) => Some(Checkout::Branch(key.range.head.clone())),
+            Self::Commit(_) | Self::Diff(_) | Self::Folder(_) | Self::RangeDiff(_) => None,
+        }
+    }
+
     pub fn slot(&self) -> Slot {
         match self {
-            Self::Diff(key) => (key.name.clone(), Some(key.change.path.clone())),
-            Self::Branch(key) => (key.name.clone(), None),
+            Self::Diff(key) => (key.name.clone(), key.change.path.clone()),
+            Self::Branch(key) => (
+                key.name.clone(),
+                PathBuf::from(format!("head:{}", key.compared.head())),
+            ),
             Self::Folder(key) => {
                 let path = match key.range() {
                     Some(range) => in_range(range, &key.path),
                     None => key.path.clone(),
                 };
-                (key.name.clone(), Some(path))
+                (key.name.clone(), path)
             }
             Self::Commit(key) => (
                 key.name.clone(),
-                Some(PathBuf::from(format!("commit:{}", key.commit.sha))),
+                PathBuf::from(format!("commit:{}", key.commit.sha)),
             ),
             Self::RangeDiff(key) => (
                 key.agent.clone(),
-                Some(in_range(key.read.range(), &key.change.path)),
+                in_range(key.read.range(), &key.change.path),
             ),
             Self::RangeBranch(key) => (
                 key.agent.clone(),
-                Some(PathBuf::from(format!("branch:{}", key.range))),
+                PathBuf::from(format!("branch:{}", key.range)),
             ),
         }
     }
@@ -354,7 +365,7 @@ impl Hover {
     /// What the line cursor in it belongs to, if it has one.
     pub fn slot(&self) -> Option<Slot> {
         if let Self::Unbased(name, branch, _) = self {
-            return Some((name.clone(), Some(format!("unbased:{branch}").into())));
+            return Some((name.clone(), format!("unbased:{branch}").into()));
         }
         self.key().map(|key| key.slot())
     }
@@ -602,11 +613,6 @@ impl Documents {
                     .then(|| (change.path.clone(), diff.clone()))
             })
             .collect()
-    }
-
-    /// A cached document for `key`, if it has been loaded.
-    pub fn get(&self, key: &Key) -> Option<&Loaded> {
-        self.cache.iter().find(|e| e.key == *key).map(|e| &e.loaded)
     }
 
     /// Marks `key` as requested when it isn't cached or already in flight.

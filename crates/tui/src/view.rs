@@ -56,7 +56,7 @@ mod log;
 mod moving;
 mod page;
 mod sidebar;
-pub(crate) use sidebar::activity_message;
+pub(crate) use sidebar::{activity_message, vacancy};
 
 const SIDEBAR_MAX: u16 = 60;
 const SIDEBAR_MIN: u16 = 28;
