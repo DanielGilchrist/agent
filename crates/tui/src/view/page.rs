@@ -7,27 +7,29 @@ use agent_core::contents::grouped;
 use agent_core::model::{Head, RepoKey};
 use agent_core::names::{BranchName, CarriageReturn, SessionName, clean};
 use agent_core::ports::{
-    Added, BranchLog, BranchPullRequest, Change, CheckState, ChecksRollup, CommandOutput, Compared,
-    Count, Cut, Edit, FileDiff, FileState, Lines, Maturity, PullCheck, PullChecks,
-    PullRequestState, ReviewDecision, ReviewThread,
+    Added, BranchLog, BranchPullRequest, Change, CheckState, CommandOutput, Compared, Count, Cut,
+    Edit, FileDiff, FileState, Lines, Maturity, PullCheck, PullChecks, PullRequestState,
+    ReviewThread,
 };
+use agent_core::revision::BranchBase;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::fmt::Write;
+use std::num::NonZeroUsize;
 use std::path::Path;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::log;
 use super::sidebar::{
-    activity_message, command_rows, edit_letter, fits_beside, others_on, second_tab, status_line,
-    subagent_rows,
+    BRANCH_TAB, activity_message, branch_mark, command_rows, edit_letter, fits_beside, others_on,
+    second_tab, status_line, subagent_rows,
 };
 use super::{
     accent, age, ago, bold, dim, error, fit, justify, line_width, repo_heading, spinner, success,
     truncate_end, truncate_start, warning, with_others_open, wrap,
 };
-use crate::branches::{BranchTree, MergedParent, MissingBranch, OwnedBranch, Unbased, Work};
+use crate::branches::{BranchTree, Lost, MissingBranch, Unbased};
 use crate::cause::Cause;
 use crate::document::{
     BranchKey, CommitKey, DiffKey, Doc, FolderDocs, FolderKey, Hover, Key, Laid, Placed, Resolved,
@@ -37,6 +39,7 @@ use crate::model::{
     ActivityFiles, AgentStatus, Asking, ChecksLoad, LogKey, MainLayout, Model, Presence,
 };
 use crate::output::{OutputWatch, Wrapped};
+use crate::pulls::{Reason, reasons};
 use crate::review::{self, DiffView, LineInfo};
 
 /// [0]'s title, what its top border says on the right, its bottom-right
@@ -137,8 +140,9 @@ pub(super) fn page(m: &Model, area: Rect, width: usize, border: Style) -> Option
         Hover::Commit(key) => commit_body(m, key, columns),
         Hover::RangeDiff(key) => range_diff_body(m, key, columns, budget),
         Hover::RangeBranch(key) => range_branch_body(m, key, columns),
-        Hover::Unbased(_, branch, why) => unbased_body(branch, why),
+        Hover::Unbased(name, branch, _) => unbased_body(m, name, branch, columns),
         Hover::Missing(_, missing) => missing_body(missing),
+        Hover::Finished(name) => finished_body(m, name, columns)?,
         Hover::Activity(name) => activity_body(m, name, columns, height)?,
         Hover::Subagent(name, id) => log_body(m, name, id, columns, budget),
         Hover::Command(name, id) => command_body(m, name, id, columns, budget)?,
@@ -157,7 +161,7 @@ pub(super) fn page(m: &Model, area: Rect, width: usize, border: Style) -> Option
         Rows::Doc(None) => m.docs.lines(),
     };
     let diff = (body.diff && matches!(body.rows, Rows::Doc(_)))
-        .then(|| hover.key().map(|k| k.slot()))
+        .then(|| hover.slot())
         .flatten();
     let cursor = diff
         .as_ref()
@@ -453,10 +457,24 @@ fn range_diff_body(
 fn range_branch_body(m: &Model, hover: &crate::document::RangeBranchKey, columns: usize) -> Body {
     let title = vec![
         Span::raw("[0] "),
-        Span::styled(hover.label.clone(), bold()),
-        Span::styled(format!(" · {}", hover.range), dim()),
+        Span::styled(BRANCH_TAB, bold()),
+        Span::styled(
+            format!(
+                " · {} vs {}",
+                hover.label,
+                base_name(&hover.range.base, hover.range.head.as_str())
+            ),
+            dim(),
+        ),
     ];
-    let header = branch_header_for_range(m, hover);
+    let entry = m.snapshot().and_then(|s| s.entry(&hover.agent));
+    let tree = entry.and_then(|(_, entry)| m.branch_tree(entry));
+    let whole = tree.and_then(|tree| tree.whole_stack(&hover.range.head));
+    let header = if whole.as_ref() == Some(&hover.range) {
+        BranchHeader::default()
+    } else {
+        branch_header(m, &hover.agent, Some(&hover.range.head))
+    };
     let rows = match m.docs.resolve() {
         Resolved::Current(key, loaded) | Resolved::Stale(key, loaded) => {
             let (key, loaded) = (key.clone(), loaded.clone());
@@ -482,13 +500,37 @@ fn range_branch_body(m: &Model, hover: &crate::document::RangeBranchKey, columns
     }
 }
 
-fn unbased_body(branch: &BranchName, why: &Unbased) -> Body {
+fn unbased_body(m: &Model, name: &SessionName, branch: &BranchName, columns: usize) -> Body {
     let title = vec![
         Span::raw("[0] "),
-        Span::styled(branch.to_string(), bold()),
-        Span::styled(format!(" · {why}"), dim()),
+        Span::styled(BRANCH_TAB, bold()),
+        Span::styled(format!(" · {branch}"), dim()),
     ];
-    Body::built(title, vec![nothing_to_compare()])
+    let header = branch_header(m, name, Some(branch));
+    let (mut rows, items) = header_rows(&header, None, columns);
+    rows.extend(header.unsaid.map(|why| nothing_to_compare(Some(why))));
+    Body {
+        rows: Rows::Doc(Some(Laid::unread(columns, (rows, items)))),
+        diff: true,
+        ..Body::built(title, Vec::new())
+    }
+}
+
+fn finished_body(m: &Model, name: &SessionName, columns: usize) -> Option<Body> {
+    let (repo, entry) = m.snapshot()?.entry(name)?;
+    let finished = m.branch_tree(entry)?.finished();
+    let title = vec![
+        Span::raw("[0] "),
+        Span::styled(format!("{} finished", finished.len()), bold()),
+    ];
+    let rows = finished.iter().map(|branch| {
+        let mark = branch_mark(m, repo.key().root(), &branch.name);
+        let mark: Vec<_> = mark.into_iter().collect();
+        let room = columns.saturating_sub(3 + line_width(&mark));
+        let shown = format!("  {}", truncate_end(branch.name.as_str(), room));
+        justify(vec![Span::raw(shown)], mark, columns)
+    });
+    Some(Body::built(title, rows.collect()))
 }
 
 fn missing_body(missing: &MissingBranch) -> Body {
@@ -499,8 +541,9 @@ fn missing_body(missing: &MissingBranch) -> Body {
     Body::built(title, vec![Line::styled(format!(" {missing}"), dim())])
 }
 
-fn nothing_to_compare() -> Line<'static> {
-    Line::styled(" nothing to compare with", dim())
+fn nothing_to_compare(why: Option<&Unbased>) -> Line<'static> {
+    let why = why.map_or_else(String::new, |why| format!(", {why}"));
+    Line::styled(format!(" nothing to compare with{why}"), dim())
 }
 
 /// A folder: a compact list of the files changed under it with their
@@ -708,14 +751,12 @@ fn branch_body(m: &Model, key: &BranchKey, columns: usize) -> Body {
     ];
     let base = key.compared.base();
     let behind = key.behind;
-    let header = branch_header_for_head(m, key);
+    let header = branch_header(m, &key.name, None);
     let rows = match m.docs.resolve() {
         Resolved::Current(key, loaded) | Resolved::Stale(key, loaded) => {
             let (key, loaded) = (key.clone(), loaded.clone());
             Rows::Doc(m.docs.laid(&key, columns, || match loaded.as_ref() {
-                Ok(Doc::Branch(log)) => {
-                    branch_rows(&header, log, base.map(|b| b as _), behind, columns)
-                }
+                Ok(Doc::Branch(log)) => branch_rows(&header, log, base, behind, columns),
                 Ok(Doc::Diff(_) | Doc::Folder(_)) => (Vec::new(), Vec::new()),
                 Err(e) => (vec![Line::styled(e.first_line(m), error())], Vec::new()),
             }))
@@ -734,88 +775,54 @@ fn branch_body(m: &Model, key: &BranchKey, columns: usize) -> Body {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum Pull<'a> {
+    /// The forge wasn't asked about the branch or hasn't answered.
+    #[default]
+    Unknown,
+    None,
+    Open(&'a BranchPullRequest, Option<&'a ChecksLoad>),
+    Ended(&'a BranchPullRequest),
+}
+
 #[derive(Default)]
 struct BranchHeader<'a> {
-    pr: Option<&'a BranchPullRequest>,
-    /// None when it isn't listed.
-    branch: Option<OwnedBranch>,
-    stack: Vec<(OwnedBranch, Option<&'a BranchPullRequest>)>,
-    checks: Option<&'a ChecksLoad>,
+    branch: Option<&'a BranchName>,
+    pull: Pull<'a>,
+    lost: Option<&'a Lost>,
+    unsaid: Option<&'a Unbased>,
 }
 
-fn stack_branches<'a>(
+/// What [0] says above the commits of `branch`, or of what `agent` has
+/// checked out.
+fn branch_header<'a>(
     m: &'a Model,
-    repo: &agent_core::paths::RepoRoot,
-    tree: &BranchTree,
-) -> Vec<(OwnedBranch, Option<&'a BranchPullRequest>)> {
-    let branches: Vec<(OwnedBranch, Option<&'a BranchPullRequest>)> = tree
-        .branches()
-        .into_iter()
-        .map(|b| (b.clone(), m.pulls.for_branch(repo, &b.name)))
-        .collect();
-    if branches.len() > 1 {
-        branches
-    } else {
-        Vec::new()
-    }
-}
-
-fn branch_header_for_head<'a>(m: &'a Model, key: &BranchKey) -> BranchHeader<'a> {
-    let Some((repo, entry)) = m.snapshot().and_then(|s| s.entry(&key.name)) else {
-        return BranchHeader::default();
-    };
-    let Some(root) = repo.key().root() else {
-        return BranchHeader::default();
-    };
-    let tree = m.branch_tree(entry);
-    let owned = tree.and_then(BranchTree::head).cloned();
-    let pr = owned
-        .as_ref()
-        .map(|b| &b.name)
-        .or_else(|| entry.head().and_then(Head::branch))
-        .and_then(|b| m.pulls.for_branch(root, b));
-    let stack = tree.map_or(Vec::new(), |tree| stack_branches(m, root, tree));
-    let checks = pr.and_then(|p| m.pull_checks.get(&p.pr));
-    BranchHeader {
-        pr,
-        branch: owned,
-        stack,
-        checks,
-    }
-}
-
-fn branch_header_for_range<'a>(
-    m: &'a Model,
-    hover: &crate::document::RangeBranchKey,
+    agent: &SessionName,
+    branch: Option<&'a BranchName>,
 ) -> BranchHeader<'a> {
-    let tree = m
-        .snapshot()
-        .and_then(|s| s.entry(&hover.agent))
-        .and_then(|(_, entry)| m.branch_tree(entry));
-    let stack = tree.map_or(Vec::new(), |tree| stack_branches(m, &hover.repo, tree));
-    let whole = tree.and_then(|t| t.whole_stack(&hover.range.head));
-    if whole.as_ref() == Some(&hover.range) {
-        return BranchHeader {
-            stack,
-            ..BranchHeader::default()
-        };
-    }
-    let owned = tree.and_then(|t| t.find(&hover.range.head)).cloned();
-    let pr = owned
-        .as_ref()
-        .and_then(|b| m.pulls.for_branch(&hover.repo, &b.name))
-        .or_else(|| {
-            hover
-                .pr
-                .as_ref()
-                .and_then(|p| m.pulls.find(p).map(|(_, pr)| pr))
-        });
-    let checks = pr.and_then(|p| m.pull_checks.get(&p.pr));
+    let found = m.snapshot().and_then(|s| s.entry(agent));
+    let tree = found.and_then(|(_, entry)| m.branch_tree(entry));
+    let owned = match branch {
+        Some(branch) => tree.and_then(|tree| tree.find(branch)),
+        None => tree.and_then(BranchTree::head),
+    };
+    let checked_out = || found.and_then(|(_, entry)| entry.head()?.branch());
+    let branch = owned.map(|b| &b.name).or(branch).or_else(checked_out);
+    let root = found.and_then(|(repo, _)| repo.key().root());
+    let pull = match root.zip(branch) {
+        None => Pull::Unknown,
+        Some((root, branch)) => match m.pulls.for_branch(root, branch) {
+            Some(pr) if pr.state.is_open() => Pull::Open(pr, m.pull_checks.get(&pr.pr)),
+            Some(pr) => Pull::Ended(pr),
+            None if m.pulls.has_none_for(root, branch) => Pull::None,
+            None => Pull::Unknown,
+        },
+    };
     BranchHeader {
-        pr,
-        branch: owned,
-        stack,
-        checks,
+        branch,
+        pull,
+        lost: owned.and_then(|b| b.standing.lost()),
+        unsaid: owned.and_then(|b| b.standing.unsaid()),
     }
 }
 
@@ -825,14 +832,6 @@ fn pr_state_span(state: PullRequestState) -> Span<'static> {
         PullRequestState::Open(Maturity::Draft) => Span::styled("  draft", dim()),
         PullRequestState::Merged(_) => Span::styled("  merged", dim()),
         PullRequestState::Closed(_) => Span::styled("  closed", dim()),
-    }
-}
-
-fn pr_review_span(review: ReviewDecision) -> Span<'static> {
-    match review {
-        ReviewDecision::Approved => Span::styled("  approved", success()),
-        ReviewDecision::ChangesRequested => Span::styled("  changes requested", error()),
-        ReviewDecision::ReviewRequired => Span::styled("  review required", warning()),
     }
 }
 
@@ -890,126 +889,43 @@ fn append_checks(
     rows: &mut Vec<Line<'static>>,
     items: &mut Vec<LineInfo>,
 ) {
-    if matches!(load, ChecksLoad::Loaded { result: Err(_), .. }) {
-        return;
-    }
-    let gutter = || Span::raw(" ");
-    rows.push(Line::raw(""));
-    let heading = match load {
-        ChecksLoad::Loaded { result: Ok(pc), .. } if pc.checks.read.len() < pc.checks.total() => {
-            let checks = &pc.checks;
-            format!("Checks ({} of {} shown)", checks.read.len(), checks.total())
+    let Some(pc) = load.read() else {
+        if let ChecksLoad::Asking { .. } = load {
+            rows.push(Line::raw(""));
+            rows.push(Line::styled(" loading checks…", dim()));
         }
-        _ => "Checks".to_string(),
+        return;
     };
-    rows.push(Line::from(vec![gutter(), Span::styled(heading, dim())]));
-    match load {
-        ChecksLoad::Asking => {
-            rows.push(Line::from(vec![
-                gutter(),
-                Span::styled("loading checks…", dim()),
-            ]));
+    let glyphs = [
+        (CheckState::Failing, "fail", "! ", error()),
+        (CheckState::Pending, "pending", "~ ", warning()),
+    ];
+    let listed: Vec<_> = glyphs
+        .into_iter()
+        .flat_map(|glyph| {
+            let checks = pc.checks.read.iter().filter(move |c| c.state == glyph.0);
+            checks.map(move |check| (check, glyph))
+        })
+        .collect();
+    let (read, total) = (pc.checks.read.len(), pc.checks.total());
+    if read < total || !listed.is_empty() {
+        let mut heading = " Checks".to_string();
+        if read < total {
+            let _ = write!(heading, " ({read} of {total} read)");
         }
-        ChecksLoad::Loaded { result: Err(_), .. } => {}
-        ChecksLoad::Loaded { result: Ok(pc), .. } => {
-            append_check_runs(pc, room, rows, items);
-            append_review_threads(pc, room, rows, items);
-        }
+        rows.push(Line::raw(""));
+        rows.push(Line::styled(heading, dim()));
     }
-}
-
-fn append_check_runs(
-    pc: &PullChecks,
-    room: usize,
-    rows: &mut Vec<Line<'static>>,
-    items: &mut Vec<LineInfo>,
-) {
-    let gutter = || Span::raw(" ");
-    if pc.checks.total() == 0 {
-        rows.push(Line::from(vec![gutter(), Span::styled("no checks", dim())]));
-        return;
+    for (check, (_, word, glyph, style)) in listed {
+        let kind = review::LineKind::Check {
+            quote: check_quote(check, word),
+            url: check.url.clone(),
+        };
+        items.push(item((rows.len(), 1), Path::new(""), kind, &check.name));
+        let glyph = Span::styled(glyph, style);
+        rows.push(check_line(glyph, Style::new(), check, room));
     }
-    let mut failing = Vec::new();
-    let mut pending = Vec::new();
-    let mut passing = Vec::new();
-    let mut neutral = Vec::new();
-    for check in &pc.checks.read {
-        match check.state {
-            CheckState::Failing => failing.push(check),
-            CheckState::Pending => pending.push(check),
-            CheckState::Passing => passing.push(check),
-            CheckState::Neutral => neutral.push(check),
-        }
-    }
-    for check in failing {
-        let row_idx = rows.len();
-        rows.push(check_line(
-            Span::styled("! ", error().add_modifier(Modifier::BOLD)),
-            Style::new(),
-            check,
-            room,
-        ));
-        items.push(LineInfo {
-            row: row_idx,
-            height: 1,
-            path: std::path::PathBuf::new(),
-            kind: review::LineKind::Check {
-                quote: check_quote(check, "fail"),
-                url: check.url.clone(),
-            },
-            old: None,
-            new: None,
-            text: check.name.clone(),
-            edit: std::num::NonZeroUsize::MIN,
-        });
-    }
-    for check in pending {
-        let row_idx = rows.len();
-        rows.push(check_line(
-            Span::styled("~ ", warning()),
-            Style::new(),
-            check,
-            room,
-        ));
-        items.push(LineInfo {
-            row: row_idx,
-            height: 1,
-            path: std::path::PathBuf::new(),
-            kind: review::LineKind::Check {
-                quote: check_quote(check, "pending"),
-                url: check.url.clone(),
-            },
-            old: None,
-            new: None,
-            text: check.name.clone(),
-            edit: std::num::NonZeroUsize::MIN,
-        });
-    }
-    if passing.len() > 2 {
-        rows.push(Line::from(vec![
-            gutter(),
-            Span::styled(format!("✓ {} passing", passing.len()), success()),
-        ]));
-    } else {
-        for check in passing {
-            rows.push(check_line(
-                Span::styled("✓ ", success()),
-                dim(),
-                check,
-                room,
-            ));
-        }
-    }
-    if neutral.len() > 2 {
-        rows.push(Line::from(vec![
-            gutter(),
-            Span::styled(format!("· {} neutral", neutral.len()), dim()),
-        ]));
-    } else {
-        for check in neutral {
-            rows.push(check_line(Span::styled("· ", dim()), dim(), check, room));
-        }
-    }
+    append_review_threads(pc, room, rows, items);
 }
 
 fn failure_row(why: &str, room: usize) -> Line<'static> {
@@ -1078,246 +994,174 @@ fn append_review_threads(
             (None, false) => format!("Review @{}: {body_line}", thread.author),
             (None, true) => format!("Review @{}", thread.author),
         };
-        items.push(LineInfo {
-            row: start,
-            height,
-            path: thread.path.clone().unwrap_or_default(),
-            kind: review::LineKind::Thread {
-                quote,
-                url: thread.url.clone(),
-            },
-            old: None,
-            new: None,
-            text: body_line,
-            edit: thread
-                .line
-                .and_then(std::num::NonZeroUsize::new)
-                .unwrap_or(std::num::NonZeroUsize::MIN),
-        });
+        let kind = review::LineKind::Thread {
+            quote,
+            url: thread.url.clone(),
+        };
+        let path = thread.path.as_deref().unwrap_or(Path::new(""));
+        items.push(item((start, height), path, kind, &body_line));
     }
 }
 
-fn stack_pr_spans(pr: &BranchPullRequest) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(format!("  #{}", pr.pr.number), dim())];
-    match pr.state {
-        PullRequestState::Merged(_) => spans.push(Span::styled(" merged", dim())),
-        PullRequestState::Closed(_) => spans.push(Span::styled(" closed", dim())),
-        PullRequestState::Open(maturity) => {
-            match maturity {
-                Maturity::Draft => spans.push(Span::styled(" draft", dim())),
-                Maturity::Ready => spans.push(Span::styled(" open", dim())),
+const ARM: &str = " ─── ";
+
+/// Where `branch` sits, from the trunk through the one it lost, whose name
+/// has what became of it below. What doesn't fit is left out from the trunk.
+fn picture(lost: &Lost, branch: &BranchName, columns: usize) -> [Line<'static>; 2] {
+    let room = columns.saturating_sub(1);
+    let names = room.saturating_sub(ARM.width());
+    let on = truncate_end(
+        lost.on.as_str(),
+        names - branch.as_str().width().min(names / 2),
+    );
+    let branch = truncate_end(branch.as_str(), names - on.width());
+    let spare = names - on.width() - branch.width();
+    let under: Vec<_> = lost.under.iter().map(|n| format!("{n}{ARM}")).collect();
+    let lead = (0..=under.len())
+        .map(|left_out| {
+            let shown = under[left_out..].concat();
+            match left_out {
+                0 => shown,
+                _ => format!("…{ARM}{shown}"),
             }
-            match pr.checks {
-                Some(ChecksRollup::Passing) => spans.push(Span::styled(" pass", success())),
-                Some(ChecksRollup::Failing) => {
-                    spans.push(Span::styled(" fail", error().add_modifier(Modifier::BOLD)));
-                }
-                Some(ChecksRollup::Pending) => spans.push(Span::styled(" pending", warning())),
-                None => {}
-            }
-            match pr.review {
-                Some(ReviewDecision::ChangesRequested) => {
-                    spans.push(Span::styled(" changes", error()));
-                }
-                Some(ReviewDecision::Approved) => {
-                    spans.push(Span::styled(" approved", success()));
-                }
-                Some(ReviewDecision::ReviewRequired) | None => {}
-            }
+        })
+        .find(|lead| lead.width() <= spare)
+        .unwrap_or_default();
+    let became = format!(" {}{}", " ".repeat(lead.width()), lost.became());
+    [
+        Line::from(vec![
+            Span::styled(format!(" {lead}{on}{ARM}"), dim()),
+            Span::styled(branch, bold()),
+        ]),
+        Line::styled(became, dim()),
+    ]
+}
+
+fn sentences(lost: &Lost, compared: Option<&BranchName>, columns: usize) -> Vec<Line<'static>> {
+    let (glyph, indent) = if lost.is_wrong() {
+        (" ~ ", "   ")
+    } else {
+        (" ", " ")
+    };
+    let said = lost.said(compared);
+    let rows = said
+        .iter()
+        .flat_map(|said| wrap(said, columns.saturating_sub(indent.len())));
+    rows.enumerate()
+        .map(|(i, row)| {
+            let lead = Span::styled(if i == 0 { glyph } else { indent }, warning());
+            Line::from(vec![lead, Span::raw(row)])
+        })
+        .collect()
+}
+
+fn reason_row(reason: Reason) -> Line<'static> {
+    let checks = |count: Option<NonZeroUsize>, word| match count.map(NonZeroUsize::get) {
+        None => format!("checks {word}"),
+        Some(1) => format!("1 check {word}"),
+        Some(n) => format!("{n} checks {word}"),
+    };
+    let (glyph, style, said) = match reason {
+        Reason::Failing(count) => (" ! ", error(), checks(count, "failing")),
+        Reason::ChangesRequested => (" ! ", error(), "changes requested".to_string()),
+        Reason::ThreadsOpen(count) => {
+            let s = if count.get() == 1 { "" } else { "s" };
+            (" · ", dim(), format!("{count} thread{s} open"))
+        }
+        Reason::Running(count) => (" ~ ", warning(), checks(count, "running")),
+        Reason::Passing(count) => (" ✓ ", success(), checks(count, "passing")),
+        Reason::Approved => (" ✓ ", success(), "approved".to_string()),
+        Reason::ReviewRequired => (" · ", dim(), "review required".to_string()),
+    };
+    Line::from(vec![Span::styled(glyph, style), Span::raw(said)])
+}
+
+fn header_rows(
+    header: &BranchHeader<'_>,
+    base: Option<&BranchBase>,
+    columns: usize,
+) -> (Vec<Line<'static>>, Vec<LineInfo>) {
+    let (mut rows, mut items) = (Vec::new(), Vec::new());
+    let room = columns.saturating_sub(1).max(1);
+    let compared = base.map(BranchBase::branch);
+    let on_trunk = compared == header.branch;
+    let mut said = Vec::new();
+    if let Some((lost, branch)) = header.lost.zip(header.branch) {
+        said.extend(picture(lost, branch, columns));
+        said.push(Line::raw(""));
+        said.extend(sentences(lost, compared, columns));
+    }
+    match header.pull {
+        Pull::Open(pr, load) => said.extend(reasons(pr, load).into_iter().map(reason_row)),
+        Pull::None => said.extend(compared.filter(|_| !on_trunk).map(|base| {
+            Line::styled(
+                format!(" no pull request, so this is compared with {base}"),
+                dim(),
+            )
+        })),
+        Pull::Unknown | Pull::Ended(_) => {}
+    }
+    if let Pull::Open(pr, _) | Pull::Ended(pr) = header.pull {
+        let state = pr_state_span(pr.state);
+        let prefix = format!("#{}  ", pr.pr.number);
+        let title_room = room.saturating_sub(prefix.len() + state.width()).max(8);
+        let title = format!(" {prefix}{}", truncate_end(&pr.title, title_room));
+        rows.push(Line::from(vec![Span::styled(title, bold()), state]));
+        let url = truncate_end(pr.url.as_str(), room);
+        rows.push(Line::styled(format!(" {url}"), dim()));
+        let link = review::LineKind::Link(pr.url.clone());
+        items.push(item((0, 2), Path::new(""), link, ""));
+        if !said.is_empty() {
+            rows.push(Line::raw(""));
         }
     }
-    spans
-}
-
-fn append_stack_section(
-    stack: &[(OwnedBranch, Option<&BranchPullRequest>)],
-    rows: &mut Vec<Line<'static>>,
-    items: &mut Vec<LineInfo>,
-) {
-    if stack.is_empty() {
-        return;
+    rows.extend(said);
+    if let Pull::Open(_, Some(load)) = header.pull {
+        append_checks(load, room, &mut rows, &mut items);
     }
-    let gutter = || Span::raw(" ");
     if !rows.is_empty() {
         rows.push(Line::raw(""));
     }
-    rows.push(Line::from(vec![gutter(), Span::styled("Stack", dim())]));
-    for (b, pr) in stack {
-        let row_idx = rows.len();
-        let rail = if b.is_head {
-            Span::styled("● ", accent())
-        } else if b.work == Work::Finished {
-            Span::styled("· ", dim())
-        } else {
-            Span::styled("○ ", dim())
-        };
-        let mut spans = vec![
-            gutter(),
-            rail,
-            Span::styled(
-                b.name.as_str().to_string(),
-                if b.is_head { bold() } else { Style::new() },
-            ),
-        ];
-        if let Some(pr) = pr {
-            spans.extend(stack_pr_spans(pr));
-            items.push(LineInfo {
-                row: row_idx,
-                height: 1,
-                path: std::path::PathBuf::new(),
-                kind: review::LineKind::Link(pr.url.clone()),
-                old: None,
-                new: None,
-                text: String::new(),
-                edit: std::num::NonZeroUsize::MIN,
-            });
-        }
-        match b.standing.merged_parent() {
-            Some(MergedParent::Deleted(_)) => {
-                spans.push(Span::styled("  restack", warning()));
-            }
-            Some(MergedParent::Kept(_)) => spans.push(Span::styled("  parent merged", dim())),
-            None => {}
-        }
-        rows.push(Line::from(spans));
-    }
+    (rows, items)
 }
 
-fn append_merged_parent(
-    branch: &OwnedBranch,
-    pr: Option<&BranchPullRequest>,
-    rows: &mut Vec<Line<'static>>,
-    items: &mut Vec<LineInfo>,
-) {
-    let gutter = Span::raw(" ");
-    let parent = match branch.standing.merged_parent() {
-        Some(MergedParent::Deleted(parent)) => parent,
-        Some(MergedParent::Kept(parent)) => {
-            let said = Span::styled(format!("parent {parent} merged"), dim());
-            rows.push(Line::from(vec![gutter, said]));
-            return;
-        }
-        None => return,
-    };
-    let subject = match pr {
-        Some(pr) => format!("PR #{} ({})", pr.pr.number, branch.name),
-        None => format!("Branch {}", branch.name),
-    };
-    let (said, quote) = match branch.standing.base() {
-        Ok(onto) => (
-            format!("{parent} merged · restack onto {onto}"),
-            format!("{subject} needs restack onto {onto}, {parent} merged"),
-        ),
-        Err(why) => (
-            format!("{parent} merged · restack · {why}"),
-            format!("{subject} needs restack, {parent} merged, {why}"),
-        ),
-    };
-    items.push(LineInfo {
-        row: rows.len(),
-        height: 1,
-        path: std::path::PathBuf::new(),
-        kind: review::LineKind::Restack { quote },
+/// A row or more of a branch's page that the cursor goes to: its first row
+/// and how many it takes.
+fn item(
+    (row, height): (usize, usize),
+    path: &Path,
+    kind: review::LineKind,
+    text: &str,
+) -> LineInfo {
+    LineInfo {
+        row,
+        height,
+        path: path.to_path_buf(),
+        kind,
         old: None,
         new: None,
-        text: String::new(),
+        text: text.to_string(),
         edit: std::num::NonZeroUsize::MIN,
-    });
-    let said = Span::styled(said, warning().add_modifier(Modifier::BOLD));
-    rows.push(Line::from(vec![gutter, said]));
-}
-
-fn append_branch_header(
-    header: &BranchHeader<'_>,
-    columns: usize,
-    rows: &mut Vec<Line<'static>>,
-    items: &mut Vec<LineInfo>,
-) {
-    let gutter = || Span::raw(" ");
-    let room = columns.saturating_sub(1).max(1);
-    if let Some(pr) = header.pr {
-        let start = rows.len();
-        let state = pr_state_span(pr.state);
-        let review = pr.review.map(pr_review_span);
-        let tail_width = state.width() + review.as_ref().map_or(0, Span::width);
-        let prefix = format!("#{}  ", pr.pr.number);
-        let title_room = room.saturating_sub(prefix.len() + tail_width).max(8);
-        let mut line1 = vec![
-            gutter(),
-            Span::styled(
-                format!("{prefix}{}", truncate_end(&pr.title, title_room)),
-                bold(),
-            ),
-            state,
-        ];
-        if let Some(review) = review {
-            line1.push(review);
-        }
-        rows.push(Line::from(line1));
-        rows.push(Line::from(vec![
-            gutter(),
-            Span::styled(truncate_end(pr.url.as_str(), room), dim()),
-        ]));
-        items.push(LineInfo {
-            row: start,
-            height: 2,
-            path: std::path::PathBuf::new(),
-            kind: review::LineKind::Link(pr.url.clone()),
-            old: None,
-            new: None,
-            text: String::new(),
-            edit: std::num::NonZeroUsize::MIN,
-        });
-    }
-    if let Some(branch) = &header.branch {
-        append_merged_parent(branch, header.pr, rows, items);
-    }
-    append_stack_section(&header.stack, rows, items);
-    if let Some(pr) = header.pr
-        && (pr.state.is_open() || header.checks.is_some())
-        && let Some(load) = header.checks
-    {
-        append_checks(load, room, rows, items);
-    }
-    if !rows.is_empty() {
-        rows.push(Line::raw(""));
-        rows.push(Line::from(vec![
-            gutter(),
-            Span::styled("─".repeat(room.min(60)), dim()),
-        ]));
-        rows.push(Line::raw(""));
     }
 }
 
-/// A branch log as rows: any PR/CI or stack header, then its commits and
-/// the files not committed, each after a gutter for the cursor, and a line
-/// for each PR header, commit and file.
+/// A branch log as rows: what its pull request and what it is on say, then
+/// its commits and the files not committed, each after a gutter for the
+/// cursor, and a line for each that the cursor goes to.
 fn branch_rows(
     header: &BranchHeader<'_>,
     log: &BranchLog,
-    base: Option<&dyn std::fmt::Display>,
+    base: Option<&BranchBase>,
     behind: usize,
     columns: usize,
 ) -> (Vec<Line<'static>>, Vec<LineInfo>) {
     let gutter = || Span::raw(" ");
-    let mut rows: Vec<Line<'static>> = Vec::new();
-    let mut items: Vec<LineInfo> = Vec::new();
-    append_branch_header(header, columns, &mut rows, &mut items);
-    let item =
-        |row: usize, height: usize, path: &Path, kind: review::LineKind, text: &str| LineInfo {
-            row,
-            height,
-            path: path.to_path_buf(),
-            kind,
-            old: None,
-            new: None,
-            text: text.to_string(),
-            edit: std::num::NonZeroUsize::MIN,
-        };
+    let (mut rows, mut items) = header_rows(header, base, columns);
+    let base = base.map(|base| base_name(base, header.branch.map_or("", BranchName::as_str)));
     if log.commits.is_empty() && log.uncommitted.is_empty() {
-        rows.push(match base {
+        rows.push(match &base {
             Some(base) => Line::styled(format!(" nothing ahead of {base}"), dim()),
-            None => nothing_to_compare(),
+            None => nothing_to_compare(None),
         });
     }
     if !log.commits.is_empty() {
@@ -1330,8 +1174,7 @@ fn branch_rows(
             let room = columns.saturating_sub(hash.len() + 2);
             let cut = hard_wrap(&commit.subject, room);
             items.push(item(
-                rows.len(),
-                cut.len(),
+                (rows.len(), cut.len()),
                 Path::new(""),
                 review::LineKind::Commit(commit.sha.clone()),
                 &commit.subject,
@@ -1359,8 +1202,7 @@ fn branch_rows(
         for file in &log.uncommitted {
             let (code, path) = (status_code(file.state), &file.path);
             items.push(item(
-                rows.len(),
-                1,
+                (rows.len(), 1),
                 path,
                 review::LineKind::Entry(file.state),
                 &code,
@@ -1394,9 +1236,22 @@ fn status_code(state: FileState) -> String {
     }
 }
 
+/// Without its remote, unless `head` is its local branch.
+fn base_name(base: &BranchBase, head: &str) -> String {
+    if base.branch().as_str() == head {
+        base.to_string()
+    } else {
+        base.branch().to_string()
+    }
+}
+
 fn compared_title(compared: &Compared) -> String {
     match compared.base() {
-        Some(base) => format!("{} vs {base}", compared.head()),
+        Some(base) => format!(
+            "{} vs {}",
+            compared.head(),
+            base_name(base, compared.head())
+        ),
         None => format!("{} · no base", compared.head()),
     }
 }
@@ -1931,7 +1786,7 @@ fn size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use agent_core::ports::{Checks, HeadSince, Partial, Rest};
+    use agent_core::ports::{Checks, ChecksRollup, Partial, Rest, ReviewDecision};
     use agent_core::testing::{commit, sha};
 
     use super::*;
@@ -1990,34 +1845,15 @@ mod tests {
     }
 
     #[test]
+    fn a_base_names_its_remote_only_beside_its_own_local_branch() {
+        let base = crate::fixtures::origin_main();
+        assert_eq!(base_name(&base, "fix"), "main");
+        assert_eq!(base_name(&base, "main"), "origin/main");
+    }
+
+    #[test]
     fn a_size_reads_in_whole_units() {
         assert_eq!(size(48 * 1024), "48 KB");
-    }
-
-    /// `name` as it is listed when it is checked out, with no other branch
-    /// here.
-    fn owned(name: &str, pulls: &[BranchPullRequest]) -> OwnedBranch {
-        let head = name.parse().expect("parses");
-        let refs = crate::fixtures::refs([name]);
-        let tree = BranchTree::build(
-            Some(&head),
-            &[],
-            &refs,
-            &std::collections::HashSet::new(),
-            pulls,
-        );
-        match tree.branches().as_slice() {
-            [branch] => OwnedBranch::clone(branch),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    fn pull(branch: &str, base: &str, state: PullRequestState) -> BranchPullRequest {
-        test_pr(1, branch, base, state, None, None, "Change")
-    }
-
-    fn merged(branch: &str, base: &str) -> BranchPullRequest {
-        pull(branch, base, crate::fixtures::MERGED)
     }
 
     fn test_pr(
@@ -2122,67 +1958,60 @@ mod tests {
         }
     }
 
-    #[test]
-    fn branch_inspector_renders_pr_header_restack_warning_and_sorted_collapsed_checks() {
-        let pr = test_pr(
-            42,
-            "feat-x",
-            "base-b",
-            PullRequestState::Open(Maturity::Ready),
-            Some(ChecksRollup::Failing),
-            Some(ReviewDecision::Approved),
-            "Add branch inspector",
-        );
-        let checks = sample_pull_checks();
+    fn drawn(pr: &BranchPullRequest, load: &ChecksLoad) -> (String, Vec<LineInfo>) {
         let header = BranchHeader {
-            pr: Some(&pr),
-            branch: Some(owned("feat-x", &[merged("base-b", "main"), pr.clone()])),
-            stack: Vec::new(),
-            checks: Some(&checks),
+            branch: Some(&pr.head.branch),
+            pull: Pull::Open(pr, Some(load)),
+            lost: None,
+            unsaid: None,
         };
         let log = BranchLog {
             commits: vec![commit("abc1234", "Wire up inspector")],
             uncommitted: Vec::new(),
         };
-        let (rows, items) = branch_rows(&header, &log, None, 0, 80);
-        let text = row_texts(&rows);
-        let joined = text.join("\n");
+        let base = crate::fixtures::origin_main();
+        let (rows, items) = branch_rows(&header, &log, Some(&base), 0, 80);
+        (row_texts(&rows).join("\n"), items)
+    }
 
-        for glyph in ['≡', '»', '◌', '⊘', '↳', '↻'] {
-            assert!(!joined.contains(glyph), "cryptic glyph {glyph}");
-        }
-        assert!(!joined.contains("↑!"), "{joined}");
-        for expected in [
-            "#42  Add branch inspector  open  approved",
-            "https://github.com/acme/demo/pull/42",
-            "base-b merged · restack onto origin/main",
-            "Checks (5 of 7 shown)",
-            "Review threads (1 unresolved) · 2 of 5 read\n gh timed out\n",
-            "src/auth.rs:42  @alice",
-            "Should check token expiry here",
-            "Commits (1)",
-        ] {
-            assert!(joined.contains(expected), "missing {expected}:\n{joined}");
-        }
-        assert!(joined.contains("─".repeat(60).as_str()), "{joined}");
-        let fail_pos = text
-            .iter()
-            .position(|l| l.contains("! unit-tests"))
-            .unwrap();
-        let pend_pos = text
-            .iter()
-            .position(|l| l.contains("~ deploy-preview"))
-            .unwrap();
-        let pass_pos = text.iter().position(|l| l.contains("✓ 3 passing")).unwrap();
-        assert!(fail_pos < pend_pos && pend_pos < pass_pos, "{joined}");
-        assert!(!joined.contains("lint") && !joined.contains("fmt"));
-        assert!(!joined.contains("Already fixed"));
+    #[test]
+    fn a_branch_says_why_it_has_its_mark_then_what_needs_work() {
+        let pr = test_pr(
+            42,
+            "feat-x",
+            "main",
+            PullRequestState::Open(Maturity::Ready),
+            Some(ChecksRollup::Failing),
+            Some(ReviewDecision::ChangesRequested),
+            "Add branch inspector",
+        );
+        let (shown, items) = drawn(&pr, &sample_pull_checks());
+        assert_eq!(
+            shown,
+            " #42  Add branch inspector  open
+ https://github.com/acme/demo/pull/42
+
+ ! 1 check failing
+ ! changes requested
+ · 1 thread open
+ ~ 1 check running
+
+ Checks (5 of 7 read)
+ ! unit-tests  2 failed
+ ~ deploy-preview  building image
+
+ Review threads (1 unresolved) · 2 of 5 read
+ gh timed out
+ src/auth.rs:42  @alice
+   Should check token expiry here
+
+ Commits (1)
+ abc1234 Wire up inspector
+"
+        );
 
         let expected_kinds = [
             review::LineKind::Link(pr.url.clone()),
-            review::LineKind::Restack {
-                quote: "PR #42 (feat-x) needs restack onto origin/main, base-b merged".into(),
-            },
             review::LineKind::Check {
                 quote: "CI `unit-tests` (fail): 2 failed".into(),
                 url: Some(crate::fixtures::link("https://ci.example/runs/99")),
@@ -2204,153 +2033,40 @@ mod tests {
     }
 
     #[test]
-    fn a_merged_parent_that_is_still_there_is_said_and_asks_for_nothing() {
-        let kept = PullRequestState::Merged(HeadSince::Unmoved);
-        let open = PullRequestState::Open(Maturity::Ready);
-        let pulls = [pull("develop", "main", kept), pull("fix", "develop", open)];
-        let branch = owned("fix", &pulls);
-        let header = BranchHeader {
-            branch: Some(branch.clone()),
-            stack: vec![(branch, None)],
-            ..BranchHeader::default()
+    fn a_branch_with_nothing_wrong_says_so_from_the_checks_that_were_read() {
+        let pr = |checks, review| {
+            let open = PullRequestState::Open(Maturity::Ready);
+            test_pr(11, "stack-2", "main", open, checks, review, "Part 2")
         };
-        let (rows, items) = branch_rows(&header, &BranchLog::default(), None, 0, 80);
-        let shown = row_texts(&rows).join("\n");
-        assert!(shown.contains("parent develop merged"), "{shown}");
-        assert!(shown.contains("fix  parent merged"), "{shown}");
-        assert!(!shown.contains("restack"), "{shown}");
-        assert!(items.is_empty(), "{items:?}");
-    }
-
-    #[test]
-    fn a_restack_with_nothing_fetched_to_go_onto_says_what_isnt() {
-        let open = PullRequestState::Open(Maturity::Ready);
-        let pulls = [pull("top", "mid", open), merged("mid", "develop")];
-        let header = BranchHeader {
-            branch: Some(owned("top", &pulls)),
-            ..BranchHeader::default()
+        let passes = pr(Some(ChecksRollup::Passing), Some(ReviewDecision::Approved));
+        let asking = ChecksLoad::Asking {
+            ticket: crate::fixtures::model("/src/demo").ticket(),
+            last: None,
         };
-        let (rows, items) = branch_rows(&header, &BranchLog::default(), None, 0, 80);
-        let shown = row_texts(&rows).join("\n");
-        assert!(
-            shown.contains("mid merged · restack · develop not fetched"),
-            "{shown}"
-        );
-        assert_eq!(
-            items[0].kind,
-            review::LineKind::Restack {
-                quote: "Branch top needs restack, mid merged, develop not fetched".into()
-            }
-        );
-    }
-
-    #[test]
-    fn a_branch_pushed_to_since_it_was_merged_is_drawn_as_open_work() {
-        let state = |since| PullRequestState::Merged(since);
-        for (state, rail) in [
-            (state(HeadSince::Moved), " ○ develop"),
-            (state(HeadSince::Unmoved), " · develop"),
-            (state(HeadSince::Gone), " · develop"),
-            (PullRequestState::Closed(HeadSince::Unmoved), " · develop"),
-        ] {
-            let pr = test_pr(1, "develop", "main", state, None, None, "Release");
-            let branch = OwnedBranch {
-                is_head: false,
-                ..owned("develop", std::slice::from_ref(&pr))
-            };
-            let header = BranchHeader {
-                stack: vec![(branch, Some(&pr))],
-                ..BranchHeader::default()
-            };
-            let (rows, _) = branch_rows(&header, &BranchLog::default(), None, 0, 80);
-            let shown = row_texts(&rows).join("\n");
-            assert!(shown.contains(rail), "{state:?}:\n{shown}");
-        }
-    }
-
-    #[test]
-    fn branch_inspector_renders_stack_overview_and_loading_checks() {
-        let pr1 = test_pr(
-            10,
-            "stack-1",
-            "main",
-            crate::fixtures::MERGED,
-            None,
-            None,
-            "Part 1",
-        );
-        let pr2 = test_pr(
-            11,
-            "stack-2",
-            "stack-1",
-            PullRequestState::Open(Maturity::Ready),
-            Some(ChecksRollup::Pending),
-            Some(ReviewDecision::ChangesRequested),
-            "Part 2",
-        );
-        let header = BranchHeader {
-            pr: None,
-            branch: None,
-            stack: vec![
-                (
-                    OwnedBranch {
-                        is_head: false,
-                        ..owned("stack-1", std::slice::from_ref(&pr1))
-                    },
-                    Some(&pr1),
-                ),
-                (owned("stack-2", &[pr1.clone(), pr2.clone()]), Some(&pr2)),
-            ],
-            checks: None,
+        let (shown, _) = drawn(&passes, &asking);
+        assert!(shown.contains("\n\n ✓ checks passing\n ✓ approved\n\n loading checks…\n"));
+        let read = ChecksLoad::Loaded {
+            at: std::time::Instant::now(),
+            result: Ok(PullChecks {
+                checks: Checks {
+                    left_out: 0,
+                    read: vec![
+                        test_check("lint", CheckState::Passing, None),
+                        test_check("fmt", CheckState::Neutral, None),
+                    ],
+                },
+                threads: Partial::whole(Vec::new()),
+            }),
         };
-        let log = BranchLog {
-            commits: vec![commit("def5678", "Stack tip")],
-            uncommitted: Vec::new(),
-        };
-        let (rows, items) = branch_rows(&header, &log, None, 0, 80);
-        let text = row_texts(&rows);
-        let joined = text.join("\n");
-        assert!(joined.contains(" · stack-1  #10 merged"), "{joined}");
-        assert!(!joined.contains('»'), "{joined}");
-        assert!(
-            joined.contains(" ● stack-2  #11 open pending changes  restack"),
-            "{joined}"
-        );
-        let row1 = text.iter().find(|l| l.contains("stack-1")).unwrap();
-        let row2 = text.iter().find(|l| l.contains("stack-2")).unwrap();
-        assert_eq!(
-            row1.find("stack-1").map(|i| row1[..i].chars().count()),
-            row2.find("stack-2").map(|i| row2[..i].chars().count()),
-            "flat-rail stack must not staircase-indent:\n{joined}"
-        );
-        assert_eq!(items.len(), 3, "2 stack branch links + 1 commit");
-        assert_eq!(items[0].kind, review::LineKind::Link(pr1.url.clone()));
-        assert_eq!(items[1].kind, review::LineKind::Link(pr2.url.clone()));
-        assert_eq!(items[2].kind, review::LineKind::Commit(sha("def5678")));
-
-        let asking = ChecksLoad::Asking;
-        let single = BranchHeader {
-            pr: Some(&pr2),
-            branch: None,
-            stack: Vec::new(),
-            checks: Some(&asking),
-        };
-        let (rows, _) = branch_rows(&single, &log, None, 0, 80);
-        assert!(row_texts(&rows).join("\n").contains("loading checks…"));
+        let (shown, _) = drawn(&passes, &read);
+        assert!(shown.contains("\n\n ✓ 2 checks passing\n ✓ approved\n\n Commits"));
 
         let failed = ChecksLoad::Loaded {
             at: std::time::Instant::now(),
             result: Err(Cause::message("gh failed".into())),
         };
-        let single_err = BranchHeader {
-            pr: Some(&pr2),
-            branch: None,
-            stack: Vec::new(),
-            checks: Some(&failed),
-        };
-        let (rows, _) = branch_rows(&single_err, &log, None, 0, 80);
-        let err_text = row_texts(&rows).join("\n");
-        assert!(!err_text.contains("checks unavailable"), "{err_text}");
-        assert!(!err_text.contains("Checks"), "{err_text}");
+        let waits = pr(None, Some(ReviewDecision::ReviewRequired));
+        let (shown, _) = drawn(&waits, &failed);
+        assert!(shown.contains("/pull/11\n\n · review required\n\n Commits"));
     }
 }

@@ -24,7 +24,7 @@ use agent_core::ops::{
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
     ActivityDetail, Change, CheckState, ClientId, Edit, FileState, Listing, LocalBranch, Log,
-    Observation, Probe, PullCheck, PullChecks, ReadTo, TitleRead, TranscriptStamp, Unlisted,
+    Observation, Probe, PullChecks, ReadTo, TitleRead, TranscriptStamp, Unlisted,
 };
 use agent_core::revision::{Commit, DiffRange};
 use agent_core::several::Several;
@@ -60,7 +60,9 @@ use crate::switcher::{
     self, PULLS_REFRESH, PULLS_STALE_ON_OPEN, PullAsk, SwitchRow, Switcher, Unavailable,
 };
 use crate::touched::Baseline;
-use crate::track::{Compose, Found, ImagePaste, Probed, Seen, Starting, TitleReading, Titled};
+use crate::track::{
+    Compose, Content, Found, ImagePaste, Probed, Seen, Starting, TitleReading, Titled,
+};
 use crate::tree::ChangesView;
 use crate::typed::{Columns, Message};
 use crate::view::display_path;
@@ -229,6 +231,7 @@ pub enum Effect {
     ReadPullChecks {
         repo: RepoRoot,
         pr: PullRequest,
+        ticket: Ticket,
     },
     /// Read committed file changes in a ref range or single commit for an agent.
     ReadRangeChanges {
@@ -402,10 +405,12 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         Msg::DefaultHarnessSet { ticket, result } => on_default_harness_set(m, ticket, result),
         Msg::NameSuggested { edit, name } => in_form(m, |form| form.model_named(edit, name)),
         Msg::PullRequestBranch { ticket, result } => on_pull_request_branch(m, ticket, result),
-        Msg::PullRequests { repo, result } => on_pull_requests(m, repo, result),
+        Msg::PullRequests { repo, result } => on_pull_requests(m, &repo, result),
         Msg::RepoRefs { repo, result } => no_effect(|| on_repo_refs(m, &repo, result)),
         Msg::LinkOpened { link, result } => no_effect(|| on_link_opened(m, &link, result)),
-        Msg::PullChecks { pr, result } => no_effect(|| on_pull_checks(m, pr, result)),
+        Msg::PullChecks { pr, ticket, result } => {
+            no_effect(|| on_pull_checks(m, pr, ticket, result))
+        }
         Msg::RangeChanges {
             name,
             range,
@@ -749,22 +754,26 @@ fn write(
     change: impl FnOnce(&mut Message, Option<Columns>),
 ) -> Option<()> {
     let room = crate::view::talk_room(m.size);
-    let (text, failed) = match to {
+    let change = |text: &mut Message| {
+        let changed = text.changed_by(|text| change(text, room.map(|r| r.columns)));
+        if let Some(room) = room {
+            text.reveal(room);
+        }
+        changed
+    };
+    match to {
         Recipient::Agent(name) => match m.tracked_mut(name)?.compose.as_mut()? {
-            Compose::Editing { text, .. } => (text, None),
+            Compose::Editing(content) => content.edit(change),
             Compose::Sending { .. } => return None,
         },
         Recipient::NoRepo => match &mut m.errand {
-            Errand::Editing { text, failed, .. } => (text, Some(failed)),
+            Errand::Editing { text, failed, .. } => {
+                if change(text) {
+                    *failed = None;
+                }
+            }
             Errand::Starting { .. } => return None,
         },
-    };
-    let changed = text.changed_by(|text| change(text, room.map(|r| r.columns)));
-    if let Some(failed) = failed.filter(|_| changed) {
-        *failed = None;
-    }
-    if let Some(room) = room {
-        text.reveal(room);
     }
     Some(())
 }
@@ -2658,7 +2667,11 @@ fn open_comment(m: &mut Model) {
 fn branch_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
     if !matches!(
         m.hover(),
-        Some(crate::document::Hover::Branch(_) | crate::document::Hover::RangeBranch(_))
+        Some(
+            crate::document::Hover::Branch(_)
+                | crate::document::Hover::RangeBranch(_)
+                | crate::document::Hover::Unbased(..)
+        )
     ) {
         return None;
     }
@@ -2692,7 +2705,6 @@ fn branch_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
                     state: *state,
                 },
                 crate::review::LineKind::Link(_)
-                | crate::review::LineKind::Restack { .. }
                 | crate::review::LineKind::Check { .. }
                 | crate::review::LineKind::Thread { .. }
                 | crate::review::LineKind::Header
@@ -2707,7 +2719,6 @@ fn branch_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
             let line = lines.get(at)?;
             let text = match &line.kind {
                 crate::review::LineKind::Link(url) => url.to_string(),
-                crate::review::LineKind::Restack { quote } => quote.clone(),
                 crate::review::LineKind::Check { quote, url }
                 | crate::review::LineKind::Thread { quote, url } => url
                     .as_ref()
@@ -3048,14 +3059,6 @@ fn key_step(
     Some(Step::Moved { to: to_key, motion })
 }
 
-/// `s` on a log entry: the send box quoting it. `None` leaves the key to
-/// the plain send.
-fn reply_to_entry(m: &mut Model) -> Option<Vec<Effect>> {
-    let ReplyTo { to, quote } = m.reply.clone()?;
-    open_talk(m, &to, Some(quote));
-    Some(Vec::new())
-}
-
 /// Opens the log as Markdown at its entry number `at`.
 fn edit_log(
     source: &crate::log::Source<'_>,
@@ -3138,9 +3141,6 @@ fn on_document_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
         m.changes_drill = spot.drill.take().map(|b| *b);
         m.panel = spot.panel();
         return Some(Vec::new());
-    }
-    if code == KeyCode::Char('s') {
-        return reply_to_entry(m);
     }
     if let Some(effects) = read_log(m, code)
         .or_else(|| diff_key(m, code))
@@ -3679,7 +3679,9 @@ fn overlay_key(m: &mut Model, key: &KeyEvent, selected: Option<&Entry>) -> Optio
         KeyCode::Char('N') => m.overlay = Overlay::Talk(Recipient::NoRepo),
         KeyCode::Char('c') if !m.main_focused() => open_form(m, FormKind::Checkout),
         KeyCode::Char('s') => {
-            if let Some(entry) = selected {
+            if let Some(ReplyTo { to, content }) = m.reply.clone() {
+                open_talk(m, &to, Some(content));
+            } else if let Some(entry) = selected {
                 open_talk(m, entry.name(), None);
             }
         }
@@ -3987,11 +3989,7 @@ enum Opened {
 
 /// Opens the message box for `name`, showing what was left in it, or says
 /// why it can't be messaged and returns `None`.
-fn open_talk(
-    m: &mut Model,
-    name: &SessionName,
-    quote: Option<crate::log::Quote>,
-) -> Option<Opened> {
+fn open_talk(m: &mut Model, name: &SessionName, with: Option<Content>) -> Option<Opened> {
     let entry = m.snapshot().and_then(|s| s.entry(name)).map(|(_, e)| e)?;
     let to = match m.reachable(entry) {
         Ok(to) => to.name().clone(),
@@ -4002,17 +4000,14 @@ fn open_talk(
     };
     let opened = match &mut m.track(&to).compose {
         Some(Compose::Sending { .. }) => Opened::Sending,
-        Some(Compose::Editing { quote: kept, .. }) => {
-            if quote.is_some() {
-                *kept = quote;
+        Some(Compose::Editing(kept)) => {
+            if let Some(new) = with {
+                kept.reopen(new);
             }
             Opened::Editing
         }
         none @ None => {
-            *none = Some(Compose::Editing {
-                quote,
-                text: Message::default(),
-            });
+            *none = Some(Compose::Editing(with.unwrap_or_default()));
             Opened::Editing
         }
     };
@@ -4074,12 +4069,12 @@ fn unsendable(why: InvalidPrompt) -> String {
 /// Types the message now, or refuses and keeps the box open with its text.
 fn talk(m: &mut Model, to: SessionName) -> Vec<Effect> {
     let draft = m.draft(&to).to_vec();
-    let Some(Compose::Editing { quote, text }) = m.tracked(&to).and_then(|t| t.compose.as_ref())
-    else {
+    let Some(Compose::Editing(content)) = m.tracked(&to).and_then(|t| t.compose.as_ref()) else {
         return Vec::new();
     };
+    let text = content.text();
     // A quote alone would send a message that says nothing, so it goes only with typed text.
-    let typed = match quote {
+    let typed = match content.quote() {
         Some(quote) if !text.is_blank() => quote.before(text.as_str()),
         _ => text.as_str().to_string(),
     };
@@ -4103,10 +4098,9 @@ fn talk(m: &mut Model, to: SessionName) -> Vec<Effect> {
     let ticket = m.ticket();
     let tracked = m.track(&to);
     tracked.draft.clear();
-    if let Some(Compose::Editing { quote, text }) = tracked.compose.take() {
+    if let Some(Compose::Editing(content)) = tracked.compose.take() {
         tracked.compose = Some(Compose::Sending {
-            quote,
-            text,
+            content,
             comments: draft,
             ticket,
         });
@@ -4170,10 +4164,7 @@ fn on_sent(m: &mut Model, to: &SessionName, ticket: Ticket, result: Result<(), S
     let answered =
         |c: &mut Compose| matches!(c, Compose::Sending { ticket: t, .. } if *t == ticket);
     let Some(Compose::Sending {
-        quote,
-        text,
-        comments,
-        ..
+        content, comments, ..
     }) = tracked.compose.take_if(answered)
     else {
         return;
@@ -4190,7 +4181,7 @@ fn on_sent(m: &mut Model, to: &SessionName, ticket: Ticket, result: Result<(), S
         }
         Err(e) => {
             tracked.draft.splice(0..0, comments);
-            tracked.compose = Some(Compose::Editing { quote, text });
+            tracked.compose = Some(Compose::Editing(content));
             match e {
                 SendError::Held(hold) => {
                     m.info(format!("{} · not sent, s to edit", hold.says(&called)));
@@ -4875,11 +4866,13 @@ fn on_talk_key(m: &mut Model, to: Recipient, key: &KeyEvent) -> Vec<Effect> {
     };
     match (key.code, &to) {
         (KeyCode::Esc, _) => {
-            if text.is_blank() {
-                match to {
-                    Recipient::Agent(name) => m.track(&name).compose = None,
-                    Recipient::NoRepo => m.errand = Errand::default(),
+            match to {
+                Recipient::Agent(name) => {
+                    let compose = &mut m.track(&name).compose;
+                    compose.take_if(|c| !c.holds_work());
                 }
+                Recipient::NoRepo if text.is_blank() => m.errand = Errand::default(),
+                Recipient::NoRepo => {}
             }
             return Vec::new();
         }
@@ -4908,7 +4901,9 @@ fn on_talk_key(m: &mut Model, to: Recipient, key: &KeyEvent) -> Vec<Effect> {
             return vec![Effect::EditMessage { to, text }];
         }
         (KeyCode::Backspace, Recipient::Agent(name)) if text.is_empty() => {
-            if let Some(Compose::Editing { quote, .. }) = &mut m.track(name).compose {
+            if let Some(Compose::Editing(Content::Written { quote, .. })) =
+                &mut m.track(name).compose
+            {
                 *quote = None;
             }
         }
@@ -5100,7 +5095,16 @@ fn on_link_opened(m: &mut Model, link: &WebLink, result: Result<(), Cause>) {
 const PULL_CHECKS_PENDING_TTL: Duration = Duration::from_secs(30);
 const PULL_CHECKS_ERROR_TTL: Duration = Duration::from_secs(15);
 
-fn on_pull_checks(m: &mut Model, pr: PullRequest, result: Result<PullChecks, Cause>) {
+fn on_pull_checks(
+    m: &mut Model,
+    pr: PullRequest,
+    ticket: Ticket,
+    result: Result<PullChecks, Cause>,
+) {
+    let load = m.pull_checks.get(&pr);
+    if !matches!(load, Some(ChecksLoad::Asking { ticket: asked, .. }) if *asked == ticket) {
+        return;
+    }
     m.pull_checks.insert(
         pr,
         ChecksLoad::Loaded {
@@ -5157,48 +5161,69 @@ fn request_branch_log(m: &mut Model) -> Option<Effect> {
     })
 }
 
+/// The pull request of the hovered branch.
+fn hovered_pull(m: &Model) -> Option<(RepoRoot, PullRequest)> {
+    use crate::document::Hover;
+
+    if !m.pulls.is_enabled() {
+        return None;
+    }
+    let (name, branch) = match m.hover()? {
+        Hover::RangeBranch(key) => (key.agent, Some(key.range.head)),
+        Hover::Branch(key) => (key.name, None),
+        Hover::Unbased(name, branch, _) => (name, Some(branch)),
+        Hover::Diff(_)
+        | Hover::Folder(_)
+        | Hover::Commit(_)
+        | Hover::RangeDiff(_)
+        | Hover::Missing(..)
+        | Hover::Finished(_)
+        | Hover::Activity(_)
+        | Hover::Subagent(..)
+        | Hover::Command(..)
+        | Hover::Repo(_) => return None,
+    };
+    let (repo, entry) = m.snapshot()?.entry(&name)?;
+    let repo = repo.key().root()?.clone();
+    let branch = branch.as_ref().or_else(|| entry.head()?.branch())?;
+    let pr = m.pulls.for_branch(&repo, branch)?.pr.clone();
+    m.pulls.unlisted(&repo).is_none().then_some((repo, pr))
+}
+
+fn has_pending(pc: &PullChecks) -> bool {
+    let mut checks = pc.checks.read.iter();
+    checks.any(|c| c.state == CheckState::Pending)
+}
+
 /// Requests individual CI checks when the hovered branch has a PR not yet in
 /// `m.pull_checks`, or whose previous load failed, in part or whole, or had
 /// pending checks and has gone stale.
 fn request_pull_checks(m: &mut Model) -> Option<Effect> {
-    if !m.pulls.is_enabled() {
-        return None;
-    }
-    let (repo, pr) = match m.hover()? {
-        crate::document::Hover::RangeBranch(key) => (key.repo, key.pr?),
-        crate::document::Hover::Branch(key) => {
-            let (repo, entry) = m.snapshot()?.entry(&key.name)?;
-            let root = repo.key().root()?.clone();
-            let branch = entry.head()?.branch()?;
-            let pr = m.pulls.for_branch(&root, branch)?.pr.clone();
-            (root, pr)
-        }
-        _ => return None,
-    };
-    if m.pulls.unlisted(&repo).is_some() {
-        return None;
-    }
+    let (repo, pr) = hovered_pull(m)?;
     let now = m.clock.mono();
     let needs_fetch = match m.pull_checks.get(&pr) {
         None => true,
-        Some(ChecksLoad::Asking) => false,
+        Some(ChecksLoad::Asking { .. }) => false,
         Some(ChecksLoad::Loaded { at, result }) => match result {
             Err(_) => now.saturating_duration_since(*at) >= PULL_CHECKS_ERROR_TTL,
             Ok(pc) => {
                 let age = now.saturating_duration_since(*at);
                 let failed = pc.threads.failure().is_some();
-                let pending = |c: &PullCheck| c.state == CheckState::Pending;
                 (failed && age >= PULL_CHECKS_ERROR_TTL)
-                    || (age >= PULL_CHECKS_PENDING_TTL && pc.checks.read.iter().any(pending))
+                    || (age >= PULL_CHECKS_PENDING_TTL && has_pending(pc))
             }
         },
     };
-    if !needs_fetch {
-        return None;
-    }
-    m.pull_checks.insert(pr.clone(), ChecksLoad::Asking);
+    needs_fetch.then(|| ask_pull_checks(m, repo, pr))
+}
+
+fn ask_pull_checks(m: &mut Model, repo: RepoRoot, pr: PullRequest) -> Effect {
+    let ticket = m.ticket();
+    let last = m.pull_checks.get(&pr).and_then(ChecksLoad::read).cloned();
+    m.pull_checks
+        .insert(pr.clone(), ChecksLoad::Asking { ticket, last });
     m.docs.invalidate_layout();
-    Some(Effect::ReadPullChecks { repo, pr })
+    Effect::ReadPullChecks { repo, pr, ticket }
 }
 
 /// Asks for the pull requests of the branches each repo's agents are on,
@@ -5225,7 +5250,10 @@ fn list_pull_requests(m: &mut Model, max_age: Duration) -> Vec<Effect> {
             let refs = m.repo_refs(&repo).into_iter();
             let local = refs.flat_map(|refs| refs.branches.local.iter().map(LocalBranch::name));
             let mut seen = HashSet::new();
-            let agents_first = heads.chain(created).chain(local);
+            let agents_first = heads.collect::<BTreeSet<_>>().into_iter();
+            let agents_first = agents_first
+                .chain(created.collect::<BTreeSet<_>>())
+                .chain(local.collect::<BTreeSet<_>>());
             let branches: Vec<&BranchName> = agents_first
                 .filter(|branch| seen.insert(*branch))
                 .take(MAX_PR_BRANCHES)
@@ -5269,11 +5297,32 @@ fn with_bases(m: &Model, repo: &RepoRoot, branches: &[&BranchName]) -> BTreeSet<
 
 fn on_pull_requests(
     m: &mut Model,
-    repo: RepoRoot,
+    repo: &RepoRoot,
     result: Result<Vec<agent_core::ports::BranchPullRequest>, Unavailable>,
 ) -> Vec<Effect> {
     let name = repo.name().into_owned();
-    if let Some(failed) = m.pulls.answered(repo, m.clock.mono(), result)
+    let before = m.pulls.all_for_repo(repo);
+    let answered = result.is_ok();
+    let failed = m.pulls.answered(repo.clone(), m.clock.mono(), result);
+    let hovered = hovered_pull(m).map(|(_, pr)| pr);
+    let mut asks = Vec::new();
+    for pr in m.pulls.all_for_repo(repo).iter().filter(|_| answered) {
+        let was = before.iter().find(|b| b.pr == pr.pr);
+        let changed =
+            was.is_some_and(|was| (&was.head_sha, was.checks) != (&pr.head_sha, pr.checks));
+        let load = m.pull_checks.get(&pr.pr);
+        let pending =
+            matches!(load, Some(ChecksLoad::Loaded { result: Ok(pc), .. }) if has_pending(pc));
+        if !changed && !pending {
+            continue;
+        }
+        if hovered.as_ref() == Some(&pr.pr) {
+            asks.push(ask_pull_checks(m, repo.clone(), pr.pr.clone()));
+        } else {
+            m.pull_checks.remove(&pr.pr);
+        }
+    }
+    if let Some(failed) = failed
         && !matches!(
             failed.kind,
             Unlisted::NoTool | Unlisted::NotHosted | Unlisted::Unauthenticated
@@ -5285,7 +5334,7 @@ fn on_pull_requests(
         ));
     }
     m.docs.invalidate_layout();
-    Vec::new()
+    asks
 }
 
 /// GitHub answered the lookup `ticket` asked, for the switcher or the form,
@@ -10695,20 +10744,157 @@ mod tests {
                 malformed: 0,
                 rest: rest.clone(),
             };
-            let loaded = Msg::PullChecks {
-                pr,
-                result: Ok(PullChecks {
-                    checks: Checks::default(),
-                    threads,
-                }),
-            };
-            update(&mut m, loaded);
+            let result = Ok(PullChecks {
+                checks: Checks::default(),
+                threads,
+            });
+            let at = m.clock.mono();
+            m.pull_checks.insert(pr, ChecksLoad::Loaded { at, result });
             let early = m.clock.after(PULL_CHECKS_ERROR_TTL / 2);
             m.clock = early;
             assert!(request_pull_checks(&mut m).is_none(), "{rest:?}");
             m.clock = m.clock.after(PULL_CHECKS_ERROR_TTL);
             assert_eq!(request_pull_checks(&mut m).is_some(), again, "{rest:?}");
         }
+    }
+
+    fn checks_of(state: CheckState) -> PullChecks {
+        PullChecks {
+            checks: agent_core::ports::Checks {
+                read: vec![agent_core::ports::PullCheck {
+                    name: "unit-tests".into(),
+                    state,
+                    url: None,
+                    summary: None,
+                }],
+                left_out: 0,
+            },
+            threads: agent_core::ports::Partial::default(),
+        }
+    }
+
+    fn list_again(
+        m: &mut Model,
+        root: &RepoRoot,
+        change: impl Fn(&mut agent_core::ports::BranchPullRequest),
+    ) -> Vec<Effect> {
+        let mut found = m.pulls.all_for_repo(root).to_vec();
+        let ask = crate::switcher::PullAsk {
+            repo: root.clone(),
+            branches: found.iter().map(|p| p.head.branch.clone()).collect(),
+        };
+        let _ = m.pulls.due([ask], m.clock.mono(), Duration::ZERO);
+        found.iter_mut().for_each(change);
+        on_pull_requests(m, root, Ok(found))
+    }
+
+    #[test]
+    fn checks_that_were_read_go_once_the_forge_says_something_else_or_they_were_pending() {
+        use agent_core::ports::{BranchPullRequest, ChecksRollup};
+
+        let same: fn(&mut BranchPullRequest) = |_| {};
+        for (what, state, change, kept) in [
+            ("nothing", CheckState::Passing, same, true),
+            (
+                "the rollup",
+                CheckState::Passing,
+                |pr| pr.checks = Some(ChecksRollup::Failing),
+                false,
+            ),
+            (
+                "the head",
+                CheckState::Passing,
+                |pr| pr.head_sha = agent_core::testing::sha("b2"),
+                false,
+            ),
+            ("nothing", CheckState::Pending, same, false),
+        ] {
+            let mut m = stacked_branch_fixture();
+            let (repo, _) = m.selected().expect("selected");
+            let root = repo.key().root().expect("repo root").clone();
+            let pr = m.pulls.all_for_repo(&root)[0].pr.clone();
+            let (at, result) = (m.clock.mono(), Ok(checks_of(state)));
+            m.pull_checks
+                .insert(pr.clone(), ChecksLoad::Loaded { at, result });
+            list_again(&mut m, &root, change);
+            let has = m.pull_checks.contains_key(&pr);
+            assert_eq!(has, kept, "{what} changed, {state:?}");
+        }
+    }
+
+    #[test]
+    fn checks_are_taken_only_from_the_ask_that_is_still_waited_for() {
+        let mut m = stacked_branch_fixture();
+        let (repo, _) = m.selected().expect("selected");
+        let root = repo.key().root().expect("repo root").clone();
+        let pr = m.pulls.all_for_repo(&root)[0].pr.clone();
+        let ask = |m: &mut Model| match ask_pull_checks(m, root.clone(), pr.clone()) {
+            Effect::ReadPullChecks { ticket, .. } => ticket,
+            _ => panic!("the checks are read"),
+        };
+        let answer = |m: &mut Model, ticket, state| {
+            let (pr, result) = (pr.clone(), Ok(checks_of(state)));
+            update(m, Msg::PullChecks { pr, ticket, result });
+        };
+        let dropped = ask(&mut m);
+        list_again(&mut m, &root, |pr| {
+            pr.head_sha = agent_core::testing::sha("b2");
+        });
+        answer(&mut m, dropped, CheckState::Failing);
+        assert_eq!(m.pull_checks.get(&pr), None);
+
+        let wanted = ask(&mut m);
+        answer(&mut m, dropped, CheckState::Failing);
+        answer(&mut m, wanted, CheckState::Passing);
+        let read = m.pull_checks.get(&pr).and_then(ChecksLoad::read);
+        assert_eq!(read, Some(&checks_of(CheckState::Passing)));
+    }
+
+    #[test]
+    fn checks_asked_for_again_stay_shown_and_the_cursor_stays_on_its_check() {
+        use agent_core::ports::ChecksRollup;
+
+        let mut m = stacked_branch_fixture();
+        m.changes_tab = ChangesTab::Branches;
+        m.panel = Panel::Changes { file: 0 };
+        crate::fixtures::point_at_branch(&mut m, "feature-child");
+        m.settle();
+        let page = m.hovered_document().expect("its page").0;
+        let rested = m.clock.after(crate::document::REST);
+        let _ = tick_at(&mut m, rested);
+        let log = crate::document::Doc::Branch(agent_core::ports::BranchLog::default());
+        m.docs.loaded(&page, Ok(log), m.clock.mono());
+        let (repo, _) = m.selected().expect("selected");
+        let root = repo.key().root().expect("repo root").clone();
+        let pr = m.selected_branch_pr().expect("a pull request").pr.clone();
+        let (at, result) = (m.clock.mono(), Ok(checks_of(CheckState::Pending)));
+        m.pull_checks.insert(pr, ChecksLoad::Loaded { at, result });
+        let on_check = |m: &mut Model| {
+            let backend = ratatui::backend::TestBackend::new(120, 40);
+            let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+            crate::view::paint(&mut terminal, m, &[]).expect("draws");
+            let line = m.docs.lines().get(m.diff_view.cursor);
+            line.is_some_and(|l| matches!(l.kind, crate::review::LineKind::Check { .. }))
+        };
+        resized(&mut m, ratatui::layout::Rect::new(0, 0, 120, 40));
+        on_check(&mut m);
+        m.focus_document();
+        m.diff_view.cursor = 1;
+        assert!(on_check(&mut m));
+
+        let asks = |effects: Vec<Effect>| {
+            let mut asks = effects.iter();
+            asks.any(|e| matches!(e, Effect::ReadPullChecks { .. }))
+        };
+        let stale = m.clock.after(PULL_CHECKS_PENDING_TTL);
+        assert!(asks(tick_at(&mut m, stale)));
+        assert!(on_check(&mut m), "stale");
+
+        let mut listed = list_again(&mut m, &root, |pr| pr.checks = Some(ChecksRollup::Passing));
+        let now = m.clock;
+        listed.extend(tick_at(&mut m, now));
+        assert!(asks(listed));
+        assert!(on_check(&mut m), "listed as something else");
     }
 
     #[test]
@@ -10808,7 +10994,7 @@ mod tests {
         resized(&mut m, area);
         crate::view::paint(&mut terminal, &mut m, &[]).expect("draws");
         let shown = format!("{:?}", terminal.backend().buffer());
-        assert!(shown.contains("elsewhere not fetched"), "{shown}");
+        assert!(shown.contains("elsewhere isn't fetched"), "{shown}");
         update(&mut m, key(KeyCode::Enter));
         assert_eq!(
             m.status.as_ref().map(|s| s.text.as_str()),
@@ -11139,6 +11325,28 @@ mod tests {
     }
 
     #[test]
+    fn branches_listed_in_another_order_are_no_news() {
+        let mut m = stacked_branch_fixture();
+        let root = m
+            .selected()
+            .and_then(|(r, _)| r.key().root().cloned())
+            .expect("repo root");
+        let mut names: Vec<String> = (10..80).map(|i| format!("b-{i}")).collect();
+        let mut asked = |names: &[String]| {
+            let refs = crate::fixtures::refs(names.iter().map(String::as_str));
+            crate::fixtures::set_refs(&mut m, &root, refs);
+            let asks = list_pull_requests(&mut m, Duration::MAX / 4);
+            let now = m.clock.mono();
+            m.pulls.answered(root.clone(), now, Ok(Vec::new()));
+            asks.iter()
+                .any(|e| matches!(e, Effect::ListPullRequests(ask) if ask.repo == root))
+        };
+        assert!(asked(&names));
+        names.reverse();
+        assert!(!asked(&names));
+    }
+
+    #[test]
     fn forge_disabled_emits_no_pull_or_check_requests() {
         let mut m = stacked_branch_fixture();
         m.pulls.set_enabled(false);
@@ -11267,7 +11475,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_inspector_quotes_opens_and_copies_restack_checks_and_threads() {
+    fn a_branchs_checks_and_threads_are_quoted_opened_and_copied() {
         use crate::model::{Overlay, Recipient};
         use crate::track::Compose;
 
@@ -11279,21 +11487,14 @@ mod tests {
                 .position(|l| pred(&l.kind))
                 .expect("expected row")
         };
-        let restack_idx = find_row(&m, |k| matches!(k, crate::review::LineKind::Restack { .. }));
         let check_idx = find_row(&m, |k| matches!(k, crate::review::LineKind::Check { .. }));
         let thread_idx = find_row(&m, |k| matches!(k, crate::review::LineKind::Thread { .. }));
         let compose_quote = |m: &Model| match m.tracked(&agent).and_then(|t| t.compose.as_ref()) {
-            Some(Compose::Editing { quote, .. }) => quote.as_ref().map(|q| q.as_str().to_string()),
+            Some(Compose::Editing(content)) => content.quote().map(|q| q.as_str().to_string()),
             _ => None,
         };
 
         let cases = [
-            (
-                restack_idx,
-                "PR #41 (feature) needs restack onto origin/main, parent-base merged",
-                "PR #41 (feature) needs restack onto origin/main, parent-base merged",
-                "https://github.com/acme/api/pull/41",
-            ),
             (
                 check_idx,
                 "CI `unit-tests` (fail): 2 failed",
@@ -11416,9 +11617,9 @@ mod tests {
 
     fn composing(m: &Model, agent: &str) -> Option<(Option<String>, String)> {
         match m.tracked(&name(agent))?.compose.as_ref()? {
-            Compose::Editing { quote, text } => Some((
-                quote.as_ref().map(|q| q.as_str().to_string()),
-                text.as_str().to_string(),
+            Compose::Editing(content) => Some((
+                content.quote().map(|q| q.as_str().to_string()),
+                content.text().as_str().to_string(),
             )),
             Compose::Sending { .. } => None,
         }
@@ -11778,7 +11979,7 @@ mod tests {
         );
         update(&mut m, key(KeyCode::Char('x')));
         assert!(
-            matches!(m.tracked(&name(AGENT)).and_then(|t| t.compose.as_ref()), Some(Compose::Sending { text, .. }) if text.as_str() == "one"),
+            matches!(m.tracked(&name(AGENT)).and_then(|t| t.compose.as_ref()), Some(Compose::Sending { content, .. }) if content.text().as_str() == "one"),
             "typing changes nothing while it is with the worker"
         );
 
@@ -11929,7 +12130,7 @@ mod tests {
         let lines: Vec<String> = (1..=20).map(|n| n.to_string()).collect();
         update(&mut m, Msg::Paste(lines.join("\n")));
         let top = |m: &Model| match m.tracked(&name(AGENT)).and_then(|t| t.compose.as_ref()) {
-            Some(Compose::Editing { text, .. }) => text.top(),
+            Some(Compose::Editing(content)) => content.text().top(),
             _ => panic!("the box is open"),
         };
         assert_eq!(top(&m), 8, "twelve rows end at the caret's row");
@@ -12047,10 +12248,10 @@ mod tests {
     fn an_agent_that_goes_takes_its_box_and_says_what_it_dropped_without_a_phantom_record() {
         let mut m = crate::fixtures::fleet(10);
         let gone = name("removed-agent");
-        m.track(&gone).compose = Some(Compose::Editing {
+        m.track(&gone).compose = Some(Compose::Editing(Content::Written {
             quote: None,
             text: "unsent".into(),
-        });
+        }));
         m.overlay = Overlay::Talk(Recipient::Agent(gone.clone()));
         m.track(&gone).listed();
         forget_gone(&mut m);
@@ -12968,9 +13169,10 @@ mod tests {
             return None;
         };
         match m.tracked(to)?.compose.as_ref()? {
-            Compose::Editing { quote, text } => {
-                Some((quote.as_ref().map(crate::log::Quote::as_str), text.as_str()))
-            }
+            Compose::Editing(content) => Some((
+                content.quote().map(crate::log::Quote::as_str),
+                content.text().as_str(),
+            )),
             Compose::Sending { .. } => None,
         }
     }

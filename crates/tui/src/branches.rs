@@ -9,56 +9,173 @@ use agent_core::ports::{
 };
 use agent_core::revision::{BranchBase, BranchRange};
 
+use crate::log::Quote;
 use crate::model::{Fold, RepoRefs};
+use crate::typed::Message;
 
 /// What a branch's work is read against, and what became of its parent.
 /// Only [`BranchTree::build`] makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Standing {
     base: Result<BranchBase, Unbased>,
-    /// None once the branch's own pull request isn't open.
-    ended: Option<Ended>,
+    lost: Option<Lost>,
 }
 
-/// How the pull request of the branch another is stacked on ended.
+/// How a branch lost the one it is on. Its mark in [3], what [0] says and
+/// what `s` asks for all come from it. A finished branch never has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Ended {
-    /// Merged, and the branch `base` is, or would be if it was fetched.
-    Merged,
-    MergedAndDeleted(BranchName),
-    Closed,
-    ClosedAndDeleted,
+pub struct Lost {
+    /// What is under `on`, from the trunk up when that is known.
+    pub under: Vec<BranchName>,
+    pub on: BranchName,
+    how: How,
 }
 
-/// The branch another is stacked on, once it was merged.
+/// `onto` is where it can go: the next one down that was neither closed nor
+/// deleted. None of the names is known when no pull request gives one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum How {
+    /// Still there, so nothing has to move yet.
+    Merged {
+        into: Option<BranchName>,
+    },
+    MergedAndDeleted {
+        into: Option<BranchName>,
+        onto: Option<BranchName>,
+    },
+    Closed {
+        onto: Option<BranchName>,
+    },
+    ClosedAndDeleted {
+        onto: Option<BranchName>,
+    },
+    Unfetched,
+}
+
+/// What `s` asks the agent for about a branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MergedParent<'a> {
-    /// Still there, where it was then.
-    Kept(&'a BranchName),
-    /// Deleted, so what was stacked on it is to be restacked onto its base.
-    Deleted(&'a BranchName),
+pub enum Ask {
+    Move,
+    Fetch,
 }
 
-/// How a branch lost the one under it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lost {
-    /// It was merged and deleted, so this one is to be moved.
-    Merged,
-    Closed,
-    Deleted,
-    /// There is nothing here to compare this one with.
-    Unknown,
-}
-
-impl Lost {
-    pub fn word(self) -> &'static str {
+impl Ask {
+    pub fn hint(self) -> &'static str {
         match self {
-            Self::Merged => "move",
-            Self::Closed => "on closed",
-            Self::Deleted => "on deleted",
-            Self::Unknown => "can't compare",
+            Self::Move => "ask agent to move it",
+            Self::Fetch => "ask agent to fetch it",
         }
     }
+}
+
+/// What `s` writes in the message box: what is wrong, and what to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub ask: Ask,
+    pub quote: Quote,
+    pub text: Message,
+}
+
+const CANT_COMPARE: &str = "can't compare";
+
+impl Lost {
+    /// None for a merged one that is still there, which asks for nothing.
+    fn word(&self) -> Option<&'static str> {
+        match self.how {
+            How::Merged { .. } => None,
+            How::MergedAndDeleted { .. } => Some("move"),
+            How::Closed { .. } => Some("on closed"),
+            How::ClosedAndDeleted { .. } => Some("on deleted"),
+            How::Unfetched => Some(CANT_COMPARE),
+        }
+    }
+
+    pub fn is_wrong(&self) -> bool {
+        self.word().is_some()
+    }
+
+    /// What the picture in [0] has under the name of `on`.
+    pub fn became(&self) -> &'static str {
+        match self.how {
+            How::Merged { .. } => "merged",
+            How::MergedAndDeleted { .. } => "merged, deleted",
+            How::Closed { .. } => "closed",
+            How::ClosedAndDeleted { .. } => "closed, deleted",
+            How::Unfetched => "not fetched",
+        }
+    }
+
+    fn what(&self) -> String {
+        let on = &self.on;
+        let within = |into: &Option<BranchName>| {
+            into.as_ref()
+                .map_or_else(String::new, |into| format!(" into {into}"))
+        };
+        match &self.how {
+            How::Merged { into } => format!("{on} was merged{}", within(into)),
+            How::MergedAndDeleted { into, .. } => {
+                format!("{on} was merged{} and deleted", within(into))
+            }
+            How::Closed { .. } => format!("{on} was closed without being merged"),
+            How::ClosedAndDeleted { .. } => {
+                format!("{on} was closed and deleted without being merged")
+            }
+            How::Unfetched => format!("{on} isn't fetched"),
+        }
+    }
+
+    /// What is wrong and what follows from it, for a branch whose commits
+    /// are listed against `compared`.
+    pub fn said(&self, compared: Option<&BranchName>) -> Vec<String> {
+        let what = self.what();
+        match (&self.how, compared) {
+            (How::Merged { .. }, _) => {
+                vec![format!("{what}. This branch is still on top of it.")]
+            }
+            (How::MergedAndDeleted { onto, .. }, _) => vec![
+                format!("{what}."),
+                format!("This branch has to move onto {}.", named(onto.as_ref())),
+            ],
+            (How::ClosedAndDeleted { .. }, Some(base)) => vec![
+                format!("{what}."),
+                format!("Compared with {base}, so its commits show here too."),
+            ],
+            (How::Closed { .. } | How::ClosedAndDeleted { .. }, _) => vec![
+                format!("{what}."),
+                "Its commits are still in this branch.".to_string(),
+            ],
+            (How::Unfetched, base) => vec![
+                match base {
+                    Some(base) => format!("{what}, so this is compared with {base}."),
+                    None => format!("{what}, so there is nothing to compare this with."),
+                },
+                "git fetch gets it.".to_string(),
+            ],
+        }
+    }
+
+    /// What to ask for `branch`, the one that lost it.
+    pub fn request(&self, branch: &BranchName) -> Option<Request> {
+        let (ask, text) = match &self.how {
+            How::Merged { .. } => return None,
+            How::MergedAndDeleted { onto, .. }
+            | How::Closed { onto }
+            | How::ClosedAndDeleted { onto } => (
+                Ask::Move,
+                format!("Move {branch} onto {}.", named(onto.as_ref())),
+            ),
+            How::Unfetched => (Ask::Fetch, format!("Fetch {}.", self.on)),
+        };
+        Some(Request {
+            ask,
+            quote: Quote::from_text(&self.what())?,
+            text: text.as_str().into(),
+        })
+    }
+}
+
+fn named(onto: Option<&BranchName>) -> &str {
+    onto.map_or("the default branch", BranchName::as_str)
 }
 
 /// Whether a branch may still get work, by its pull request.
@@ -139,18 +256,20 @@ impl Standing {
         self.base.as_ref()
     }
 
-    pub fn merged_parent(&self) -> Option<MergedParent<'_>> {
-        match (self.ended.as_ref()?, &self.base) {
-            (Ended::MergedAndDeleted(parent), _) => Some(MergedParent::Deleted(parent)),
-            (Ended::Merged, Ok(parent)) => Some(MergedParent::Kept(parent.branch())),
-            (Ended::Merged, Err(Unbased::Unfetched(parent))) => Some(MergedParent::Kept(parent)),
-            (Ended::Merged, Err(Unbased::NoBase))
-            | (Ended::Closed | Ended::ClosedAndDeleted, _) => None,
-        }
+    pub fn lost(&self) -> Option<&Lost> {
+        self.lost.as_ref()
     }
 
-    pub fn needs_restack(&self) -> bool {
-        matches!(self.ended, Some(Ended::MergedAndDeleted(_)))
+    /// Why there is nothing to compare with, unless `lost` says it.
+    pub fn unsaid(&self) -> Option<&Unbased> {
+        let said = matches!(&self.lost, Some(lost) if lost.how == How::Unfetched);
+        self.base.as_ref().err().filter(|_| !said)
+    }
+
+    pub fn has_to_move(&self) -> bool {
+        self.lost
+            .as_ref()
+            .is_some_and(|lost| matches!(lost.how, How::MergedAndDeleted { .. }))
     }
 }
 
@@ -164,23 +283,17 @@ pub struct OwnedBranch {
 }
 
 impl OwnedBranch {
-    /// None for a finished one, which nothing is asked of. What is checked
-    /// out is compared by git's own facts when nothing says what it is on.
-    pub fn lost(&self) -> Option<Lost> {
-        if self.work == Work::Finished {
-            return None;
-        }
-        match (&self.standing.ended, &self.standing.base) {
-            (Some(Ended::MergedAndDeleted(_)), _) => Some(Lost::Merged),
-            (Some(Ended::ClosedAndDeleted), _) => Some(Lost::Deleted),
-            (Some(Ended::Merged | Ended::Closed) | None, Err(Unbased::Unfetched(_))) => {
-                Some(Lost::Unknown)
+    /// The word on its row for what is wrong with what it is on. What is
+    /// checked out is compared by git's own facts when nothing says what
+    /// that is.
+    pub fn wrong(&self) -> Option<&'static str> {
+        match (&self.standing.lost, &self.standing.base) {
+            (Some(lost), _) => lost.word(),
+            (None, Err(Unbased::NoBase)) if self.is_head => None,
+            (None, Err(Unbased::NoBase | Unbased::Unfetched(_))) => {
+                (self.work == Work::Open).then_some(CANT_COMPARE)
             }
-            (Some(Ended::Closed), Ok(_) | Err(Unbased::NoBase)) => Some(Lost::Closed),
-            (Some(Ended::Merged) | None, Err(Unbased::NoBase)) if !self.is_head => {
-                Some(Lost::Unknown)
-            }
-            (Some(Ended::Merged) | None, Ok(_) | Err(Unbased::NoBase)) => None,
+            (None, Ok(_)) => None,
         }
     }
 }
@@ -587,47 +700,97 @@ impl<'a> Stacks<'a> {
         }
     }
 
+    fn trunk_name(&self, named: Option<&'a BranchName>) -> Option<&'a BranchName> {
+        match self.trunk {
+            Trunk::OnOrigin(default) => Some(default.name()),
+            Trunk::Assumed => named,
+        }
+    }
+
     fn standing(&self, branch: &BranchName) -> Standing {
         let Some(parent) = self.parent(branch) else {
             return Standing {
                 base: self.trunk(self.onto(branch)),
-                ended: None,
+                lost: None,
             };
         };
-        let fate = self.fate(parent);
-        let base = if fate.is_gone() {
-            self.under_gone(parent)
-        } else {
-            self.found(parent)
+        let base = match self.down(parent, Fate::is_gone) {
+            Ok(next) => self.found(next),
+            Err(named) => self.trunk(named),
         };
-        let ended = match fate {
-            Fate::Live => None,
-            Fate::Merged => Some(Ended::Merged),
-            Fate::MergedAndDeleted => Some(Ended::MergedAndDeleted(parent.clone())),
-            Fate::Closed => Some(Ended::Closed),
-            Fate::ClosedAndDeleted => Some(Ended::ClosedAndDeleted),
-        };
-        let open = self.pulls.get(branch).is_some_and(|pr| pr.state.is_open());
-        Standing {
-            base,
-            ended: ended.filter(|_| open),
-        }
+        let lost = self.lost(branch, parent, &base);
+        Standing { base, lost }
     }
 
-    /// The next branch down from `gone` that wasn't deleted.
-    fn under_gone(&self, gone: &'a BranchName) -> Result<BranchBase, Unbased> {
-        let mut seen = HashSet::from([gone]);
-        let mut lowest = gone;
-        while let Some(next) = self.parent(lowest) {
-            if !seen.insert(next) {
-                return self.trunk(None);
+    /// Only a branch with an open pull request is asked to leave its parent.
+    fn lost(
+        &self,
+        branch: &BranchName,
+        parent: &'a BranchName,
+        base: &Result<BranchBase, Unbased>,
+    ) -> Option<Lost> {
+        if self.work(branch) == Work::Finished {
+            return None;
+        }
+        let open = self.pulls.get(branch).is_some_and(|pr| pr.state.is_open());
+        let into = self.onto(parent).cloned();
+        let onto = || {
+            let next = self.down(parent, |fate| fate.is_gone() || fate == Fate::Closed);
+            next.map_or_else(|named| self.trunk_name(named), Some)
+                .cloned()
+        };
+        let (on, how) = match (self.fate(parent), base) {
+            (Fate::MergedAndDeleted, _) if open => {
+                (parent, How::MergedAndDeleted { into, onto: onto() })
             }
-            if !self.fate(next).is_gone() {
-                return self.found(next);
+            (Fate::ClosedAndDeleted, _) if open => (parent, How::ClosedAndDeleted { onto: onto() }),
+            (_, Err(Unbased::Unfetched(away))) => (away, How::Unfetched),
+            (Fate::Merged, _) if open => (parent, How::Merged { into }),
+            (Fate::Closed, _) if open => (parent, How::Closed { onto: onto() }),
+            (
+                Fate::Live
+                | Fate::Merged
+                | Fate::MergedAndDeleted
+                | Fate::Closed
+                | Fate::ClosedAndDeleted,
+                Ok(_) | Err(Unbased::NoBase),
+            ) => return None,
+        };
+        let mut under: Vec<BranchName> = Vec::new();
+        for next in self.under(on) {
+            if [on, branch].contains(&next) || under.contains(next) {
+                break;
+            }
+            under.push(next.clone());
+        }
+        let lowest = self.onto(under.last().unwrap_or(on));
+        under.extend(
+            self.trunk_name(lowest.filter(|b| self.is_trunk(b)))
+                .cloned(),
+        );
+        under.reverse();
+        Some(Lost {
+            under,
+            on: on.clone(),
+            how,
+        })
+    }
+
+    /// The first of `from` and those under it that isn't `past`, else what
+    /// the lowest of them calls the trunk.
+    fn down(
+        &self,
+        from: &'a BranchName,
+        past: impl Fn(Fate) -> bool,
+    ) -> Result<&'a BranchName, Option<&'a BranchName>> {
+        let mut lowest = from;
+        for next in std::iter::once(from).chain(self.under(from)) {
+            if !past(self.fate(next)) {
+                return Ok(next);
             }
             lowest = next;
         }
-        self.trunk(self.onto(lowest))
+        Err(self.onto(lowest).filter(|b| self.is_trunk(b)))
     }
 
     /// The nearest of `listed` under each of them that has one, with every
@@ -733,6 +896,10 @@ impl BranchTree {
 
     pub fn head(&self) -> Option<&OwnedBranch> {
         self.branches().into_iter().find(|b| b.is_head)
+    }
+
+    pub fn finished(&self) -> &[OwnedBranch] {
+        &self.finished
     }
 
     fn is_finished(&self, name: &BranchName) -> bool {
@@ -919,28 +1086,43 @@ mod tests {
     fn on(base: BranchBase) -> Standing {
         Standing {
             base: Ok(base),
-            ended: None,
+            lost: None,
         }
     }
 
     fn unbased(why: Unbased) -> Standing {
         Standing {
             base: Err(why),
-            ended: None,
+            lost: None,
         }
     }
 
-    fn kept(base: BranchBase) -> Standing {
+    /// Of a branch on `on`, which was merged into the last of `under`.
+    fn kept(under: &[&str], on: &str, base: BranchBase) -> Standing {
+        let into = under.last().map(|b| br(b));
         Standing {
             base: Ok(base),
-            ended: Some(Ended::Merged),
+            lost: Some(lost(under, on, How::Merged { into })),
         }
     }
 
-    fn deleted(parent: &str, onto: BranchBase) -> Standing {
+    /// The same with `on` deleted, so what is on it goes onto `onto`.
+    fn deleted(under: &[&str], on: &str, onto: BranchBase) -> Standing {
+        let how = How::MergedAndDeleted {
+            into: under.last().map(|b| br(b)),
+            onto: Some(onto.branch().clone()),
+        };
         Standing {
             base: Ok(onto),
-            ended: Some(Ended::MergedAndDeleted(br(parent))),
+            lost: Some(lost(under, on, how)),
+        }
+    }
+
+    fn lost(under: &[&str], on: &str, how: How) -> Lost {
+        Lost {
+            under: under.iter().map(|b| br(b)).collect(),
+            on: br(on),
+            how,
         }
     }
 
@@ -1020,7 +1202,7 @@ mod tests {
             listed,
             [
                 ("base", false, on(origin("main"))),
-                ("oauth", true, deleted("base", origin("main"))),
+                ("oauth", true, deleted(&["main"], "base", origin("main"))),
                 ("pkce", false, on(here("oauth"))),
             ]
         );
@@ -1033,7 +1215,10 @@ mod tests {
         let before = listed_in(&refs, "child", &pulls);
         assert_eq!(
             before[0].standing,
-            unbased(Unbased::Unfetched(br("parent")))
+            Standing {
+                base: Err(Unbased::Unfetched(br("parent"))),
+                lost: Some(lost(&["main"], "parent", How::Unfetched)),
+            }
         );
         refs.branches.on_origin.push(remote_branch("parent", "a1"));
         let listed = listed_in(&refs, "child", &pulls);
@@ -1065,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_parent_that_was_deleted_once_merged_asks_for_a_restack() {
+    fn only_what_was_on_a_branch_merged_and_deleted_has_to_move() {
         let develop = |since| pr(1, "develop", "main", PullRequestState::Merged(since));
         let fix = pr(2, "fix", "develop", OPEN);
         let mut fetched = repo(&["fix"]);
@@ -1076,15 +1261,15 @@ mod tests {
         let mut moved = repo(&["fix"]);
         moved.branches.local.push(local_branch("develop", "b2"));
         let local = here("develop");
-        let restack = deleted("develop", origin("main"));
+        let moves = deleted(&["main"], "develop", origin("main"));
         for (refs, base) in [
             (fetched, origin("develop")),
             (repo(&["fix", "develop"]), local.clone()),
             (moved, local),
         ] {
             for (since, standing) in [
-                (HeadSince::Gone, restack.clone()),
-                (HeadSince::Unmoved, kept(base.clone())),
+                (HeadSince::Gone, moves.clone()),
+                (HeadSince::Unmoved, kept(&["main"], "develop", base.clone())),
                 (HeadSince::Moved, on(base.clone())),
             ] {
                 let listed = listed_in(&refs, "fix", &[develop(since), fix.clone()]);
@@ -1093,11 +1278,11 @@ mod tests {
             }
         }
         let gone = listed("fix", &["fix"], &[develop(HeadSince::Gone), fix]);
-        assert_eq!(gone[0].standing, restack, "with no copy of it left");
+        assert_eq!(gone[0].standing, moves, "with no copy of it left");
     }
 
     #[test]
-    fn a_restack_goes_no_further_than_a_merged_branch_that_is_still_there() {
+    fn a_branch_moves_no_further_than_a_merged_branch_that_is_still_there() {
         let merged = PullRequestState::Merged;
         for since in [HeadSince::Unmoved, HeadSince::Moved] {
             let pulls = [
@@ -1107,12 +1292,13 @@ mod tests {
             ];
             let listed = listed("top", &["top", "develop"], &pulls);
             let top = listed.iter().find(|b| b.is_head).expect("listed");
-            assert_eq!(top.standing, deleted("mid", here("develop")), "{since:?}");
+            let moves = deleted(&["main", "develop"], "mid", here("develop"));
+            assert_eq!(top.standing, moves, "{since:?}");
         }
     }
 
     #[test]
-    fn a_merged_parent_is_said_whether_or_not_what_is_left_to_read_against_is_fetched() {
+    fn a_branch_whose_base_isnt_fetched_moves_only_when_what_it_was_on_is_deleted() {
         let merged = PullRequestState::Merged;
         let top = pr(3, "top", "mid", OPEN);
         let pulls = |since| {
@@ -1127,14 +1313,21 @@ mod tests {
                 HeadSince::Gone,
                 Standing {
                     base: Err(Unbased::Unfetched(br("develop"))),
-                    ended: Some(Ended::MergedAndDeleted(br("mid"))),
+                    lost: Some(lost(
+                        &["main", "develop"],
+                        "mid",
+                        How::MergedAndDeleted {
+                            into: Some(br("develop")),
+                            onto: Some(br("develop")),
+                        },
+                    )),
                 },
             ),
             (
                 HeadSince::Unmoved,
                 Standing {
                     base: Err(Unbased::Unfetched(br("mid"))),
-                    ended: Some(Ended::Merged),
+                    lost: Some(lost(&["main", "develop"], "mid", How::Unfetched)),
                 },
             ),
         ] {
@@ -1280,30 +1473,32 @@ mod tests {
     }
 
     #[test]
-    fn a_landed_branch_restacks_onto_where_its_parent_was_merged() {
+    fn a_branch_moves_onto_the_next_one_down_that_was_neither_closed_nor_deleted() {
+        let gone = PullRequestState::Closed(HeadSince::Gone);
         let merged = PullRequestState::Merged(HeadSince::Gone);
-        let onto = |pulls: &[BranchPullRequest]| {
-            let listed = listed("top", &["low", "mid", "top"], pulls);
-            let top = listed.into_iter().find(|b| b.is_head).expect("listed");
-            match (top.standing.merged_parent(), top.standing.base()) {
-                (Some(MergedParent::Deleted(parent)), Ok(onto)) => {
-                    (parent.to_string(), onto.to_string())
-                }
-                other => panic!("{other:?}"),
-            }
-        };
-        let top = pr(3, "top", "mid", OPEN);
-        let mid = pr(2, "mid", "low", merged);
-        let low = |state| pr(1, "low", "main", state);
-        let into = |base: &str| ("mid".to_string(), base.to_string());
-        assert_eq!(onto(&[top.clone(), mid.clone(), low(OPEN)]), into("low"));
-        assert_eq!(onto(&[top.clone(), mid, low(merged)]), into("origin/main"));
-        let round = [
-            top,
-            pr(2, "mid", "low", merged),
-            pr(1, "low", "mid", merged),
-        ];
-        assert_eq!(onto(&round), into("origin/main"));
+        for (mid, low, lowest, base, onto) in [
+            (merged, OPEN, "main", "low", "low"),
+            (merged, merged, "main", "origin/main", "main"),
+            (merged, merged, "mid", "origin/main", "main"),
+            (CLOSED, OPEN, "main", "mid", "low"),
+            (CLOSED, CLOSED, "main", "mid", "main"),
+            (gone, OPEN, "main", "low", "low"),
+            (gone, CLOSED, "main", "low", "main"),
+            (gone, gone, "main", "origin/main", "main"),
+        ] {
+            let pulls = [
+                pr(3, "top", "mid", OPEN),
+                pr(2, "mid", "low", mid),
+                pr(1, "low", lowest, low),
+            ];
+            let listed = listed("top", &["low", "mid", "top"], &pulls);
+            let top = listed.iter().find(|b| b.is_head).expect("listed");
+            assert_eq!(top.standing.base().expect("compared").to_string(), base);
+            let request = top.standing.lost().and_then(|lost| lost.request(&top.name));
+            let text = request.expect("has to move").text;
+            let moves = format!("Move top onto {onto}.");
+            assert_eq!(text.as_str(), moves, "{mid:?} on {low:?}");
+        }
     }
 
     #[test]
@@ -1318,6 +1513,18 @@ mod tests {
             standings,
             [unbased(Unbased::NoBase), unbased(Unbased::NoBase)]
         );
+    }
+
+    #[test]
+    fn an_open_branch_onto_a_trunk_that_isnt_here_cant_be_compared() {
+        let mut refs = repo(&["one", "two"]);
+        refs.trunk = Trunk::Assumed;
+        refs.branches.on_origin.clear();
+        let pulls = [pr(1, "one", "main", OPEN), pr(2, "two", "main", CLOSED)];
+        let created = [br("one"), br("two")];
+        let tree = BranchTree::build(None, &created, &refs, &HashSet::new(), &pulls);
+        let wrong = |name| tree.find(&br(name)).expect("listed").wrong();
+        assert_eq!((wrong("one"), wrong("two")), (Some("can't compare"), None));
     }
 
     fn lines(arms: &[Arm]) -> String {
@@ -1348,8 +1555,13 @@ mod tests {
             let said = match row {
                 BranchRow::Trunk(branch) => branch.name.to_string(),
                 BranchRow::Branch(branch, arms) => {
-                    let lost = branch.lost().map(|lost| format!("  {}", lost.word()));
-                    format!("{}{}{}", lines(arms), branch.name, lost.unwrap_or_default())
+                    let wrong = branch.wrong().map(|word| format!("  {word}"));
+                    format!(
+                        "{}{}{}",
+                        lines(arms),
+                        branch.name,
+                        wrong.unwrap_or_default()
+                    )
                 }
                 BranchRow::Missing(missing, arms) => format!("{}({missing})", lines(arms)),
                 BranchRow::Stack { above, arm, .. } => {

@@ -11,6 +11,7 @@ use agent_core::brand::says;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
+use crate::branches::Ask;
 use crate::document::Hover;
 use crate::keyspec::Sendable;
 use crate::marks::Mark;
@@ -18,6 +19,7 @@ use crate::model::{
     ActivityTab, ChangesList, ChangesTab, Fold, LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab,
     Underway, Visibility,
 };
+use crate::track::Content;
 use crate::tree::{ChangesView, Node};
 use agent_core::config::KeyField;
 use agent_core::model::{Entry, EntryKind};
@@ -100,6 +102,8 @@ const LISTS: Ctxs = Ctxs::of(&[Ctx::Activity, Ctx::Changes]);
 pub enum Quoting {
     No,
     Yes,
+    /// The box starts with a request.
+    Asks(Ask),
 }
 
 /// What the bindings' labels and ranks depend on, read once from the model.
@@ -260,7 +264,6 @@ pub enum Lines {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchRow {
     Link,
-    Restack,
     Check { has_url: bool },
     Thread { has_url: bool },
     Commit,
@@ -536,8 +539,9 @@ impl Situation {
             },
             toggle: Self::toggle(m),
             jump: m.activity_jump().cloned(),
-            reply: match &m.reply {
-                Some(_) => Quoting::Yes,
+            reply: match m.reply.as_ref().map(|reply| &reply.content) {
+                Some(Content::Asked(request)) => Quoting::Asks(request.ask),
+                Some(Content::Written { .. }) => Quoting::Yes,
                 None => Quoting::No,
             },
             next_activity_tab: match m.activity_tab().toggled() {
@@ -573,10 +577,13 @@ impl Situation {
                     Lines::Cursor
                 })
             }
-            Some(Hover::Branch(_) | Hover::RangeBranch(_)) => {
+            // It has no files for `⏎` in [3], only rows for the cursor in [0].
+            Some(Hover::Unbased(..)) if !m.main_focused() || m.docs.lines().is_empty() => {
+                Reading::Repo
+            }
+            Some(Hover::Branch(_) | Hover::RangeBranch(_) | Hover::Unbased(..)) => {
                 let row = match m.docs.lines().get(m.diff_view.cursor).map(|l| &l.kind) {
                     Some(crate::review::LineKind::Link(_)) => BranchRow::Link,
-                    Some(crate::review::LineKind::Restack { .. }) => BranchRow::Restack,
                     Some(crate::review::LineKind::Check { url, .. }) => BranchRow::Check {
                         has_url: url.is_some(),
                     },
@@ -594,7 +601,7 @@ impl Situation {
             Some(Hover::Activity(_)) => Reading::Activity(ActivityDoc::Hooks),
             Some(Hover::Subagent(..)) => Reading::Subagent,
             Some(Hover::Command(..)) => Reading::Command,
-            Some(Hover::Repo(_) | Hover::Unbased(..) | Hover::Missing(..)) => Reading::Repo,
+            Some(Hover::Repo(_) | Hover::Missing(..) | Hover::Finished(_)) => Reading::Repo,
         }
     }
 
@@ -1093,8 +1100,7 @@ pub const BINDINGS: &[Binding] = &[
                         | BranchRow::Thread { has_url: true },
                     ) => "copy url",
                     Reading::Branch(
-                        BranchRow::Restack
-                        | BranchRow::Check { has_url: false }
+                        BranchRow::Check { has_url: false }
                         | BranchRow::Thread { has_url: false },
                     ) => "copy note",
                     Reading::Branch(BranchRow::Commit) => "copy sha",
@@ -1273,21 +1279,24 @@ pub const BINDINGS: &[Binding] = &[
         EVERYWHERE,
         RankBy(|s| match s.bulk() {
             Some(_) => Some(8),
-            None => s.can(|a| a.send).then_some(7),
+            None => s.can(|a| a.send).then_some(match s.reply {
+                Quoting::Asks(_) => 9,
+                Quoting::Yes | Quoting::No => 7,
+            }),
         }),
         Label::Bulk {
             verb: "send to",
             single: |s| {
-                s.on_agent().then_some(if s.agent().is_some_and(|a| a.draft == Draft::Comments) {
-                    "send review"
-                } else if s.reply == Quoting::Yes {
-                    "reply"
-                } else {
-                    "send"
+                let agent = s.agent()?;
+                Some(match (s.reply, agent.draft) {
+                    (Quoting::Asks(ask), _) => ask.hint(),
+                    (Quoting::Yes | Quoting::No, Draft::Comments) => "send review",
+                    (Quoting::Yes, Draft::Empty) => "reply",
+                    (Quoting::No, Draft::Empty) => "send",
                 })
             },
         },
-        "Compose a message to the selected agent without attaching. It is typed at once, and refused only while the agent is asking, its session is starting, or it ended. The box wraps and grows with the text. alt-Enter, ctrl-J and shift-Enter add a line, Enter sends, and the arrows move the caret. What you typed stays for the next s: Esc keeps it and ctrl-U clears it. With the entry cursor on an entry in [0]'s activity or a subagent's log it reads reply: the entry's first line shows above the input and goes before your message, only when you typed one. Backspace on empty text drops the quote. In a peek it always sends without a quote. Review comments drafted for the agent go after the message. ctrl-V in the box types the agent's image-paste key now (Claude Code documents Ctrl+V as pasting an image from the clipboard), under the same refusals and one at a time. Which machine's clipboard the agent reads isn't documented, and is presumably the one it runs on, which over SSH or for a remote agent is not your local clipboard. The key is written before the message. Its documentation doesn't say whether the attach is asynchronous or whether text typed after it stays with the image. The box and its text stay. A text paste in NAV opens the box with the pasted text, unsent.",
+        "Compose a message to the selected agent without attaching. It is typed at once, and refused only while the agent is asking, its session is starting, or it ended. The box wraps and grows with the text. alt-Enter, ctrl-J and shift-Enter add a line, Enter sends, and the arrows move the caret. What you typed stays for the next s: Esc keeps it and ctrl-U clears it. With the entry cursor on an entry in [0]'s activity or a subagent's log it reads reply: the entry's first line shows above the input and goes before your message, only when you typed one. Backspace on empty text drops the quote. In a peek it always sends without a quote. Review comments drafted for the agent go after the message. ctrl-V in the box types the agent's image-paste key now (Claude Code documents Ctrl+V as pasting an image from the clipboard), under the same refusals and one at a time. Which machine's clipboard the agent reads isn't documented, and is presumably the one it runs on, which over SSH or for a remote agent is not your local clipboard. The key is written before the message. Its documentation doesn't say whether the attach is asynchronous or whether text typed after it stays with the image. The box and its text stay. A text paste in NAV opens the box with the pasted text, unsent. On a branch that lost the one it is on, write a request to move it, or to fetch what it is on. A message you were writing opens instead.",
     ),
     Binding::new(
         &["v"],

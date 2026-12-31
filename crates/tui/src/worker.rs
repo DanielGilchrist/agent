@@ -189,6 +189,7 @@ pub enum Msg {
     /// Individual CI checks for `pr`.
     PullChecks {
         pr: PullRequest,
+        ticket: Ticket,
         result: Result<PullChecks, Cause>,
     },
     /// Committed file changes in a ref range or single commit for `name`.
@@ -694,8 +695,8 @@ impl Workers {
         self.repo_refs.request(repo, ());
     }
 
-    pub fn read_pull_checks(&self, repo: RepoRoot, pr: PullRequest) {
-        self.pull_checks.request(pr, repo);
+    pub fn read_pull_checks(&self, repo: RepoRoot, pr: PullRequest, ticket: Ticket) {
+        self.pull_checks.request(pr, (repo, ticket));
     }
 
     pub fn read_range_changes(&self, name: SessionName, repo: RepoRoot, range: DiffRange) {
@@ -1306,19 +1307,25 @@ fn read_refs(vcs: &dyn Vcs, repo: &RepoRoot) -> Result<RepoRefs, CommandError> {
     })
 }
 
-type PullChecksReader = Queue<PullRequest, RepoRoot>;
+type PullChecksReader = Queue<PullRequest, (RepoRoot, Ticket)>;
 
 fn spawn_pull_checks_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<PullChecksReader> {
-    spawn_readers(backend, msgs, PULL_LISTERS, |backend, pr, repo| {
-        let result = backend
-            .forge
-            .pull_request_checks(&repo, pr)
-            .map_err(|e| Cause::of(&e));
-        vec![Msg::PullChecks {
-            pr: pr.clone(),
-            result,
-        }]
-    })
+    spawn_readers(
+        backend,
+        msgs,
+        PULL_LISTERS,
+        |backend, pr, (repo, ticket)| {
+            let result = backend
+                .forge
+                .pull_request_checks(&repo, pr)
+                .map_err(|e| Cause::of(&e));
+            vec![Msg::PullChecks {
+                pr: pr.clone(),
+                ticket,
+                result,
+            }]
+        },
+    )
 }
 
 type RangeChangesReader = Queue<(SessionName, DiffRange), RepoRoot>;

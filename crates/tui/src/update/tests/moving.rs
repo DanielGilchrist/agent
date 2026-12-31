@@ -279,10 +279,10 @@ fn the_selection_follows_it_and_it_is_previewed_and_never_entered() {
     press(&mut m, KeyCode::Char('+'));
     refreshed(&mut m, &[(OLD, None), (NEW, None)]);
     assert_eq!(chosen(&m), Some(OLD), "until its old row goes");
-    m.track(&name(OLD)).compose = Some(Compose::Editing {
+    m.track(&name(OLD)).compose = Some(Compose::Editing(Content::Written {
         quote: None,
         text: "for it".into(),
-    });
+    }));
     listed_there(&mut m);
     assert_eq!(chosen(&m), Some(NEW));
     assert_eq!(m.underway(&name(NEW)), Some(Underway::Moving));
@@ -457,17 +457,17 @@ fn comment(text: &str) -> crate::review::Comment {
 
 fn write_on(m: &mut Model, agent: &str, text: &str) {
     let tracked = m.track(&name(agent));
-    tracked.compose = Some(Compose::Editing {
+    tracked.compose = Some(Compose::Editing(Content::Written {
         quote: None,
         text: text.into(),
-    });
+    }));
     tracked.draft.push(comment(text));
 }
 
 fn written_on(m: &Model, agent: &str) -> (String, Vec<String>) {
     let tracked = m.tracked(&name(agent)).expect("tracked");
     let message = match &tracked.compose {
-        Some(Compose::Editing { text, .. }) => text.as_str().to_string(),
+        Some(Compose::Editing(content)) => content.text().as_str().to_string(),
         _ => String::new(),
     };
     let comments = tracked.draft.iter().map(|c| c.text.clone()).collect();

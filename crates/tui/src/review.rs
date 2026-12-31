@@ -13,12 +13,8 @@ use std::path::{Path, PathBuf};
 pub enum LineKind {
     /// A hunk header or a `\ No newline` note: shown, never selected.
     Header,
-    /// A pull request header or stack branch link.
+    /// A pull request in the branch view.
     Link(WebLink),
-    /// A restack warning in the branch view.
-    Restack {
-        quote: String,
-    },
     /// A failing or pending CI check in the branch view.
     Check {
         quote: String,

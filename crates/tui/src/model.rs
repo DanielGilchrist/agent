@@ -50,7 +50,8 @@ use crate::palette::Palette;
 use crate::picker::RepoPicker;
 use crate::touched::{self, Roots, TouchedFile};
 use crate::track::{
-    BranchesFrom, CachedBranches, CachedTree, Compose, FactsEpoch, FactsRead, Starting, TreeSource,
+    BranchesFrom, CachedBranches, CachedTree, Compose, Content, FactsEpoch, FactsRead, Starting,
+    TreeSource,
 };
 pub use crate::track::{Inspected, Tracked, Watched};
 use crate::tree::{self, ChangesView, Node, TreeRow};
@@ -2675,12 +2676,12 @@ pub struct ActivityFiles {
     pub jump: Option<crate::log::Jump>,
 }
 
-/// What `s` in [0] answers: the entry under a log's cursor and the agent it
-/// goes to.
+/// What `s` answers and the agent it goes to: the entry under a log's cursor,
+/// or what is wrong with the selected branch.
 #[derive(Debug, Clone)]
 pub struct ReplyTo {
     pub to: SessionName,
-    pub quote: crate::log::Quote,
+    pub content: Content,
 }
 
 /// How an activity says the files it touched.
@@ -2865,11 +2866,24 @@ pub struct Model {
 /// Lazy loading state for a pull request's individual CI checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChecksLoad {
-    Asking,
+    Asking {
+        ticket: Ticket,
+        last: Option<PullChecks>,
+    },
     Loaded {
         at: Instant,
         result: Result<PullChecks, Cause>,
     },
+}
+
+impl ChecksLoad {
+    /// What was read last, also while it is asked for again.
+    pub fn read(&self) -> Option<&PullChecks> {
+        match self {
+            Self::Asking { last, .. } => last.as_ref(),
+            Self::Loaded { result, .. } => result.as_ref().ok(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3169,7 +3183,7 @@ impl Model {
         self.repo_root(entry)
             .zip(self.branch_list(entry).selected())
             .map_or(BranchView::Head, |(root, row)| {
-                self.view_of(entry, root, row)
+                Self::view_of(entry, root, row)
             })
     }
 
@@ -3177,7 +3191,7 @@ impl Model {
         self.snapshot()?.entry(entry.name())?.0.key().root()
     }
 
-    fn view_of(&self, entry: &Entry, root: &RepoRoot, row: &BranchRow) -> BranchView {
+    fn view_of(entry: &Entry, root: &RepoRoot, row: &BranchRow) -> BranchView {
         let b = match row {
             BranchRow::Trunk(b)
             | BranchRow::Branch(b, _)
@@ -3204,7 +3218,6 @@ impl Model {
                     head: b.name.clone(),
                 },
                 label: b.name.to_string(),
-                pr: self.pulls.for_branch(root, &b.name).map(|p| p.pr.clone()),
             }),
             Err(why) => BranchView::Unbased(b.name.clone(), why.clone()),
         }
@@ -4171,9 +4184,13 @@ impl Model {
     }
 
     /// What a reply to the entry under [0]'s cursor would quote: a log entry,
-    /// or a selectable restack/check/thread row in the branch inspector.
+    /// or a check or a thread of a branch.
     fn reply_target(&self) -> Option<ReplyTo> {
         use crate::log::{Quote, Whose};
+        let quoting = |quote| Content::Written {
+            quote: Some(quote),
+            text: Message::default(),
+        };
         if let Some(key) = self.open_log() {
             let contents = self.contents(&key)?;
             let at = contents.at(self.nav(&key)?)?;
@@ -4183,28 +4200,53 @@ impl Model {
             };
             return Some(ReplyTo {
                 to: key.session().clone(),
-                quote: Quote::of(&contents.entries[at].0, whose)?,
+                content: quoting(Quote::of(&contents.entries[at].0, whose)?),
             });
         }
-        if matches!(self.hover(), Some(Hover::Branch(_) | Hover::RangeBranch(_))) {
+        if matches!(
+            self.hover(),
+            Some(Hover::Branch(_) | Hover::RangeBranch(_) | Hover::Unbased(..))
+        ) {
             let to = self.selected_entry()?.name().clone();
             let line = self.docs.lines().get(self.diff_view.cursor)?;
             let quote = match &line.kind {
-                crate::review::LineKind::Restack { quote }
-                | crate::review::LineKind::Check { quote, .. }
+                crate::review::LineKind::Check { quote, .. }
                 | crate::review::LineKind::Thread { quote, .. } => Quote::from_text(quote)?,
                 _ => return None,
             };
-            return Some(ReplyTo { to, quote });
+            return Some(ReplyTo {
+                to,
+                content: quoting(quote),
+            });
         }
         None
     }
 
+    /// What is to be asked about the selected branch. None while a message is
+    /// being written, which `s` opens again instead.
+    fn branch_request(&self) -> Option<ReplyTo> {
+        let (Hover::Branch(_) | Hover::RangeBranch(_) | Hover::Unbased(..)) = self.hover()? else {
+            return None;
+        };
+        let to = self.selected_entry()?.name().clone();
+        let compose = self.tracked(&to).and_then(|t| t.compose.as_ref());
+        if compose.is_some_and(Compose::holds_work) {
+            return None;
+        }
+        let row = self.selected_branch_row()?;
+        let branch = row.branch()?;
+        let request = branch.standing.lost()?.request(&branch.name)?;
+        Some(ReplyTo {
+            to,
+            content: Content::Asked(request),
+        })
+    }
+
     pub fn refresh_reply(&mut self) {
-        self.reply = if self.peek.is_none() && self.main_focused() {
-            self.reply_target()
-        } else {
-            None
+        self.reply = match self.peek {
+            Some(_) => None,
+            None => (self.main_focused().then(|| self.reply_target()).flatten())
+                .or_else(|| self.branch_request()),
         };
     }
 
@@ -4323,7 +4365,7 @@ impl Model {
     pub fn written(&self, to: &Recipient) -> Option<Written<'_>> {
         Some(match to {
             Recipient::Agent(name) => match self.tracked(name)?.compose.as_ref()? {
-                Compose::Editing { text, .. } => Written::Editing(text),
+                Compose::Editing(content) => Written::Editing(content.text()),
                 Compose::Sending { .. } => Written::Sending,
             },
             Recipient::NoRepo => match &self.errand {
@@ -4782,7 +4824,7 @@ impl Model {
                     BranchView::Missing(missing) => {
                         return Some((Hover::Missing(name, missing), checkout));
                     }
-                    BranchView::Finished => return None,
+                    BranchView::Finished => return Some((Hover::Finished(name), checkout)),
                     BranchView::Head => {}
                 }
                 let epoch = self.tracked(&name)?.facts.as_ref()?.epoch;
@@ -4883,6 +4925,7 @@ impl Model {
             Hover::RangeBranch(key) => Key::RangeBranch(key),
             Hover::Unbased(..)
             | Hover::Missing(..)
+            | Hover::Finished(_)
             | Hover::Activity(_)
             | Hover::Subagent(..)
             | Hover::Command(..)
@@ -4920,11 +4963,11 @@ impl Model {
     }
 
     /// Whether [0] shows a document that scrolls, as opposed to the
-    /// terminal or a repo's summary.
+    /// terminal or a summary that fits.
     pub fn shows_document(&self) -> bool {
         !matches!(
             self.hover(),
-            None | Some(Hover::Repo(_) | Hover::Unbased(..) | Hover::Missing(..))
+            None | Some(Hover::Repo(_) | Hover::Missing(..))
         )
     }
 
