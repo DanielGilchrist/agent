@@ -161,7 +161,8 @@ The TUI:
 - `Entry::called` is the one answer to what an agent is called, and a sentence, a box or a status line names it through `Model::called`. An error about an agent keeps its name apart in a `Sentence`, and a `Cause` is only said with a `Model`, so the TUI names the agent and the CLI prints its session name. A `SessionName` is for commands, keys of state and files.
 - What the user closed in the agents tab is `Model.closed`, a set of `Group`s, and only `-` and `=` change it. The state directory is changed one group at a time under the store lock, so two TUIs keep each other's.
 - `Model.clock` is the one clock. Nothing calls `Instant::now` or `SystemTime::now` outside `Moment::now` and tests.
-- What a field's text is taken for is kept as chosen, a repo in its `PathField` and a row of the `M` box in its `MoveBox`. An edit drops it, and `choose_first_match` fills it only while there is none, so `⏎` never takes something that was found after what is highlighted. What is chosen stays listed when it is no longer a match.
+- What typing and a paste do to one line with no caret is only in `typed::Line`.
+- What a field's text is taken for is kept as chosen in its `Choice`, which drops it when the text changes, as `MoveBox` does for a field with a caret. `choose_first_match` fills it only while there is none, so `⏎` never takes something that was found after what is highlighted. What is chosen stays listed when it is no longer a match.
 - `update` can't create a resource, such as a `Terminal`. `Runtime` makes it and hands it back through an update function.
 
 The session host:

@@ -7,6 +7,7 @@ use agent_core::paths::{RepoRoot, Typed, typed_path_from};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::model::{Model, same_letter, starting};
+use crate::typed::Choice;
 
 pub const MOST: usize = 1000;
 
@@ -252,9 +253,8 @@ impl Folders {
 /// A field that takes a repo's name or a path.
 #[derive(Debug, Default, Clone)]
 pub struct PathField {
-    text: String,
-    /// The repo taken for what the text says, until that is edited.
-    chosen: Option<RepoRoot>,
+    /// The repo taken for what the text says.
+    repo: Choice<RepoRoot>,
     folders: Folders,
 }
 
@@ -268,15 +268,15 @@ pub enum FieldPress {
 
 impl PathField {
     pub fn text(&self) -> &str {
-        &self.text
+        self.repo.text()
     }
 
     pub fn chosen(&self) -> Option<&RepoRoot> {
-        self.chosen.as_ref()
+        self.repo.chosen()
     }
 
     pub fn choose(&mut self, repo: RepoRoot) {
-        self.chosen = Some(repo);
+        self.repo.choose(repo);
     }
 
     pub fn folders(&self) -> &Folders {
@@ -287,19 +287,21 @@ impl PathField {
         completable(self.text(), &m.start_dir, m.home.as_deref())
     }
 
-    pub fn edit(&mut self, change: impl FnOnce(&mut String)) {
-        let before = self.text.clone();
-        change(&mut self.text);
-        if self.text != before {
-            self.chosen = None;
-            self.folders.follow(&self.text);
+    pub fn edit(&mut self, key: &KeyEvent) {
+        if self.repo.press(key) {
+            self.folders.follow(self.repo.text());
         }
     }
 
-    pub fn paste(&mut self, text: &str) {
+    pub fn paste(&mut self, pasted: &str) {
         self.put_away();
-        let typed = text.chars().filter(|c| !c.is_control());
-        self.edit(|text| text.extend(typed));
+        self.repo.paste(pasted);
+    }
+
+    fn set(&mut self, text: &str) {
+        if self.repo.set(text) {
+            self.folders.follow(self.repo.text());
+        }
     }
 
     pub fn put_away(&mut self) {
@@ -308,11 +310,11 @@ impl PathField {
 
     pub fn press(&mut self, key: &KeyEvent, base: &Path, home: Option<&Path>) -> FieldPress {
         let next = completable(self.text(), base, home);
-        match self.folders.press(key, &self.text, next) {
+        match self.folders.press(key, self.repo.text(), next) {
             Pressed::Passed => FieldPress::Passed,
             Pressed::Taken => FieldPress::Taken,
             Pressed::Wrote(new) => {
-                self.edit(|text| *text = new);
+                self.set(&new);
                 FieldPress::Taken
             }
             Pressed::Asks(read) => FieldPress::Asks(read),
@@ -321,7 +323,7 @@ impl PathField {
 
     pub fn read(&mut self, asked: String, found: Result<Vec<String>, NoFolders>) {
         if let Some(new) = self.folders.read(asked, found) {
-            self.edit(|text| *text = new);
+            self.set(&new);
         }
     }
 }

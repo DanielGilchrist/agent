@@ -1,10 +1,145 @@
-//! Multi-line text with a caret, and how it wraps into rows of a box.
+//! Text being typed: one line edited at its end, or several with a caret and
+//! how they wrap into the rows of a box.
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+/// Pasted text without its newlines and other controls, and without terminal
+/// escape sequences.
+pub fn one_line(pasted: &str) -> String {
+    let mut line = agent_term::strip_escapes(pasted);
+    line.retain(|c| !c.is_control());
+    line
+}
+
+pub fn ctrl(key: &KeyEvent, c: char) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char(c)
+}
+
+/// Edits the end of `text`, and says whether it is another now.
+pub fn press(text: &mut String, key: &KeyEvent) -> bool {
+    let before = text.len();
+    match key.code {
+        _ if ctrl(key, 'u') => text.clear(),
+        _ if ctrl(key, 'w') => delete_word(text),
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() => {
+            text.push(c);
+        }
+        _ => {}
+    }
+    text.len() != before
+}
+
+fn delete_word(text: &mut String) {
+    let separators = [' ', '\n', '-', '/'];
+    let trimmed = text.trim_end_matches(separators).len();
+    let start = text[..trimmed].rfind(separators).map_or(0, |i| i + 1);
+    text.truncate(start);
+}
+
+/// One line of text with no caret, so it is edited at its end. Each edit says
+/// whether the text is another now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Line(String);
+
+impl From<&str> for Line {
+    fn from(text: &str) -> Self {
+        Self(one_line(text))
+    }
+}
+
+impl Line {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn press(&mut self, key: &KeyEvent) -> bool {
+        press(&mut self.0, key)
+    }
+
+    pub fn paste(&mut self, pasted: &str) -> bool {
+        let line = one_line(pasted);
+        self.0.push_str(&line);
+        !line.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// A line and what is chosen from its list, which lasts until the line is
+/// another. Ctrl-U drops it from an empty line too. Edits say what those of a
+/// [`Line`] do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice<T> {
+    line: Line,
+    chosen: Option<T>,
+}
+
+impl<T> Default for Choice<T> {
+    fn default() -> Self {
+        Self {
+            line: Line::default(),
+            chosen: None,
+        }
+    }
+}
+
+impl<T> Choice<T> {
+    pub fn of(chosen: T) -> Self {
+        Self {
+            line: Line::default(),
+            chosen: Some(chosen),
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        self.line.as_str()
+    }
+
+    pub fn chosen(&self) -> Option<&T> {
+        self.chosen.as_ref()
+    }
+
+    pub fn choose(&mut self, chosen: T) {
+        self.chosen = Some(chosen);
+    }
+
+    pub fn press(&mut self, key: &KeyEvent) -> bool {
+        let changed = self.line.press(key);
+        if changed || ctrl(key, 'u') {
+            self.chosen = None;
+        }
+        changed
+    }
+
+    pub fn paste(&mut self, pasted: &str) {
+        if self.line.paste(pasted) {
+            self.chosen = None;
+        }
+    }
+
+    pub fn set(&mut self, text: &str) -> bool {
+        let line = Line::from(text);
+        let changed = line != self.line;
+        if changed {
+            *self = Self { line, chosen: None };
+        }
+        changed
+    }
+}
 
 /// How many terminal columns a row of text may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +474,16 @@ mod tests {
 
     const FAMILY: &str = "👨\u{200d}👩\u{200d}👧";
     const HEART: &str = "❤\u{fe0f}";
+
+    #[test]
+    fn a_control_character_never_gets_into_a_line() {
+        let mut line = Line::from("a\n");
+        for c in ['\u{1b}', '\u{7}', '\u{9b}'] {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            assert!(!line.press(&key), "{c:?}");
+        }
+        assert_eq!(line.as_str(), "a");
+    }
 
     #[test]
     fn text_that_fits_stays_on_one_row_and_empty_text_has_one_empty_row() {

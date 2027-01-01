@@ -234,7 +234,7 @@ pub fn linked(query: &str) -> Option<PullRequest> {
 /// (or a row saying why there are none), else every agent `query` matches,
 /// best ranked first.
 pub fn rows(m: &Model, switcher: &Switcher) -> Vec<SwitchRow> {
-    if let Some(pr) = linked(&switcher.query.text) {
+    if let Some(pr) = linked(switcher.query.text.as_str()) {
         return link_rows(m, &pr, &switcher.head);
     }
     let query = switcher.query.text.as_str();
