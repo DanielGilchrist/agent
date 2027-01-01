@@ -2,21 +2,28 @@
 //! record so pruning one drops everything known about it.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_core::activity::{AgentId, Standing, Subagent, TaskId, TranscriptRef};
 use agent_core::model::Presence;
-use agent_core::names::GivenTitle;
-use agent_core::ports::{ActivityDetail, Log, ReadTo, TranscriptStamp, WorktreeFacts};
+use agent_core::names::{BranchName, GivenTitle};
+use agent_core::ports::{
+    ActivityDetail, BranchPullRequest, Checkout, Log, RangeFiles, ReadTo, RepoRefs,
+    TranscriptStamp, WorktreeFacts,
+};
+use agent_core::revision::{Commit, DiffRange};
 
+use crate::branches::{BranchFolds, BranchSpot, BranchTree, Request, Shows};
 use crate::cause::Cause;
-use crate::log::Nav;
-use crate::model::{CheckHealth, Company, Inspection, Ticket, Unreported};
+use crate::document::{ERROR_TTL, Key};
+use crate::log::{Nav, Quote};
+use crate::model::{CheckHealth, Company, Inspection, Ticket, Tips, Unreported};
 use crate::output::OutputWatch;
 use crate::touched::Baseline;
-use crate::tree::{ChangesScope, ChangesView, TreeRow};
+use crate::tree::{ChangesView, TreeRow};
 use crate::typed::Message;
 
 /// Which read of an agent's git facts something was made from. Reads are
@@ -34,21 +41,59 @@ impl FactsEpoch {
     }
 }
 
-/// One read of an agent's git facts and what it found.
-pub struct FactsRead {
+/// An agent's git facts and which read they came from.
+pub struct Facts {
     pub epoch: FactsEpoch,
-    pub result: Result<Inspected, Cause>,
+    pub inspected: Inspected,
+}
+
+/// What reading an agent's git facts last came to. The last ones stay when
+/// they can't be read again.
+pub enum FactsRead {
+    Read(Facts),
+    Failed { last: Option<Facts>, why: Cause },
+}
+
+impl FactsRead {
+    pub fn last(&self) -> Option<&Facts> {
+        match self {
+            Self::Read(facts) => Some(facts),
+            Self::Failed { last, .. } => last.as_ref(),
+        }
+    }
+
+    pub fn into_last(self) -> Option<Facts> {
+        match self {
+            Self::Read(facts) => Some(facts),
+            Self::Failed { last, .. } => last,
+        }
+    }
+
+    pub fn why(&self) -> Option<&Cause> {
+        match self {
+            Self::Read(_) => None,
+            Self::Failed { why, .. } => Some(why),
+        }
+    }
 }
 
 impl Compose {
-    /// Whether dropping it would lose something: text, or a message the
-    /// worker may or may not have typed.
+    /// Whether dropping it would lose something: what the user wrote, or a
+    /// message the worker may or may not have typed.
     pub fn holds_work(&self) -> bool {
         match self {
-            Self::Editing { text, .. } => !text.is_blank(),
+            Self::Editing(content) => content.holds_work(),
             Self::Sending { .. } => true,
         }
     }
+}
+
+/// What file list a [`CachedTree`] was built from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TreeSource {
+    Uncommitted,
+    HeadBranch,
+    Range(DiffRange),
 }
 
 /// The tree built for an agent, rebuilt only when its facts, the view or
@@ -57,22 +102,92 @@ pub struct CachedTree {
     /// The facts it was built from, none while there were none.
     pub epoch: Option<FactsEpoch>,
     pub view: ChangesView,
-    pub scope: ChangesScope,
+    pub source: TreeSource,
     pub collapsed: HashSet<PathBuf>,
     pub rows: Arc<Vec<TreeRow>>,
 }
 
-/// What the user has typed for an agent that hasn't been typed into it.
-pub enum Compose {
-    Editing {
-        quote: Option<crate::log::Quote>,
+/// What a message box holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Content {
+    Written {
+        quote: Option<Quote>,
         text: Message,
     },
+    /// The user has typed nothing into it.
+    Asked(Request),
+}
+
+impl Default for Content {
+    fn default() -> Self {
+        Self::Written {
+            quote: None,
+            text: Message::default(),
+        }
+    }
+}
+
+impl Content {
+    pub fn quote(&self) -> Option<&Quote> {
+        match self {
+            Self::Written { quote, .. } => quote.as_ref(),
+            Self::Asked(request) => Some(&request.quote),
+        }
+    }
+
+    pub fn text(&self) -> &Message {
+        match self {
+            Self::Written { text, .. } | Self::Asked(Request { text, .. }) => text,
+        }
+    }
+
+    /// `change` says whether it changed the text, which makes a request the
+    /// user's own.
+    pub fn edit(&mut self, change: impl FnOnce(&mut Message) -> bool) {
+        match self {
+            Self::Written { text, .. } => {
+                change(text);
+            }
+            Self::Asked(Request { quote, text, .. }) => {
+                if change(text) {
+                    *self = Self::Written {
+                        quote: Some(quote.clone()),
+                        text: std::mem::take(text),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Opens the box over this with `new`. What the user wrote stays, under
+    /// the quote of `new`.
+    pub fn reopen(&mut self, new: Self) {
+        match (self, new) {
+            (Self::Written { quote, text }, Self::Written { quote: new, .. })
+                if !text.is_blank() =>
+            {
+                *quote = new;
+            }
+            (Self::Written { text, .. }, Self::Asked(_)) if !text.is_blank() => {}
+            (this, new) => *this = new,
+        }
+    }
+
+    fn holds_work(&self) -> bool {
+        match self {
+            Self::Written { text, .. } => !text.is_blank(),
+            Self::Asked(_) => false,
+        }
+    }
+}
+
+/// What the box for an agent holds that hasn't been typed into it.
+pub enum Compose {
+    Editing(Content),
     /// With the worker, which answers for `ticket`. The comments are the
     /// review it carries, given back to the draft if it isn't typed.
     Sending {
-        quote: Option<crate::log::Quote>,
-        text: Message,
+        content: Content,
         comments: Vec<crate::review::Comment>,
         ticket: Ticket,
     },
@@ -94,11 +209,10 @@ pub enum ImagePaste {
 /// agent leaves the snapshot.
 #[derive(Default)]
 pub struct Tracked {
-    /// Its git facts, or why they couldn't be read, as last read.
     pub facts: Option<FactsRead>,
-    /// The folders its [3] has closed. A folder that isn't named is open,
-    /// so one that appears starts open.
-    pub collapsed: HashSet<PathBuf>,
+    /// The folders its [3] has closed in each list of files. A folder that
+    /// isn't named is open, so one that appears starts open.
+    pub collapsed: HashMap<TreeSource, HashSet<PathBuf>>,
     pub tree: Option<CachedTree>,
     /// When its facts were last asked for.
     pub inspection: Option<Inspection>,
@@ -137,6 +251,175 @@ pub struct Tracked {
     /// Its changed files when that activity began.
     pub baseline: Baseline,
     pub mark: crate::marks::Mark,
+    /// The branches made in its worktree, as last read.
+    pub created_branches: Vec<BranchName>,
+    /// Why they couldn't be read, until they are.
+    pub created_trouble: Option<Cause>,
+    /// None until the repo's refs are read.
+    pub branches: Option<CachedBranches>,
+    /// What [3]'s cursor was last put on among its branches.
+    pub branch_spot: Option<BranchSpot>,
+    pub branch_folds: BranchFolds,
+    /// Read through `Model::shown_stack`, since there may be no stack.
+    pub branch_shows: Shows,
+    pub range_changes: HashMap<DiffRange, RangeRead>,
+    /// The commits [3] lists of each branch whose log was read, checked out
+    /// or not.
+    pub commits: HashMap<Checkout, CommitsRead>,
+}
+
+/// The files of a range, asked for with where its branches were.
+pub type RangeRead = Reread<RangeFiles, Tips>;
+
+pub type CommitsRead = Reread<Vec<Commit>, Key>;
+
+/// Something that is read again and again. What was found last stays, with what
+/// it was asked for with, while it is read again and when that fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reread<T, A, E = Cause> {
+    Asking {
+        ask: A,
+        last: Option<(A, T)>,
+        /// Why the read before failed, until this one is answered.
+        why: Option<E>,
+    },
+    Read {
+        at: Instant,
+        ask: A,
+        found: T,
+    },
+    Failed {
+        at: Instant,
+        ask: A,
+        last: Option<(A, T)>,
+        why: E,
+    },
+}
+
+/// What something was asked for with.
+pub trait Ask: PartialEq {
+    /// Whether an answer to this is one to `asked` too.
+    fn answers(&self, asked: &Self) -> bool {
+        self == asked
+    }
+}
+
+impl Ask for Tips {}
+
+impl Ask for Key {
+    /// A read that replaced another of its slot is the only one answered.
+    fn answers(&self, asked: &Self) -> bool {
+        self.slot() == asked.slot()
+    }
+}
+
+impl<T, A: Ask, E> Reread<T, A, E> {
+    fn last(&self) -> Option<(&A, &T)> {
+        match self {
+            Self::Asking { last, .. } | Self::Failed { last, .. } => {
+                last.as_ref().map(|(ask, found)| (ask, found))
+            }
+            Self::Read { ask, found, .. } => Some((ask, found)),
+        }
+    }
+
+    pub fn read(&self) -> Option<&T> {
+        self.last().map(|(_, found)| found)
+    }
+
+    /// What was read last, if that was asked for with `ask`.
+    pub fn read_for(&self, ask: &A) -> Option<&T> {
+        self.last()
+            .and_then(|(of, found)| (of == ask).then_some(found))
+    }
+
+    /// When it was last answered, unless it is being asked for.
+    pub fn at(&self) -> Option<Instant> {
+        match self {
+            Self::Asking { .. } => None,
+            Self::Read { at, .. } | Self::Failed { at, .. } => Some(*at),
+        }
+    }
+
+    pub fn why(&self) -> Option<&E> {
+        match self {
+            Self::Asking { why, .. } => why.as_ref(),
+            Self::Failed { why, .. } => Some(why),
+            Self::Read { .. } => None,
+        }
+    }
+
+    pub fn ask(&self) -> &A {
+        match self {
+            Self::Asking { ask, .. } | Self::Read { ask, .. } | Self::Failed { ask, .. } => ask,
+        }
+    }
+
+    fn into_parts(self) -> (Option<(A, T)>, Option<E>) {
+        match self {
+            Self::Asking { last, why, .. } => (last, why),
+            Self::Read { ask, found, .. } => (Some((ask, found)), None),
+            Self::Failed { last, why, .. } => (last, Some(why)),
+        }
+    }
+
+    pub fn asking(before: Option<Self>, ask: A) -> Self {
+        let (last, why) = before.map_or((None, None), Self::into_parts);
+        Self::Asking { ask, last, why }
+    }
+
+    /// Keeps the answer to `ask`. One that failed is dropped when something
+    /// else was asked for since.
+    pub fn answer<K: Eq + Hash>(
+        reads: &mut HashMap<K, Self>,
+        key: K,
+        ask: A,
+        at: Instant,
+        result: Result<T, E>,
+    ) {
+        let read = match result {
+            Ok(found) => Self::Read { at, ask, found },
+            Err(_) if reads.get(&key).is_some_and(|r| !ask.answers(r.ask())) => return,
+            Err(why) => {
+                let last = reads.remove(&key).and_then(|before| before.into_parts().0);
+                Self::Failed { at, ask, last, why }
+            }
+        };
+        reads.insert(key, read);
+    }
+
+    /// Whether to ask for `key` at `now`, which is then taken as done. One that
+    /// waits for its answer isn't asked for again, whatever `ask` is by then.
+    #[must_use]
+    pub fn due<K: Eq + Hash>(reads: &mut HashMap<K, Self>, key: K, ask: A, now: Instant) -> bool {
+        let due = match reads.get(&key) {
+            None => true,
+            Some(Self::Asking { .. }) => false,
+            Some(Self::Read { ask: last, .. }) => *last != ask,
+            Some(Self::Failed { at, .. }) => now.saturating_duration_since(*at) >= ERROR_TTL,
+        };
+        if due {
+            let before = reads.remove(&key);
+            reads.insert(key, Self::asking(before, ask));
+        }
+        due
+    }
+}
+
+/// An agent's branches, and what they were built from.
+pub struct CachedBranches {
+    pub from: BranchesFrom,
+    pub tree: BranchTree,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct BranchesFrom {
+    /// How many snapshots had loaded, for what other worktrees have.
+    pub snapshots: u64,
+    pub head: Option<BranchName>,
+    pub created: Vec<BranchName>,
+    pub refs: Arc<RepoRefs>,
+    pub pulls: Arc<[BranchPullRequest]>,
 }
 
 /// What reading an agent's worktree found, and when in its reports it was
@@ -196,10 +479,15 @@ impl Tracked {
         }
     }
 
+    pub fn collapsed(&self, of: &TreeSource) -> &HashSet<PathBuf> {
+        static NONE: LazyLock<HashSet<PathBuf>> = LazyLock::new(HashSet::new);
+        self.collapsed.get(of).unwrap_or(&NONE)
+    }
+
     /// Opens the folders in `folders`, which are closed or not.
-    pub fn open_folders(&mut self, folders: &[PathBuf]) {
-        for folder in folders {
-            self.collapsed.remove(folder);
+    pub fn open_folders(&mut self, of: &TreeSource, folders: &[PathBuf]) {
+        if let Some(collapsed) = self.collapsed.get_mut(of) {
+            collapsed.retain(|closed| !folders.contains(closed));
         }
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
@@ -14,28 +15,30 @@ use agent_core::complete::{SOURCE_BUDGET, bounded};
 use agent_core::config::{SavedEntry, Sources, add_source};
 use agent_core::discover::{self, Catalogue, RepoFolder, Searched, SourceKind};
 use agent_core::model::{Checkout, Group, Removable, Snapshot, Startable};
-use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
+use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName, WebLink};
 use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, Fleet, Kill, Launch, MovePlan, Reached, RemovalPlan,
     Removed, Restart, RestartApproval, Services, StartFailed, Switch, SwitchApproval, SwitchTo,
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
-    ActivityDetail, BranchPullRequest, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Hint,
-    HostError, Log, Observation, Place, Probe, PullRequestHead, ReadTo, Rendering, SessionInfo,
-    Sighting, StoreError, TitleRead, TranscriptStamp,
+    ActivityDetail, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Heard, Hint, HostError,
+    Log, Observation, Place, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo, Rendering,
+    RepoRefs, SessionInfo, Sighting, StoreError, TitleRead, TranscriptStamp, Vcs,
 };
 use agent_core::process::LaunchSpec;
+use agent_core::revision::DiffRange;
 use crossterm::event::{KeyEvent, MouseEvent};
 
 use crate::cause::Cause;
-use crate::document::{Doc, Key, assemble};
+use crate::document::{DiffOf, Doc, Key, assemble};
 use crate::folders::{self, FolderRead, NoFolders};
 use crate::model::{
-    CheckoutNaming, Company, Finish, Found, Inspected, Launchable, Look, Need, PromptEdit,
-    RepoChoice, Ticket, starting,
+    CheckoutNaming, Company, Finish, Found, Inspected, Launchable, ListedAs, Look, Need,
+    PromptEdit, RepoChoice, Stacking, Ticket, Tips, starting,
 };
-use crate::switcher::{PullAsk, Unavailable};
+use crate::switcher::PullAsk;
+use crate::update::CHECKS_AT_ONCE;
 
 /// How much of a failed action's stderr is read for its last line.
 const STDERR_TAIL: u64 = 64 * 1024;
@@ -168,11 +171,32 @@ pub enum Msg {
         ticket: Ticket,
         result: Result<PullRequestHead, Cause>,
     },
-    /// The pull requests of the agents' branches in the repo at `repo`, or
-    /// why they couldn't be asked for.
+    /// The pull requests of branches of the repo at `repo`.
     PullRequests {
         repo: RepoRoot,
-        result: Result<Vec<BranchPullRequest>, Unavailable>,
+        heard: Heard,
+    },
+    RepoRefs {
+        repo: RepoRoot,
+        result: Result<RepoRefs, Cause>,
+    },
+    /// Whether a browser was told to open `link`.
+    LinkOpened {
+        link: WebLink,
+        result: Result<(), Cause>,
+    },
+    /// Individual CI checks for `pr`.
+    PullChecks {
+        pr: PullRequest,
+        listed: ListedAs,
+        result: Result<PullChecks, Cause>,
+    },
+    /// Committed file changes in a ref range or single commit for `name`.
+    RangeChanges {
+        name: SessionName,
+        range: DiffRange,
+        tips: Tips,
+        result: Result<RangeFiles, Cause>,
     },
     /// The harness's model named the prompt as of `edit` (or couldn't).
     NameSuggested {
@@ -212,7 +236,11 @@ pub enum Msg {
     /// Git facts about an agent's checkout.
     Inspected {
         name: SessionName,
+        /// What it was asked for with.
+        stacking: Stacking,
         read: Result<Inspected, Cause>,
+        /// The branches made in its worktree.
+        created: Result<Vec<BranchName>, Cause>,
     },
     /// A document, read for `key`.
     Document {
@@ -560,23 +588,32 @@ pub struct Workers {
     looker: Arc<Looker>,
     catalogues: Lane<Ask>,
     pulls: Arc<PullLists>,
+    repo_refs: Arc<RepoRefsReader>,
+    pull_checks: Arc<PullChecksReader>,
+    range_changes: Arc<RangeChangesReader>,
     lookouts: Lookouts,
     pub refresh: Sender<()>,
+    msgs: Sender<Msg>,
 }
 
 impl Workers {
     /// Asks for git facts about an agent's checkout.
-    /// `events` is how many the agent has reported, which the answer carries.
-    pub fn inspect(&self, name: SessionName, checkout: Checkout, events: Option<u64>) {
-        self.inspector.request(name, (checkout, events));
+    /// The answer carries `events`, how many the agent has reported, and
+    /// `stacking`.
+    pub fn inspect(
+        &self,
+        name: SessionName,
+        checkout: Checkout,
+        events: Option<u64>,
+        stacking: Stacking,
+    ) {
+        self.inspector.request(name, (checkout, events, stacking));
     }
 
     /// Asks for a document about the agent's `checkout`.
     /// `reuse` holds diffs already read, for a folder's to take.
     pub fn read_document(&self, key: Key, checkout: Checkout, reuse: Vec<(PathBuf, FileDiff)>) {
-        let at = key.slot().1;
-        self.documents
-            .request((key.name().clone(), at), (checkout, key, reuse));
+        self.documents.request(key.slot(), (checkout, key, reuse));
     }
 
     /// Asks for what subagent `id` of an agent working in `workdir` has done.
@@ -655,10 +692,63 @@ impl Workers {
         let _ = self.catalogues.send(Ask::Add(new));
     }
 
-    /// Asks the forge for the pull requests of the agents' branches in a
-    /// repo.
+    /// Asks the forge for the pull requests of a repo's branches.
     pub fn list_pull_requests(&self, ask: PullAsk) {
         self.pulls.request(ask.repo, ask.branches);
+    }
+
+    pub fn read_repo_refs(&self, repo: RepoRoot) {
+        self.repo_refs.request(repo, ());
+    }
+
+    pub fn read_pull_checks(&self, repo: RepoRoot, pr: PullRequest, listed: ListedAs) {
+        self.pull_checks.request(pr, (repo, listed));
+    }
+
+    pub fn read_range_changes(
+        &self,
+        name: SessionName,
+        repo: RepoRoot,
+        range: DiffRange,
+        tips: Tips,
+    ) {
+        self.range_changes.request((name, range), (repo, tips));
+    }
+
+    pub fn open_url(&self, link: WebLink) {
+        let msgs = self.msgs.clone();
+        thread::spawn(move || {
+            let result = open_with(OPENER, &link);
+            let _ = msgs.send(Msg::LinkOpened { link, result });
+        });
+    }
+}
+
+const OPENER: &str = if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
+/// The browser may be started by this, so it gets the user's own environment.
+fn opening(opener: &str, link: &WebLink) -> Command {
+    let mut cmd = Command::new(opener);
+    cmd.arg(link.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// Waits for `opener`, which may be the browser itself, for as long as it runs.
+fn open_with(opener: &str, link: &WebLink) -> Result<(), Cause> {
+    let status = opening(opener, link)
+        .status()
+        .map_err(|e| Cause::message(format!("running {opener}: {e}")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Cause::message(format!("{opener} failed ({status})")))
     }
 }
 
@@ -820,24 +910,28 @@ where
 }
 
 /// Reads git facts on [`INSPECTORS`] threads.
-type Inspector = Queue<SessionName, (Checkout, Option<u64>)>;
+type Inspector = Queue<SessionName, (Checkout, Option<u64>, Stacking)>;
 
 fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector> {
     spawn_readers(
         backend,
         msgs,
         INSPECTORS,
-        |backend, name, (checkout, asked_events)| {
-            let facts = backend.vcs.facts(&checkout);
+        |backend, name, (checkout, asked_events, stacking)| {
+            let read = backend
+                .vcs
+                .facts(&checkout, &stacking.bases)
+                .map(|facts| Inspected {
+                    facts,
+                    real_root: std::fs::canonicalize(checkout.path()).ok(),
+                    asked_events,
+                })
+                .map_err(|e| Cause::of(&e));
             vec![Msg::Inspected {
+                stacking,
                 name: name.clone(),
-                read: facts
-                    .map(|facts| Inspected {
-                        facts,
-                        real_root: std::fs::canonicalize(checkout.path()).ok(),
-                        asked_events,
-                    })
-                    .map_err(|e| Cause::of(&e)),
+                read,
+                created: created_in(backend.vcs.as_ref(), &checkout),
             }]
         },
     )
@@ -845,8 +939,17 @@ fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector
 
 /// Reads documents (diffs and branch logs) on [`DOCUMENT_READERS`] threads,
 /// one per agent and file at a time.
-type DocumentReader =
-    Queue<(SessionName, Option<PathBuf>), (Checkout, Key, Vec<(PathBuf, FileDiff)>)>;
+type DocumentReader = Queue<crate::document::Slot, (Checkout, Key, Vec<(PathBuf, FileDiff)>)>;
+
+fn created_in(vcs: &dyn Vcs, checkout: &Checkout) -> Result<Vec<BranchName>, Cause> {
+    match checkout {
+        Checkout::Agent(worktree) => vcs
+            .created_branches(worktree)
+            .map(|made| made.iter().map(|b| b.name().clone()).collect())
+            .map_err(|e| Cause::of(&e)),
+        Checkout::Main(_) | Checkout::External(_) => Ok(Vec::new()),
+    }
+}
 
 fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<DocumentReader> {
     spawn_readers(
@@ -854,32 +957,36 @@ fn spawn_document_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Doc
         msgs,
         DOCUMENT_READERS,
         |backend, _, (checkout, key, reuse)| {
-            let result = match &key {
-                Key::Diff(diff) => backend
-                    .vcs
-                    .file_diff(&checkout, &diff.change, diff.base)
-                    .map(Doc::Diff),
-                Key::Branch(_) => backend.vcs.branch_log(&checkout).map(Doc::Branch),
-                Key::Commit(commit) => {
-                    backend
+            let file_diff = |change: &_, of: &DiffOf| match of {
+                DiffOf::Checkout { base, .. } => backend.vcs.file_diff(&checkout, change, base),
+                DiffOf::Range { repo, read, .. } => backend.vcs.range_file_diff(repo, read, change),
+            };
+            let result =
+                match &key {
+                    Key::Diff(diff) => file_diff(&diff.change, &diff.of).map(Doc::Diff),
+                    Key::Branch(branch) => backend
                         .vcs
-                        .commit_diff(&checkout, &commit.sha)
+                        .branch_log(&checkout, &branch.compared)
+                        .map(Doc::Branch),
+                    Key::Commit(commit) => backend
+                        .vcs
+                        .commit_diff(&checkout, &commit.commit.sha)
                         .map(|files| {
                             let changes: Vec<_> = files.iter().map(|(c, _)| c.clone()).collect();
                             let diffs = files.into_iter().map(|(c, d)| (c.path, d)).collect();
                             Doc::Folder(assemble(&changes, diffs, |_| {
                                 Err(Cause::message("not read".into()))
                             }))
-                        })
-                }
-                Key::Folder(folder) => Ok(Doc::Folder(assemble(&folder.files, reuse, |c| {
-                    backend
+                        }),
+                    Key::Folder(folder) => Ok(Doc::Folder(assemble(&folder.files, reuse, |c| {
+                        file_diff(c, &folder.of).map_err(|e| Cause::of(&e))
+                    }))),
+                    Key::RangeBranch(branch) => backend
                         .vcs
-                        .file_diff(&checkout, c, folder.base)
-                        .map_err(|e| Cause::of(&e))
-                }))),
-            }
-            .map_err(|e| Cause::of(&e));
+                        .range_log(&branch.repo, &branch.range)
+                        .map(Doc::Branch),
+                }
+                .map_err(|e| Cause::of(&e));
             vec![Msg::Document { key, result }]
         },
     )
@@ -1161,8 +1268,8 @@ fn folders_in(dir: &Path, start: &str) -> Result<Vec<String>, NoFolders> {
     Ok(found)
 }
 
-/// Asks for the pull requests of repos' agent branches, one thread per slow
-/// repo at most.
+/// Asks for the pull requests of repos' branches, one thread per slow repo at
+/// most.
 type PullLists = Queue<RepoRoot, BTreeSet<BranchName>>;
 
 /// Threads listing pull requests.
@@ -1172,14 +1279,70 @@ fn spawn_pull_listers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<PullLis
     spawn_readers(backend, msgs, PULL_LISTERS, |backend, root, branches| {
         vec![Msg::PullRequests {
             repo: root.clone(),
-            result: ops::branch_pull_requests(backend.services(), root, &branches).map_err(|e| {
-                Unavailable {
-                    kind: e.kind,
-                    cause: Cause::of(&e),
-                }
-            }),
+            heard: ops::branch_pull_requests(backend.services(), root, branches),
         }]
     })
+}
+
+/// Threads reading what is committed in a repo. More than one, so a slow repo
+/// holds up only itself.
+const GIT_READERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
+
+type RepoRefsReader = Queue<RepoRoot, ()>;
+
+fn spawn_repo_refs_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<RepoRefsReader> {
+    spawn_readers(backend, msgs, GIT_READERS, |backend, repo, ()| {
+        vec![Msg::RepoRefs {
+            repo: repo.clone(),
+            result: backend.vcs.refs(repo).map_err(|e| Cause::of(&e)),
+        }]
+    })
+}
+
+type PullChecksReader = Queue<PullRequest, (RepoRoot, ListedAs)>;
+
+fn spawn_pull_checks_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<PullChecksReader> {
+    spawn_readers(
+        backend,
+        msgs,
+        CHECKS_AT_ONCE,
+        |backend, pr, (repo, listed)| {
+            let result = backend
+                .forge
+                .pull_request_checks(&repo, pr)
+                .map_err(|e| Cause::of(&e));
+            vec![Msg::PullChecks {
+                pr: pr.clone(),
+                listed,
+                result,
+            }]
+        },
+    )
+}
+
+type RangeChangesReader = Queue<(SessionName, DiffRange), (RepoRoot, Tips)>;
+
+fn spawn_range_changes_readers(
+    backend: &Arc<Backend>,
+    msgs: &Sender<Msg>,
+) -> Arc<RangeChangesReader> {
+    spawn_readers(
+        backend,
+        msgs,
+        GIT_READERS,
+        |backend, (name, range), (repo, tips)| {
+            let result = backend
+                .vcs
+                .range_changes(&repo, range)
+                .map_err(|e| Cause::of(&e));
+            vec![Msg::RangeChanges {
+                name: name.clone(),
+                range: range.clone(),
+                tips,
+                result,
+            }]
+        },
+    )
 }
 
 /// Answers requests on one thread of its own. A request still waiting when
@@ -1321,6 +1484,9 @@ pub fn spawn(
         spawn_looker(move |path| look_at(&backend, home.as_deref(), path), &msgs)
     };
     let pulls = spawn_pull_listers(&backend, &msgs);
+    let repo_refs = spawn_repo_refs_readers(&backend, &msgs);
+    let pull_checks = spawn_pull_checks_readers(&backend, &msgs);
+    let range_changes = spawn_range_changes_readers(&backend, &msgs);
     let restarts = spawn_restarter(
         Arc::clone(&backend),
         Arc::clone(&snapshots),
@@ -1329,7 +1495,7 @@ pub fn spawn(
     );
     let makings = spawn_in_order(&backend, &snapshots, &msgs, make);
     let moves = spawn_in_order(&backend, &snapshots, &msgs, carry_out);
-    let jobs = spawn_job_queue(backend, msgs, refresh.clone());
+    let jobs = spawn_job_queue(backend, msgs.clone(), refresh.clone());
     Workers {
         jobs,
         restarts,
@@ -1349,8 +1515,12 @@ pub fn spawn(
         looker,
         catalogues: cataloguer.asks,
         pulls,
+        repo_refs,
+        pull_checks,
+        range_changes,
         lookouts,
         refresh,
+        msgs,
     }
 }
 
@@ -2139,6 +2309,8 @@ mod tests {
     use agent_core::discover::SearchedFolder;
 
     use super::*;
+    use agent_core::revision::ReadRange;
+
     use crate::document::CommitKey;
     use crate::fixtures::PATIENCE;
 
@@ -2146,6 +2318,21 @@ mod tests {
         match reply {
             Msg::Elsewhere { ticket, .. } => *ticket,
             _ => panic!("a look's answer"),
+        }
+    }
+
+    #[test]
+    fn a_browser_is_opened_in_the_users_own_locale() {
+        let link = crate::fixtures::link("https://example.com");
+        assert_eq!(opening("xdg-open", &link).get_envs().count(), 0);
+    }
+
+    #[test]
+    fn an_opener_that_fails_or_is_missing_is_an_error() {
+        let link = crate::fixtures::link("https://example.com");
+        assert!(open_with("true", &link).is_ok());
+        for opener in ["false", "no-such-opener"] {
+            assert!(open_with(opener, &link).is_err(), "{opener}");
         }
     }
 
@@ -2984,7 +3171,7 @@ mod tests {
         // Nothing is there, so a read is short enough for a newer one to overtake.
         let gone = Checkout::Main(RepoRoot::new("/gone".into()).expect("absolute"));
         answers_come_in_order(
-            |n| inspector.request(name.clone(), (gone.clone(), Some(n))),
+            |n| inspector.request(name.clone(), (gone.clone(), Some(n), Stacking::default())),
             || match replies.recv_timeout(PATIENCE) {
                 Ok(Msg::Inspected { read: Ok(read), .. }) => read.asked_events.expect("a number"),
                 _ => panic!("git facts"),
@@ -3001,8 +3188,7 @@ mod tests {
         let key = |n: u64| {
             Key::Commit(CommitKey {
                 name: "fix".parse().expect("a name"),
-                sha: "abc1234".into(),
-                subject: n.to_string(),
+                commit: agent_core::testing::commit("a1", &n.to_string()),
             })
         };
         answers_come_in_order(
@@ -3014,10 +3200,39 @@ mod tests {
                 Ok(Msg::Document {
                     key: Key::Commit(commit),
                     ..
-                }) => commit.subject.parse().expect("a number"),
+                }) => commit.commit.subject.parse().expect("a number"),
                 _ => panic!("a document"),
             },
         );
+    }
+
+    #[test]
+    fn a_folder_of_a_range_is_read_from_that_range_and_not_the_checkout() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (backend, repo) = backend_in(dir.path(), agent_core::testing::FakeHost::default());
+        let (msgs, replies) = mpsc::channel();
+        let documents = spawn_document_readers(&backend, &msgs);
+        let sha = agent_core::testing::sha("a1");
+        let key = Key::Folder(crate::document::FolderKey {
+            name: "fix".parse().expect("a name"),
+            path: "src".into(),
+            files: vec![crate::fixtures::modified("src/key.rs")],
+            of: DiffOf::Range {
+                repo: repo.clone(),
+                read: ReadRange::found(DiffRange::Commit(sha.clone())),
+                tips: Tips::default(),
+            },
+        });
+        documents.request(key.slot(), (Checkout::Main(repo), key, Vec::new()));
+        let Ok(Msg::Document {
+            result: Ok(Doc::Folder(docs)),
+            ..
+        }) = replies.recv_timeout(PATIENCE)
+        else {
+            panic!("a folder");
+        };
+        let lines = vec![sha.to_string()];
+        assert_eq!(docs.files[0].diff, Ok(FileDiff::Text { lines, more: 0 }));
     }
 
     #[test]

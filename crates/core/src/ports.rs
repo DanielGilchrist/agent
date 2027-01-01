@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -19,11 +19,12 @@ use crate::contents::{FileNumber, NestedRepo, Unsaved};
 use crate::conversation::OwnConversation;
 use crate::model::{self, Group, Head, Presence, Running, Worktree};
 use crate::names::{
-    BranchName, GivenTitle, HostName, NameError, NameLimit, Prompt, PullRequest, SessionName,
+    BranchName, GivenTitle, HostName, NameLimit, Prompt, PullRequest, SessionName, WebLink,
 };
 use crate::paths::{AgentWorktree, RepoRoot, Searchable};
 use crate::predecessor::Inheritance;
 use crate::process::{CommandError, LaunchSpec};
+use crate::revision::{BranchBase, BranchRange, Commit, CommitSha, DiffRange, ReadRange};
 use crate::sentence::Sentence;
 use crate::size::TermSize;
 use crate::tenancy::{Deletable, DeletableSession, OwnName};
@@ -35,12 +36,12 @@ pub struct RepoWorktrees {
     pub linked: Vec<Worktree>,
 }
 
-/// A worktree's work since it forked from the default branch.
+/// A worktree's work since it forked from what it is compared with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeFacts {
     /// Commits on top of the fork point.
     pub ahead: usize,
-    /// Commits on the default branch since the fork point.
+    /// Commits on the base since the fork point.
     pub behind: usize,
     /// Committed, uncommitted and untracked changes since the fork point.
     pub changed: Vec<Change>,
@@ -51,7 +52,7 @@ pub struct WorktreeFacts {
 }
 
 /// What a worktree has checked out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Checkout {
     Branch(BranchName),
     /// A detached HEAD, as its short sha.
@@ -68,75 +69,69 @@ impl Checkout {
     }
 }
 
-/// A remote-tracking ref such as `origin/main`: a branch name behind a
-/// remote's.
+/// The branch a repo's others are made from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteRef(BranchName);
-
-impl RemoteRef {
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-
-    /// Whether this is `origin`'s copy of `branch`.
-    pub fn tracks(&self, branch: &BranchName) -> bool {
-        self.as_str().strip_prefix("origin/") == Some(branch.as_str())
-    }
+pub enum Trunk {
+    /// Origin's default branch.
+    OnOrigin(RemoteBranch),
+    /// Origin's isn't known, so `main` and `master` are both taken for it.
+    Assumed,
 }
 
-impl FromStr for RemoteRef {
-    type Err = NameError;
-
-    fn from_str(s: &str) -> Result<Self, NameError> {
-        if !s.contains('/') {
-            return Err(NameError::InvalidBranch(s.into()));
+impl Trunk {
+    pub fn is(&self, branch: &BranchName) -> bool {
+        match self {
+            Self::OnOrigin(default) => default.name() == branch,
+            Self::Assumed => matches!(branch.as_str(), "main" | "master"),
         }
-        s.parse().map(Self)
     }
 }
 
-impl fmt::Display for RemoteRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+impl From<Option<RemoteBranch>> for Trunk {
+    fn from(default: Option<RemoteBranch>) -> Self {
+        default.map_or(Self::Assumed, Self::OnOrigin)
     }
 }
 
-/// Where a checkout stands against origin's default branch. `base` is the
-/// remote ref, `origin/main`.
+/// What a checkout's work was read against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Compared {
     /// The local branch the base is a remote copy of: `main` on `origin/main`.
     Trunk {
         branch: BranchName,
-        base: RemoteRef,
+        base: BranchBase,
     },
     Branch {
         branch: BranchName,
-        base: RemoteRef,
+        base: BranchBase,
     },
     Detached {
         sha: String,
-        base: RemoteRef,
+        base: BranchBase,
     },
-    /// No default branch to compare with.
+    /// Nothing to compare with.
     NoBase {
         checkout: Checkout,
     },
 }
 
 impl Compared {
-    pub fn of(checkout: Checkout, base: Option<RemoteRef>) -> Self {
-        match (checkout, base) {
-            (checkout, None) => Self::NoBase { checkout },
-            (Checkout::Detached(sha), Some(base)) => Self::Detached { sha, base },
-            (Checkout::Branch(branch), Some(base)) => {
-                if base.tracks(&branch) {
-                    Self::Trunk { branch, base }
-                } else {
-                    Self::Branch { branch, base }
-                }
-            }
+    pub fn of(checkout: Checkout, base: Option<BranchBase>) -> Self {
+        let Some(base) = base else {
+            return Self::NoBase { checkout };
+        };
+        match checkout {
+            Checkout::Detached(sha) => Self::Detached { sha, base },
+            Checkout::Branch(branch) if branch == *base.branch() => Self::Trunk { branch, base },
+            Checkout::Branch(branch) => Self::Branch { branch, base },
         }
+    }
+
+    pub fn checkout(&self) -> Checkout {
+        self.branch().map_or_else(
+            || Checkout::Detached(self.head().to_string()),
+            |branch| Checkout::Branch(branch.clone()),
+        )
     }
 
     /// The branch or short sha the checkout is at.
@@ -148,7 +143,21 @@ impl Compared {
         }
     }
 
-    pub fn base(&self) -> Option<&RemoteRef> {
+    pub fn branch(&self) -> Option<&BranchName> {
+        match self {
+            Self::Trunk { branch, .. }
+            | Self::Branch { branch, .. }
+            | Self::NoBase {
+                checkout: Checkout::Branch(branch),
+            } => Some(branch),
+            Self::Detached { .. }
+            | Self::NoBase {
+                checkout: Checkout::Detached(_),
+            } => None,
+        }
+    }
+
+    pub fn base(&self) -> Option<&BranchBase> {
         match self {
             Self::Trunk { base, .. } | Self::Branch { base, .. } | Self::Detached { base, .. } => {
                 Some(base)
@@ -349,12 +358,14 @@ pub enum FileDiff {
     Binary { bytes: Option<u64> },
 }
 
-/// What a worktree has done since it forked from the default branch, for
+/// What a worktree or a branch has done since it forked from `base`, for
 /// reading: its commits and its uncommitted files.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BranchLog {
-    /// One line per commit on top of the fork point, newest first.
-    pub commits: Vec<String>,
+    /// None when there is nothing to compare with.
+    pub base: Option<BranchBase>,
+    /// The commits on top of the fork point, newest first.
+    pub commits: Vec<Commit>,
     /// Modified, staged and untracked files.
     pub uncommitted: Vec<Uncommitted>,
 }
@@ -405,40 +416,6 @@ impl WorktreeFacts {
     pub fn pending_diff(&self) -> DiffStat {
         DiffStat::of(&self.pending)
     }
-
-    /// How close the work is to shipping. Uncommitted files come first,
-    /// since nothing else is final until they're committed.
-    pub fn readiness(&self) -> Readiness {
-        match (
-            NonZeroUsize::new(self.dirty()),
-            NonZeroUsize::new(self.ahead),
-            NonZeroUsize::new(self.behind),
-        ) {
-            (Some(dirty), ..) => Readiness::Dirty {
-                dirty,
-                ahead: self.ahead,
-            },
-            (None, None, _) => Readiness::NothingAhead,
-            (None, Some(ahead), Some(behind)) => Readiness::Behind { behind, ahead },
-            (None, Some(ahead), None) => Readiness::Ready { ahead },
-        }
-    }
-}
-
-/// Whether a worktree's work could be shipped as it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Readiness {
-    /// Files not committed yet, on top of `ahead` commits.
-    Dirty { dirty: NonZeroUsize, ahead: usize },
-    /// Committed, but the default branch has moved on since the fork.
-    Behind {
-        behind: NonZeroUsize,
-        ahead: NonZeroUsize,
-    },
-    /// Committed and up to date with the default branch.
-    Ready { ahead: NonZeroUsize },
-    /// Clean, with no commits of its own.
-    NothingAhead,
 }
 
 /// Lines changed across a worktree's files.
@@ -463,51 +440,113 @@ impl DiffStat {
             removed: counted().map(|(_, removed)| removed).sum(),
         }
     }
+
+    pub fn count(self) -> Count {
+        let Self { added, removed, .. } = self;
+        Count::Edited { added, removed }
+    }
+}
+
+/// The files of a range, and what they and their diffs are read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeFiles {
+    pub read: ReadRange,
+    pub files: Vec<Change>,
 }
 
 /// What a file's diff is read against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffBase {
     /// The last commit: what is uncommitted.
     Head,
-    /// The fork point: committed and uncommitted together.
-    Fork,
+    /// The fork point from this: committed and uncommitted together.
+    Fork(BranchBase),
 }
 
-/// A branch a [`Vcs`] found in the repo's local refs. Only `Vcs`
-/// implementations should construct one.
+impl From<&Compared> for DiffBase {
+    /// The last commit when nothing was compared with, as in
+    /// [`WorktreeFacts::changed`].
+    fn from(compared: &Compared) -> Self {
+        compared.base().cloned().map_or(Self::Head, Self::Fork)
+    }
+}
+
+/// A branch a [`Vcs`] found in the repo's local refs, and the commit it was
+/// at. Only `Vcs` implementations should construct one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalBranch(BranchName);
+pub struct LocalBranch {
+    name: BranchName,
+    tip: CommitSha,
+}
 
 impl LocalBranch {
-    pub fn found(name: BranchName) -> Self {
-        Self(name)
+    pub fn found(name: BranchName, tip: CommitSha) -> Self {
+        Self { name, tip }
     }
 
     pub fn name(&self) -> &BranchName {
-        &self.0
+        &self.name
+    }
+
+    pub fn tip(&self) -> &CommitSha {
+        &self.tip
+    }
+}
+
+/// A repo's branches and which is its trunk, read together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRefs {
+    trunk: Trunk,
+    branches: Branches,
+}
+
+impl RepoRefs {
+    /// `default` is origin's default branch, which isn't known when
+    /// `branches` don't have it.
+    pub fn new(branches: Branches, default: Option<&BranchName>) -> Self {
+        let mut on_origin = branches.on_origin.iter();
+        let default = on_origin.find(|b| Some(b.name()) == default).cloned();
+        Self {
+            trunk: default.into(),
+            branches,
+        }
+    }
+
+    pub fn trunk(&self) -> &Trunk {
+        &self.trunk
+    }
+
+    pub fn branches(&self) -> &Branches {
+        &self.branches
     }
 }
 
 /// The branches a repo's refs name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Branches {
-    pub local: Vec<BranchName>,
-    pub on_origin: Vec<BranchName>,
+    pub local: Vec<LocalBranch>,
+    pub on_origin: Vec<RemoteBranch>,
 }
 
-/// A branch a [`Vcs`] found on origin. Only `Vcs` implementations should
-/// construct one.
+/// A branch a [`Vcs`] found on origin, and the commit it was at when last
+/// fetched. Only `Vcs` implementations should construct one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteBranch(BranchName);
+pub struct RemoteBranch {
+    name: BranchName,
+    tip: CommitSha,
+}
 
 impl RemoteBranch {
-    pub fn found(name: BranchName) -> Self {
-        Self(name)
+    pub fn found(name: BranchName, tip: CommitSha) -> Self {
+        Self { name, tip }
     }
 
     pub fn name(&self) -> &BranchName {
-        &self.0
+        &self.name
+    }
+
+    pub fn tip(&self) -> &CommitSha {
+        &self.tip
     }
 }
 
@@ -515,7 +554,7 @@ impl RemoteBranch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Base {
     /// Origin's.
-    DefaultBranch(RemoteRef),
+    DefaultBranch(RemoteBranch),
     /// The main checkout's.
     Head,
 }
@@ -575,9 +614,10 @@ pub trait Vcs: Send + Sync {
         start: &WorktreeStart,
     ) -> Result<(), CommandError>;
     fn prune_worktrees(&self, repo: &RepoRoot) -> Result<(), CommandError>;
-    /// The names of the repo's local branches and of the branches on origin
-    /// it knows of, from its refs alone: nothing is fetched.
-    fn branches(&self, repo: &RepoRoot) -> Result<Branches, CommandError>;
+    /// The repo's local branches and the branches on origin it knows of,
+    /// from its refs alone: nothing is fetched. The trunk is as
+    /// [`Vcs::trunk`] gives it.
+    fn refs(&self, repo: &RepoRoot) -> Result<RepoRefs, CommandError>;
     fn local_branch(
         &self,
         repo: &RepoRoot,
@@ -632,34 +672,54 @@ pub trait Vcs: Send + Sync {
         worktree: &AgentWorktree,
         branch: &BranchName,
     ) -> Result<BranchAge, CommandError>;
-    /// Origin's default branch, `origin/main`, if origin has one.
-    fn trunk(&self, repo: &RepoRoot) -> Result<Option<RemoteRef>, CommandError>;
-    /// What a worktree has done since it forked from the default branch,
-    /// without taking locks the agent working in it might need.
-    fn facts(&self, checkout: &model::Checkout) -> Result<WorktreeFacts, CommandError>;
-    /// The worktree's commits since it forked, and its uncommitted files.
-    /// Slow on a big repo: call it off the UI thread.
-    fn branch_log(&self, checkout: &model::Checkout) -> Result<BranchLog, CommandError>;
+    fn trunk(&self, repo: &RepoRoot) -> Result<Trunk, CommandError>;
+    /// What a worktree has done since it forked, without taking locks the
+    /// agent working in it might need. The base is what `stacked` has for the
+    /// branch that is checked out, or origin's default branch when it has
+    /// none, that is gone, or the default is nearer, as in
+    /// [`Vcs::range_log`]. [`WorktreeFacts::compared`] says which, and is
+    /// what the log and the diffs of the same page are read against.
+    fn facts(
+        &self,
+        checkout: &model::Checkout,
+        stacked: &BTreeMap<BranchName, BranchBase>,
+    ) -> Result<WorktreeFacts, CommandError>;
+    /// The commits `compared` has on top of its base, and the worktree's
+    /// uncommitted files. Slow on a big repo: call it off the UI thread.
+    fn branch_log(
+        &self,
+        checkout: &model::Checkout,
+        compared: &Compared,
+    ) -> Result<BranchLog, CommandError>;
     /// The files commit `sha` changed, each with its diff against its
-    /// parent. Slow on big commits: call it off the UI thread.
+    /// first parent. Slow on big commits: call it off the UI thread.
     fn commit_diff(
         &self,
         checkout: &model::Checkout,
-        sha: &str,
-    ) -> Result<Vec<(Change, FileDiff)>, CommandError> {
-        let _ = (checkout, sha);
-        Ok(Vec::new())
-    }
-    /// `change`'s file against `base`: the last commit, or the fork point
-    /// from the default branch (committed and uncommitted together). A new
-    /// untracked file is shown whole. Slow on big diffs: call it off the UI
-    /// thread.
+        sha: &CommitSha,
+    ) -> Result<Vec<(Change, FileDiff)>, CommandError>;
+    /// `change`'s file against `base`. A new untracked file is shown whole.
+    /// Slow on big diffs: call it off the UI thread.
     fn file_diff(
         &self,
         checkout: &model::Checkout,
         change: &Change,
-        base: DiffBase,
+        base: &DiffBase,
     ) -> Result<FileDiff, CommandError>;
+    /// Slow on a big range: call it off the UI thread.
+    fn range_changes(&self, repo: &RepoRoot, range: &DiffRange)
+    -> Result<RangeFiles, CommandError>;
+    fn range_file_diff(
+        &self,
+        repo: &RepoRoot,
+        range: &ReadRange,
+        change: &Change,
+    ) -> Result<FileDiff, CommandError>;
+    /// The commits of `range`, newest first. They and the files of the range
+    /// are read against origin's default branch when the head was moved onto
+    /// it off the range's own base, or shares nothing with that.
+    /// [`BranchLog::base`] and [`RangeFiles::read`] say which.
+    fn range_log(&self, repo: &RepoRoot, range: &BranchRange) -> Result<BranchLog, CommandError>;
 }
 
 /// What to fetch from origin, and the remote-tracking branch it lands in.
@@ -718,12 +778,183 @@ impl PullRequestHead {
     }
 }
 
+/// Whether an open pull request is ready for review or still a draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maturity {
+    Ready,
+    Draft,
+}
+
 /// Whether a pull request is still open, and how it stopped being.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PullRequestState {
-    Open,
-    Merged,
-    Closed,
+    Open(Maturity),
+    Merged(HeadSince),
+    Closed(HeadSince),
+}
+
+/// What became of a pull request's head branch once it was merged or closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadSince {
+    /// Deleted.
+    Gone,
+    /// Still at the commit it was at then.
+    Unmoved,
+    /// Pushed to again, as a long-lived branch is.
+    Moved,
+}
+
+impl PullRequestState {
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+}
+
+/// Rolled-up CI check state on a pull request's head commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChecksRollup {
+    Passing,
+    Failing,
+    Pending,
+    /// The forge has one the user may not read.
+    Forbidden,
+}
+
+/// Review decision reported by the forge for a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewDecision {
+    Approved,
+    ChangesRequested,
+    ReviewRequired,
+}
+
+/// Outcome of one individual CI check or status context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckState {
+    Passing,
+    Failing,
+    Pending,
+    Neutral,
+}
+
+/// One CI check run or commit status context on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullCheck {
+    pub name: String,
+    pub state: CheckState,
+    pub url: Option<WebLink>,
+    pub summary: Option<String>,
+}
+
+/// One review thread on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewThread {
+    pub path: Option<PathBuf>,
+    pub line: Option<usize>,
+    pub author: String,
+    pub body: String,
+    pub url: Option<WebLink>,
+    pub resolved: bool,
+}
+
+/// What was read of a list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Partial<T> {
+    pub read: Vec<T>,
+    /// How many were given that made nothing.
+    pub malformed: usize,
+    pub rest: Rest,
+}
+
+/// What wasn't given of a list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rest {
+    None,
+    /// More than is asked for.
+    Capped(NonZeroUsize),
+    /// Asking for more failed. `unread` can be 0, since what failed can be a
+    /// page past as many as the list said it had.
+    Failed {
+        unread: usize,
+        why: String,
+    },
+}
+
+impl Rest {
+    pub fn capped(unread: usize) -> Self {
+        NonZeroUsize::new(unread).map_or(Self::None, Self::Capped)
+    }
+}
+
+impl<T> Partial<T> {
+    pub fn whole(read: Vec<T>) -> Self {
+        Self {
+            read,
+            malformed: 0,
+            rest: Rest::None,
+        }
+    }
+
+    /// How many the list has.
+    pub fn total(&self) -> usize {
+        let unread = match &self.rest {
+            Rest::None => 0,
+            Rest::Capped(unread) => unread.get(),
+            Rest::Failed { unread, .. } => *unread,
+        };
+        self.read.len() + self.malformed + unread
+    }
+
+    /// Why the rest couldn't be read.
+    pub fn failure(&self) -> Option<&str> {
+        match &self.rest {
+            Rest::Failed { why, .. } => Some(why),
+            Rest::None | Rest::Capped(_) => None,
+        }
+    }
+}
+
+impl<T> Default for Partial<T> {
+    fn default() -> Self {
+        Self::whole(Vec::new())
+    }
+}
+
+/// The checks on the one page that is asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checks {
+    Listed {
+        read: Vec<PullCheck>,
+        /// How many more the pull request has, those that made no check
+        /// included.
+        left_out: usize,
+    },
+    /// The user may not read them.
+    Forbidden,
+}
+
+impl Checks {
+    pub fn read(&self) -> &[PullCheck] {
+        match self {
+            Self::Listed { read, .. } => read,
+            Self::Forbidden => &[],
+        }
+    }
+}
+
+impl Default for Checks {
+    fn default() -> Self {
+        Self::Listed {
+            read: Vec::new(),
+            left_out: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullChecks {
+    pub checks: Checks,
+    pub threads: Partial<ReviewThread>,
 }
 
 /// The pull request opened from a branch an agent is on: its open one if it
@@ -732,9 +963,16 @@ pub enum PullRequestState {
 pub struct BranchPullRequest {
     pub pr: PullRequest,
     pub head: PullRequestHead,
+    /// The commit the forge has the head at.
+    pub head_sha: CommitSha,
+    pub base: Option<BranchName>,
     pub state: PullRequestState,
+    pub checks: Option<ChecksRollup>,
+    pub review: Option<ReviewDecision>,
     pub title: String,
-    pub url: String,
+    pub url: WebLink,
+    /// The forge's page for the stack it is in.
+    pub stack: Option<WebLink>,
 }
 
 impl BranchPullRequest {
@@ -751,8 +989,14 @@ pub enum Unlisted {
     NoTool,
     /// The repo isn't hosted on the forge.
     NotHosted,
-    /// The forge couldn't be asked: offline, signed out or slow.
+    /// The forge's tool isn't signed in.
+    Unauthenticated,
+    /// The forge couldn't be asked: offline or slow.
     Unreachable,
+    /// The forge was asked too much.
+    RateLimited,
+    /// The forge has no such repo, or doesn't let the user see it.
+    NoAccess,
     /// The forge answered with something that couldn't be read.
     Unreadable,
 }
@@ -765,6 +1009,16 @@ pub struct ListError {
     pub error: CommandError,
 }
 
+/// What the forge said of the branches it was asked about.
+#[derive(Debug, Default)]
+pub struct Heard {
+    /// The branches it was answered about.
+    pub about: BTreeSet<BranchName>,
+    pub found: Vec<BranchPullRequest>,
+    /// Why it wasn't about all of them.
+    pub failed: Option<ListError>,
+}
+
 /// The code host, for what git alone can't answer.
 pub trait Forge: Send + Sync {
     /// The branch a pull request was opened from, and whether from a fork.
@@ -772,11 +1026,13 @@ pub trait Forge: Send + Sync {
     /// The pull request of each of `branches` that has one, by
     /// [`BranchPullRequest::local_branch`]: a `pr/N` branch is pull
     /// request N from a fork, any other the one opened from it in `repo`.
-    fn branch_pull_requests(
+    fn branch_pull_requests(&self, repo: &RepoRoot, branches: &[BranchName]) -> Heard;
+    /// The CI checks on `pr`'s head commit and its review threads.
+    fn pull_request_checks(
         &self,
         repo: &RepoRoot,
-        branches: &[BranchName],
-    ) -> Result<Vec<BranchPullRequest>, ListError>;
+        pr: &PullRequest,
+    ) -> Result<PullChecks, CommandError>;
 }
 
 /// Whether a session is running or only resurrectable.
@@ -3019,107 +3275,36 @@ mod tests {
     use super::*;
     use crate::activity::Talk;
 
-    fn facts(dirty: usize, ahead: usize, behind: usize) -> WorktreeFacts {
-        let file = |n: usize| Change::untracked(format!("f{n}"), Added::Unread);
-        WorktreeFacts {
-            ahead,
-            behind,
-            pending: (0..dirty).map(file).collect(),
-            ..WorktreeFacts::unchanged(Compared::NoBase {
-                checkout: Checkout::Detached("abc1234".into()),
-            })
-        }
-    }
-
-    fn n(n: usize) -> NonZeroUsize {
-        NonZeroUsize::new(n).expect("succeeds")
-    }
-
-    #[test]
-    fn uncommitted_work_outranks_how_far_ahead_or_behind_it_is() {
-        assert_eq!(
-            facts(2, 3, 4).readiness(),
-            Readiness::Dirty {
-                dirty: n(2),
-                ahead: 3
-            }
-        );
-        assert_eq!(
-            facts(0, 3, 4).readiness(),
-            Readiness::Behind {
-                behind: n(4),
-                ahead: n(3)
-            }
-        );
-        assert_eq!(facts(0, 3, 0).readiness(), Readiness::Ready { ahead: n(3) });
-        assert_eq!(
-            facts(0, 0, 4).readiness(),
-            Readiness::NothingAhead,
-            "behind with nothing to ship is nothing to ship"
-        );
-    }
-
     fn branch(name: &str) -> BranchName {
-        name.parse().expect("parses")
-    }
-
-    fn remote(name: &str) -> RemoteRef {
         name.parse().expect("parses")
     }
 
     #[test]
     fn a_checkout_is_compared_to_the_base_it_tracks_or_to_nothing() {
-        let origin_main = || Some(remote("origin/main"));
+        let base = || BranchBase::from(&crate::testing::remote_branch("main", "a1"));
         assert_eq!(
-            Compared::of(Checkout::Branch(branch("main")), origin_main()),
+            Compared::of(Checkout::Branch(branch("main")), Some(base())),
             Compared::Trunk {
                 branch: branch("main"),
-                base: remote("origin/main")
+                base: base()
             }
         );
         assert_eq!(
-            Compared::of(Checkout::Branch(branch("fix")), origin_main()),
+            Compared::of(Checkout::Branch(branch("fix")), Some(base())),
             Compared::Branch {
                 branch: branch("fix"),
-                base: remote("origin/main")
+                base: base()
             }
         );
         assert_eq!(
-            Compared::of(Checkout::Detached("abc1234".into()), origin_main()),
+            Compared::of(Checkout::Detached("abc1234".into()), Some(base())),
             Compared::Detached {
                 sha: "abc1234".into(),
-                base: remote("origin/main")
+                base: base()
             }
         );
         let unbased = Compared::of(Checkout::Branch(branch("wip")), None);
         assert_eq!((unbased.head(), unbased.base()), ("wip", None));
-    }
-
-    #[test]
-    fn a_conflict_is_uncommitted_work_that_blocks_readiness() {
-        let mut facts = facts(0, 3, 0);
-        facts.pending.push(Change::tracked(
-            "a.rs",
-            Lines::Counted {
-                added: 0,
-                removed: 0,
-            },
-            TrackedState::Conflicted,
-        ));
-        assert_eq!(
-            facts.readiness(),
-            Readiness::Dirty {
-                dirty: n(1),
-                ahead: 3
-            }
-        );
-    }
-
-    #[test]
-    fn a_remote_ref_needs_a_remote_and_a_valid_branch() {
-        assert!("origin/main".parse::<RemoteRef>().is_ok());
-        assert!("main".parse::<RemoteRef>().is_err());
-        assert!("origin/a..b".parse::<RemoteRef>().is_err());
     }
 
     #[test]

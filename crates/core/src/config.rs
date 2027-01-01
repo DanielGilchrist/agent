@@ -25,6 +25,9 @@
 //! [tui]
 //! graphics = "auto"
 //!
+//! [forge]
+//! enabled = false
+//!
 //! [harness.claude]
 //! permission_mode = "auto"
 //! ```
@@ -352,6 +355,24 @@ struct RawTui {
     graphics: GraphicsMode,
 }
 
+/// The `[forge]` table: whether forge (e.g. GitHub PR) queries run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForgeConfig {
+    pub enabled: bool,
+}
+
+impl Default for ForgeConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawForge {
+    enabled: Option<bool>,
+}
+
 /// Whether the config file has a `[keys]` table, so the first-run hint can
 /// tell a user who never chose keys from one who did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -429,6 +450,7 @@ pub struct Config {
     pub brand: Brand,
     pub host: HostSettings,
     pub tui: TuiSettings,
+    pub forge: ForgeConfig,
     pub detach: Detach,
     pub harnesses: HarnessTables,
 }
@@ -495,6 +517,8 @@ struct RawConfig {
     host: RawHost,
     #[serde(default)]
     tui: RawTui,
+    #[serde(default)]
+    forge: RawForge,
     #[serde(default)]
     harness: HarnessTables,
 }
@@ -649,12 +673,28 @@ impl Config {
             tui: TuiSettings {
                 graphics: raw.tui.graphics,
             },
+            forge: ForgeConfig {
+                enabled: raw.forge.enabled.unwrap_or(true),
+            },
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forge_defaults_to_enabled_and_can_be_disabled() {
+        let config: Config = "".parse().expect("parses");
+        assert!(config.forge.enabled);
+        let config: Config = "[forge]".parse().expect("parses");
+        assert!(config.forge.enabled);
+        let config: Config = "[forge]\nenabled = true".parse().expect("parses");
+        assert!(config.forge.enabled);
+        let config: Config = "[forge]\nenabled = false".parse().expect("parses");
+        assert!(!config.forge.enabled);
+        assert!("[forge]\nunknown = true".parse::<Config>().is_err());
+    }
+
     #[test]
     fn tui_graphics_defaults_to_auto_and_accepts_each_protocol() {
         let config: Config = "".parse().expect("parses");

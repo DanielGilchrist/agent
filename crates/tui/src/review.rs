@@ -1,19 +1,32 @@
 //! Reading a diff line by line: what each shown line is in its file, the
 //! cursor over them, and the comments a reviewer drafts for an agent.
 
-use agent_core::names::{CarriageReturn, clean};
+use agent_core::names::{BranchName, CarriageReturn, WebLink, clean};
 use agent_core::ports::FileState;
+use agent_core::revision::{CommitSha, DiffRange};
 
 use crate::model::Direction;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineKind {
     /// A hunk header or a `\ No newline` note: shown, never selected.
     Header,
-    /// A commit in the branch view. Its `text` is the log line.
-    Commit,
+    /// A pull request in the branch view.
+    Link(WebLink),
+    /// A failing or pending CI check in the branch view.
+    Check {
+        quote: String,
+        url: Option<WebLink>,
+    },
+    /// An unresolved review thread in the branch view.
+    Thread {
+        quote: String,
+        url: Option<WebLink>,
+    },
+    /// A commit in the branch view. Its `text` is the subject.
+    Commit(CommitSha),
     /// An uncommitted file in the branch view. Its `text` is its status code.
     Entry(FileState),
     Added,
@@ -212,15 +225,23 @@ pub fn file(lines: &[LineInfo], from: usize, direction: Direction) -> Option<usi
     direction.next_start(&starts, from)
 }
 
-/// `path:42`, `path:10-14`, or for removed lines `path:7 (removed)`. In a
-/// commit's diff the path says which commit: `path@abc1234:42`.
+/// `path:42`, `path:10-14`, or for removed lines `path:7 (removed)`, as it is
+/// shown. In a commit's diff the path says which commit: `path@abc1234:42`.
 pub fn label(path: &Path, rev: Option<&Rev>, selected: &[&LineInfo]) -> String {
-    let at = match rev {
-        Some(rev) => format!("{}@{rev}", path.display()),
-        None => path.display().to_string(),
-    };
+    label_at(path, rev.map(Rev::short), &spot(selected))
+}
+
+fn label_at(path: &Path, rev: Option<&str>, spot: &str) -> String {
+    outside_text(&match rev {
+        Some(rev) => format!("{}@{rev}{spot}", path.display()),
+        None => format!("{}{spot}", path.display()),
+    })
+}
+
+/// `:42`, `:10-14` or `:7 (removed)`.
+fn spot(selected: &[&LineInfo]) -> String {
     let (Some(first), Some(last)) = (selected.first(), selected.last()) else {
-        return at;
+        return String::new();
     };
     let (first, last) = (first.edit, last.edit);
     let removed = selected.iter().all(|l| l.kind == LineKind::Removed);
@@ -230,29 +251,45 @@ pub fn label(path: &Path, rev: Option<&Rev>, selected: &[&LineInfo]) -> String {
         format!("{first}-{last}")
     };
     let note = if removed { " (removed)" } else { "" };
-    format!("{at}:{range}{note}")
+    format!(":{range}{note}")
 }
 
-/// Text from outside, as part of a message to an agent: `\r\n` becomes
-/// `\n` and other control characters, which would end the paste early,
-/// become `?`.
+/// Text from outside, to show or as part of a message to an agent: `\r\n`
+/// becomes `\n` and other control characters, which would end the paste
+/// early, become `?`.
 fn outside_text(text: &str) -> String {
     clean(text, CarriageReturn::Newline, Some('?'))
 }
 
-/// A commit's id, which says what a comment's lines are from.
+/// What a comment's lines are from, when it isn't the checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rev(String);
+pub enum Rev {
+    Commit(CommitSha),
+    Branch(BranchName),
+}
 
 impl Rev {
-    pub fn new(sha: String) -> Self {
-        Self(sha)
+    fn whole(&self) -> &str {
+        match self {
+            Self::Commit(sha) => sha.as_str(),
+            Self::Branch(branch) => branch.as_str(),
+        }
+    }
+
+    fn short(&self) -> &str {
+        match self {
+            Self::Commit(sha) => sha.short(),
+            Self::Branch(branch) => branch.as_str(),
+        }
     }
 }
 
-impl std::fmt::Display for Rev {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+impl From<DiffRange> for Rev {
+    fn from(range: DiffRange) -> Self {
+        match range {
+            DiffRange::Branch(range) => Self::Branch(range.head),
+            DiffRange::Commit(sha) => Self::Commit(sha),
+        }
     }
 }
 
@@ -260,11 +297,11 @@ impl std::fmt::Display for Rev {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comment {
     pub path: PathBuf,
-    /// The commit the lines are from, when they aren't the checkout's.
     pub rev: Option<Rev>,
     /// The first line's place, which names the comment.
     pub at: (Option<usize>, Option<usize>),
-    pub label: String,
+    /// Its lines, `:42`, `:10-14` or `:7 (removed)`.
+    pub spot: String,
     pub quoted: Vec<String>,
     pub text: String,
 }
@@ -287,10 +324,21 @@ impl Comment {
             path: first.path.clone(),
             rev: rev.cloned(),
             at: (first.old, first.new),
-            label: outside_text(&label(&first.path, rev, selected)),
+            spot: spot(selected),
             quoted,
             text: text.to_string(),
         })
+    }
+
+    /// As it is shown.
+    pub fn label(&self) -> String {
+        label_at(&self.path, self.rev.as_ref().map(Rev::short), &self.spot)
+    }
+
+    /// As an agent is told it, which may look the commit up.
+    fn citation(&self) -> String {
+        let rev = self.rev.as_ref().map(Rev::whole);
+        label_at(&self.path, rev, &self.spot)
     }
 
     pub fn same_place(&self, other: &Comment) -> bool {
@@ -314,7 +362,7 @@ pub fn review_message(overview: &str, comments: &[Comment]) -> String {
     }
     for comment in comments {
         out.push('\n');
-        out.push_str(&comment.label);
+        out.push_str(&comment.citation());
         out.push('\n');
         for line in &comment.quoted {
             out.push_str("> ");
@@ -331,6 +379,10 @@ pub fn review_message(overview: &str, comments: &[Comment]) -> String {
 mod tests {
     use super::*;
     use crate::fixtures::{line_info, nz};
+
+    fn at_commit() -> Rev {
+        Rev::Commit(agent_core::testing::sha("abc1234"))
+    }
 
     fn text(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|l| (*l).to_string()).collect()
@@ -434,7 +486,7 @@ mod tests {
         let lines = infos(&[("a.rs", &["@@ -1 +1 @@", "+let x = 3;"])]);
         let comment = Comment::on(&[&lines[1]], None, "Use the limit.").expect("a line");
         assert!(comment.covers(&lines[1], None));
-        assert!(!comment.covers(&lines[1], Some(&Rev::new("abc1234".into()))));
+        assert!(!comment.covers(&lines[1], Some(&at_commit())));
         assert_eq!(
             review_message("", std::slice::from_ref(&comment)),
             "Review comments. Work through each one.\n\na.rs:1\n> +let x = 3;\nUse the limit."
@@ -487,11 +539,22 @@ mod tests {
     #[test]
     fn a_comment_in_a_commit_names_it_and_only_covers_lines_of_it() {
         let lines = infos(&[("a.rs", &["@@ -1 +1 @@", "+x"])]);
-        let comment =
-            Comment::on(&[&lines[1]], Some(&Rev::new("abc1234".into())), "No.").expect("a line");
-        assert_eq!(comment.label, "a.rs@abc1234:1");
-        assert!(comment.covers(&lines[1], Some(&Rev::new("abc1234".into()))));
+        let comment = Comment::on(&[&lines[1]], Some(&at_commit()), "No.").expect("a line");
+        assert_eq!(comment.label(), "a.rs@abc1234:1");
+        let sent = review_message("", std::slice::from_ref(&comment));
+        let whole = agent_core::testing::sha("abc1234");
+        assert!(sent.contains(&format!("\na.rs@{whole}:1\n")), "{sent}");
+        assert!(comment.covers(&lines[1], Some(&at_commit())));
         assert!(!comment.covers(&lines[1], None));
+    }
+
+    #[test]
+    fn a_control_character_in_a_path_is_never_shown_or_sent() {
+        let lines = infos(&[("a\x1b[2J.rs", &["@@ -1 +1 @@", "+x"])]);
+        let comment = Comment::on(&[&lines[1]], None, "No.").expect("a line");
+        assert_eq!(comment.label(), "a?[2J.rs:1");
+        assert_eq!(label(&lines[1].path, None, &[&lines[1]]), "a?[2J.rs:1");
+        assert_eq!(comment.citation(), "a?[2J.rs:1");
     }
 
     #[test]

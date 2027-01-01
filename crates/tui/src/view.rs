@@ -56,7 +56,7 @@ mod log;
 mod moving;
 mod page;
 mod sidebar;
-pub(crate) use sidebar::activity_message;
+pub(crate) use sidebar::{activity_message, vacancy};
 
 const SIDEBAR_MAX: u16 = 60;
 const SIDEBAR_MIN: u16 = 28;
@@ -329,6 +329,10 @@ const PANE_PADDING: Padding = Padding::horizontal(1);
 
 pub(crate) use page::command_heading_row;
 
+pub(crate) fn sidebar_list_room(m: &Model, area: Rect) -> u16 {
+    sidebar::list_room_for(m, area.height.saturating_sub(1))
+}
+
 pub fn geometry(area: Rect, screen: Screen) -> Geometry {
     let [body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     let borders = 2;
@@ -398,9 +402,17 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
         left,
         right,
         terminal,
-        sidebar: list,
+        sidebar: mut list,
         sidebar_shown,
     } = geometry(frame.area(), m.screen);
+    list.height = sidebar::list_room_for(
+        m,
+        if sidebar_shown {
+            left.height
+        } else {
+            frame.area().height.saturating_sub(1)
+        },
+    );
     let (sidebar_style, pane_style) = focus_styles(m);
     let mut drawn = Drawn {
         areas: Areas {
@@ -540,16 +552,37 @@ fn repo_heading(repo: &Repo) -> Cow<'_, str> {
     })
 }
 
+/// The selected tab of the panel that has the keys.
+fn selected_tab() -> Style {
+    accent().patch(bold())
+}
+
+/// The selected tab of any other panel. Its title is drawn over a DIM border,
+/// so the dimming is taken off.
+fn selected_tab_elsewhere() -> Style {
+    title_text().patch(bold())
+}
+
+fn title_text() -> Style {
+    Style::new().fg(Color::Reset).remove_modifier(Modifier::DIM)
+}
+
+/// Starts from the default colour, since a title is drawn over its border,
+/// which has the accent in the panel that has the keys.
+fn unselected_tab() -> Style {
+    Style::new().fg(Color::Reset).patch(dim())
+}
+
 /// `Inbox`, `Agents`, `Pinned` and the three ` · ` between the four tabs.
 fn fixed_tabs() -> usize {
     "Inbox".len() + says("Agents").width() + "Pinned".len() + 3 * " · ".width()
 }
 
-/// `[1]` then the tabs, lazygit-style: the active one BOLD, the others
-/// plain with a DIM `·` between. The form follows the width alone, so
+/// `[1]` then the tabs: the active one as `selected`, the others DIM with a
+/// `·` between. The form follows the width alone, so
 /// moving the cursor never flips it: below the least width
 /// that holds every tab only the active one shows, and above it the repo name yields to fit.
-fn sidebar_title(m: &Model, width: usize) -> Vec<Span<'static>> {
+fn sidebar_title(m: &Model, selected: Style, width: usize) -> Vec<Span<'static>> {
     let Some(_) = m.snapshot() else {
         return vec![Span::raw("[1] "), Span::styled("Loading…", dim())];
     };
@@ -568,7 +601,7 @@ fn sidebar_title(m: &Model, width: usize) -> Vec<Span<'static>> {
         let mut title = vec![Span::raw("[1]")];
         if let Some(active) = name(m.view.tab(), width.saturating_sub(4)) {
             title.push(Span::raw(" "));
-            title.push(Span::styled(active, bold()));
+            title.push(Span::styled(active, selected));
         }
         return title;
     }
@@ -579,14 +612,12 @@ fn sidebar_title(m: &Model, width: usize) -> Vec<Span<'static>> {
     };
     for (i, tab) in Tab::ALL.into_iter().enumerate() {
         if i > 0 {
-            tabs.push(Span::styled(" · ", dim()));
+            tabs.push(Span::styled(" · ", unselected_tab()));
         }
-        // An explicit default colour keeps the inactive tabs out of the
-        // focused panel's accent, which would read them as one title.
         let style = if tab == m.view.tab() {
-            bold()
+            selected
         } else {
-            Style::new().fg(Color::Reset)
+            unselected_tab()
         };
         let room = width.saturating_sub(4 + fixed + counted).max(1);
         tabs.extend(name(tab, room).map(|n| Span::styled(n, style)));
@@ -604,15 +635,15 @@ fn sidebar_count(m: &Model, border: Style, width: usize) -> Vec<Span<'static>> {
     if hidden > 0 && width >= HIDDEN_MIN {
         corner.push(Span::styled(format!("+{hidden} hidden"), dim()));
     }
-    if let Some(i) = m.cursor().and_then(|c| items.iter().position(|i| i == c)) {
-        if !corner.is_empty() {
-            corner.push(Span::styled(" · ", dim()));
-        }
-        corner.push(Span::styled(
-            format!("{} of {}", i + 1, items.len()),
-            border,
-        ));
+    let count = match m.cursor().and_then(|c| items.iter().position(|i| i == c)) {
+        Some(i) => format!("{} of {}", i + 1, items.len()),
+        None if m.snapshot().is_some() => format!("0 of {}", items.len()),
+        None => return corner,
+    };
+    if !corner.is_empty() {
+        corner.push(Span::styled(" · ", dim()));
     }
+    corner.push(Span::styled(count, border));
     corner
 }
 
@@ -742,9 +773,10 @@ const WORK_SEPARATOR: &str = " · ";
 /// ` #N`, then `merged` or `closed` DIM unless the pull request is open.
 fn pull_spans(p: &BranchPullRequest, number: Style) -> Vec<Span<'static>> {
     let state = match p.state {
-        PullRequestState::Open => None,
-        PullRequestState::Merged => Some(" merged"),
-        PullRequestState::Closed => Some(" closed"),
+        PullRequestState::Open(agent_core::ports::Maturity::Ready) => None,
+        PullRequestState::Open(agent_core::ports::Maturity::Draft) => Some(" draft"),
+        PullRequestState::Merged(_) => Some(" merged"),
+        PullRequestState::Closed(_) => Some(" closed"),
     };
     std::iter::once(Span::styled(format!(" #{}", p.pr.number), number))
         .chain(state.map(|s| Span::styled(s, dim())))
@@ -3831,8 +3863,8 @@ fn draw_talk(frame: &mut Frame<'_>, m: &Model, to: &SessionName) {
     let compose = m.tracked(to).and_then(|t| t.compose.as_ref());
     let empty = Message::default();
     let (quote, text, sending) = match compose {
-        Some(Compose::Editing { quote, text }) => (quote.as_ref(), text, false),
-        Some(Compose::Sending { text, .. }) => (None, text, true),
+        Some(Compose::Editing(content)) => (content.quote(), content.text(), false),
+        Some(Compose::Sending { content, .. }) => (None, content.text(), true),
         None => (None, &empty, false),
     };
     let draft = m.draft(to);
@@ -4126,7 +4158,7 @@ fn talk_rows(
                 Span::styled(" ✎ ", warning()),
                 Span::styled(
                     truncate_end(
-                        &format!("{}  {}", comment.label, comment.text),
+                        &format!("{}  {}", comment.label(), comment.text),
                         room.saturating_sub(2),
                     ),
                     dim(),

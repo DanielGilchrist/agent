@@ -522,7 +522,7 @@ fn fleet_facts(k: usize) -> WorktreeFacts {
         changed,
         compared: Compared::Branch {
             branch: "feature".parse().expect("parses"),
-            base: "origin/main".parse().expect("parses"),
+            base: origin_main(),
         },
     }
 }
@@ -578,13 +578,6 @@ pub fn modified(path: &str) -> Change {
         },
         TrackedState::Committed,
     )
-}
-
-/// `n` uncommitted files with no counts.
-pub fn pending_files(n: usize) -> Vec<Change> {
-    (0..n)
-        .map(|i| Change::untracked(format!("pending{i}"), Added::Unread))
-        .collect()
 }
 
 /// `n` entries over repos of [`PER_REPO`] (each repo's main checkout, then
@@ -695,6 +688,7 @@ pub fn fleet_with(
     for (name, facts) in facts_of {
         m.set_facts(&name, facts.map(crate::model::Inspected::of));
     }
+    read_refs(&mut m);
     m.revalidate();
     m.changes_view = crate::tree::ChangesView::Flat;
     m
@@ -884,7 +878,7 @@ pub fn restart_fleet(world: &agent_core::testing::World) -> agent_core::ops::Fle
     agent_core::ops::plan_restarts(world.svc(), &[]).expect("plans")
 }
 
-fn on_branch(path: &str, branch: &str) -> Worktree {
+pub fn on_branch(path: &str, branch: &str) -> Worktree {
     Worktree {
         path: path.into(),
         head: Head::Branch(branch.parse().expect("parses")),
@@ -1060,6 +1054,10 @@ pub fn pinned_main_checkouts() -> Model {
     m
 }
 
+/// Merged from a branch that was then deleted.
+pub const MERGED: agent_core::ports::PullRequestState =
+    agent_core::ports::PullRequestState::Merged(agent_core::ports::HeadSince::Gone);
+
 /// An open pull request on `acme/api`.
 pub fn open_pull_request(
     number: u64,
@@ -1071,7 +1069,7 @@ pub fn open_pull_request(
         number,
         branch,
         cross_repository,
-        agent_core::ports::PullRequestState::Open,
+        agent_core::ports::PullRequestState::Open(agent_core::ports::Maturity::Ready),
         title,
     )
 }
@@ -1094,8 +1092,274 @@ pub fn pull_request(
             branch: branch.parse().expect("parses"),
             cross_repository,
         },
+        head_sha: agent_core::testing::sha("a1"),
+        base: None,
         state,
+        checks: None,
+        review: None,
         title: title.into(),
-        url: format!("https://github.com/acme/api/pull/{number}"),
+        url: link(&format!("https://github.com/acme/api/pull/{number}")),
+        stack: None,
     }
+}
+
+/// An open pull request on `acme/api` onto `base`, titled by its number.
+pub fn stacked_pr(number: u64, branch: &str, base: &str) -> agent_core::ports::BranchPullRequest {
+    let title = format!("PR {number}");
+    agent_core::ports::BranchPullRequest {
+        base: Some(base.parse().expect("parses")),
+        ..open_pull_request(number, branch, false, &title)
+    }
+}
+
+/// Gives `root` a local branch for each of `pulls`, then `pulls` as the
+/// answer about them.
+pub fn list_pulls(
+    m: &mut Model,
+    root: &RepoRoot,
+    pulls: Vec<agent_core::ports::BranchPullRequest>,
+) {
+    let heads: Vec<_> = pulls.iter().map(|pr| pr.head.branch.clone()).collect();
+    set_refs(
+        m,
+        root,
+        refs(heads.iter().map(agent_core::names::BranchName::as_str)),
+    );
+    answer_pulls(m, root, heads, pulls);
+}
+
+/// The repo root of the selected agent.
+pub fn root(m: &Model) -> RepoRoot {
+    let (repo, _) = m.selected().expect("an agent");
+    repo.key().root().expect("a repo").clone()
+}
+
+pub fn check(
+    name: &str,
+    state: agent_core::ports::CheckState,
+    url: Option<agent_core::names::WebLink>,
+    summary: Option<&str>,
+) -> agent_core::ports::PullCheck {
+    agent_core::ports::PullCheck {
+        name: name.into(),
+        state,
+        url,
+        summary: summary.map(str::to_owned),
+    }
+}
+
+/// An unresolved review thread.
+pub fn thread(
+    path: &str,
+    line: usize,
+    author: &str,
+    body: &str,
+    url: Option<agent_core::names::WebLink>,
+) -> agent_core::ports::ReviewThread {
+    agent_core::ports::ReviewThread {
+        path: Some(path.into()),
+        line: Some(line),
+        author: author.into(),
+        body: body.into(),
+        url,
+        resolved: false,
+    }
+}
+
+/// An agent's checkout as it was read at `at`, with no events and no stack.
+pub fn inspection(at: std::time::Instant) -> crate::model::Inspection {
+    crate::model::Inspection {
+        events: None,
+        unreported: crate::model::Unreported::default(),
+        at,
+        stacking: crate::model::Stacking::default(),
+    }
+}
+
+/// `commits` as what the page the cursor is on reads.
+pub fn read_log(m: &mut Model, commits: Vec<agent_core::revision::Commit>) {
+    let (key, _) = m.hovered_document().expect("a page");
+    assert!(m.docs.awaits(&key), "the page was never asked for");
+    let result = Ok(log(commits));
+    update(m, Msg::Document { key, result });
+}
+
+/// Draws `m` on a terminal of `width` by `height` and gives what it shows.
+pub fn painted(m: &mut Model, (width, height): (u16, u16)) -> String {
+    let backend = ratatui::backend::TestBackend::new(width, height);
+    let mut terminal = ratatui::Terminal::new(backend).expect("a terminal");
+    crate::update::resized(m, ratatui::layout::Rect::new(0, 0, width, height));
+    crate::view::paint(&mut terminal, m, &[]).expect("draws");
+    terminal.backend().to_string()
+}
+
+pub fn link(url: &str) -> agent_core::names::WebLink {
+    url.parse().expect("a web link")
+}
+
+/// Gives every listed repo its refs, with no branch but the ones checked out.
+pub fn read_refs(m: &mut Model) {
+    let snapshot = m.snapshot().expect("a snapshot");
+    let roots = snapshot.repos().iter().filter_map(|r| r.key().root());
+    for root in roots.cloned().collect::<Vec<_>>() {
+        set_refs(m, &root, refs([]));
+    }
+}
+
+/// `refs` as the answer to an ask made since the last snapshot.
+pub fn set_refs(
+    m: &mut Model,
+    root: &agent_core::paths::RepoRoot,
+    refs: agent_core::ports::RepoRefs,
+) {
+    let mut load = crate::model::RefsLoad::asked(m.snapshots);
+    load.answered(Ok(refs));
+    m.repo_refs.insert(root.clone(), load);
+    m.refresh_branches();
+}
+
+/// The forge's answer about none of a repo's branches.
+pub fn unlisted(kind: agent_core::ports::Unlisted, why: &str) -> agent_core::ports::Heard {
+    agent_core::ports::Heard {
+        failed: Some(agent_core::ports::ListError {
+            kind,
+            error: agent_core::process::CommandError::Parse {
+                command: "gh".into(),
+                detail: why.into(),
+            },
+        }),
+        ..Default::default()
+    }
+}
+
+/// `found` as the answer about every branch `root` is being asked about.
+pub fn hear_pulls(
+    m: &mut Model,
+    root: &agent_core::paths::RepoRoot,
+    found: Vec<agent_core::ports::BranchPullRequest>,
+) -> Vec<crate::update::Effect> {
+    let heard = agent_core::ports::Heard {
+        about: m.pulls.asking(root),
+        found,
+        failed: None,
+    };
+    let repo = root.clone();
+    update(m, Msg::PullRequests { repo, heard })
+}
+
+/// Has `root` asked about `branches` now, with `found` as the answer.
+pub fn answer_pulls(
+    m: &mut Model,
+    root: &agent_core::paths::RepoRoot,
+    branches: impl IntoIterator<Item = agent_core::names::BranchName>,
+    found: Vec<agent_core::ports::BranchPullRequest>,
+) -> Vec<crate::update::Effect> {
+    let ask = crate::switcher::PullAsk {
+        repo: root.clone(),
+        branches: branches.into_iter().collect(),
+    };
+    let _ = m.pulls.due([ask], m.clock.mono(), Duration::ZERO);
+    hear_pulls(m, root, found)
+}
+
+/// `found` as the checks read of `pr` now, as it is listed.
+pub fn read_checks(
+    m: &mut Model,
+    pr: &agent_core::names::PullRequest,
+    found: agent_core::ports::PullChecks,
+) {
+    let (_, listed) = m.pulls.find(pr).expect("listed");
+    let ask = crate::model::ListedAs::of(listed);
+    let at = m.clock.mono();
+    let load = crate::model::ChecksLoad::Read { at, ask, found };
+    m.pull_checks.insert(pr.clone(), load);
+}
+
+/// `files` as what `range` had when it was read where its branches are now.
+pub fn read_range(
+    m: &mut Model,
+    agent: &SessionName,
+    range: agent_core::revision::DiffRange,
+    files: Vec<Change>,
+) {
+    let files = range_files(range.clone(), files);
+    read_range_as(m, agent, range, files);
+}
+
+pub fn range_files(
+    used: agent_core::revision::DiffRange,
+    files: Vec<Change>,
+) -> agent_core::ports::RangeFiles {
+    let read = agent_core::revision::ReadRange::found(used);
+    agent_core::ports::RangeFiles { read, files }
+}
+
+/// `files` as the answer to an ask for `range`.
+pub fn read_range_as(
+    m: &mut Model,
+    agent: &SessionName,
+    range: agent_core::revision::DiffRange,
+    files: agent_core::ports::RangeFiles,
+) {
+    let (repo, _) = m.snapshot().and_then(|s| s.entry(agent)).expect("listed");
+    let tips = m.tips(repo.key().root().expect("a repo"), &range);
+    let read = crate::track::RangeRead::Read {
+        at: m.clock.mono(),
+        ask: tips,
+        found: files,
+    };
+    let tracked = m.track(agent);
+    tracked.range_changes.insert(range, read);
+    tracked.tree = None;
+}
+
+/// `commits` as the answer to an ask for those [3] lists.
+pub fn read_commits(m: &mut Model, commits: Vec<agent_core::revision::Commit>) {
+    let (key, _) = m
+        .branch_log_key(m.selected_entry().expect("an agent"))
+        .expect("commits to read");
+    let result = Ok(log(commits));
+    update(m, Msg::Document { key, result });
+}
+
+pub fn log(commits: Vec<agent_core::revision::Commit>) -> crate::document::Doc {
+    crate::document::Doc::Branch(agent_core::ports::BranchLog {
+        base: None,
+        commits,
+        uncommitted: Vec::new(),
+    })
+}
+
+/// The row of [3] the keys are on, the first when it lists nothing. None in
+/// its document or another panel.
+pub fn on_changes_row(m: &Model) -> Option<usize> {
+    (m.panel == crate::model::Panel::Changes).then(|| m.changes_row().unwrap_or(0))
+}
+
+/// Puts the cursor of [3] Branches on `branch`, which is listed.
+pub fn point_at_branch(m: &mut Model, branch: &str) {
+    m.refresh_branches();
+    let list = m.branch_list(m.selected_entry().expect("an agent"));
+    let row = list
+        .rows
+        .iter()
+        .position(|row| row.name().is_some_and(|b| b.as_str() == branch));
+    m.set_changes_row(row.expect("listed"));
+}
+
+pub fn origin_main() -> agent_core::revision::BranchBase {
+    (&agent_core::testing::remote_branch("main", "a1")).into()
+}
+
+/// A repo's refs with local `branches`, and `origin/main` as its default.
+pub fn refs<'a>(branches: impl IntoIterator<Item = &'a str>) -> agent_core::ports::RepoRefs {
+    let main = agent_core::testing::remote_branch("main", "a1");
+    let branches = agent_core::ports::Branches {
+        local: branches
+            .into_iter()
+            .map(|name| agent_core::testing::local_branch(name, "a1"))
+            .collect(),
+        on_origin: vec![main.clone()],
+    };
+    agent_core::ports::RepoRefs::new(branches, Some(main.name()))
 }

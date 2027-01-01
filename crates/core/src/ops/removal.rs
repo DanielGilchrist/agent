@@ -281,7 +281,7 @@ fn doomed_branches(
         .collect();
     let mut doomed = Vec::new();
     for (name, doom) in named {
-        if trunk.as_ref().is_some_and(|t| t.tracks(&name)) || elsewhere.contains(&&name) {
+        if trunk.is(&name) || elsewhere.contains(&&name) {
             continue;
         }
         match svc.vcs.branch_state(repo, &name)? {

@@ -77,7 +77,7 @@ Run `agent` inside a repo to open the TUI, then press `n` to start an agent. It 
 | `ctrl-]` | Go back to the list |
 | `s` | Send a message without opening the agent |
 | `a` | Go to the agent that needs you most |
-| `3` | See what the agent has changed |
+| `3` | See what the agent has changed: files, branches, pull requests, CI checks and commits (`[` / `]` switches tabs) |
 | `D` | Remove the agent, its worktree and its branches |
 | `?` | Every other key |
 
@@ -88,6 +88,10 @@ Send an agent a message with `s`, without leaving the list
 Read an agent's changes as it works, comment on lines with `c` and send the comments back with `s`
 
 <img width="900" alt="A comment being written on a line an agent has added" src="docs/images/diff.png">
+
+See an agent's branches, how they are stacked and what each pull request is waiting for in the Branches tab of `3`. `S` shows a whole stack at once, and `s` on a branch whose parent was merged writes the message asking the agent to move it
+
+<img width="900" alt="An agent's stacked branches, with a pull request's failing check and review thread" src="docs/images/branches.png">
 
 See what an agent's subagents are doing with `2`
 
@@ -250,6 +254,13 @@ error = "bright-red"
 success = "green"
 ```
 Each is `#rrggbb`, `default` or one of your terminal's colours, like `cyan` or `bright-cyan`. `dim` can also be `faint`. Setting `NO_COLOR` turns colour off.
+
+### Forge
+Pull requests, CI checks and review threads are looked up in the background through `gh`, when you have it. To turn that off
+```toml
+[forge]
+enabled = false
+```
 
 ### Clipboard
 Agents can copy to your clipboard through your terminal. To stop them

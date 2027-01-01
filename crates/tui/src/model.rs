@@ -1,7 +1,8 @@
 use agent_core::brand::{Symbol, brand, symbol};
-use std::collections::{HashMap, HashSet, hash_map};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_core::actions::Actions;
@@ -16,6 +17,7 @@ use agent_core::model::{
 };
 use agent_core::names::{
     AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName, Title,
+    WebLink,
 };
 use agent_core::ops::{
     Approved, End, Fleet, Hazardous, Kill, RemovalPlan, Restart, RestartApproval, RestartPlan,
@@ -23,16 +25,25 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path_from};
 use agent_core::ports::{
-    ActivityDetail, CallKind, Change, ClientId, FileState, HarnessId, Observation, Place, Progress,
-    Readiness, Uncommitted, WorktreeFacts,
+    ActivityDetail, BranchPullRequest, CallKind, Change, Checkout as CheckedOut, ChecksRollup,
+    ClientId, DiffBase, FileState, HarnessId, Observation, Place, Progress, PullChecks, RepoRefs,
+    Trunk, Uncommitted, WorktreeFacts,
 };
 use agent_core::predecessor::Predecessor;
+use agent_core::revision::{BaseRef, BranchBase, BranchRange, Commit, CommitSha, DiffRange};
 use agent_core::sentence::Sentence;
 use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal, truncate_end};
 use ratatui::layout::Rect;
 
+use crate::branches::{
+    BranchList, BranchRow, BranchSpot, BranchTree, Foldable, MissingBranch, NoStack, Room, Rung,
+    Shows, Unbased,
+};
 use crate::cause::Cause;
-use crate::document::{BranchKey, CommitKey, DiffKey, Documents, FolderKey, Hover, Key};
+use crate::document::{
+    BranchKey, CommitKey, DiffKey, DiffOf, Documents, FolderKey, Hover, Key, RangeBranchKey,
+    StackKey,
+};
 use crate::folders::{PathField, place_of};
 use crate::keyspec::Sendable;
 use crate::log::Nav;
@@ -42,9 +53,12 @@ use crate::output::OutputWatch;
 use crate::palette::Palette;
 use crate::picker::RepoPicker;
 use crate::touched::{self, Roots, TouchedFile};
-use crate::track::{CachedTree, Compose, FactsEpoch, FactsRead, Starting};
+use crate::track::{
+    Ask, BranchesFrom, CachedBranches, CachedTree, CommitsRead, Compose, Content, Facts,
+    FactsEpoch, FactsRead, RangeRead, Reread, Starting, TreeSource,
+};
 pub use crate::track::{Inspected, Tracked, Watched};
-use crate::tree::{self, ChangesScope, ChangesView, Node, TreeRow};
+use crate::tree::{self, ChangesView, Node, TreeRow};
 use crate::typed::Message;
 
 pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -64,8 +78,9 @@ pub enum Panel {
     /// [2]: they scroll the selected agent's details down `offset` rows
     /// and move the cursor over the activity and its subagents.
     Agent { offset: usize, row: ActivityRow },
-    /// [3]: they move the cursor over the selected agent's changed files.
-    Changes { file: usize },
+    /// [3]: they move the cursor over the selected agent's files, branches,
+    /// commits, or drilled-in branch/commit files.
+    Changes,
     /// The keys are in the document [0] shows for the list panel it came
     /// from, whose cursor still says which document. The activity it was sent
     /// from by one of its entries, if it was, is where `Esc` returns to.
@@ -78,28 +93,17 @@ pub struct ActivitySpot {
     pub agent: SessionName,
     pub offset: usize,
     pub row: ActivityRow,
-    /// The tab [3] showed, which opening a diff may have changed.
-    pub scope: ChangesScope,
-}
-
-impl ActivitySpot {
-    /// The panel with the keys back on the activity.
-    pub fn panel(self) -> Panel {
-        Panel::Main(
-            Origin::Activity {
-                offset: self.offset,
-                row: self.row,
-            },
-            None,
-        )
-    }
+    /// Where [3] was, its cursor among the branches and what that showed.
+    pub place: Box<ChangesAt>,
+    pub branch: Option<BranchSpot>,
+    pub shows: Shows,
 }
 
 /// The list panel a focused document in [0] came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Origin {
     Activity { offset: usize, row: ActivityRow },
-    Changes { file: usize },
+    Changes,
 }
 
 /// The row [2]'s cursor is on.
@@ -280,12 +284,145 @@ impl Spot<'_> {
     }
 }
 
+/// The two tabs of `[2] Activity · Commands`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ActivityTab {
+    #[default]
+    Activity,
+    Commands,
+}
+
+impl ActivityTab {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Activity => Self::Commands,
+            Self::Commands => Self::Activity,
+        }
+    }
+}
+
+/// The three tabs of `[3] Files · Branches · Commits`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ChangesTab {
+    #[default]
+    Files,
+    Branches,
+    Commits,
+}
+
+impl ChangesTab {
+    pub fn cycle(self, direction: Direction) -> Self {
+        match (self, direction) {
+            (Self::Files, Direction::Forward) | (Self::Commits, Direction::Back) => Self::Branches,
+            (Self::Branches, Direction::Forward) | (Self::Files, Direction::Back) => Self::Commits,
+            (Self::Commits, Direction::Forward) | (Self::Branches, Direction::Back) => Self::Files,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        self.cycle(Direction::Forward)
+    }
+}
+
+/// What the range `[3]` has drilled into is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeOf {
+    Branch,
+    WholeStack,
+}
+
+/// When `[3]` has drilled into a branch, stack, or commit's changed file tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangesDrill {
+    /// What is checked out, uncommitted files included.
+    Head { agent: SessionName },
+    /// A branch that isn't, or a whole stack.
+    Range {
+        agent: SessionName,
+        repo: RepoRoot,
+        range: BranchRange,
+        of: RangeOf,
+    },
+    Commit {
+        agent: SessionName,
+        repo: RepoRoot,
+        commit: Commit,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangesAt {
+    Tab(ChangesTab),
+    Drilled(ChangesDrill),
+}
+
+impl Default for ChangesAt {
+    fn default() -> Self {
+        Self::Tab(ChangesTab::default())
+    }
+}
+
+impl ChangesAt {
+    /// The tab it is on, or drilled from.
+    pub fn tab(&self) -> ChangesTab {
+        match self {
+            Self::Tab(tab) => *tab,
+            Self::Drilled(ChangesDrill::Head { .. } | ChangesDrill::Range { .. }) => {
+                ChangesTab::Branches
+            }
+            Self::Drilled(ChangesDrill::Commit { .. }) => ChangesTab::Commits,
+        }
+    }
+
+    pub fn drill(&self) -> Option<&ChangesDrill> {
+        match self {
+            Self::Tab(_) => None,
+            Self::Drilled(drill) => Some(drill),
+        }
+    }
+
+    /// Whether it lists what `tab` does, not drilled into any of it.
+    pub fn is(&self, tab: ChangesTab) -> bool {
+        *self == Self::Tab(tab)
+    }
+
+    pub fn lists_files(&self) -> bool {
+        match self {
+            Self::Tab(ChangesTab::Files) | Self::Drilled(_) => true,
+            Self::Tab(ChangesTab::Branches | ChangesTab::Commits) => false,
+        }
+    }
+}
+
+impl ChangesDrill {
+    pub fn agent(&self) -> &SessionName {
+        match self {
+            Self::Head { agent, .. } | Self::Range { agent, .. } | Self::Commit { agent, .. } => {
+                agent
+            }
+        }
+    }
+
+    /// The range its files are read from, and the repo to read it in. The
+    /// checkout's own files come with its facts.
+    pub fn diff_range(&self) -> Option<(&RepoRoot, DiffRange)> {
+        match self {
+            Self::Head { .. } => None,
+            Self::Range { repo, range, .. } => Some((repo, DiffRange::Branch(range.clone()))),
+            Self::Commit { repo, commit, .. } => {
+                Some((repo, DiffRange::Commit(commit.sha.clone())))
+            }
+        }
+    }
+}
+
 /// [2] for the selected agent: the activity, its subagents, and its
 /// commands under a heading when it has any, with where the cursor is. Every
 /// reader of [2] (drawing, hover, clicks, moves, `n of m`) reads this one
 /// value.
 #[derive(Debug)]
 pub struct ActivityList<'a> {
+    pub tab: ActivityTab,
     /// Oldest first, including one held after its activity dropped it.
     pub subagents: Vec<(&'a AgentId, &'a Subagent)>,
     pub commands: Option<Commands<'a>>,
@@ -294,8 +431,13 @@ pub struct ActivityList<'a> {
 }
 
 impl<'a> ActivityList<'a> {
-    fn new(subagents: Vec<(&'a AgentId, &'a Subagent)>, commands: Option<Commands<'a>>) -> Self {
+    fn new(
+        tab: ActivityTab,
+        subagents: Vec<(&'a AgentId, &'a Subagent)>,
+        commands: Option<Commands<'a>>,
+    ) -> Self {
         Self {
+            tab,
             subagents,
             commands,
             cursor: Spot::Main,
@@ -304,8 +446,12 @@ impl<'a> ActivityList<'a> {
     }
 
     /// Where the cursor is, with `stored` the cursor kept for `by`. The
-    /// activity when `stored` isn't in the list.
+    /// first spot of the active tab when `stored` isn't in the list.
     fn placed(mut self, stored: Option<&ActivityRow>, by: &SessionName) -> Self {
+        let first = self.spots().next();
+        if let Some(first) = first {
+            self.cursor = first;
+        }
         let found = self
             .spots()
             .enumerate()
@@ -316,6 +462,7 @@ impl<'a> ActivityList<'a> {
                 (Some(ActivityRow::Command { by: b, id }), Spot::Command(listed)) => {
                     b == by && id == *listed
                 }
+                (Some(ActivityRow::Main), Spot::Main) => true,
                 _ => false,
             });
         if let Some((position, spot)) = found {
@@ -329,19 +476,39 @@ impl<'a> ActivityList<'a> {
         self.cursor
     }
 
-    /// The cursor's place among the spots, 0 for the activity.
+    /// The spot under the cursor, or `None` when the active tab lists nothing.
+    pub fn selected_spot(&self) -> Option<Spot<'a>> {
+        (self.count() > 0).then_some(self.cursor)
+    }
+
+    /// The cursor's place among the spots, 0 for the first spot.
     pub fn position(&self) -> usize {
         self.position
     }
 
     pub fn count(&self) -> usize {
-        1 + self.subagents.len() + self.commands.as_ref().map_or(0, |c| c.count().get())
+        let commands = self.commands.as_ref().map_or(0, |c| c.count().get());
+        match self.tab {
+            ActivityTab::Activity => 1 + self.subagents.len() + commands,
+            ActivityTab::Commands => commands,
+        }
+    }
+
+    /// The lines [2] takes for it, a heading included.
+    pub fn height(&self) -> usize {
+        let heading = self.tab == ActivityTab::Activity && self.commands.is_some();
+        self.count() + usize::from(heading)
     }
 
     /// Every spot the cursor can stop on, in the order [2] lists them.
     pub fn spots(&self) -> impl Iterator<Item = Spot<'a>> + '_ {
-        std::iter::once(Spot::Main)
-            .chain(self.subagents.iter().map(|(id, _)| Spot::Subagent(id)))
+        let main = (self.tab == ActivityTab::Activity).then_some(Spot::Main);
+        let subagents = match self.tab {
+            ActivityTab::Activity => self.subagents.as_slice(),
+            ActivityTab::Commands => &[],
+        };
+        main.into_iter()
+            .chain(subagents.iter().map(|(id, _)| Spot::Subagent(id)))
             .chain(
                 self.commands
                     .iter()
@@ -351,12 +518,11 @@ impl<'a> ActivityList<'a> {
 
     /// The spot `to` picks from the cursor's place and the last place.
     pub fn moved(&self, to: impl FnOnce(usize, usize) -> usize) -> Spot<'a> {
-        let below_main: Vec<Spot<'a>> = self.spots().skip(1).collect();
-        let last = below_main.len();
-        match to(self.position, last).min(last).checked_sub(1) {
-            None => Spot::Main,
-            Some(below) => below_main[below],
-        }
+        let spots: Vec<Spot<'a>> = self.spots().collect();
+        let Some(last) = spots.len().checked_sub(1) else {
+            return Spot::Main;
+        };
+        spots[to(self.position, last).min(last)]
     }
 
     pub fn command(&self, id: &TaskId) -> Option<&CommandItem<'a>> {
@@ -383,14 +549,14 @@ pub struct ActivityHit {
 pub enum Listed<'a> {
     Agents,
     Agent { offset: usize, row: &'a ActivityRow },
-    Changes { file: usize },
+    Changes,
 }
 
 impl Origin {
     fn into_panel(self) -> Panel {
         match self {
             Self::Activity { offset, row } => Panel::Agent { offset, row },
-            Self::Changes { file } => Panel::Changes { file },
+            Self::Changes => Panel::Changes,
         }
     }
 }
@@ -400,7 +566,7 @@ impl Panel {
         match self {
             Self::Agents => Seat::Agents,
             Self::Agent { .. } => Seat::Activity,
-            Self::Changes { .. } => Seat::Changes,
+            Self::Changes => Seat::Changes,
             Self::Main(..) => Seat::Document,
         }
     }
@@ -422,9 +588,7 @@ impl Panel {
                     row,
                 }
             }
-            Self::Changes { file } | Self::Main(Origin::Changes { file }, _) => {
-                Listed::Changes { file: *file }
-            }
+            Self::Changes | Self::Main(Origin::Changes, _) => Listed::Changes,
         }
     }
 
@@ -443,9 +607,7 @@ impl Panel {
             Self::Agent { offset, row } | Self::Main(Origin::Activity { offset, row }, _) => {
                 Some(Origin::Activity { offset, row })
             }
-            Self::Changes { file } | Self::Main(Origin::Changes { file }, _) => {
-                Some(Origin::Changes { file })
-            }
+            Self::Changes | Self::Main(Origin::Changes, _) => Some(Origin::Changes),
             Self::Agents => None,
         }
     }
@@ -464,7 +626,7 @@ impl Panel {
     pub fn back(&self) -> Option<&ActivitySpot> {
         match self {
             Self::Main(_, back) => back.as_ref(),
-            Self::Agents | Self::Agent { .. } | Self::Changes { .. } => None,
+            Self::Agents | Self::Agent { .. } | Self::Changes => None,
         }
     }
 
@@ -479,7 +641,7 @@ impl Panel {
     fn focus_document(&mut self) {
         let from = match std::mem::replace(self, Self::Agents) {
             Self::Agent { offset, row } => Origin::Activity { offset, row },
-            Self::Changes { file } => Origin::Changes { file },
+            Self::Changes => Origin::Changes,
             panel => {
                 *self = panel;
                 return;
@@ -496,14 +658,14 @@ impl Panel {
     pub fn activity_row(&self) -> Option<&ActivityRow> {
         match self.list() {
             Listed::Agent { row, .. } => Some(row),
-            Listed::Agents | Listed::Changes { .. } => None,
+            Listed::Agents | Listed::Changes => None,
         }
     }
 
     fn activity_row_mut(&mut self) -> Option<&mut ActivityRow> {
         match self {
             Self::Agent { row, .. } | Self::Main(Origin::Activity { row, .. }, _) => Some(row),
-            Self::Agents | Self::Changes { .. } | Self::Main(Origin::Changes { .. }, _) => None,
+            Self::Agents | Self::Changes | Self::Main(Origin::Changes, _) => None,
         }
     }
 }
@@ -524,26 +686,6 @@ pub enum Screen {
     Split,
     /// [0] takes the width. Keys still go to the focused panel.
     Full,
-}
-
-/// Only an agent worktree's commits are its own work, so any other
-/// checkout shows readiness only while it has uncommitted files. `nothing
-/// ahead` is news only once the agent says it's done.
-pub fn shows_readiness(entry: &Entry, status: &AgentStatus, readiness: Readiness) -> bool {
-    match (readiness, entry.kind()) {
-        (Readiness::NothingAhead, EntryKind::Agent { .. }) => {
-            matches!(status, AgentStatus::Done { .. })
-        }
-        (Readiness::Dirty { .. }, _)
-        | (Readiness::Behind { .. } | Readiness::Ready { .. }, EntryKind::Agent { .. }) => true,
-        (
-            _,
-            EntryKind::Main { .. }
-            | EntryKind::Adopted { .. }
-            | EntryKind::Orphan { .. }
-            | EntryKind::NoRepo { .. },
-        ) => false,
-    }
 }
 
 /// What a move past the end of a list does.
@@ -677,9 +819,18 @@ impl Inbox {
 /// What [3]'s cursor is on, by identity so a refresh can't move it to
 /// another row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RowId {
-    Branch,
+enum RowId {
     Path(PathBuf),
+    Commit(CommitSha),
+}
+
+/// [3]'s cursor among files and commits. Its row is `Model::changes_row`.
+#[derive(Debug, Default)]
+struct ChangesCursor {
+    /// None until something was listed. It stays while nothing is.
+    on: Option<RowId>,
+    /// Where it was, for when what it was on is gone.
+    at: usize,
 }
 
 /// What the sidebar selection points at, by identity so it survives refreshes.
@@ -751,6 +902,22 @@ pub enum Row {
 pub enum Fold {
     Open,
     Closed,
+}
+
+impl Fold {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Open => Self::Closed,
+            Self::Closed => Self::Open,
+        }
+    }
+
+    pub fn arrow(self) -> &'static str {
+        match self {
+            Self::Open => "▾ ",
+            Self::Closed => "▸ ",
+        }
+    }
 }
 
 /// How an entry row sits in the list.
@@ -1286,11 +1453,22 @@ pub enum AgentStatus {
 
 /// When an agent's git facts were asked for, how many events it had
 /// reported then, and how many changes no hook reports had been suspected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inspection {
     pub events: Option<u64>,
     pub unreported: Unreported,
     pub at: Instant,
+    pub stacking: Stacking,
+}
+
+/// What an agent's facts are asked for with. The bases facts were read
+/// against can be others, so this is what tells whether to ask again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stacking {
+    pub head: Option<BranchName>,
+    /// Of each of its branches that is read against another than the default,
+    /// since any may be checked out by the time git is read.
+    pub bases: BTreeMap<BranchName, BranchBase>,
 }
 
 /// How many times an agent's checkout may have changed with no hook to say
@@ -2522,7 +2700,7 @@ fn lead(visibility: Visibility, repo: &Repo) -> &Entry {
 /// uncommitted file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opened {
-    Commit { sha: String, subject: String },
+    Commit(Commit),
     File { path: PathBuf, state: FileState },
 }
 
@@ -2558,12 +2736,12 @@ pub struct ActivityFiles {
     pub jump: Option<crate::log::Jump>,
 }
 
-/// What `s` in [0] answers: the entry under a log's cursor and the agent it
-/// goes to.
+/// What `s` answers and the agent it goes to: the entry under a log's cursor,
+/// or what is wrong with the selected branch.
 #[derive(Debug, Clone)]
 pub struct ReplyTo {
     pub to: SessionName,
-    pub quote: crate::log::Quote,
+    pub content: Content,
 }
 
 /// How an activity says the files it touched.
@@ -2706,7 +2884,9 @@ pub struct Model {
     pub size: Rect,
     /// How [3] lists the changed files, for the whole session.
     pub changes_view: ChangesView,
-    pub changes_scope: ChangesScope,
+    place: ChangesAt,
+    changes_cursor: ChangesCursor,
+    pub activity_tab: ActivityTab,
     /// What is known about each agent, dropped when it leaves the snapshot.
     pub agents: HashMap<SessionName, Tracked>,
     /// The finished activity last marked seen, so it's marked once.
@@ -2737,8 +2917,177 @@ pub struct Model {
     pub docs: Documents,
     pub screen: Screen,
     pub broadcast: Broadcast,
-    /// Each repo's open pull requests, for the switcher to find agents by.
+    /// Each repo's open pull requests when forge integration is enabled.
     pub pulls: crate::switcher::PullIndex,
+    pub pull_checks: HashMap<PullRequest, ChecksLoad>,
+    pub repo_refs: HashMap<RepoRoot, RefsLoad>,
+}
+
+/// A pull request's checks and review threads.
+pub type ChecksLoad = Reread<PullChecks, ListedAs, String>;
+
+/// What a pull request was listed with when its checks were asked for. They are
+/// out of date once it is listed with something else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedAs {
+    head: CommitSha,
+    rollup: Option<ChecksRollup>,
+}
+
+impl ListedAs {
+    pub fn of(pull: &BranchPullRequest) -> Self {
+        Self {
+            head: pull.head_sha.clone(),
+            rollup: pull.checks,
+        }
+    }
+}
+
+impl Ask for ListedAs {}
+
+/// Where a range's head and base and the trunk were, which is all that
+/// decides what reading it gives. None for a commit's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tips([Option<CommitSha>; 3]);
+
+impl Tips {
+    fn of(refs: &RepoRefs, range: &BranchRange) -> Self {
+        let local = |name: &BranchName| {
+            let found = refs.branches().local.iter().find(|b| b.name() == name);
+            found.map(|b| b.tip().clone())
+        };
+        let on_origin = |name: &BranchName| {
+            let found = refs.branches().on_origin.iter().find(|b| b.name() == name);
+            found.map(|b| b.tip().clone())
+        };
+        let base = match range.base.at() {
+            BaseRef::Local(name) => local(name),
+            BaseRef::OnOrigin(name) => on_origin(name),
+        };
+        let trunk = match refs.trunk() {
+            Trunk::OnOrigin(default) => Some(default.tip().clone()),
+            Trunk::Assumed => None,
+        };
+        Self([local(&range.head), base, trunk])
+    }
+}
+
+/// A repo's refs, from when they are first asked for. What was read stays
+/// while they are asked for again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefsLoad {
+    /// How many snapshots had loaded when they were last asked for.
+    asked_at: u64,
+    read: RefsRead,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefsRead {
+    Never(RefsAsk),
+    Read {
+        refs: Arc<RepoRefs>,
+        again: Option<RefsAsk>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefsAsk {
+    /// `after` is why the ask before this one failed, if it did.
+    Asking {
+        after: Option<Cause>,
+    },
+    Failed(Cause),
+}
+
+/// What an answer about a repo's refs says that wasn't known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefsNews {
+    Changed,
+    Failed(Cause),
+}
+
+impl RefsLoad {
+    pub fn asked(snapshots: u64) -> Self {
+        Self {
+            asked_at: snapshots,
+            read: RefsRead::Never(RefsAsk::Asking { after: None }),
+        }
+    }
+
+    /// Whether to ask again now that `snapshots` have loaded: once for each
+    /// newer one, and not while an ask is unanswered.
+    #[must_use]
+    pub fn ask_again(&mut self, snapshots: u64) -> bool {
+        let asking = matches!(self.ask(), Some(RefsAsk::Asking { .. }));
+        if asking || snapshots <= self.asked_at {
+            return false;
+        }
+        let after = self.trouble().cloned();
+        self.asked_at = snapshots;
+        self.set_ask(RefsAsk::Asking { after });
+        true
+    }
+
+    pub fn answered(&mut self, result: Result<RepoRefs, Cause>) -> Option<RefsNews> {
+        match result {
+            Ok(refs) => {
+                let known = self.refs().filter(|known| ***known == refs).cloned();
+                let news = known.is_none().then_some(RefsNews::Changed);
+                let refs = known.unwrap_or_else(|| Arc::new(refs));
+                self.read = RefsRead::Read { refs, again: None };
+                news
+            }
+            Err(why) => {
+                let known = self.trouble() == Some(&why);
+                self.set_ask(RefsAsk::Failed(why.clone()));
+                (!known).then_some(RefsNews::Failed(why))
+            }
+        }
+    }
+
+    pub fn refs(&self) -> Option<&Arc<RepoRefs>> {
+        match &self.read {
+            RefsRead::Never(_) => None,
+            RefsRead::Read { refs, .. } => Some(refs),
+        }
+    }
+
+    /// Why they couldn't be read, until they are.
+    pub fn trouble(&self) -> Option<&Cause> {
+        match self.ask()? {
+            RefsAsk::Asking { after } => after.as_ref(),
+            RefsAsk::Failed(why) => Some(why),
+        }
+    }
+
+    fn ask(&self) -> Option<&RefsAsk> {
+        match &self.read {
+            RefsRead::Never(ask) => Some(ask),
+            RefsRead::Read { again, .. } => again.as_ref(),
+        }
+    }
+
+    fn set_ask(&mut self, ask: RefsAsk) {
+        match &mut self.read {
+            RefsRead::Never(last) => *last = ask,
+            RefsRead::Read { again, .. } => *again = Some(ask),
+        }
+    }
+}
+
+/// What the selected row of `[3] Branches` shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchView {
+    /// What is checked out, by the name the tree has for it if it has one.
+    Head(Option<BranchName>),
+    /// Another branch.
+    Range(RangeBranchKey),
+    /// Another branch, with nothing to compare it with.
+    Unbased(BranchName, Unbased),
+    /// One that a branch of the agent's is on and that isn't its own.
+    Missing(MissingBranch),
+    /// The row the finished branches are folded into.
+    Finished,
 }
 
 impl Model {
@@ -2798,7 +3147,9 @@ impl Model {
             size: Rect::default(),
             agents: HashMap::new(),
             changes_view: ChangesView::default(),
-            changes_scope: ChangesScope::default(),
+            place: ChangesAt::default(),
+            changes_cursor: ChangesCursor::default(),
+            activity_tab: ActivityTab::default(),
             acknowledged: None,
             last_bell: None,
             bell_due: None,
@@ -2816,6 +3167,326 @@ impl Model {
             screen: Screen::Split,
             broadcast: Broadcast::Idle,
             pulls: crate::switcher::PullIndex::default(),
+            pull_checks: HashMap::new(),
+            repo_refs: HashMap::new(),
+        }
+    }
+
+    pub fn repo_refs(&self, root: &RepoRoot) -> Option<&RepoRefs> {
+        self.repo_refs.get(root)?.refs().map(Arc::as_ref)
+    }
+
+    pub fn tips(&self, root: &RepoRoot, range: &DiffRange) -> Tips {
+        match range {
+            DiffRange::Branch(range) => self
+                .repo_refs(root)
+                .map_or_default(|refs| Tips::of(refs, range)),
+            DiffRange::Commit(_) => Tips::default(),
+        }
+    }
+
+    /// The rows of [3] Branches as they were last drawn.
+    pub fn branch_list(&self, entry: &Entry) -> BranchList {
+        let room = match self.areas.changes_panel.height {
+            0 => Room::Any,
+            height => Room::Rows(usize::from(height).saturating_sub(2)),
+        };
+        self.branch_list_in(entry, room)
+    }
+
+    pub fn branch_list_in(&self, entry: &Entry, room: Room) -> BranchList {
+        self.tracked(entry.name())
+            .and_then(|t| Some((t, &t.branches.as_ref()?.tree)))
+            .map_or_else(BranchList::default, |(t, tree)| {
+                tree.list(&t.branch_folds, t.branch_spot.as_ref(), room)
+            })
+    }
+
+    /// As it was when the model last settled. None until the repo's refs
+    /// are read.
+    pub fn branch_tree(&self, entry: &Entry) -> Option<&BranchTree> {
+        Some(&self.tracked(entry.name())?.branches.as_ref()?.tree)
+    }
+
+    pub fn stacking(&self, entry: &Entry) -> Stacking {
+        let known = self.tracked(entry.name()).and_then(|t| t.branches.as_ref());
+        Stacking {
+            head: entry.head().and_then(|head| head.branch()).cloned(),
+            bases: known.map_or_default(|known| {
+                let default = match known.from.refs.trunk() {
+                    Trunk::OnOrigin(default) => Some(default.into()),
+                    Trunk::Assumed => None,
+                };
+                let mut bases = known.tree.bases();
+                bases.retain(|_, base| Some(&*base) != default.as_ref());
+                bases
+            }),
+        }
+    }
+
+    /// Builds the tree of each agent whose repo's refs or pull requests, or
+    /// whose own branches, changed since it was.
+    pub(crate) fn refresh_branches(&mut self) {
+        let mut changed = Vec::new();
+        for (repo, entry) in self.snapshot().iter().flat_map(|s| s.entries()) {
+            let cached = self.tracked(entry.name()).and_then(|t| t.branches.as_ref());
+            let Some(from) = self.branches_from(repo, entry) else {
+                if cached.is_some() {
+                    changed.push((entry.name().clone(), None));
+                }
+                continue;
+            };
+            if cached.is_some_and(|c| c.from == from) {
+                continue;
+            }
+            let others = repo.entries().iter().filter(|e| e.name() != entry.name());
+            let other_heads = others.filter_map(|e| e.head()?.branch().cloned()).collect();
+            let tree = BranchTree::build(
+                from.head.as_ref(),
+                &from.created,
+                &from.refs,
+                &other_heads,
+                &from.pulls,
+            );
+            changed.push((entry.name().clone(), Some(CachedBranches { from, tree })));
+        }
+        for (name, branches) in changed {
+            let tracked = self.track(&name);
+            if let Some(CachedBranches { from, .. }) = &branches {
+                let local = &from.refs.branches().local;
+                tracked.commits.retain(|of, _| match of {
+                    CheckedOut::Branch(name) => {
+                        from.head.as_ref() == Some(name) || local.iter().any(|b| b.name() == name)
+                    }
+                    CheckedOut::Detached(_) => true,
+                });
+            }
+            tracked.branches = branches;
+        }
+    }
+
+    fn branches_from(&self, repo: &Repo, entry: &Entry) -> Option<BranchesFrom> {
+        let root = repo.key().root()?;
+        let compared = || self.facts(entry.name())?.compared.branch();
+        let head = entry.head().and_then(agent_core::model::Head::branch);
+        let tracked = self.tracked(entry.name());
+        Some(BranchesFrom {
+            snapshots: self.snapshots,
+            head: head.or_else(compared).cloned(),
+            created: tracked.map_or_else(Vec::new, |t| t.created_branches.clone()),
+            refs: self.repo_refs.get(root)?.refs()?.clone(),
+            pulls: self.pulls.all_for_repo(root),
+        })
+    }
+
+    pub fn branch_view(&self, entry: &Entry) -> BranchView {
+        self.repo_root(entry)
+            .zip(self.branch_list(entry).selected())
+            .map_or(BranchView::Head(None), |(root, row)| {
+                self.view_of(entry, root, row)
+            })
+    }
+
+    /// The branch the cursor of [3] Branches is on, and the tree it is in.
+    fn pointed_branch(&self, entry: &Entry) -> Option<(&BranchTree, BranchName)> {
+        let name = self.branch_list(entry).selected()?.name()?.clone();
+        Some((self.branch_tree(entry)?, name))
+    }
+
+    /// The whole stack, while [0] and `⏎` are about that and not the
+    /// selected branch.
+    fn shown_stack(&self, entry: &Entry) -> Option<StackKey> {
+        let Shows::WholeStack { through } = &self.tracked(entry.name())?.branch_shows else {
+            return None;
+        };
+        let (tree, name) = self.pointed_branch(entry)?;
+        let stack = tree
+            .same_stack(through, &name)
+            .then(|| tree.whole_stack(&name))?;
+        Some(StackKey {
+            agent: entry.name().clone(),
+            repo: self.repo_root(entry)?.clone(),
+            stack: stack.ok()?,
+        })
+    }
+
+    /// What `S` has [0] and `⏎` go to, or why nothing.
+    pub fn other_shows(&self) -> Result<Shows, NoStack> {
+        let entry = self.selected_entry().ok_or(NoStack::Single)?;
+        if self.shown_stack(entry).is_some() {
+            return Ok(Shows::Branch);
+        }
+        let (tree, through) = self.pointed_branch(entry).ok_or(NoStack::Single)?;
+        tree.whole_stack(&through)?;
+        Ok(Shows::WholeStack { through })
+    }
+
+    /// The forge's page for the stack the selected branch is in, while [0]
+    /// shows the whole stack.
+    pub fn stack_link(&self) -> Option<&WebLink> {
+        let Hover::WholeStack(_) = self.hover()? else {
+            return None;
+        };
+        self.selected_branch_pr()?.stack.as_ref()
+    }
+
+    fn follow_stack(&mut self) {
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
+        let name = entry.name().clone();
+        let Some(Shows::WholeStack { through }) = self.tracked(&name).map(|t| &t.branch_shows)
+        else {
+            return;
+        };
+        let pointed = self.pointed_branch(entry);
+        let within = pointed.filter(|(tree, branch)| tree.same_stack(through, branch));
+        let shows = within.map_or(Shows::Branch, |(_, through)| Shows::WholeStack { through });
+        self.track(&name).branch_shows = shows;
+    }
+
+    fn repo_root(&self, entry: &Entry) -> Option<&RepoRoot> {
+        self.snapshot()?.entry(entry.name())?.0.key().root()
+    }
+
+    fn view_of(&self, entry: &Entry, root: &RepoRoot, row: &BranchRow) -> BranchView {
+        let b = match row {
+            BranchRow::Trunk(b)
+            | BranchRow::Branch(b, _)
+            | BranchRow::Listed(b)
+            | BranchRow::Stack {
+                lowest: Rung::Owned(b),
+                ..
+            } => b,
+            BranchRow::Missing(missing, _)
+            | BranchRow::Stack {
+                lowest: Rung::Missing(missing),
+                ..
+            } => return BranchView::Missing(missing.clone()),
+            BranchRow::Finished { .. } => return BranchView::Finished,
+        };
+        if b.is_head {
+            return BranchView::Head(Some(b.name.clone()));
+        }
+        match b.standing.base() {
+            Ok(base) => {
+                let range = BranchRange {
+                    base: base.clone(),
+                    head: b.name.clone(),
+                };
+                BranchView::Range(RangeBranchKey {
+                    agent: entry.name().clone(),
+                    repo: root.clone(),
+                    tips: self.tips(root, &DiffRange::Branch(range.clone())),
+                    range,
+                })
+            }
+            Err(why) => BranchView::Unbased(b.name.clone(), why.clone()),
+        }
+    }
+
+    pub fn selected_branch_row(&self) -> Option<BranchRow> {
+        self.branch_list(self.selected_entry()?).selected().cloned()
+    }
+
+    /// What `-` and `=` act on under the cursor, and whether it is folded.
+    /// None where there is nothing to fold.
+    pub fn branch_fold(&self) -> Option<(Foldable, Fold)> {
+        let row = self.selected_branch_row()?;
+        let fold = match &row {
+            BranchRow::Finished { fold, .. } => *fold,
+            BranchRow::Stack { .. } => Fold::Closed,
+            BranchRow::Trunk(_)
+            | BranchRow::Branch(..)
+            | BranchRow::Listed(_)
+            | BranchRow::Missing(..) => Fold::Open,
+        };
+        let tree = self.branch_tree(self.selected_entry()?)?;
+        Some((tree.foldable(&row.spot())?, fold))
+    }
+
+    /// Folding leaves the cursor on the row they fold into.
+    pub fn fold_branches(&mut self, what: Foldable, to: Fold) {
+        let Some(name) = self.selected_entry().map(|e| e.name().clone()) else {
+            return;
+        };
+        let tracked = self.track(&name);
+        let folded = match what {
+            Foldable::Stack(lowest) => {
+                match to {
+                    Fold::Closed => tracked.branch_folds.stacks.insert(lowest.clone()),
+                    Fold::Open => tracked.branch_folds.stacks.remove(&lowest),
+                };
+                BranchSpot::Branch(lowest)
+            }
+            Foldable::Finished => {
+                tracked.branch_folds.finished = to;
+                BranchSpot::Finished
+            }
+        };
+        if to == Fold::Closed {
+            tracked.branch_spot = Some(folded);
+        }
+    }
+
+    pub fn selected_branch_pr(&self) -> Option<&agent_core::ports::BranchPullRequest> {
+        let (repo, _) = self.selected().and_then(|(r, e)| Some((r, e?)))?;
+        let root = repo.key().root()?;
+        let row = self.selected_branch_row()?;
+        self.pulls.for_branch(root, row.name()?)
+    }
+
+    pub fn branch_is_head(&self) -> bool {
+        self.selected_branch_row()
+            .is_some_and(|row| row.branch().is_some_and(|b| b.is_head))
+    }
+
+    pub fn place(&self) -> &ChangesAt {
+        &self.place
+    }
+
+    /// What is checked out, as its facts last said.
+    fn checked_out(&self, entry: &Entry) -> Option<CheckedOut> {
+        let read = self.facts(entry.name());
+        read.map(|facts| facts.compared.checkout())
+            .or_else(|| entry.head()?.branch().cloned().map(CheckedOut::Branch))
+    }
+
+    pub fn drill_label(&self, drill: &ChangesDrill) -> String {
+        match drill {
+            ChangesDrill::Head { .. } => {
+                let checked_out = self.selected_entry().and_then(|e| self.checked_out(e));
+                checked_out.map_or_else(|| "HEAD".to_string(), |c| c.head().to_string())
+            }
+            ChangesDrill::Range { range, of, .. } => match of {
+                RangeOf::Branch => range.head.to_string(),
+                RangeOf::WholeStack => "whole stack".to_string(),
+            },
+            ChangesDrill::Commit { commit, .. } => commit.sha.short().to_string(),
+        }
+    }
+
+    /// True when `[3]`'s file list is on the checked-out HEAD (uncommitted
+    /// files, opened uncommitted file from `[0]`, or drilled into the HEAD branch).
+    pub fn changes_on_head(&self) -> bool {
+        if matches!(self.opened, Some(Opened::File { .. })) {
+            return true;
+        }
+        match &self.place {
+            ChangesAt::Tab(tab) => *tab == ChangesTab::Files,
+            ChangesAt::Drilled(ChangesDrill::Head { .. }) => true,
+            ChangesAt::Drilled(ChangesDrill::Range { .. } | ChangesDrill::Commit { .. }) => false,
+        }
+    }
+
+    fn tree_source(&self) -> TreeSource {
+        match &self.place {
+            ChangesAt::Tab(_) => TreeSource::Uncommitted,
+            ChangesAt::Drilled(drill) => drill
+                .diff_range()
+                .map_or(TreeSource::HeadBranch, |(_, range)| {
+                    TreeSource::Range(range)
+                }),
         }
     }
 
@@ -3147,10 +3818,25 @@ impl Model {
             .collect()
     }
 
+    pub fn range_read(&self, agent: &SessionName, range: &DiffRange) -> Option<&RangeRead> {
+        self.tracked(agent)?.range_changes.get(range)
+    }
+
     pub fn changes(&self) -> &[Change] {
-        match self.selected_entry().and_then(|e| self.facts(e.name())) {
-            Some(Ok(facts)) => self.changes_scope.of(facts),
-            Some(Err(_)) | None => &[],
+        let Some(entry) = self.selected_entry() else {
+            return &[];
+        };
+        let facts = || self.facts(entry.name());
+        match &self.place {
+            ChangesAt::Tab(ChangesTab::Files) => facts().map_or(&[], |facts| &facts.pending),
+            ChangesAt::Tab(ChangesTab::Branches | ChangesTab::Commits) => &[],
+            ChangesAt::Drilled(ChangesDrill::Head { .. }) => {
+                facts().map_or(&[], |facts| &facts.changed)
+            }
+            ChangesAt::Drilled(drill) => drill
+                .diff_range()
+                .and_then(|(_, range)| self.range_read(entry.name(), &range)?.read())
+                .map_or(&[], |read| &read.files),
         }
     }
 
@@ -3174,14 +3860,222 @@ impl Model {
             Panel::Agent { .. } => {
                 self.point_at_row(|at, last| at.saturating_add_signed(delta).min(last));
             }
-            Panel::Changes { file } => {
-                self.panel = Panel::Changes {
-                    file: file
-                        .saturating_add_signed(delta)
-                        .min(self.change_rows().saturating_sub(1)),
-                };
+            Panel::Changes => {
+                let at = self.changes_row().unwrap_or(0);
+                self.set_changes_row(at.saturating_add_signed(delta));
             }
         }
+    }
+
+    pub fn activity_tab(&self) -> ActivityTab {
+        self.activity_tab
+    }
+
+    pub fn toggle_activity_tab(&mut self) {
+        self.activity_tab = self.activity_tab.toggled();
+        let row = match (self.selected_entry(), self.activity_list().selected_spot()) {
+            (Some(entry), Some(spot)) => spot.row(entry.name()),
+            _ => ActivityRow::Main,
+        };
+        if let Panel::Agent { offset, row: r } = &mut self.panel {
+            *offset = 0;
+            *r = row;
+        }
+        self.hold_activity_row();
+    }
+
+    pub fn cycle_changes_tab(&mut self, direction: Direction) {
+        if let ChangesAt::Tab(tab) = self.place
+            && self.changes_list() == ChangesList::Files
+        {
+            self.show_tab(tab.cycle(direction));
+        }
+    }
+
+    pub fn show_tab(&mut self, tab: ChangesTab) {
+        self.list_changes(ChangesAt::Tab(tab));
+    }
+
+    fn list_changes(&mut self, at: ChangesAt) {
+        self.place = at;
+        self.changes_cursor = ChangesCursor::default();
+        self.opened = None;
+    }
+
+    /// Puts the keys in [3], on its first row or the branch it was on.
+    pub fn enter_changes(&mut self) {
+        self.panel = Panel::Changes;
+        self.changes_cursor = ChangesCursor::default();
+    }
+
+    #[cfg(test)]
+    pub fn enter_changes_at(&mut self, row: usize) {
+        self.enter_changes();
+        self.changes_cursor.at = row;
+        self.hold_changes_row();
+    }
+
+    /// Drills from `[3] Branches` or `[3] Commits` into that target's changed
+    /// file tree. Returns `Some((repo, range))` when the file list needs to be
+    /// fetched off the UI thread.
+    pub fn drill_into_selected(&mut self) -> Option<(RepoRoot, DiffRange)> {
+        let entry = self.selected_entry()?.clone();
+        let root = self.repo_root(&entry)?;
+        let drill = match &self.place {
+            ChangesAt::Tab(ChangesTab::Files) | ChangesAt::Drilled(_) => return None,
+            ChangesAt::Tab(ChangesTab::Branches) => self.build_branch_drill(&entry)?,
+            ChangesAt::Tab(ChangesTab::Commits) => {
+                let commits = self.branch_commits(&entry)?;
+                ChangesDrill::Commit {
+                    agent: entry.name().clone(),
+                    repo: root.clone(),
+                    commit: commits.get(self.changes_row()?)?.clone(),
+                }
+            }
+        };
+        let fetch = drill
+            .diff_range()
+            .map(|(root, range)| (root.clone(), range));
+        self.list_changes(ChangesAt::Drilled(drill));
+        self.panel = Panel::Changes;
+        self.refresh_tree();
+        fetch
+    }
+
+    /// `None` for a branch with nothing to compare it with.
+    fn build_branch_drill(&self, entry: &Entry) -> Option<ChangesDrill> {
+        self.selected_branch_row()?;
+        if let Some(key) = self.shown_stack(entry) {
+            return Some(ChangesDrill::Range {
+                agent: key.agent,
+                repo: key.repo,
+                range: key.stack.range,
+                of: RangeOf::WholeStack,
+            });
+        }
+        match self.branch_view(entry) {
+            BranchView::Head(_) => Some(ChangesDrill::Head {
+                agent: entry.name().clone(),
+            }),
+            BranchView::Range(key) => Some(ChangesDrill::Range {
+                agent: key.agent,
+                repo: key.repo,
+                range: key.range,
+                of: RangeOf::Branch,
+            }),
+            BranchView::Unbased(..) | BranchView::Missing(_) | BranchView::Finished => None,
+        }
+    }
+
+    /// Pops `[3]`'s drill-down back to `Branches` or `Commits`, with the cursor
+    /// on what was drilled into.
+    pub fn pop_drill(&mut self) -> bool {
+        let Some(drill) = self.place.drill() else {
+            return false;
+        };
+        let from = match drill {
+            ChangesDrill::Head { .. } | ChangesDrill::Range { .. } => None,
+            ChangesDrill::Commit { commit, .. } => Some(RowId::Commit(commit.sha.clone())),
+        };
+        self.show_tab(self.place.tab());
+        self.changes_cursor.on = from;
+        true
+    }
+
+    /// Puts [3]'s cursor on `row`, or the last one it has.
+    pub fn set_changes_row(&mut self, row: usize) {
+        let Some(last) = self.change_rows().checked_sub(1) else {
+            return;
+        };
+        let at = row.min(last);
+        if self.place.is(ChangesTab::Branches) {
+            if let Some(entry) = self.selected_entry()
+                && let Some(row) = self.branch_list(entry).rows.get(at)
+            {
+                let name = entry.name().clone();
+                self.track(&name).branch_spot = Some(row.spot());
+            }
+            return;
+        }
+        self.changes_cursor = ChangesCursor {
+            on: self.row_id(at),
+            at,
+        };
+    }
+
+    /// Keeps what [3]'s cursor is on, so it stays on that when its list
+    /// changes.
+    fn hold_changes_row(&mut self) {
+        let Some(at) = self.changes_row() else {
+            return;
+        };
+        let spot = self
+            .selected_entry()
+            .and_then(|e| self.tracked(e.name())?.branch_spot.as_ref());
+        if !self.place.is(ChangesTab::Branches) || spot.is_none() {
+            self.set_changes_row(at);
+        }
+    }
+
+    /// None while git says something else is checked out than the tree does.
+    pub fn branch_log_key(&self, entry: &Entry) -> Option<(Key, agent_core::model::Checkout)> {
+        let checkout = entry.checkout()?;
+        let key = match self.branch_view(entry) {
+            BranchView::Range(key) => Key::RangeBranch(key),
+            BranchView::Unbased(..) | BranchView::Missing(_) => return None,
+            BranchView::Head(_) | BranchView::Finished => Key::Branch(self.head_key(entry)?),
+        };
+        (key.commits_of() == self.commits_of(entry)).then_some((key, checkout))
+    }
+
+    fn head_key(&self, entry: &Entry) -> Option<BranchKey> {
+        let Facts { epoch, inspected } = self.last_facts(entry.name())?;
+        let facts = &inspected.facts;
+        Some(BranchKey {
+            name: entry.name().clone(),
+            ahead: facts.ahead,
+            behind: facts.behind,
+            dirty: facts.dirty(),
+            compared: facts.compared.clone(),
+            epoch: *epoch,
+        })
+    }
+
+    pub fn commits_of(&self, entry: &Entry) -> Option<CheckedOut> {
+        match self.branch_view(entry) {
+            BranchView::Range(key) => Some(CheckedOut::Branch(key.range.head)),
+            BranchView::Unbased(branch, _) | BranchView::Head(Some(branch)) => {
+                Some(CheckedOut::Branch(branch))
+            }
+            BranchView::Missing(missing) => Some(CheckedOut::Branch(missing.name)),
+            BranchView::Head(None) | BranchView::Finished => self.checked_out(entry),
+        }
+    }
+
+    fn commits_read(&self, entry: &Entry) -> Option<&CommitsRead> {
+        match self.branch_view(entry) {
+            BranchView::Unbased(..) | BranchView::Missing(_) => None,
+            BranchView::Head(_) | BranchView::Finished | BranchView::Range(_) => self
+                .tracked(entry.name())?
+                .commits
+                .get(&self.commits_of(entry)?),
+        }
+    }
+
+    /// As they were last read.
+    pub fn branch_commits(&self, entry: &Entry) -> Option<&[Commit]> {
+        self.commits_read(entry)?.read().map(Vec::as_slice)
+    }
+
+    /// Why the commits couldn't be read again, or the facts they are asked for
+    /// with.
+    pub fn commits_trouble(&self, entry: &Entry) -> Option<&Cause> {
+        let facts = || match self.branch_view(entry) {
+            BranchView::Head(_) | BranchView::Finished => self.facts_trouble(entry.name()),
+            BranchView::Range(_) | BranchView::Unbased(..) | BranchView::Missing(_) => None,
+        };
+        let read = self.commits_read(entry).and_then(CommitsRead::why);
+        read.or_else(facts)
     }
 
     /// Half the rows of [0], at least one.
@@ -3207,50 +4101,42 @@ impl Model {
                     Edge::Last => last,
                 });
             }
-            Panel::Changes { .. } => {
-                self.panel = Panel::Changes {
-                    file: match edge {
-                        Edge::First => 0,
-                        Edge::Last => self.change_rows().saturating_sub(1),
-                    },
-                };
-            }
+            Panel::Changes => self.set_changes_row(match edge {
+                Edge::First => 0,
+                Edge::Last => usize::MAX,
+            }),
         }
     }
 
-    /// Whether [3] leads with the branch row, which is a row the cursor can be
-    /// on. Only the second tab has it.
-    pub fn branch_row(&self) -> bool {
-        let Some(entry) = self.selected_entry() else {
-            return false;
-        };
-        let Some(Ok(facts)) = self.facts(entry.name()) else {
-            return false;
-        };
-        self.changes_scope == ChangesScope::Since
-            && shows_readiness(entry, &self.status(entry), facts.readiness())
-    }
-
-    /// The rows [3]'s cursor moves over: the branch, then the files.
+    /// The rows [3]'s cursor moves over in its current tab or drill-down.
     pub fn change_rows(&self) -> usize {
-        usize::from(self.branch_row()) + self.change_list().len()
+        match &self.place {
+            ChangesAt::Tab(ChangesTab::Files) | ChangesAt::Drilled(_) => self.change_list().len(),
+            ChangesAt::Tab(ChangesTab::Branches) => self
+                .selected_entry()
+                .map_or(0, |e| self.branch_list(e).rows.len()),
+            ChangesAt::Tab(ChangesTab::Commits) => self
+                .selected_entry()
+                .and_then(|e| self.branch_commits(e))
+                .map_or(0, <[Commit]>::len),
+        }
     }
 
     /// The folders and files [3] lists under the readiness row: the tree
     /// built when the model last settled, or built now if it hasn't.
-    pub fn change_list(&self) -> std::sync::Arc<Vec<TreeRow>> {
+    pub fn change_list(&self) -> Arc<Vec<TreeRow>> {
         let Some(name) = self.selected_entry().map(Entry::name) else {
-            return std::sync::Arc::new(Vec::new());
+            return Arc::new(Vec::new());
         };
         let Some(tracked) = self.agents.get(name) else {
-            return std::sync::Arc::new(Vec::new());
+            return Arc::new(Vec::new());
         };
         match &tracked.tree {
             Some(cached) if self.tree_fresh(name) => cached.rows.clone(),
-            _ => std::sync::Arc::new(tree::build(
+            _ => Arc::new(tree::build(
                 self.changes(),
                 self.changes_view,
-                &tracked.collapsed,
+                tracked.collapsed(&self.tree_source()),
             )),
         }
     }
@@ -3440,21 +4326,68 @@ impl Model {
         }
     }
 
-    /// What a reply to the entry under the open log's cursor would quote.
-    /// `None` when [0] isn't on a log or the entry has no text.
+    /// What a reply to the entry under [0]'s cursor would quote: a log entry,
+    /// or a check or a thread of a branch.
     fn reply_target(&self) -> Option<ReplyTo> {
         use crate::log::{Quote, Whose};
-        let key = self.open_log()?;
-        let contents = self.contents(&key)?;
-        let at = contents.at(self.nav(&key)?)?;
-        let whose = match &key {
-            LogKey::Subagent((_, id)) => Whose::Subagent(self.subagent_label(id)),
-            LogKey::Activity(_) => Whose::Activity,
+        let quoting = |quote| Content::Written {
+            quote: Some(quote),
+            text: Message::default(),
         };
+        if let Some(key) = self.open_log() {
+            let contents = self.contents(&key)?;
+            let at = contents.at(self.nav(&key)?)?;
+            let whose = match &key {
+                LogKey::Subagent((_, id)) => Whose::Subagent(self.subagent_label(id)),
+                LogKey::Activity(_) => Whose::Activity,
+            };
+            return Some(ReplyTo {
+                to: key.session().clone(),
+                content: quoting(Quote::of(&contents.entries[at].0, whose)?),
+            });
+        }
+        if self.hover()?.is_branch_page() {
+            let to = self.selected_entry()?.name().clone();
+            let line = self.docs.lines().get(self.diff_view.cursor)?;
+            let quote = match &line.kind {
+                crate::review::LineKind::Check { quote, .. }
+                | crate::review::LineKind::Thread { quote, .. } => Quote::from_text(quote)?,
+                _ => return None,
+            };
+            return Some(ReplyTo {
+                to,
+                content: quoting(quote),
+            });
+        }
+        None
+    }
+
+    /// What is to be asked about the selected branch. None while a message is
+    /// being written, which `s` opens again instead.
+    fn branch_request(&self) -> Option<ReplyTo> {
+        if !self.hover()?.is_branch_page() {
+            return None;
+        }
+        let to = self.selected_entry()?.name().clone();
+        let compose = self.tracked(&to).and_then(|t| t.compose.as_ref());
+        if compose.is_some_and(Compose::holds_work) {
+            return None;
+        }
+        let row = self.selected_branch_row()?;
+        let branch = row.branch()?;
+        let request = branch.standing.lost()?.request(&branch.name)?;
         Some(ReplyTo {
-            to: key.session().clone(),
-            quote: Quote::of(&contents.entries[at].0, whose)?,
+            to,
+            content: Content::Asked(request),
         })
+    }
+
+    pub fn refresh_reply(&mut self) {
+        self.reply = match self.peek {
+            Some(_) => None,
+            None => (self.main_focused().then(|| self.reply_target()).flatten())
+                .or_else(|| self.branch_request()),
+        };
     }
 
     /// The description of a subagent of the selected agent, as its row says it.
@@ -3557,10 +4490,18 @@ impl Model {
         }
     }
 
-    /// `name`'s git facts, or why they couldn't be read, as last read.
-    pub fn facts(&self, name: &SessionName) -> Option<Result<&WorktreeFacts, &Cause>> {
-        let read = self.agents.get(name)?.facts.as_ref()?;
-        Some(read.result.as_ref().map(|i| &i.facts))
+    /// `name`'s git facts as they could last be read.
+    pub fn facts(&self, name: &SessionName) -> Option<&WorktreeFacts> {
+        Some(&self.last_facts(name)?.inspected.facts)
+    }
+
+    pub fn last_facts(&self, name: &SessionName) -> Option<&Facts> {
+        self.tracked(name)?.facts.as_ref()?.last()
+    }
+
+    /// Why `name`'s git facts couldn't be read, until they are.
+    pub fn facts_trouble(&self, name: &SessionName) -> Option<&Cause> {
+        self.tracked(name)?.facts.as_ref()?.why()
     }
 
     /// The comments drafted on diffs for `name`, until sent.
@@ -3572,7 +4513,7 @@ impl Model {
     pub fn written(&self, to: &Recipient) -> Option<Written<'_>> {
         Some(match to {
             Recipient::Agent(name) => match self.tracked(name)?.compose.as_ref()? {
-                Compose::Editing { text, .. } => Written::Editing(text),
+                Compose::Editing(content) => Written::Editing(content.text()),
                 Compose::Sending { .. } => Written::Sending,
             },
             Recipient::NoRepo => match &self.errand {
@@ -3627,31 +4568,38 @@ impl Model {
         }
     }
 
-    /// Records `name`'s freshly read facts: the epoch moves on, the
-    /// closed folders that no longer exist are forgotten, and [3]'s cursor
-    /// stays on the row it was on.
+    /// Records `name`'s freshly read facts: the epoch moves on, and the
+    /// closed folders that no longer exist are forgotten.
     pub fn set_facts(&mut self, name: &SessionName, read: Result<Inspected, Cause>) {
-        let selected = self.selected_entry().is_some_and(|e| e.name() == name);
-        let anchor = selected.then(|| self.changes_anchor()).flatten();
         self.facts_reads = self.facts_reads.next();
         let epoch = self.facts_reads;
         let tracked = self.track(name);
-        match &read {
-            Ok(read) => {
-                let mut existing = tree::folders(&read.facts.changed);
-                existing.extend(tree::folders(&read.facts.pending));
-                tracked.collapsed.retain(|p| existing.contains(p));
+        tracked.facts = Some(match read {
+            Ok(inspected) => {
+                let facts = &inspected.facts;
+                let mut existing = tree::folders(&facts.changed);
+                existing.extend(tree::folders(&facts.pending));
+                for (of, collapsed) in &mut tracked.collapsed {
+                    match of {
+                        TreeSource::Uncommitted | TreeSource::HeadBranch => {
+                            collapsed.retain(|p| existing.contains(p));
+                        }
+                        TreeSource::Range(_) => {}
+                    }
+                }
+                let now = facts.compared.checkout();
+                tracked.commits.retain(|of, _| match of {
+                    CheckedOut::Branch(_) => true,
+                    CheckedOut::Detached(_) => *of == now,
+                });
+                tracked.baseline.follow(facts);
+                FactsRead::Read(Facts { epoch, inspected })
             }
-            Err(_) => tracked.collapsed.clear(),
-        }
-        tracked.facts = Some(FactsRead {
-            epoch,
-            result: read,
+            Err(why) => FactsRead::Failed {
+                last: tracked.facts.take().and_then(FactsRead::into_last),
+                why,
+            },
         });
-        if let Some(anchor) = anchor {
-            self.refresh_tree();
-            self.restore_changes_anchor(&anchor);
-        }
     }
 
     /// Facts as if they had been read, for tests that don't care how.
@@ -3660,13 +4608,15 @@ impl Model {
         self.set_facts(name, facts.map(Inspected::of));
     }
 
-    /// What [3]'s row `row` is, none for the branch row.
+    /// What [3]'s row `row` is, none when [3] isn't listing files.
     pub fn change_row(&self, row: usize) -> Option<TreeRow> {
-        let at = row.checked_sub(usize::from(self.branch_row()))?;
-        self.change_list().get(at).cloned()
+        if !self.place.lists_files() {
+            return None;
+        }
+        self.change_list().get(row).cloned()
     }
 
-    /// The file on [3]'s row `row`, none for the branch row and folders.
+    /// The file on [3]'s row `row`, none for folders or non-file tabs.
     pub fn change_at(&self, row: usize) -> Option<&Change> {
         match self.change_row(row)?.node {
             Node::File(i) => self.changes().get(i),
@@ -3676,22 +4626,17 @@ impl Model {
 
     /// The folder under [3]'s cursor.
     pub fn folder_under_cursor(&self) -> Option<TreeRow> {
-        let Listed::Changes { file } = self.panel.list() else {
-            return None;
-        };
-        let row = file.min(self.change_rows().checked_sub(1)?);
-        self.change_row(row)
+        self.change_row(self.changes_row()?)
             .filter(|r| matches!(r.node, Node::Folder { .. }))
     }
 
     /// Moves [3]'s cursor to the next or previous file row, over folders and
     /// the branch row, while [0] keeps the keys. `false` when there is none.
     pub fn step_file(&mut self, direction: Direction) -> bool {
-        let Listed::Changes { file } = self.panel.list() else {
+        let Some(mut at) = self.changes_row() else {
             return false;
         };
         let rows = self.change_rows();
-        let mut at = file.min(rows.saturating_sub(1));
         loop {
             at = match direction {
                 Direction::Forward => at + 1,
@@ -3704,112 +4649,95 @@ impl Model {
                 return false;
             }
             if self.change_at(at).is_some() {
-                self.set_changes_file(at);
+                self.set_changes_row(at);
                 return true;
             }
         }
     }
 
-    fn set_changes_file(&mut self, to: usize) {
-        match &mut self.panel {
-            Panel::Changes { file } | Panel::Main(Origin::Changes { file }, _) => *file = to,
-            _ => {}
+    /// The row [3]'s cursor is on, while the keys are in [3] or its document
+    /// and it lists anything.
+    pub fn changes_row(&self) -> Option<usize> {
+        let Listed::Changes = self.panel.list() else {
+            return None;
+        };
+        let last = self.change_rows().checked_sub(1)?;
+        if self.place.is(ChangesTab::Branches) {
+            return Some(self.branch_list(self.selected_entry()?).at);
         }
-    }
-
-    /// Moves [3]'s cursor to the row for `path`, or the nearest row that
-    /// stands for it: the first under it, or the folder that holds it.
-    /// Whether there was one.
-    fn point_changes_at(&mut self, path: &Path) -> bool {
-        let row = self.changes_row_of(path);
-        if let Some(row) = row {
-            self.set_changes_file(row);
-        }
-        row.is_some()
+        let ChangesCursor { on, at } = &self.changes_cursor;
+        let found = on.as_ref().and_then(|on| self.row_of(on));
+        Some(found.unwrap_or(*at).min(last))
     }
 
     /// The row of [3] that stands for `path`: its own, the first under it, or
-    /// the folder that holds it.
+    /// the closed folder that hides it.
     fn changes_row_of(&self, path: &Path) -> Option<usize> {
-        let skip = usize::from(self.branch_row());
         let list = self.change_list();
-        let at = list
-            .iter()
+        list.iter()
             .position(|r| r.path == path)
             .or_else(|| list.iter().position(|r| r.path.starts_with(path)))
             .or_else(|| {
                 list.iter().position(|r| {
-                    path.starts_with(&r.path) && matches!(r.node, Node::Folder { .. })
+                    path.starts_with(&r.path) && matches!(r.node, Node::Folder { open: false })
                 })
-            });
-        at.map(|at| at + skip)
+            })
     }
 
-    /// What [3]'s cursor is on, if [3] has it.
-    pub fn changes_anchor(&self) -> Option<RowId> {
-        let (Panel::Changes { file } | Panel::Main(Origin::Changes { file }, _)) = self.panel
-        else {
-            return None;
-        };
-        let row = file.min(self.change_rows().checked_sub(1)?);
-        if self.branch_row() && row == 0 {
-            return Some(RowId::Branch);
-        }
-        self.change_row(row).map(|r| RowId::Path(r.path))
-    }
-
-    /// Puts [3]'s cursor back on `anchor` after the list changed under it,
-    /// or on the nearest row when it's gone.
-    pub fn restore_changes_anchor(&mut self, anchor: &RowId) {
-        let (Panel::Changes { file } | Panel::Main(Origin::Changes { file }, _)) = self.panel
-        else {
-            return;
-        };
-        let found = match anchor {
-            RowId::Branch if self.branch_row() => {
-                self.set_changes_file(0);
-                true
+    fn row_of(&self, row: &RowId) -> Option<usize> {
+        match row {
+            RowId::Path(path) => self.changes_row_of(path),
+            RowId::Commit(sha) => {
+                let mut commits = self.branch_commits(self.selected_entry()?)?.iter();
+                commits.position(|c| c.sha == *sha)
             }
-            RowId::Branch => false,
-            RowId::Path(path) => self.point_changes_at(path),
-        };
-        if !found {
-            let last = self.change_rows().saturating_sub(1);
-            self.set_changes_file(file.min(last));
         }
     }
 
-    /// The path of the row [3]'s cursor is on, if it's a file or folder.
-    fn changes_cursor_path(&self) -> Option<PathBuf> {
-        let Listed::Changes { file } = self.panel.list() else {
-            return None;
-        };
-        let row = file.min(self.change_rows().checked_sub(1)?);
-        self.change_row(row).map(|r| r.path)
+    /// None in Branches, whose rows are told apart by their [`BranchSpot`].
+    fn row_id(&self, row: usize) -> Option<RowId> {
+        match &self.place {
+            ChangesAt::Tab(ChangesTab::Branches) => None,
+            ChangesAt::Tab(ChangesTab::Commits) => {
+                let commits = self.branch_commits(self.selected_entry()?)?;
+                Some(RowId::Commit(commits.get(row)?.sha.clone()))
+            }
+            ChangesAt::Tab(ChangesTab::Files) | ChangesAt::Drilled(_) => {
+                Some(RowId::Path(self.change_row(row)?.path))
+            }
+        }
     }
 
     /// Moves the keys from the activity at `spot` to [3] on `file`, so [0] shows
-    /// its diff. The tab that lists the file is the one shown, and the
-    /// folders above it open. `Esc` comes back to the activity.
+    /// its diff. Uncommitted files open in `[3] Files`; committed branch files
+    /// drill into the HEAD branch. `Esc` comes back to the activity.
     pub fn open_diff(&mut self, spot: ActivitySpot, file: &Path) -> Result<(), Missing> {
         self.require_room()?;
         let name = spot.agent.clone();
-        let Some(Ok(facts)) = self.facts(&name) else {
+        let Some(facts) = self.facts(&name) else {
             return Err(Missing::File(file.to_path_buf()));
         };
-        let scope = [self.changes_scope, self.changes_scope.toggled()]
-            .into_iter()
-            .find(|scope| scope.lists(facts, file))
-            .ok_or_else(|| Missing::File(file.to_path_buf()))?;
-        self.changes_scope = scope;
+        let in_pending = facts.pending.iter().any(|c| c.path == file);
+        let in_branch = facts.changed.iter().any(|c| c.path == file);
+        if in_pending {
+            self.show_tab(ChangesTab::Files);
+        } else if in_branch {
+            self.list_changes(ChangesAt::Drilled(ChangesDrill::Head {
+                agent: name.clone(),
+            }));
+            self.track(&name).branch_spot = None;
+        } else {
+            return Err(Missing::File(file.to_path_buf()));
+        }
         let above: Vec<PathBuf> = file.ancestors().skip(1).map(Path::to_path_buf).collect();
-        self.track(&name).open_folders(&above);
+        let source = self.tree_source();
+        self.track(&name).open_folders(&source, &above);
         self.refresh_tree();
         let row = self
             .changes_row_of(file)
             .ok_or_else(|| Missing::File(file.to_path_buf()))?;
-        self.panel = Panel::Main(Origin::Changes { file: row }, Some(spot));
-        self.opened = None;
+        self.panel = Panel::Main(Origin::Changes, Some(spot));
+        self.set_changes_row(row);
         Ok(())
     }
 
@@ -3827,21 +4755,38 @@ impl Model {
         let Panel::Main(Origin::Activity { offset, row }, _) = &self.panel else {
             return None;
         };
+        let agent = self.selected_entry()?.name().clone();
+        let tracked = self.tracked(&agent);
         Some(ActivitySpot {
-            agent: self.selected_entry()?.name().clone(),
             offset: *offset,
             row: row.clone(),
-            scope: self.changes_scope,
+            place: Box::new(self.place.clone()),
+            branch: tracked.and_then(|t| t.branch_spot.clone()),
+            shows: tracked.map_or_default(|t| t.branch_shows.clone()),
+            agent,
         })
+    }
+
+    /// Puts the keys back on the activity [0] was sent from, and [3] where it
+    /// was then. Whether there is one.
+    pub fn return_to_activity(&mut self) -> bool {
+        let Some(spot) = self.panel.back().cloned() else {
+            return false;
+        };
+        let (offset, row) = (spot.offset, spot.row);
+        self.list_changes(*spot.place);
+        let tracked = self.track(&spot.agent);
+        tracked.branch_spot = spot.branch;
+        tracked.branch_shows = spot.shows;
+        self.panel = Panel::Main(Origin::Activity { offset, row }, None);
+        true
     }
 
     /// Where `name`'s checkout is, for telling paths in it from others.
     pub fn roots(&self, name: &SessionName) -> Option<Roots> {
         let (_, entry) = self.snapshot()?.entry(name)?;
-        let real = match &self.tracked(name)?.facts.as_ref()?.result {
-            Ok(read) => read.real_root.clone(),
-            Err(_) => None,
-        };
+        let read = self.tracked(name)?.facts.as_ref()?;
+        let real = read.last().and_then(|f| f.inspected.real_root.clone());
         Some(Roots::new(entry.path()?, real))
     }
 
@@ -3851,11 +4796,7 @@ impl Model {
         let detail = self.activity_detail(name)?;
         let roots = self.roots(name)?;
         let tracked = self.tracked(name)?;
-        let facts = tracked
-            .facts
-            .as_ref()
-            .and_then(|r| r.result.as_ref().ok())
-            .map(|i| &i.facts);
+        let facts = self.facts(name);
         let touched = touched::files(&detail.log, &roots, facts, &tracked.baseline);
         let running = self.activity_running(name);
         let shown = if running {
@@ -3904,17 +4845,12 @@ impl Model {
         self.activity_files.as_ref()?.jump.as_ref()
     }
 
-    /// Switches [3] between the tree and the flat list, keeping the cursor
-    /// on the same file.
+    /// Switches [3] between the tree and the flat list.
     pub fn toggle_changes_view(&mut self) {
         if self.changes_list() == ChangesList::Nothing {
             return;
         }
-        let was = self.changes_cursor_path();
         self.changes_view = self.changes_view.toggled();
-        if let Some(path) = was {
-            self.point_changes_at(&path);
-        }
     }
 
     /// Whether [3] has anything to list, and so tabs, a tree and folds.
@@ -3931,27 +4867,6 @@ impl Model {
         }
     }
 
-    pub fn next_changes_scope(&self) -> Option<ChangesScope> {
-        match self.changes_list() {
-            ChangesList::Files => Some(self.changes_scope.toggled()),
-            ChangesList::Nothing => None,
-        }
-    }
-
-    /// Switches [3] between the uncommitted files and everything since the
-    /// fork. The cursor stays on the same row when the other view has it,
-    /// else on the branch row.
-    pub fn toggle_changes_scope(&mut self) {
-        let Some(next) = self.next_changes_scope() else {
-            return;
-        };
-        let was = self.changes_cursor_path();
-        self.changes_scope = next;
-        if !was.is_some_and(|path| self.point_changes_at(&path)) {
-            self.set_changes_file(0);
-        }
-    }
-
     /// Opens or closes the folder under [3]'s cursor. A chain row closes
     /// at its deepest folder and opens every folder it stands for.
     pub fn toggle_folder(&mut self) {
@@ -3961,17 +4876,18 @@ impl Model {
         let Some(name) = self.selected_entry().map(|e| e.name().clone()) else {
             return;
         };
+        let source = self.tree_source();
         let tracked = self.track(&name);
         if matches!(folder.node, Node::Folder { open: false }) {
-            tracked.open_folders(&folder.chain);
+            tracked.open_folders(&source, &folder.chain);
         } else {
-            tracked.collapsed.insert(folder.path);
+            let collapsed = tracked.collapsed.entry(source).or_default();
+            collapsed.insert(folder.path);
         }
         self.refresh_tree();
     }
 
-    /// Closes every folder of the selected agent, or opens them all, and
-    /// keeps the cursor on the row it was on, or the folder that holds it.
+    /// Closes every folder [3] lists, or opens them all.
     pub fn fold_all(&mut self, close: bool) {
         if self.changes_list() == ChangesList::Nothing {
             return;
@@ -3979,97 +4895,117 @@ impl Model {
         let Some(name) = self.selected_entry().map(|e| e.name().clone()) else {
             return;
         };
-        let was = self.changes_cursor_path();
         let all = if close {
             tree::folders(self.changes())
         } else {
             HashSet::new()
         };
-        self.track(&name).collapsed = all;
-        self.refresh_tree();
-        if let Some(path) = was {
-            self.point_changes_at(&path);
-        }
+        let source = self.tree_source();
+        self.track(&name).collapsed.insert(source, all);
     }
 
     /// What [3]'s cursor is on and the checkout it's in, unless the keys are
     /// going to the agent.
     fn changes_hover(&self) -> Option<(Hover, agent_core::model::Checkout)> {
-        let Listed::Changes { file } = self.panel.list() else {
-            return None;
-        };
-        if matches!(self.focus(), Focus::Agent(_)) {
+        if self.panel.list() != Listed::Changes || matches!(self.focus(), Focus::Agent(_)) {
             return None;
         }
         let entry = self.selected_entry()?;
-        let row = file.min(self.change_rows().checked_sub(1)?);
         let checkout = entry.checkout()?;
-        let name = entry.name().clone();
-        let epoch = self.tracked(&name)?.facts.as_ref()?.epoch;
-        if self.panel.in_main()
-            && let Some(opened) = &self.opened
-        {
-            let hover = match opened {
-                Opened::Commit { sha, subject } => Hover::Commit(CommitKey {
-                    name,
-                    sha: sha.clone(),
-                    subject: subject.clone(),
-                }),
-                Opened::File { path, state } => Hover::Diff(DiffKey {
-                    name,
-                    change: Change::listed(&Uncommitted {
-                        path: path.clone(),
-                        state: *state,
-                    }),
-                    base: agent_core::ports::DiffBase::Head,
-                    epoch,
-                }),
-            };
-            return Some((hover, checkout));
-        }
-        let folder = self.folder_under_cursor().map(|r| r.path);
-        let hover = match (self.change_at(row), folder, self.facts(&name)) {
-            (None, None, _) if !self.branch_row() => return None,
-            (None, Some(path), _) => Hover::Folder(FolderKey {
-                files: self.folder_files(&path),
-                base: self.changes_scope.diff_base(),
-                name,
-                path,
-                epoch,
+        let name = entry.name();
+        let opened = self.opened.as_ref().filter(|_| self.panel.in_main());
+        let hover = match (opened, &self.place) {
+            (Some(opened), _) => self.opened_hover(opened, name)?,
+            (None, ChangesAt::Drilled(drill)) => {
+                self.file_hover(name, self.drill_of(drill, name)?)?
+            }
+            (None, ChangesAt::Tab(ChangesTab::Files)) => {
+                self.file_hover(name, self.in_checkout(name, DiffBase::Head)?)?
+            }
+            (None, ChangesAt::Tab(ChangesTab::Branches)) => self.branch_hover(entry)?,
+            (None, ChangesAt::Tab(ChangesTab::Commits)) => Hover::Commit(CommitKey {
+                name: name.clone(),
+                commit: self
+                    .branch_commits(entry)?
+                    .get(self.changes_row()?)?
+                    .clone(),
             }),
-            (Some(change), _, _) => Hover::Diff(DiffKey {
-                name,
-                change: change.clone(),
-                base: self.changes_scope.diff_base(),
-                epoch,
-            }),
-            (None, None, Some(Ok(facts))) => Hover::Branch(BranchKey {
-                name,
-                ahead: facts.ahead,
-                behind: facts.behind,
-                dirty: facts.dirty(),
-                compared: facts.compared.clone(),
-                epoch,
-            }),
-            (None, None, _) => return None,
         };
         Some((hover, checkout))
+    }
+
+    fn branch_hover(&self, entry: &Entry) -> Option<Hover> {
+        if let Some(key) = self.shown_stack(entry) {
+            return Some(Hover::WholeStack(Box::new(key)));
+        }
+        let name = entry.name().clone();
+        Some(match self.branch_view(entry) {
+            BranchView::Range(key) => Hover::RangeBranch(key),
+            BranchView::Unbased(branch, why) => Hover::Unbased(name, branch, why),
+            BranchView::Missing(missing) => Hover::Missing(name, missing),
+            BranchView::Finished => Hover::Finished(name),
+            BranchView::Head(_) => Hover::Branch(self.head_key(entry)?),
+        })
+    }
+
+    fn opened_hover(&self, opened: &Opened, name: &SessionName) -> Option<Hover> {
+        Some(match opened {
+            Opened::Commit(commit) => Hover::Commit(CommitKey {
+                name: name.clone(),
+                commit: commit.clone(),
+            }),
+            Opened::File { path, state } => Hover::Diff(DiffKey {
+                name: name.clone(),
+                change: Change::listed(&Uncommitted {
+                    path: path.clone(),
+                    state: *state,
+                }),
+                of: self.in_checkout(name, DiffBase::Head)?,
+            }),
+        })
+    }
+
+    fn in_checkout(&self, name: &SessionName, base: DiffBase) -> Option<DiffOf> {
+        let epoch = self.last_facts(name)?.epoch;
+        Some(DiffOf::Checkout { base, epoch })
+    }
+
+    fn drill_of(&self, drill: &ChangesDrill, name: &SessionName) -> Option<DiffOf> {
+        match drill {
+            ChangesDrill::Head { .. } => {
+                self.in_checkout(name, DiffBase::from(&self.facts(name)?.compared))
+            }
+            ChangesDrill::Range { .. } | ChangesDrill::Commit { .. } => {
+                let (repo, range) = drill.diff_range()?;
+                Some(DiffOf::Range {
+                    repo: repo.clone(),
+                    read: self.range_read(name, &range)?.read()?.read.clone(),
+                    tips: self.tips(repo, &range),
+                })
+            }
+        }
+    }
+
+    /// The file or folder under [3]'s cursor.
+    fn file_hover(&self, name: &SessionName, of: DiffOf) -> Option<Hover> {
+        let name = name.clone();
+        if let Some(change) = self.change_at(self.changes_row()?).cloned() {
+            return Some(Hover::Diff(DiffKey { name, change, of }));
+        }
+        let path = self.folder_under_cursor()?.path;
+        Some(Hover::Folder(FolderKey {
+            files: self.folder_files(&path),
+            name,
+            path,
+            of,
+        }))
     }
 
     /// The document a read has to produce for what the cursor is on, and
     /// the checkout to read it in.
     pub fn hovered_document(&self) -> Option<(Key, agent_core::model::Checkout)> {
         let (hover, checkout) = self.changes_hover()?;
-        let key = match hover {
-            Hover::Diff(key) => Key::Diff(key),
-            Hover::Branch(key) => Key::Branch(key),
-            Hover::Folder(key) => Key::Folder(key),
-            Hover::Commit(key) => Key::Commit(key),
-            Hover::Activity(_) | Hover::Subagent(..) | Hover::Command(..) | Hover::Repo(_) => {
-                return None;
-            }
-        };
-        Some((key, checkout))
+        Some((hover.key()?, checkout))
     }
 
     /// Which item of its panel the cursor is on, of how many, for [0]'s
@@ -4077,13 +5013,11 @@ impl Model {
     pub fn position(&self) -> Option<(usize, usize)> {
         match self.panel.list() {
             Listed::Agents => None,
-            Listed::Changes { file } => {
-                let rows = self.change_rows();
-                Some((file.min(rows.checked_sub(1)?) + 1, rows))
-            }
+            Listed::Changes => Some((self.changes_row()? + 1, self.change_rows())),
             Listed::Agent { .. } => {
                 let list = self.activity_list();
-                Some((list.position() + 1, list.count()))
+                let count = list.count();
+                (count > 0).then(|| (list.position() + 1, count))
             }
         }
     }
@@ -4100,9 +5034,12 @@ impl Model {
     }
 
     /// Whether [0] shows a document that scrolls, as opposed to the
-    /// terminal or a repo's summary.
+    /// terminal or a summary that fits.
     pub fn shows_document(&self) -> bool {
-        !matches!(self.hover(), None | Some(Hover::Repo(_)))
+        !matches!(
+            self.hover(),
+            None | Some(Hover::Repo(_) | Hover::Missing(..))
+        )
     }
 
     /// Whether the terminal is being looked at: [0] shows it, or the peek
@@ -4204,6 +5141,16 @@ impl Model {
     /// built.
     pub fn settle(&mut self) {
         self.admit_arrivals();
+        self.refresh_branches();
+        self.follow_stack();
+        if let Some(drill) = self.place.drill()
+            && self
+                .selected_entry()
+                .is_none_or(|e| e.name() != drill.agent())
+        {
+            self.show_tab(self.place.tab());
+        }
+        self.refresh_tree();
         let hover = self.hover();
         if hover.is_none() {
             self.panel.leave_document();
@@ -4216,40 +5163,37 @@ impl Model {
             self.panel.forget_back();
         }
         self.docs.settle(hover.as_ref(), self.clock.mono());
-        self.refresh_tree();
+        self.hold_changes_row();
         self.activity_files = match &hover {
             Some(Hover::Activity(name)) => self.read_activity_files(name),
             _ => None,
         };
-        self.reply = if self.peek.is_none() && self.main_focused() {
-            self.reply_target()
-        } else {
-            None
-        };
+        self.refresh_reply();
     }
 
-    /// Builds the selected agent's tree if its facts, the view, the scope
+    /// Builds the selected agent's tree if its facts, the view, the source
     /// or its folds changed since it was.
-    fn refresh_tree(&mut self) {
+    pub(crate) fn refresh_tree(&mut self) {
         let Some(name) = self.selected_entry().map(|e| e.name().clone()) else {
             return;
         };
-        if self.tree_fresh(&name) {
+        if !self.place.lists_files() || self.tree_fresh(&name) {
             return;
         }
         let Some(tracked) = self.agents.get(&name) else {
             return;
         };
+        let source = self.tree_source();
         let cached = CachedTree {
-            epoch: tracked.facts.as_ref().map(|f| f.epoch),
+            epoch: self.last_facts(&name).map(|f| f.epoch),
             view: self.changes_view,
-            scope: self.changes_scope,
-            collapsed: tracked.collapsed.clone(),
-            rows: std::sync::Arc::new(tree::build(
+            collapsed: tracked.collapsed(&source).clone(),
+            rows: Arc::new(tree::build(
                 self.changes(),
                 self.changes_view,
-                &tracked.collapsed,
+                tracked.collapsed(&source),
             )),
+            source,
         };
         if let Some(tracked) = self.agents.get_mut(&name) {
             tracked.tree = Some(cached);
@@ -4257,26 +5201,30 @@ impl Model {
     }
 
     fn tree_fresh(&self, name: &SessionName) -> bool {
+        let source = self.tree_source();
         self.agents
             .get(name)
             .and_then(|t| Some((t, t.tree.as_ref()?)))
             .is_some_and(|(t, c)| {
-                c.epoch == t.facts.as_ref().map(|f| f.epoch)
+                c.epoch == self.last_facts(name).map(|f| f.epoch)
                     && c.view == self.changes_view
-                    && c.scope == self.changes_scope
-                    && c.collapsed == t.collapsed
+                    && c.source == source
+                    && c.collapsed == *t.collapsed(&source)
             })
     }
 
     /// The selected agent's checkout and the file under [3]'s cursor in it.
     pub fn file_under_cursor(&self) -> Option<(PathBuf, PathBuf)> {
-        let Listed::Changes { file } = self.panel.list() else {
-            return None;
-        };
+        self.change_under_cursor()
+            .map(|(root, change)| (root, change.path))
+    }
+
+    /// The selected agent's checkout and the [`Change`] under [3]'s cursor.
+    pub fn change_under_cursor(&self) -> Option<(PathBuf, Change)> {
         let root = self.selected_entry()?.path()?;
-        let row = file.min(self.change_rows().checked_sub(1)?);
-        self.change_at(row)
-            .map(|c| (root.to_path_buf(), c.path.clone()))
+        self.change_at(self.changes_row()?)
+            .cloned()
+            .map(|c| (root.to_path_buf(), c))
     }
 
     pub fn activity(&self, name: &SessionName) -> Option<&Activity> {
@@ -4507,7 +5455,7 @@ impl Model {
     /// [2] for the selected agent.
     pub fn activity_list(&self) -> ActivityList<'_> {
         let Some(entry) = self.selected_entry() else {
-            return ActivityList::new(Vec::new(), None);
+            return ActivityList::new(self.activity_tab, Vec::new(), None);
         };
         let stored = self.panel.activity_row();
         let held = match stored {
@@ -4525,7 +5473,8 @@ impl Model {
             }),
             (commands, None) => commands,
         };
-        ActivityList::new(self.subagent_rows(), commands).placed(stored, entry.name())
+        ActivityList::new(self.activity_tab, self.subagent_rows(), commands)
+            .placed(stored, entry.name())
     }
 
     /// Moves [2]'s cursor to the spot `to` picks from its place and the
@@ -4592,16 +5541,16 @@ impl Model {
                 Some(Cursor::Repo(key)) => Some(Hover::Repo(key.clone())),
                 _ => self.elsewhere_activity(),
             },
-            Listed::Changes { .. } => self.changes_hover().map(|(hover, _)| hover),
+            Listed::Changes => self.changes_hover().map(|(hover, _)| hover),
             Listed::Agent { .. } => {
                 let entry = self.selected_entry()?;
                 self.activity(entry.name())?;
                 let name = entry.name().clone();
-                Some(match self.activity_list().cursor() {
-                    Spot::Subagent(id) => Hover::Subagent(name, id.clone()),
-                    Spot::Command(id) => Hover::Command(name, id.clone()),
-                    Spot::Main => Hover::Activity(name),
-                })
+                match self.activity_list().selected_spot()? {
+                    Spot::Subagent(id) => Some(Hover::Subagent(name, id.clone())),
+                    Spot::Command(id) => Some(Hover::Command(name, id.clone())),
+                    Spot::Main => Some(Hover::Activity(name)),
+                }
             }
         }
     }

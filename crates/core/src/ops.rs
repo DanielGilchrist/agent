@@ -22,10 +22,10 @@ use crate::names::{
 };
 use crate::paths::{AgentWorktree, Layout, OwnFolder, PathError, RepoRoot, WorktreeState};
 use crate::ports::{
-    ActivityDetail, AgentRecord, Attachment, BranchPullRequest, CommandOutput, ConfigFile, Fetch,
-    Forge, Harness, HarnessError, HarnessId, Harnesses, HostError, LaunchCtx, Launches, ListError,
-    Listing, Log, PendingPrompt, Probe, ReadTo, Seen, SessionHost, SessionInfo, SessionStatus,
-    Store, StoreError, TitleRead, TranscriptStamp, Unlisting, Vcs, WhenDown, Word, WorktreeStart,
+    ActivityDetail, AgentRecord, Attachment, CommandOutput, ConfigFile, Fetch, Forge, Harness,
+    HarnessError, HarnessId, Harnesses, Heard, HostError, LaunchCtx, Launches, Listing, Log,
+    PendingPrompt, Probe, ReadTo, Seen, SessionHost, SessionInfo, SessionStatus, Store, StoreError,
+    TitleRead, TranscriptStamp, Trunk, Unlisting, Vcs, WhenDown, Word, WorktreeStart,
 };
 use crate::predecessor::{Inheritance, Predecessor};
 use crate::process::{CommandError, LaunchSpec, can_run};
@@ -464,28 +464,24 @@ pub fn unlist_repo(svc: Services<'_>, dir: &Path) -> Result<Unlisted> {
     Ok(Unlisted { repo, unlisting })
 }
 
-/// The pull requests of the agents' `branches` in `repo`, from one ask of
-/// the forge. Origin's default branch is left out, since forks open pull
-/// requests from branches of the same name; when it can't be read, `main`
-/// and `master` are.
+/// The pull requests of `branches` in `repo`. The forge isn't asked about the
+/// trunk, since forks open pull requests from branches of the same name.
 pub fn branch_pull_requests(
     svc: Services<'_>,
     repo: &RepoRoot,
-    branches: &BTreeSet<BranchName>,
-) -> std::result::Result<Vec<BranchPullRequest>, ListError> {
-    let trunk = svc.vcs.trunk(repo).ok().flatten();
-    let asked: Vec<BranchName> = branches
-        .iter()
-        .filter(|branch| match &trunk {
-            Some(trunk) => !trunk.tracks(branch),
-            None => !matches!(branch.as_str(), "main" | "master"),
-        })
-        .cloned()
-        .collect();
-    if asked.is_empty() {
-        return Ok(Vec::new());
+    branches: BTreeSet<BranchName>,
+) -> Heard {
+    let trunk = svc.vcs.trunk(repo).unwrap_or(Trunk::Assumed);
+    let (trunks, asked): (Vec<_>, Vec<_>) = branches.into_iter().partition(|b| trunk.is(b));
+    let mut heard = if asked.is_empty() {
+        Heard::default()
+    } else {
+        svc.forge.branch_pull_requests(repo, &asked)
+    };
+    if heard.failed.is_none() {
+        heard.about.extend(trunks);
     }
-    svc.forge.branch_pull_requests(repo, &asked)
+    heard
 }
 
 /// What [`unlist_repo`] did.

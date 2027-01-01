@@ -516,12 +516,12 @@ fn a_start_landing_after_the_keys_moved_to_another_panel_only_previews() {
 fn a_start_landing_with_the_keys_still_in_the_panel_that_asked_enters() {
     let mut m = fleet(10);
     m.set_cursor(Cursor::Entry(name(OTHER)));
-    m.panel = Panel::Changes { file: 0 };
+    m.enter_changes();
     let from = Landing::Enter {
         from: Seat::Changes,
     };
     let ticket = connecting_for(&mut m, OTHER, from.clone());
-    m.panel = Panel::Changes { file: 1 };
+    m.enter_changes_at(1);
     land(&mut m, OTHER, ticket);
     assert_eq!(arrives(&m, ticket), from);
 }

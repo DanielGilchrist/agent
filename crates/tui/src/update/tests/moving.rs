@@ -129,7 +129,7 @@ fn it_opens_only_on_an_agent_with_no_repo_while_none_are_marked() {
     m.set_cursor(Cursor::Entry(name("payroll-fix-3")));
     assert!(press(&mut m, KeyCode::Char('M')).is_empty());
     assert!(matches!(m.overlay, Overlay::None) && m.status.is_none());
-    for panel in [Panel::Agents, Panel::activity(), Panel::Changes { file: 0 }] {
+    for panel in [Panel::Agents, Panel::activity(), Panel::Changes] {
         let mut m = selected();
         m.panel = panel;
         press(&mut m, KeyCode::Char('M'));
@@ -279,10 +279,10 @@ fn the_selection_follows_it_and_it_is_previewed_and_never_entered() {
     press(&mut m, KeyCode::Char('+'));
     refreshed(&mut m, &[(OLD, None), (NEW, None)]);
     assert_eq!(chosen(&m), Some(OLD), "until its old row goes");
-    m.track(&name(OLD)).compose = Some(Compose::Editing {
+    m.track(&name(OLD)).compose = Some(Compose::Editing(Content::Written {
         quote: None,
         text: "for it".into(),
-    });
+    }));
     listed_there(&mut m);
     assert_eq!(chosen(&m), Some(NEW));
     assert_eq!(m.underway(&name(NEW)), Some(Underway::Moving));
@@ -449,7 +449,7 @@ fn comment(text: &str) -> crate::review::Comment {
         path: "a".into(),
         rev: None,
         at: (Some(1), None),
-        label: "1".into(),
+        spot: ":1".into(),
         quoted: Vec::new(),
         text: text.into(),
     }
@@ -457,17 +457,17 @@ fn comment(text: &str) -> crate::review::Comment {
 
 fn write_on(m: &mut Model, agent: &str, text: &str) {
     let tracked = m.track(&name(agent));
-    tracked.compose = Some(Compose::Editing {
+    tracked.compose = Some(Compose::Editing(Content::Written {
         quote: None,
         text: text.into(),
-    });
+    }));
     tracked.draft.push(comment(text));
 }
 
 fn written_on(m: &Model, agent: &str) -> (String, Vec<String>) {
     let tracked = m.tracked(&name(agent)).expect("tracked");
     let message = match &tracked.compose {
-        Some(Compose::Editing { text, .. }) => text.as_str().to_string(),
+        Some(Compose::Editing(content)) => content.text().as_str().to_string(),
         _ => String::new(),
     };
     let comments = tracked.draft.iter().map(|c| c.text.clone()).collect();

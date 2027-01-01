@@ -14,7 +14,7 @@ use crate::config::Sources;
 use crate::discover;
 use crate::names::SessionName;
 use crate::ops::{self, Services};
-use crate::ports::Liveness;
+use crate::ports::{Liveness, LocalBranch, RemoteBranch};
 
 /// Text that fits one tab-separated line of a completion listing: no
 /// control character, so it can never be split into two candidates or
@@ -230,16 +230,20 @@ pub fn branches(svc: Services<'_>, dir: &Path) -> Completion {
     let Some(repo) = done.settle(ops::repo_for(svc, dir)) else {
         return done;
     };
-    let Some(found) = done.settle(svc.vcs.branches(&repo).map(Some)) else {
+    let Some(refs) = done.settle(svc.vcs.refs(&repo).map(Some)) else {
         return done;
     };
-    let local = found.local.iter().map(|b| (b, "local"));
+    let found = refs.branches();
+    let local = found.local.iter().map(LocalBranch::name);
     let remote = found
         .on_origin
         .iter()
-        .filter(|b| !found.local.contains(b))
+        .map(RemoteBranch::name)
+        .filter(|b| !local.clone().any(|l| l == *b))
         .map(|b| (b, "origin"));
     done.candidates = local
+        .clone()
+        .map(|b| (b, "local"))
         .chain(remote)
         .filter_map(|(branch, note)| {
             let word = Word::exact(branch.as_str())?;
@@ -303,7 +307,7 @@ mod tests {
     use crate::model::Head;
     use crate::names::AgentName;
     use crate::ports::{AgentRecord, Branches, Identity, SessionInfo, SessionStatus, Store};
-    use crate::testing::World;
+    use crate::testing::{World, local_branch, remote_branch};
 
     fn lines(done: &Completion, notes: Notes) -> Vec<String> {
         done.candidates.iter().map(|c| c.line(notes)).collect()
@@ -438,13 +442,10 @@ mod tests {
     fn local_branches_come_before_those_only_on_origin() {
         let w = World::new();
         *w.vcs.branch_names.lock().expect("lock") = Branches {
-            local: vec![
-                "main".parse().expect("parses"),
-                "fix".parse().expect("parses"),
-            ],
+            local: vec![local_branch("main", "a1"), local_branch("fix", "b2")],
             on_origin: vec![
-                "main".parse().expect("parses"),
-                "feature/x".parse().expect("parses"),
+                remote_branch("main", "a1"),
+                remote_branch("feature/x", "c3"),
             ],
         };
         let done = branches(w.svc(), w.layout.root());

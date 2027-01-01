@@ -26,14 +26,15 @@ use crate::ports::{
     AgentRecord, Attachment, Base, Began, BranchAge, BranchLog, BranchPullRequest, BranchState,
     Branches, CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared,
     ConfigFile, DiffBase, Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError,
-    HarnessId, Harnesses, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching, ListError,
-    Listing, Liveness, LocalBranch, Lookup, Maker, Observation, OtherCase, PaneCommand,
-    PendingPrompt, Probe, PullRequestHead, ReadTo, RemoteBranch, RemoteRef, Rendering,
-    ReplaceError, Replaced, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo, SessionStatus,
-    Stop, Store, StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp, Unlisted,
-    Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
+    HarnessId, Harnesses, Heard, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching,
+    ListError, Listing, Liveness, LocalBranch, Lookup, Maker, Observation, OtherCase, PaneCommand,
+    PendingPrompt, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo, RemoteBranch, Rendering,
+    ReplaceError, Replaced, RepoRefs, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo,
+    SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp,
+    Trunk, Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
+use crate::revision::{BranchBase, BranchRange, Commit, CommitSha, DiffRange, ReadRange};
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
 
 /// What the fakes did to the world, in order, so a test can assert that one
@@ -153,6 +154,38 @@ impl Journal {
     }
 }
 
+/// The commit sha that starts with `short`.
+pub fn sha(short: &str) -> CommitSha {
+    format!("{short:0<40}").parse().expect("hex")
+}
+
+pub fn commit(short: &str, subject: &str) -> Commit {
+    Commit {
+        sha: sha(short),
+        subject: subject.into(),
+    }
+}
+
+pub fn local_branch(name: &str, tip: &str) -> LocalBranch {
+    LocalBranch::found(name.parse().expect("a branch name"), sha(tip))
+}
+
+pub fn remote_branch(name: &str, tip: &str) -> RemoteBranch {
+    RemoteBranch::found(name.parse().expect("a branch name"), sha(tip))
+}
+
+/// `refs` with its branches changed by `edit`. The default stays the same
+/// branch, and isn't known once that is gone.
+pub fn edited_refs(refs: &RepoRefs, edit: impl FnOnce(&mut Branches)) -> RepoRefs {
+    let mut branches = refs.branches().clone();
+    edit(&mut branches);
+    let default = match refs.trunk() {
+        Trunk::OnOrigin(default) => Some(default.name()),
+        Trunk::Assumed => None,
+    };
+    RepoRefs::new(branches, default)
+}
+
 /// One repo whose agent worktrees are real directories (so `Layout::scan`
 /// finds them) with heads and branch states set by the test.
 pub struct FakeVcs {
@@ -190,7 +223,7 @@ pub struct FakeVcs {
     pub listing_fails: Mutex<bool>,
     pub branch_names: Mutex<Branches>,
     /// Origin's default branch.
-    pub trunk: Mutex<Option<RemoteRef>>,
+    pub trunk: Mutex<Option<RemoteBranch>>,
     /// No repo has a commit.
     pub unborn: Mutex<bool>,
     pub journal: Journal,
@@ -344,12 +377,15 @@ impl Vcs for FakeVcs {
         Ok(())
     }
 
-    fn trunk(&self, _: &RepoRoot) -> Result<Option<RemoteRef>, CommandError> {
-        Ok(self.trunk.lock().expect("lock").clone())
+    fn trunk(&self, _: &RepoRoot) -> Result<Trunk, CommandError> {
+        Ok(self.trunk.lock().expect("lock").clone().into())
     }
 
-    fn branches(&self, _: &RepoRoot) -> Result<Branches, CommandError> {
-        Ok(self.branch_names.lock().expect("lock").clone())
+    fn refs(&self, _: &RepoRoot) -> Result<RepoRefs, CommandError> {
+        let branches = self.branch_names.lock().expect("lock").clone();
+        let default = self.trunk.lock().expect("lock");
+        let default = default.as_ref().map(RemoteBranch::name);
+        Ok(RepoRefs::new(branches, default))
     }
 
     fn local_branch(
@@ -358,7 +394,7 @@ impl Vcs for FakeVcs {
         branch: &BranchName,
     ) -> Result<Option<LocalBranch>, CommandError> {
         let deleted = self.deleted.lock().expect("lock").contains(branch);
-        Ok((!deleted).then(|| LocalBranch::found(branch.clone())))
+        Ok((!deleted).then(|| LocalBranch::found(branch.clone(), sha("1"))))
     }
 
     fn remote_branch(
@@ -367,7 +403,7 @@ impl Vcs for FakeVcs {
         branch: &BranchName,
     ) -> Result<Option<RemoteBranch>, CommandError> {
         let fetched = self.fetched.lock().expect("lock").contains(branch);
-        Ok(fetched.then(|| RemoteBranch::found(branch.clone())))
+        Ok(fetched.then(|| RemoteBranch::found(branch.clone(), sha("1"))))
     }
 
     fn fetch(&self, _: &RepoRoot, what: &Fetch) -> Result<(), CommandError> {
@@ -455,13 +491,48 @@ impl Vcs for FakeVcs {
         }
     }
 
-    fn facts(&self, _: &model::Checkout) -> Result<WorktreeFacts, CommandError> {
+    fn facts(
+        &self,
+        _: &model::Checkout,
+        _: &BTreeMap<BranchName, BranchBase>,
+    ) -> Result<WorktreeFacts, CommandError> {
         Ok(WorktreeFacts::unchanged(Compared::NoBase {
             checkout: Checkout::Detached("0000000".into()),
         }))
     }
 
-    fn branch_log(&self, _: &model::Checkout) -> Result<BranchLog, CommandError> {
+    fn branch_log(&self, _: &model::Checkout, _: &Compared) -> Result<BranchLog, CommandError> {
+        Ok(BranchLog::default())
+    }
+
+    fn commit_diff(
+        &self,
+        _: &model::Checkout,
+        _: &CommitSha,
+    ) -> Result<Vec<(Change, FileDiff)>, CommandError> {
+        Ok(Vec::new())
+    }
+
+    fn range_changes(&self, _: &RepoRoot, range: &DiffRange) -> Result<RangeFiles, CommandError> {
+        Ok(RangeFiles {
+            read: ReadRange::found(range.clone()),
+            files: Vec::new(),
+        })
+    }
+
+    fn range_file_diff(
+        &self,
+        _: &RepoRoot,
+        read: &ReadRange,
+        _: &Change,
+    ) -> Result<FileDiff, CommandError> {
+        Ok(FileDiff::Text {
+            lines: vec![read.range().to_string()],
+            more: 0,
+        })
+    }
+
+    fn range_log(&self, _: &RepoRoot, _: &BranchRange) -> Result<BranchLog, CommandError> {
         Ok(BranchLog::default())
     }
 
@@ -469,7 +540,7 @@ impl Vcs for FakeVcs {
         &self,
         _: &model::Checkout,
         _: &Change,
-        _: DiffBase,
+        _: &DiffBase,
     ) -> Result<FileDiff, CommandError> {
         Ok(FileDiff::Text {
             lines: Vec::new(),
@@ -496,7 +567,7 @@ impl Vcs for FakeVcs {
             .flatten()
             .filter(|b| !deleted.contains(b))
             .cloned()
-            .map(LocalBranch::found)
+            .map(|branch| LocalBranch::found(branch, sha("1")))
             .collect())
     }
 
@@ -559,28 +630,38 @@ impl Forge for FakeForge {
             })
     }
 
-    fn branch_pull_requests(
-        &self,
-        repo: &RepoRoot,
-        branches: &[BranchName],
-    ) -> Result<Vec<BranchPullRequest>, ListError> {
+    fn branch_pull_requests(&self, repo: &RepoRoot, branches: &[BranchName]) -> Heard {
         self.asked.lock().expect("lock").push(branches.to_vec());
         let known = self.by_branch.lock().expect("lock");
         let Some(prs) = known.get(repo) else {
-            return Err(ListError {
-                kind: Unlisted::NotHosted,
-                error: CommandError::Failed {
-                    command: "gh api graphql".into(),
-                    status: "exit status: 1".into(),
-                    stderr: "no git remotes found".into(),
-                },
-            });
+            return Heard {
+                failed: Some(ListError {
+                    kind: Unlisted::NotHosted,
+                    error: CommandError::Failed {
+                        command: "gh api graphql".into(),
+                        status: "exit status: 1".into(),
+                        stderr: "no git remotes found".into(),
+                    },
+                }),
+                ..Heard::default()
+            };
         };
-        Ok(prs
+        let mine = prs
             .iter()
-            .filter(|pr| branches.contains(&pr.local_branch()))
-            .cloned()
-            .collect())
+            .filter(|pr| branches.contains(&pr.local_branch()));
+        Heard {
+            about: branches.iter().cloned().collect(),
+            found: mine.cloned().collect(),
+            failed: None,
+        }
+    }
+
+    fn pull_request_checks(
+        &self,
+        _: &RepoRoot,
+        _: &PullRequest,
+    ) -> Result<PullChecks, CommandError> {
+        Ok(PullChecks::default())
     }
 }
 

@@ -11,17 +11,18 @@ use agent_core::brand::says;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
+use crate::branches::{Ask, Shows};
 use crate::document::Hover;
 use crate::keyspec::Sendable;
 use crate::marks::Mark;
 use crate::model::{
-    ChangesList, Focus, Fold, LEAVE_PAUSED, MOVE_HERE, Model, Panel, Reach, Tab, Underway,
-    Visibility,
+    ActivityTab, ChangesAt, ChangesDrill, ChangesList, ChangesTab, Fold, LEAVE_PAUSED, MOVE_HERE,
+    Model, Panel, Reach, Tab, Underway, Visibility,
 };
-use crate::tree::{ChangesScope, ChangesView, Node};
+use crate::track::Content;
+use crate::tree::{ChangesView, Node};
 use agent_core::config::KeyField;
 use agent_core::model::{Entry, EntryKind};
-use agent_core::ports::Compared;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityDoc {
@@ -37,7 +38,7 @@ pub enum Ctx {
     Agents,
     /// [2], the activity.
     Activity,
-    /// [3], Changes.
+    /// [3], Files · Branches · Commits.
     Changes,
     /// [0] with the keys.
     Main,
@@ -101,6 +102,8 @@ const LISTS: Ctxs = Ctxs::of(&[Ctx::Activity, Ctx::Changes]);
 pub enum Quoting {
     No,
     Yes,
+    /// The box starts with a request.
+    Asks(Ask),
 }
 
 /// What the bindings' labels and ranks depend on, read once from the model.
@@ -117,6 +120,12 @@ pub struct Situation {
     pub jump: Option<crate::log::Jump>,
     pub reply: Quoting,
     pub next_tab: &'static str,
+    /// What `]` names while [2] has the keys.
+    pub next_activity_tab: &'static str,
+    /// Where [3] is.
+    pub changes_at: ChangesAt,
+    /// True when [3]'s file list is on the checked-out HEAD.
+    pub changes_on_head: bool,
     /// What `]` names while [3] has the keys.
     pub next_changes_tab: &'static str,
     /// How many agents are marked, which `s`, `r`, `d` and `D` then act on
@@ -125,6 +134,28 @@ pub struct Situation {
     pub changes_list: ChangesList,
     /// The group in [1] the cursor's row is in, where there is one to close.
     pub group: Option<Fold>,
+    /// What branch is selected for the agent (or `None` when none).
+    pub branch_target: BranchTarget,
+    /// What `S` has [0] go to.
+    pub other_shows: Option<Shows>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchTarget {
+    None,
+    /// The row the finished ones fold into.
+    Finished(Fold),
+    /// One that isn't the agent's.
+    Missing {
+        has_pr: bool,
+        stack: Option<Fold>,
+    },
+    Branch {
+        is_head: bool,
+        has_pr: bool,
+        /// Whether the stack or the finished branches it is in are folded.
+        within: Option<Fold>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -215,6 +246,8 @@ pub enum Reading {
     Diff(Lines),
     /// The branch, with the cursor on a commit or not.
     Branch(BranchRow),
+    /// The whole stack, and whether the forge has a page for it.
+    WholeStack(Avail),
     /// The activity document, and what kind it is.
     Activity(ActivityDoc),
     Subagent,
@@ -232,6 +265,9 @@ pub enum Lines {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchRow {
+    Link,
+    Check { has_url: bool },
+    Thread { has_url: bool },
     Commit,
     Other,
 }
@@ -335,6 +371,82 @@ impl Situation {
         matches!(self.reading, Reading::Branch(_))
     }
 
+    fn whole_stack(&self) -> bool {
+        matches!(self.reading, Reading::WholeStack(_))
+    }
+
+    fn branch_has_pr(&self) -> bool {
+        matches!(
+            self.branch_target,
+            BranchTarget::Branch { has_pr: true, .. } | BranchTarget::Missing { has_pr: true, .. }
+        )
+    }
+
+    fn lists_branches(&self) -> bool {
+        self.lists_changes() && self.changes_at.is(ChangesTab::Branches)
+    }
+
+    /// What `⏎` does in [3] when it lists branches or commits.
+    fn drill_label(&self) -> Option<&'static str> {
+        if self.whole_stack() {
+            return Some("files");
+        }
+        match self.branch_target {
+            BranchTarget::Finished(Fold::Open) if self.lists_branches() => Some("collapse"),
+            BranchTarget::Finished(Fold::Closed)
+            | BranchTarget::Branch {
+                within: Some(Fold::Closed),
+                ..
+            }
+            | BranchTarget::Missing {
+                stack: Some(Fold::Closed),
+                ..
+            } if self.lists_branches() => Some("expand"),
+            BranchTarget::None
+            | BranchTarget::Finished(_)
+            | BranchTarget::Missing { .. }
+            | BranchTarget::Branch { .. } => (self.diff() || self.branch()).then_some("files"),
+        }
+    }
+
+    /// What `-` and `=` act on in [3] Branches.
+    fn branch_fold(&self) -> Option<Fold> {
+        match self.branch_target {
+            BranchTarget::Finished(fold) => Some(fold),
+            BranchTarget::Missing { stack: fold, .. }
+            | BranchTarget::Branch { within: fold, .. } => fold,
+            BranchTarget::None => None,
+        }
+        .filter(|_| self.lists_branches())
+    }
+
+    fn open_url_label(&self) -> Option<&'static str> {
+        match self.ctx {
+            Ctx::Changes | Ctx::Main if self.reading == Reading::WholeStack(Avail::Offered) => {
+                Some("open stack")
+            }
+            Ctx::Changes => (self.changes_at.is(ChangesTab::Branches) && self.branch_has_pr())
+                .then_some("open PR"),
+            Ctx::Main => match self.reading {
+                Reading::Branch(BranchRow::Link) => Some("open PR"),
+                Reading::Branch(BranchRow::Check { has_url: true }) => Some("open check"),
+                Reading::Branch(BranchRow::Thread { has_url: true }) => Some("open thread"),
+                Reading::Branch(_) | Reading::WholeStack(_) => {
+                    self.branch_has_pr().then_some("open PR")
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn branch_is_head(&self) -> bool {
+        matches!(
+            self.branch_target,
+            BranchTarget::Branch { is_head: true, .. }
+        )
+    }
+
     fn activity(&self) -> Option<ActivityDoc> {
         match self.reading {
             Reading::Activity(doc) => Some(doc),
@@ -409,7 +521,7 @@ impl Situation {
             _ if m.peeking() => Ctx::Peek,
             Panel::Agents => Ctx::Agents,
             Panel::Agent { .. } => Ctx::Activity,
-            Panel::Changes { .. } => Ctx::Changes,
+            Panel::Changes => Ctx::Changes,
             Panel::Main(..) => Ctx::Main,
         };
         let selected = m.selected();
@@ -435,23 +547,21 @@ impl Situation {
             },
             toggle: Self::toggle(m),
             jump: m.activity_jump().cloned(),
-            reply: match &m.reply {
-                Some(_) => Quoting::Yes,
+            reply: match m.reply.as_ref().map(|reply| &reply.content) {
+                Some(Content::Asked(request)) => Quoting::Asks(request.ask),
+                Some(Content::Written { .. }) => Quoting::Yes,
                 None => Quoting::No,
             },
-            next_changes_tab: match m.changes_scope.toggled() {
-                ChangesScope::Uncommitted => "tab: uncommitted",
-                ChangesScope::Since => {
-                    let trunk = entry
-                        .and_then(|e| m.facts(e.name()))
-                        .and_then(Result::ok)
-                        .is_some_and(|f| matches!(f.compared, Compared::Trunk { .. }));
-                    if trunk {
-                        "tab: unpushed"
-                    } else {
-                        "tab: branch"
-                    }
-                }
+            next_activity_tab: match m.activity_tab().toggled() {
+                ActivityTab::Activity => "tab: activity",
+                ActivityTab::Commands => "tab: commands",
+            },
+            changes_at: m.place().clone(),
+            changes_on_head: m.changes_on_head(),
+            next_changes_tab: match m.place().tab().next() {
+                ChangesTab::Files => "tab: files",
+                ChangesTab::Branches => "tab: branches",
+                ChangesTab::Commits => "tab: commits",
             },
             next_tab: match m.view.tab().next() {
                 Tab::NeedsYou => "tab: inbox",
@@ -460,6 +570,8 @@ impl Situation {
                 Tab::Pinned => "tab: pinned",
             },
             marked: m.marks().map(|marks| marks.count()),
+            branch_target: Self::branch_target(m),
+            other_shows: m.other_shows().ok(),
         }
     }
 
@@ -473,25 +585,66 @@ impl Situation {
                     Lines::Cursor
                 })
             }
-            Some(Hover::Branch(_)) => {
-                let on_commit = m
-                    .docs
-                    .lines()
-                    .get(m.diff_view.cursor)
-                    .is_some_and(|l| l.kind == crate::review::LineKind::Commit);
-                Reading::Branch(if on_commit {
-                    BranchRow::Commit
-                } else {
-                    BranchRow::Other
-                })
+            // It has no files for `⏎` in [3], only rows for the cursor in [0].
+            Some(Hover::Unbased(..)) if !m.main_focused() || m.docs.lines().is_empty() => {
+                Reading::Repo
             }
+            Some(Hover::Branch(_) | Hover::RangeBranch(_) | Hover::Unbased(..)) => {
+                let row = match m.docs.lines().get(m.diff_view.cursor).map(|l| &l.kind) {
+                    Some(crate::review::LineKind::Link(_)) => BranchRow::Link,
+                    Some(crate::review::LineKind::Check { url, .. }) => BranchRow::Check {
+                        has_url: url.is_some(),
+                    },
+                    Some(crate::review::LineKind::Thread { url, .. }) => BranchRow::Thread {
+                        has_url: url.is_some(),
+                    },
+                    Some(crate::review::LineKind::Commit(_)) => BranchRow::Commit,
+                    _ => BranchRow::Other,
+                };
+                Reading::Branch(row)
+            }
+            Some(Hover::WholeStack(_)) => Reading::WholeStack(Avail::of(m.stack_link())),
             Some(Hover::Activity(name)) if m.activity_has_log(name) => {
                 Reading::Activity(ActivityDoc::Log)
             }
             Some(Hover::Activity(_)) => Reading::Activity(ActivityDoc::Hooks),
             Some(Hover::Subagent(..)) => Reading::Subagent,
             Some(Hover::Command(..)) => Reading::Command,
-            Some(Hover::Repo(_)) => Reading::Repo,
+            Some(Hover::Repo(_) | Hover::Missing(..) | Hover::Finished(_)) => Reading::Repo,
+        }
+    }
+
+    fn branch_target(m: &Model) -> BranchTarget {
+        use crate::branches::{BranchRow, Rung};
+
+        let within = m.branch_fold().map(|(_, fold)| fold);
+        let has_pr = m.selected_branch_pr().is_some();
+        match m.selected_branch_row() {
+            None => BranchTarget::None,
+            Some(BranchRow::Finished { fold, .. }) => BranchTarget::Finished(fold),
+            Some(
+                BranchRow::Missing(..)
+                | BranchRow::Stack {
+                    lowest: Rung::Missing(_),
+                    ..
+                },
+            ) => BranchTarget::Missing {
+                has_pr,
+                stack: within,
+            },
+            Some(
+                BranchRow::Trunk(b)
+                | BranchRow::Branch(b, _)
+                | BranchRow::Listed(b)
+                | BranchRow::Stack {
+                    lowest: Rung::Owned(b),
+                    ..
+                },
+            ) => BranchTarget::Branch {
+                is_head: b.is_head,
+                has_pr,
+                within,
+            },
         }
     }
 
@@ -819,15 +972,26 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["⏎"],
         LISTS,
-        RankBy(|s| s.hover().then_some(9)),
-        By(|s| match s.folder() {
-            Some(Fold::Open) if s.ctx == Ctx::Changes => Some("collapse"),
-            Some(Fold::Closed) if s.ctx == Ctx::Changes => Some("expand"),
-            _ => s.hover().then_some("open"),
+        RankBy(|s| (s.hover() || s.drill_label().is_some()).then_some(9)),
+        By(|s| {
+            if s.ctx == Ctx::Changes && !s.changes_at.lists_files() {
+                return s.drill_label();
+            }
+            match s.folder() {
+                Some(Fold::Open) if s.ctx == Ctx::Changes => Some("collapse"),
+                Some(Fold::Closed) if s.ctx == Ctx::Changes => Some("expand"),
+                _ => s.hover().then_some("open"),
+            }
         }),
-        "Open the item under the cursor in [0] and move the keys there: the activity, a subagent's transcript, a diff or the branch. On a folder in [3] it collapses or expands the folder, and 0 opens its file list.",
-    )
-    .with(&["0"]),
+        "Open the item under the cursor in [0] and move the keys there: the activity, a subagent's transcript, or a diff. In [3] Branches or Commits it drills into that target's changed files, and Esc pops back. On a folder in [3], a folded stack or the finished branches it expands or collapses them.",
+    ),
+    Binding::new(
+        &["0"],
+        LISTS,
+        Hidden,
+        By(|s| s.hover().then_some("open in [0]")),
+        "Move the keys to [0], which shows what is under the cursor: a folder's files, a branch or a commit too.",
+    ),
     Binding::new(
         &["⏎"],
         Ctxs::of(&[Ctx::Peek]),
@@ -854,29 +1018,93 @@ pub const BINDINGS: &[Binding] = &[
         "Scroll [0] two rows at a time without leaving the list.",
     ),
     Binding::new(
+        &["S"],
+        Ctxs::of(&[Ctx::Changes]),
+        at(7),
+        By(|s| {
+            let shows = s.other_shows.as_ref().filter(|_| s.lists_branches())?;
+            Some(match shows {
+                Shows::Branch => "branch",
+                Shows::WholeStack { .. } => "whole stack",
+            })
+        }),
+        "In [3] Branches: switch [0] and ⏎ between the branch and its whole stack, up to where it splits.",
+    ),
+    Binding::new(
+        &["o"],
+        Ctxs::of(&[Ctx::Changes, Ctx::Main]),
+        RankBy(|s| s.open_url_label().map(|_| 6)),
+        By(Situation::open_url_label),
+        "Open the selected check, review thread, or branch pull request in your browser. On the whole stack: its page on GitHub, or the branch's pull request when it has none.",
+    ),
+    Binding::new(
         &["e"],
         Ctxs::of(&[Ctx::Changes]),
-        RankBy(|s| (s.file_row() || s.folder().is_some()).then_some(7)),
-        By(|s| match (s.file_row(), s.folder()) {
-            (true, _) => Some("edit file"),
-            (_, Some(_)) => Some(EDIT_FOLDER),
-            _ => None,
+        RankBy(|s| (s.changes_at.lists_files() && (s.file_row() || s.folder().is_some())).then_some(7)),
+        By(|s| {
+            if !s.changes_at.lists_files()
+                || matches!(s.changes_at.drill(), Some(ChangesDrill::Range { .. }))
+            {
+                return None;
+            }
+            match (s.file_row(), s.folder()) {
+                (true, _) => Some("edit file"),
+                (_, Some(_)) => Some(EDIT_FOLDER),
+                _ => None,
+            }
         }),
         "Open the file under the cursor in $EDITOR, or on a folder the editor with that folder as its directory.",
     ),
     Binding::new(
         &["`"],
         Ctxs::of(&[Ctx::Changes]),
-        RankBy(|s| s.lists_changes().then_some(3)),
-        By(|s| s.lists_changes().then_some(if s.changes_view == ChangesView::Tree { "flat" } else { "tree" })),
+        RankBy(|s| (s.lists_changes() && s.changes_at.lists_files()).then_some(3)),
+        By(|s| {
+            (s.lists_changes() && s.changes_at.lists_files()).then_some(
+                if s.changes_view == ChangesView::Tree {
+                    "flat"
+                } else {
+                    "tree"
+                },
+            )
+        }),
         "Switch [3] between the directory tree and the flat list of files. The choice lasts for the session.",
     ),
     Binding::new(
         &["-", "="],
         Ctxs::of(&[Ctx::Changes]),
         Hidden,
-        By(|s| (s.lists_changes() && s.changes_view == ChangesView::Tree).then_some("fold all / unfold all")),
+        By(|s| {
+            (s.lists_changes() && s.changes_at.lists_files() && s.changes_view == ChangesView::Tree)
+                .then_some("fold all / unfold all")
+        }),
         "Collapse every folder in [3], or expand them all.",
+    ),
+    Binding::new(
+        &["-"],
+        Ctxs::of(&[Ctx::Changes]),
+        Hidden,
+        By(|s| (s.branch_fold() == Some(Fold::Open)).then_some("collapse")),
+        "Collapse the stack you are in to its lowest branch, which says how many are on top of it, how many of them all need work (!) and how many have checks running (~). Among the finished branches it collapses those.",
+    ),
+    Binding::new(
+        &["="],
+        Ctxs::of(&[Ctx::Changes]),
+        Hidden,
+        By(|s| (s.branch_fold() == Some(Fold::Closed)).then_some("expand")),
+        "Expand the collapsed stack or the finished branches.",
+    ),
+    Binding::new(
+        &["y"],
+        Ctxs::of(&[Ctx::Changes]),
+        RankBy(|s| {
+            (s.changes_at.is(ChangesTab::Commits) && s.diff()).then_some(5)
+        }),
+        By(|s| {
+            (s.changes_at.is(ChangesTab::Commits) && s.diff())
+                .then_some("copy sha")
+        }),
+        "Copy the selected commit's sha to the clipboard.",
     ),
     Binding::new(
         &["y"],
@@ -890,7 +1118,19 @@ pub const BINDINGS: &[Binding] = &[
         }),
         By(|s| {
             if s.branch() {
-                Some(if s.reading == Reading::Branch(BranchRow::Commit) { "copy sha" } else { "copy path" })
+                Some(match s.reading {
+                    Reading::Branch(
+                        BranchRow::Link
+                        | BranchRow::Check { has_url: true }
+                        | BranchRow::Thread { has_url: true },
+                    ) => "copy url",
+                    Reading::Branch(
+                        BranchRow::Check { has_url: false }
+                        | BranchRow::Thread { has_url: false },
+                    ) => "copy note",
+                    Reading::Branch(BranchRow::Commit) => "copy sha",
+                    _ => "copy path",
+                })
             } else if s.diff() {
                 Some(if s.reading == Reading::Diff(Lines::Range) { "copy lines" } else { "copy path:line" })
             } else if s.reads_log() {
@@ -913,16 +1153,16 @@ pub const BINDINGS: &[Binding] = &[
     Binding::new(
         &["⏎"],
         Ctxs::of(&[Ctx::Main]),
-        RankBy(|s| s.branch().then_some(9)),
-        By(|s| s.branch().then_some("open")),
+        RankBy(|s| matches!(s.reading, Reading::Branch(BranchRow::Commit | BranchRow::Other)).then_some(9)),
+        By(|s| matches!(s.reading, Reading::Branch(BranchRow::Commit | BranchRow::Other)).then_some("open")),
         "Open the commit under the cursor: the files it changed with each diff against its parent. On an uncommitted file it opens that file's diff. Esc goes back to the branch.",
     ),
     Binding::new(
         &["e"],
         Ctxs::of(&[Ctx::Main]),
-        RankBy(|s| s.diff().then_some(7)),
-        By(|s| s.diff().then_some("edit line")),
-        "Open the file in $EDITOR at the line under the cursor. A removed line opens at the line that now follows it. Not available in a commit's diff.",
+        RankBy(|s| (s.diff() && s.changes_on_head).then_some(7)),
+        By(|s| (s.diff() && s.changes_on_head).then_some("edit line")),
+        "Open the file in $EDITOR at the line under the cursor. A removed line opens at the line that now follows it. Not available in a commit's or non-HEAD branch's diff.",
     ),
     Binding::new(
         &["e"],
@@ -951,7 +1191,7 @@ pub const BINDINGS: &[Binding] = &[
     ),
     Binding::new(
         &["e"],
-        Ctxs::of(&[Ctx::Agents, Ctx::Activity, Ctx::Changes, Ctx::Main]),
+        PANELS,
         RankBy(|s| match s.ctx {
             Ctx::Agents => Some(0),
             Ctx::Activity | Ctx::Changes => Some(7),
@@ -962,10 +1202,19 @@ pub const BINDINGS: &[Binding] = &[
             let anything = !matches!(s.selected, Selected::Nothing);
             let offered = match s.ctx {
                 Ctx::Agents => anything,
-                Ctx::Activity | Ctx::Changes => {
-                    place == Some(WorkPlace::OwnFolder) && !s.subagent_row()
+                Ctx::Activity => place == Some(WorkPlace::OwnFolder) && !s.subagent_row(),
+                Ctx::Changes => {
+                    (place == Some(WorkPlace::OwnFolder) && !s.subagent_row())
+                        || (s.changes_at.is(ChangesTab::Branches)
+                            && s.branch_is_head())
                 }
-                Ctx::Main => anything && !s.subagent_row() && !s.diff() && !s.reads_activity(),
+                Ctx::Main => {
+                    anything
+                        && !s.subagent_row()
+                        && !s.diff()
+                        && !s.reads_activity()
+                        && (!s.branch() || s.branch_is_head())
+                }
                 Ctx::Peek => false,
             };
             offered.then_some(match place {
@@ -977,7 +1226,7 @@ pub const BINDINGS: &[Binding] = &[
     ),
     Binding::new(
         &["E"],
-        Ctxs::of(&[Ctx::Agents, Ctx::Activity, Ctx::Changes, Ctx::Main]),
+        PANELS,
         Hidden,
         By(|s| (!matches!(s.selected, Selected::Nothing)).then_some("scrollback")),
         "Open what the selected agent's terminal shows and has scrolled off, as text in $EDITOR at the end.",
@@ -991,10 +1240,17 @@ pub const BINDINGS: &[Binding] = &[
     ),
     Binding::new(
         &["[", "]"],
+        Ctxs::of(&[Ctx::Activity]),
+        RankBy(|_| Some(4)),
+        By(|s| Some(s.next_activity_tab)),
+        "Cycle [2]'s tabs: Activity (prompt, subagents and background commands) and Commands (background commands only).",
+    ),
+    Binding::new(
+        &["[", "]"],
         Ctxs::of(&[Ctx::Changes]),
-        RankBy(|s| s.lists_changes().then_some(4)),
-        By(|s| s.lists_changes().then_some(s.next_changes_tab)),
-        "Cycle [3]'s tabs: Uncommitted, the files not yet committed, counted against the last commit, and the second tab: Branch, what this branch changes compared with where it left origin's default branch, like a PR plus your uncommitted work, or Unpushed on the trunk, the commits not yet on origin plus uncommitted work. The choice lasts for the session.",
+        RankBy(|s| (s.lists_changes() && s.changes_at.drill().is_none()).then_some(4)),
+        By(|s| (s.lists_changes() && s.changes_at.drill().is_none()).then_some(s.next_changes_tab)),
+        "Cycle [3]'s tabs: Files (uncommitted working-tree files), Branches (owned branches as they were started from each other, with PR status) and Commits (commits on the selected branch).",
     ),
     Binding::new(
         &["[", "]"],
@@ -1025,8 +1281,9 @@ pub const BINDINGS: &[Binding] = &[
         Ctxs::of(&[Ctx::Activity, Ctx::Changes, Ctx::Main]),
         at(9),
         Say("back"),
-        "Go one level out: a focused document in [0] returns to its panel, or to the activity it was opened from. [2] and [3] return to [1].",
-    ),
+        "Go one level out: a focused document in [0] returns to its panel, or to the activity it was opened from. A drilled-in branch or commit in [3] pops back to Branches or Commits. [2] and [3] return to [1].",
+    )
+    .with(&["Backspace"]),
     Binding::new(
         &["i"],
         EVERYWHERE,
@@ -1046,21 +1303,24 @@ pub const BINDINGS: &[Binding] = &[
         EVERYWHERE,
         RankBy(|s| match s.bulk() {
             Some(_) => Some(8),
-            None => s.can(|a| a.send).then_some(7),
+            None => s.can(|a| a.send).then_some(match s.reply {
+                Quoting::Asks(_) => 9,
+                Quoting::Yes | Quoting::No => 7,
+            }),
         }),
         Label::Bulk {
             verb: "send to",
             single: |s| {
-                s.on_agent().then_some(if s.agent().is_some_and(|a| a.draft == Draft::Comments) {
-                    "send review"
-                } else if s.reply == Quoting::Yes {
-                    "reply"
-                } else {
-                    "send"
+                let agent = s.agent()?;
+                Some(match (s.reply, agent.draft) {
+                    (Quoting::Asks(ask), _) => ask.hint(),
+                    (Quoting::Yes | Quoting::No, Draft::Comments) => "send review",
+                    (Quoting::Yes, Draft::Empty) => "reply",
+                    (Quoting::No, Draft::Empty) => "send",
                 })
             },
         },
-        "Compose a message to the selected agent without attaching. It is typed at once, and refused only while the agent is asking, its session is starting, or it ended. The box wraps and grows with the text. alt-Enter, ctrl-J and shift-Enter add a line, Enter sends, and the arrows move the caret. What you typed stays for the next s: Esc keeps it and ctrl-U clears it. With the entry cursor on an entry in [0]'s activity or a subagent's log it reads reply: the entry's first line shows above the input and goes before your message, only when you typed one. Backspace on empty text drops the quote. In a peek it always sends without a quote. Review comments drafted for the agent go after the message. ctrl-V in the box types the agent's image-paste key now (Claude Code documents Ctrl+V as pasting an image from the clipboard), under the same refusals and one at a time. Which machine's clipboard the agent reads isn't documented, and is presumably the one it runs on, which over SSH or for a remote agent is not your local clipboard. The key is written before the message. Its documentation doesn't say whether the attach is asynchronous or whether text typed after it stays with the image. The box and its text stay. A text paste in NAV opens the box with the pasted text, unsent.",
+        "Compose a message to the selected agent without attaching. It is typed at once, and refused only while the agent is asking, its session is starting, or it ended. The box wraps and grows with the text. alt-Enter, ctrl-J and shift-Enter add a line, Enter sends, and the arrows move the caret. What you typed stays for the next s: Esc keeps it and ctrl-U clears it. With the entry cursor on an entry in [0]'s activity or a subagent's log it reads reply: the entry's first line shows above the input and goes before your message, only when you typed one. Backspace on empty text drops the quote. In a peek it always sends without a quote. Review comments drafted for the agent go after the message. ctrl-V in the box types the agent's image-paste key now (Claude Code documents Ctrl+V as pasting an image from the clipboard), under the same refusals and one at a time. Which machine's clipboard the agent reads isn't documented, and is presumably the one it runs on, which over SSH or for a remote agent is not your local clipboard. The key is written before the message. Its documentation doesn't say whether the attach is asynchronous or whether text typed after it stays with the image. The box and its text stay. A text paste in NAV opens the box with the pasted text, unsent. On a branch that lost the one it is on, write a request to move it, or to fetch what it is on. A message you were writing opens instead.",
     ),
     Binding::new(
         &["v"],
@@ -1092,7 +1352,7 @@ pub const BINDINGS: &[Binding] = &[
         PANELS,
         Hidden,
         Say("focus panel"),
-        "Focus [1] the fleet, [2] the activity or [3] Changes.",
+        "Focus [1] the fleet, [2] the activity or [3] Files · Branches · Commits.",
     ),
     Binding::new(
         &["j", "k"],
@@ -1176,7 +1436,7 @@ pub const BINDINGS: &[Binding] = &[
     ),
     Binding::new(
         &["c"],
-        Ctxs::of(&[Ctx::Agents, Ctx::Activity, Ctx::Changes]),
+        LEFT_PANELS,
         Hidden,
         Say("check out"),
         "Check out a branch or a GitHub PR link for review in its own worktree.",
@@ -1340,18 +1600,6 @@ pub fn keys_in(ctx: Ctx) -> Vec<&'static str> {
         .collect()
 }
 
-/// Whether `key` opens an agent's own folder now. Nothing in the table does
-/// anything while an agent's terminal or a box has the keys.
-pub fn opens_folder(m: &Model, key: &str) -> bool {
-    let s = Situation::of(m);
-    matches!(m.focus(), Focus::Nav(_))
-        && BINDINGS.iter().any(|b| {
-            b.contexts.has(s.ctx)
-                && b.keys.contains(&key)
-                && b.label_in(&s).is_some_and(|label| label == EDIT_FOLDER)
-        })
-}
-
 pub struct FooterHint {
     pub keys: String,
     pub label: Cow<'static, str>,
@@ -1471,8 +1719,17 @@ mod tests {
             jump: None,
             reply: Quoting::No,
             next_tab: "tab: agents",
-            next_changes_tab: "tab: branch",
+            next_activity_tab: "tab: commands",
+            changes_at: ChangesAt::default(),
+            changes_on_head: true,
+            next_changes_tab: "tab: branches",
             marked: None,
+            branch_target: BranchTarget::Branch {
+                is_head: true,
+                has_pr: true,
+                within: None,
+            },
+            other_shows: None,
         }
     }
 
@@ -1485,8 +1742,8 @@ mod tests {
                 .and_then(|b| b.label_in(&situation(ctx)))
         };
         assert_eq!(label(Ctx::Agents).as_deref(), Some("tab: agents"));
-        assert_eq!(label(Ctx::Changes).as_deref(), Some("tab: branch"));
-        assert_eq!(label(Ctx::Activity), None);
+        assert_eq!(label(Ctx::Activity).as_deref(), Some("tab: commands"));
+        assert_eq!(label(Ctx::Changes).as_deref(), Some("tab: branches"));
     }
 
     const CTXS: [Ctx; 5] = [
@@ -1772,16 +2029,16 @@ mod tests {
     #[test]
     fn changes_offers_no_tab_tree_or_folds_for_an_agent_with_no_repo() {
         let mut m = crate::fixtures::fleet_beside(5, &["stats"]);
-        m.panel = crate::model::Panel::Changes { file: 0 };
+        m.enter_changes();
         let offered = |m: &mut Model, agent: &str| {
             m.set_cursor(crate::model::Cursor::Entry(crate::fixtures::name(agent)));
-            m.panel = crate::model::Panel::Changes { file: 0 };
+            m.enter_changes();
             m.changes_view = ChangesView::Tree;
             let s = Situation::of(m);
             let labels = BINDINGS.iter().filter_map(|b| b.label_in(&s));
             labels.map(Cow::into_owned).collect::<Vec<_>>()
         };
-        let kept = ["tab: branch", "flat", "fold all / unfold all"];
+        let kept = ["tab: branches", "flat", "fold all / unfold all"];
         let ordinary = offered(&mut m, "auth-refresh-2");
         for label in kept {
             assert!(ordinary.iter().any(|l| l == label), "{label}: {ordinary:?}");
