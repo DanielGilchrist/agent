@@ -155,9 +155,7 @@ fn it_says_why_when_there_is_nothing_to_open() {
 fn it_is_refused_while_the_agent_is_restarting() {
     let mut m = on(AGENT);
     m.pane = Pane::Empty;
-    let mut batch = crate::model::Batch::default();
-    batch.add([name(AGENT)]);
-    m.restarts = Some(batch);
+    m.in_flight.restart(name(AGENT)).expect("idle");
     update(&mut m, chord());
     assert!(matches!(m.overlay, Overlay::None));
     assert!(said(&m).is_some_and(|text| text.ends_with("is restarting")));

@@ -1827,7 +1827,7 @@ fn draw_new(frame: &mut Frame<'_>, m: &Model, form: &NewAgent) {
         .filter(|e| problem.as_ref() != Some(e));
 
     lines.push(name_line(m, form, &derived, &fields, inner));
-    let message = name_message(form, &derived, failure);
+    let message = name_message(m, form, &derived, failure);
     lines.extend(name_note(
         message.as_ref(),
         derived.name.len(),
@@ -2239,6 +2239,7 @@ fn name_line(
 /// What to say under the name: the form's own error, else what the name
 /// check found.
 fn name_message(
+    m: &Model,
     form: &NewAgent,
     derived: &Derived,
     failure: Option<String>,
@@ -2260,6 +2261,7 @@ fn name_message(
         )),
         (_, None, NameCheck::Invalid(why)) => Some((why.clone(), red)),
         (_, None, NameCheck::Own) => Some(("this TUI runs in that session".into(), yellow)),
+        (_, None, NameCheck::Busy(name, underway)) => Some((m.busy(name, *underway), yellow)),
         (_, None, NameCheck::OtherCase(other)) => {
             Some((format!("{other} has that name: choose another"), yellow))
         }

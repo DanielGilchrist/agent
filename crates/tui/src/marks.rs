@@ -160,12 +160,19 @@ impl Removals {
         }
     }
 
+    /// Whether it was given any and all have answered.
     pub fn is_done(&self) -> bool {
-        self.waiting.is_empty()
+        self.waiting.is_empty() && !(self.removed.is_empty() && self.failed.is_empty())
     }
 
-    pub fn removing(&self, name: &SessionName) -> bool {
-        self.waiting.iter().any(|(waiting, ..)| waiting == name)
+    /// Those that haven't answered.
+    pub fn names(&self) -> impl Iterator<Item = &SessionName> {
+        self.waiting.iter().map(|(name, ..)| name)
+    }
+
+    /// What [`Removals::names`] are called.
+    pub fn called(&self) -> impl Iterator<Item = &Mention> {
+        self.waiting.iter().map(|(_, called, _)| called)
     }
 
     /// `2 not removed: a, b · a changed · b changed · removed c`, an error

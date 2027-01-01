@@ -244,15 +244,10 @@ fn request_kills(m: &mut Model, marks: &Marks) {
             } => go.push(running),
             Reach::Other { .. } => left.push(skipped(name, "not running")),
             Reach::Own => left.push(skipped(name, "this TUI runs in it")),
-            Reach::Busy(underway) => left.push(skipped(name, underway.says())),
+            Reach::Busy(underway) => left.push(skipped(name, underway.refuses())),
         }
     }
-    match Several::of(go) {
-        Some(go) => {
-            m.overlay = Overlay::Confirm(Confirm::MarkedKills(Bulk { go, skipped: left }));
-        }
-        None => m.error(crate::marks::nothing_to_do(m, "kill", &left)),
-    }
+    confirm(m, "kill", go, left, Confirm::MarkedKills);
 }
 
 pub(super) fn request_removals(m: &mut Model, marks: &Marks) -> Vec<Effect> {
@@ -281,7 +276,7 @@ pub(super) fn request_removals(m: &mut Model, marks: &Marks) -> Vec<Effect> {
                 },
             )),
             Reach::Own => left.push(skipped(name, "this TUI runs in it")),
-            Reach::Busy(underway) => left.push(skipped(name, underway.says())),
+            Reach::Busy(underway) => left.push(skipped(name, underway.refuses())),
         }
     }
     if asked.is_empty() {
@@ -373,6 +368,20 @@ pub(super) fn on_restart_planned(
     Vec::new()
 }
 
+/// Opens the confirmation for `go`, or says why nothing can go ahead.
+fn confirm<T>(
+    m: &mut Model,
+    verb: &str,
+    go: Vec<T>,
+    skipped: Vec<Skipped>,
+    ask: fn(Bulk<T>) -> Confirm,
+) {
+    match Several::of(go) {
+        Some(go) => m.overlay = Overlay::Confirm(ask(Bulk { go, skipped })),
+        None => m.error(crate::marks::nothing_to_do(m, verb, &skipped)),
+    }
+}
+
 /// Once every plan has answered, the confirmation listing them, or an
 /// error when none can go ahead.
 fn confirm_if_gathered(m: &mut Model) {
@@ -395,26 +404,16 @@ fn confirm_if_gathered(m: &mut Model) {
                 let windows = m.company(&go.plan().name()).windows().cloned();
                 RestartAsk { go, windows }
             });
-            match Several::of(asks.collect::<Vec<_>>()) {
-                Some(go) => {
-                    m.overlay = Overlay::Confirm(Confirm::MarkedRestarts(Box::new(Bulk {
-                        go,
-                        skipped: gather.skipped,
-                    })));
-                }
-                None => m.error(crate::marks::nothing_to_do(m, "restart", &gather.skipped)),
-            }
+            let asks = asks.collect();
+            confirm(m, "restart", asks, gather.skipped, |bulk| {
+                Confirm::MarkedRestarts(Box::new(bulk))
+            });
         }
         Gathering::Removals(gather) => {
-            match Several::of(gather.planned.into_iter().map(Proposal::from)) {
-                Some(go) => {
-                    m.overlay = Overlay::Confirm(Confirm::MarkedRemovals(Box::new(Bulk {
-                        go,
-                        skipped: gather.skipped,
-                    })));
-                }
-                None => m.error(crate::marks::nothing_to_do(m, "remove", &gather.skipped)),
-            }
+            let proposals = gather.planned.into_iter().map(Proposal::from).collect();
+            confirm(m, "remove", proposals, gather.skipped, |bulk| {
+                Confirm::MarkedRemovals(Box::new(bulk))
+            });
         }
     }
 }

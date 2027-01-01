@@ -17,7 +17,7 @@ use crate::keyspec::Sendable;
 use crate::marks::Mark;
 use crate::model::{
     ActivityTab, ChangesAt, ChangesDrill, ChangesList, ChangesTab, Fold, LEAVE_PAUSED, MOVE_HERE,
-    Model, Panel, Reach, Tab, Underway, Visibility,
+    Model, Panel, Reach, Tab, Visibility,
 };
 use crate::track::Content;
 use crate::tree::{ChangesView, Node};
@@ -203,7 +203,7 @@ pub enum Window {
 pub enum Pin {
     Pinned,
     Unpinned,
-    /// It is moving, and a pin now could land on its old name.
+    /// By a move or a removal, as `Model::pin_held` says.
     Held,
 }
 
@@ -714,12 +714,10 @@ impl Situation {
             } else {
                 Window::Here
             },
-            pin: if m.underway(entry.name()) == Some(Underway::Moving) {
-                Pin::Held
-            } else if entry.pin().is_some() {
-                Pin::Pinned
-            } else {
-                Pin::Unpinned
+            pin: match (m.pin_held(entry.name()), entry.pin()) {
+                (Some(_), _) => Pin::Held,
+                (None, Some(_)) => Pin::Pinned,
+                (None, None) => Pin::Unpinned,
             },
             draft: if m.draft(entry.name()).is_empty() {
                 Draft::Empty

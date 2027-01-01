@@ -40,6 +40,7 @@ use crate::branches::{BranchRow, Unbased, Work};
 use crate::cause::Cause;
 use crate::document::{DiffKey, Doc, Documents, FolderKey, Hover, Key};
 use crate::folders::{FieldPress, FolderRead, NoFolders, PathField, choosing, stepped};
+use crate::in_flight::Underway;
 use crate::keymap::Situation;
 use crate::keyspec::Sendable;
 use crate::log::{EntryKey, Nav};
@@ -51,8 +52,8 @@ use crate::model::{
     ListedAs, LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState, Need, NewAgent,
     Overlay, Pane, Panel, Peek, Phase, Planning, PromptEdit, Query, Reach, Recipient, RefsLoad,
     RefsNews, Reply, ReplyTo, RepoInput, RepoRows, Screen, Stacking, StatusKind, Submission,
-    TerminalFocus, Ticket, Tips, Underway, Unreachable, View, WARNING_TTL, Watch, WatchView,
-    WorkRoom, Written, elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
+    TerminalFocus, Ticket, Tips, Unreachable, View, WARNING_TTL, Watch, WatchView, WorkRoom,
+    Written, elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
 };
 pub(crate) use marks::{Untypeable, untypeable};
 
@@ -1816,22 +1817,25 @@ fn and_staying(m: &Model, background: &BackgroundFate) -> String {
         .unwrap_or_default()
 }
 
-/// One that wasn't removed gets its mark back if it is still listed. Once
-/// every removal has answered, one status says how they went.
+/// One that wasn't removed gets its mark back if it is still listed, and is
+/// previewed if it is selected. Once every removal has answered, one status
+/// says how they went.
 fn on_removed(m: &mut Model, name: &SessionName, result: Result<Gone, Cause>) -> Vec<Effect> {
-    if let Some(batch) = &mut m.removals
-        && batch.answer(name, result) == crate::marks::Mark::Marked
-        && m.snapshot().is_some_and(|s| s.entry(name).is_some())
-    {
+    let stays = result.is_err();
+    let (mark, done) = m.in_flight.removed(name, result);
+    if mark == crate::marks::Mark::Marked && m.snapshot().is_some_and(|s| s.entry(name).is_some()) {
         m.track(name).mark = crate::marks::Mark::Marked;
     }
-    if let Some(done) = m.removals.take_if(|batch| batch.is_done()) {
+    if let Some(done) = done {
         let (text, kind) = done.summary(m);
         m.status = Some(crate::model::Status {
             text,
             kind,
             at: m.clock.mono(),
         });
+    }
+    if stays && m.selected_entry().is_some_and(|e| e.name() == name) {
+        m.schedule_preview();
     }
     Vec::new()
 }
@@ -2113,7 +2117,7 @@ fn forget_gone(m: &mut Model) {
         return;
     };
     let listed = snapshot.entries().map(|(_, e)| e.name());
-    let known: HashSet<SessionName> = listed.chain(m.moves.names()).cloned().collect();
+    let known: HashSet<SessionName> = listed.chain(m.in_flight.moves().names()).cloned().collect();
     let now = m.clock.wall();
     for (name, tracked) in &mut m.agents {
         tracked
@@ -3850,8 +3854,8 @@ fn action_key(m: &mut Model, key: &KeyEvent, selected: Option<Entry>) -> Option<
         KeyCode::Char('m') => {
             if let Some(entry) = selected {
                 let name = entry.name().clone();
-                if m.underway(&name) == Some(Underway::Moving) {
-                    m.say_busy(&name, Underway::Moving);
+                if let Some(underway) = m.pin_held(&name) {
+                    m.say_busy(&name, underway);
                     return Some(Vec::new());
                 }
                 return Some(vec![Effect::Job(match entry.pin() {
@@ -4175,7 +4179,7 @@ fn unreachable_state(called: &Mention, why: Unreachable) -> String {
     match why {
         Unreachable::NotRunning => format!("{called} isn't running"),
         Unreachable::Own => format!("{called} is where this TUI runs"),
-        Unreachable::Busy(underway) => format!("{called} is {}", underway.says()),
+        Unreachable::Busy(underway) => format!("{called} is {}", underway.refuses()),
         Unreachable::Unreported => format!("{called} hasn't reported through hooks"),
     }
 }
@@ -4598,13 +4602,18 @@ fn open_switch_harness(m: &mut Model) -> Vec<Effect> {
     let Some((_, Some(entry))) = m.selected() else {
         return Vec::new();
     };
-    if !matches!(m.reach(entry), Reach::Other { .. }) {
-        return Vec::new();
+    let name = entry.name().clone();
+    match m.reach(entry) {
+        Reach::Own => return Vec::new(),
+        Reach::Busy(underway) => {
+            m.say_busy(&name, underway);
+            return Vec::new();
+        }
+        Reach::Other { .. } => {}
     }
     let Ok(at) = entry.startable() else {
         return Vec::new();
     };
-    let name = entry.name().clone();
     if m.moves_here().is_some_and(|(n, _)| n == &name) {
         return Vec::new();
     }
@@ -5789,6 +5798,13 @@ fn let_go_of(m: &mut Model, name: &SessionName) {
 }
 
 fn remove(m: &mut Model, approved: Approved) -> Vec<Effect> {
+    let name = approved.name();
+    let called = m.called(&name);
+    let had = m.mark(&name);
+    if let Err(underway) = m.in_flight.remove(name.clone(), called, had) {
+        m.say_busy(&name, underway);
+        return Vec::new();
+    }
     match approved.plan().deletes() {
         Deletes::Session { .. }
         | Deletes::Agent {
@@ -5798,7 +5814,7 @@ fn remove(m: &mut Model, approved: Approved) -> Vec<Effect> {
         | Deletes::Folder {
             session: SessionFate::Goes | SessionFate::GoesButScratch | SessionFate::GoesAlone(_),
             ..
-        } => let_go_of(m, &approved.name()),
+        } => let_go_of(m, &name),
         Deletes::Agent {
             session: SessionFate::Stays(_),
             ..
@@ -5808,12 +5824,7 @@ fn remove(m: &mut Model, approved: Approved) -> Vec<Effect> {
             ..
         } => {}
     }
-    let name = approved.name();
-    let called = m.called(&name);
-    let had = m.mark(&name);
     m.unmark([&name]);
-    let batch = m.removals.get_or_insert_with(Default::default);
-    batch.add(name, called, had);
     vec![Effect::Job(Job::Remove(approved))]
 }
 
@@ -14983,6 +14994,7 @@ mod tests {
     mod picker;
     mod preview_scroll;
     mod pull_requests;
+    mod removing;
     mod restart;
     mod send_edit;
     mod switching;

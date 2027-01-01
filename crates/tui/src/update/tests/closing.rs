@@ -266,12 +266,13 @@ fn an_agent_that_goes_from_a_closed_group_leaves_the_cursor_on_its_heading() {
 fn an_agent_moved_out_of_a_closed_group_is_still_followed() {
     let mut m = closed_at("b");
     let ticket = m.ticket();
-    m.moves.add(crate::moving::Moving {
+    let moving = crate::moving::Moving {
         from: name("b"),
         to: name("payroll-fix-3"),
         called: crate::model::Mention::Title("b".into()),
         ticket,
-    });
+    };
+    m.in_flight.start_move(moving).expect("idle");
     refreshed(&mut m, 6, &["a", "z"]);
     assert_eq!(chosen(&m), Some("payroll-fix-3"));
     assert_eq!(listed(&m)[1..7], OPEN_REPO);
