@@ -170,11 +170,7 @@ fn planner_response(log: &mut LogBuilder, record: &Value, at: Option<SystemTime>
             input,
             output: String::new(),
         };
-        if call.kind == CallKind::Ask {
-            log.asked(call, parse_questions(args));
-        } else {
-            log.called(call);
-        }
+        log.called(call, || parse_questions(args));
     }
 }
 

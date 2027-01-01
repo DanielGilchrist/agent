@@ -95,9 +95,6 @@ impl FunctionKey {
 pub struct Glyph(char);
 
 impl Glyph {
-    pub const SEMICOLON: Self = Self(';');
-    pub const APOSTROPHE: Self = Self('\'');
-
     pub fn char(self) -> char {
         self.0
     }

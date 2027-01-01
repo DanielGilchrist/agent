@@ -234,20 +234,7 @@ impl Native {
             command.env("XDG_STATE_HOME", base);
         }
         if let Some(colours) = self.colours {
-            command.env(
-                agent_core::command::variable("FOREGROUND"),
-                agent_session::colour_hex(colours.foreground),
-            );
-            command.env(
-                agent_core::command::variable("BACKGROUND"),
-                agent_session::colour_hex(colours.background),
-            );
-            if let Some(palette) = &colours.palette {
-                command.env(
-                    agent_core::command::variable("PALETTE"),
-                    agent_session::palette_hex(palette),
-                );
-            }
+            command.envs(colours.variables());
         }
         command
     }

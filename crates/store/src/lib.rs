@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use agent_core::activity::{Activity, Move, Reported, TranscriptRef};
 use agent_core::model::Group;
 use agent_core::names::{GivenTitle, SessionName};
-use agent_core::paths::{PathError, RepoRoot, home};
+use agent_core::paths::{PathError, RepoRoot, base_dir};
 use agent_core::ports::{
     AgentRecord, Hint, Listing, OtherCase, Replaced, Store, StoreError, Unlisting,
 };
@@ -58,10 +58,7 @@ impl FsStore {
     }
 
     pub fn from_env() -> Result<Self, PathError> {
-        let base = match std::env::var_os("XDG_STATE_HOME").map(PathBuf::from) {
-            Some(dir) if dir.is_absolute() => dir,
-            _ => home()?.join(".local/state"),
-        };
+        let base = base_dir("XDG_STATE_HOME", ".local/state")?;
         Ok(Self::new(base.join(agent_core::command::installed())))
     }
 

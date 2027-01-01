@@ -1,6 +1,6 @@
 //! The configured theme resolved against what the terminal reports.
 
-use agent_core::theme::{Ansi, Colour, Dim, Rgb, Share, Theme};
+use agent_core::theme::{Ansi, Colour, Dim, Rgb, Share, TerminalColours, Theme};
 use ratatui::style::{Color, Modifier, Style};
 
 /// Dim text gets the least of the foreground that reaches this contrast
@@ -100,9 +100,13 @@ pub enum Backdrop {
 }
 
 impl Backdrop {
-    pub fn from_reported(colours: Option<(Rgb, Rgb)>) -> Self {
+    pub fn from_reported(colours: Option<TerminalColours>) -> Self {
         match colours {
-            Some((fg, bg)) => Self::Reported { fg, bg },
+            Some(TerminalColours {
+                foreground: fg,
+                background: bg,
+                ..
+            }) => Self::Reported { fg, bg },
             None => Self::Unknown,
         }
     }

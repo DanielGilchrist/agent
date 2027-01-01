@@ -1,4 +1,5 @@
-//! The `[theme]` table: which colours the TUI uses for each role.
+//! The `[theme]` table, which says the colour the TUI uses for each role, and
+//! the terminal's own colours.
 //!
 //! ```toml
 //! [theme]
@@ -8,6 +9,8 @@
 //! ```
 
 use serde::Deserialize;
+
+use crate::command;
 
 /// One of the terminal's 16 palette colours, so it follows the user's theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +61,86 @@ pub struct Rgb {
     pub b: u8,
 }
 
+impl Rgb {
+    /// Six hex digits with no `#`.
+    fn from_hex(hex: &str) -> Option<Self> {
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let channel = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();
+        Some(Self {
+            r: channel(0)?,
+            g: channel(2)?,
+            b: channel(4)?,
+        })
+    }
+
+    fn hex(self) -> String {
+        format!("{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+}
+
+/// A terminal's own colours, as one of these processes hands them to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalColours {
+    pub foreground: Rgb,
+    pub background: Rgb,
+    pub palette: Option<[Rgb; 16]>,
+}
+
+impl TerminalColours {
+    const FOREGROUND: &str = "FOREGROUND";
+    const BACKGROUND: &str = "BACKGROUND";
+    /// The 16 colours as one run of hex digits.
+    const PALETTE: &str = "PALETTE";
+
+    /// `None` when foreground or background is missing or invalid.
+    pub fn from_env() -> Option<Self> {
+        Self::read(|setting| std::env::var(command::variable(setting)).ok())
+    }
+
+    pub fn variable_names() -> [String; 3] {
+        [Self::FOREGROUND, Self::BACKGROUND, Self::PALETTE].map(command::variable)
+    }
+
+    pub fn variables(&self) -> impl Iterator<Item = (String, String)> {
+        let palette = self
+            .palette
+            .map(|palette| palette.into_iter().map(Rgb::hex).collect());
+        [
+            Some((Self::FOREGROUND, self.foreground.hex())),
+            Some((Self::BACKGROUND, self.background.hex())),
+            palette.map(|palette| (Self::PALETTE, palette)),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(setting, value)| (command::variable(setting), value))
+    }
+
+    fn read(value: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let colour = |setting| {
+            let raw = value(setting)?;
+            Rgb::from_hex(raw.strip_prefix('#').unwrap_or(&raw))
+        };
+        Some(Self {
+            foreground: colour(Self::FOREGROUND)?,
+            background: colour(Self::BACKGROUND)?,
+            palette: value(Self::PALETTE).and_then(|raw| Self::read_palette(&raw)),
+        })
+    }
+
+    fn read_palette(raw: &str) -> Option<[Rgb; 16]> {
+        if raw.len() != 16 * 6 {
+            return None;
+        }
+        let mut palette = [Rgb { r: 0, g: 0, b: 0 }; 16];
+        for (at, slot) in palette.iter_mut().enumerate() {
+            *slot = Rgb::from_hex(raw.get(at * 6..(at + 1) * 6)?)?;
+        }
+        Some(palette)
+    }
+}
+
 /// How much of a colour goes into a mix, from 0 to 100 percent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Share(u8);
@@ -105,15 +188,7 @@ impl std::str::FromStr for Colour {
         let invalid = || InvalidColour(s.to_string());
         let lower = s.trim().to_ascii_lowercase();
         if let Some(hex) = lower.strip_prefix('#') {
-            let channel = |at: usize| {
-                hex.get(at..at + 2)
-                    .filter(|pair| pair.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-            };
-            return match (hex.len(), channel(0), channel(2), channel(4)) {
-                (6, Some(r), Some(g), Some(b)) => Ok(Self::Rgb(Rgb { r, g, b })),
-                _ => Err(invalid()),
-            };
+            return Rgb::from_hex(hex).map(Self::Rgb).ok_or_else(invalid);
         }
         if lower == "default" {
             return Ok(Self::Default);
@@ -273,6 +348,68 @@ mod tests {
         assert!(
             err.to_string()
                 .starts_with("theme.dim: \"grey\" isn't faint or a colour")
+        );
+    }
+
+    fn read_from(variables: &[(&str, &str)]) -> Option<TerminalColours> {
+        TerminalColours::read(|setting| {
+            let name = command::variable(setting);
+            variables
+                .iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    }
+
+    #[test]
+    fn terminal_colours_are_passed_on_as_older_versions_read_them() {
+        let colour = |n| Rgb {
+            r: n,
+            g: 0xab,
+            b: 1,
+        };
+        let mut palette = [colour(0); 16];
+        palette[15] = colour(15);
+        let hex = "00ab01".repeat(15) + "0fab01";
+        let written = [
+            ("AGENT_FOREGROUND", "f0ab01"),
+            ("AGENT_BACKGROUND", "10ab01"),
+            ("AGENT_PALETTE", hex.as_str()),
+        ];
+        for (palette, written) in [(Some(palette), &written[..]), (None, &written[..2])] {
+            let passed = TerminalColours {
+                foreground: colour(0xf0),
+                background: colour(0x10),
+                palette,
+            };
+            let variables: Vec<_> = passed.variables().collect();
+            let expected: Vec<_> = written
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            assert_eq!(variables, expected);
+            assert_eq!(read_from(written), Some(passed));
+        }
+    }
+
+    #[test]
+    fn colours_are_read_only_with_a_valid_foreground_and_background() {
+        let foreground = ("AGENT_FOREGROUND", "#010203");
+        let background = ("AGENT_BACKGROUND", "040506");
+        let read = TerminalColours {
+            foreground: Rgb { r: 1, g: 2, b: 3 },
+            background: Rgb { r: 4, g: 5, b: 6 },
+            palette: None,
+        };
+        assert_eq!(read_from(&[foreground, background]), Some(read));
+        assert_eq!(read_from(&[foreground]), None);
+        assert_eq!(
+            read_from(&[foreground, ("AGENT_BACKGROUND", "04050g")]),
+            None
+        );
+        assert_eq!(
+            read_from(&[foreground, background, ("AGENT_PALETTE", "010203")]),
+            Some(read)
         );
     }
 

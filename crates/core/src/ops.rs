@@ -1754,9 +1754,7 @@ fn checkout_from(
         }
     };
     create_worktree(svc, repo, &new, &start)?;
-    if listable(svc, repo).is_ok() {
-        svc.store.list_repo(repo)?;
-    }
+    list_new(svc, repo)?;
     Ok(name)
 }
 

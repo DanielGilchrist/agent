@@ -23,21 +23,14 @@ pub enum Console {
 }
 
 fn attach_colours(console: Console, seat: Seat) -> Option<agent_host::Colours> {
-    if let Some(colours) = crate::colours::from_env() {
+    if let Some(colours) = agent_host::Colours::from_env() {
         return Some(colours);
     }
     if matches!(seat, Seat::Preview) {
         return None;
     }
     match console {
-        Console::Tty { .. } => {
-            let (foreground, background, palette) = agent_term::reported_colours()?;
-            Some(agent_host::Colours {
-                foreground,
-                background,
-                palette,
-            })
-        }
+        Console::Tty { .. } => agent_term::reported_colours(),
         Console::Piped(_) => None,
     }
 }

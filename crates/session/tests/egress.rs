@@ -73,14 +73,13 @@ impl Asking {
         }
     }
 
-    /// Returns once every reply is as long as it should be, or a wait has
-    /// passed.
     fn wait_for_replies(&self) {
-        eventually(WAIT, || {
+        let arrived = eventually(WAIT, || {
             self.files
                 .iter()
                 .all(|(file, reply)| read_file(file).len() >= reply.len())
         });
+        assert!(arrived, "a reply never arrived in full");
     }
 
     fn assert_answered(&self) {
@@ -233,18 +232,22 @@ fn a_colour_query_left_unanswered_is_not_answered_when_an_owner_later_gives_colo
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(&sandbox.state).expect("state dir");
     let gate = sandbox.gate("late");
+    let status = sandbox.state.join("status-reply");
     let reply = sandbox.state.join("late-reply");
     let colour = b"\x1b]11;rgb:0000/1010/2020\x07";
     let script = format!(
         "stty raw -echo; {}; printf '\\033]11;?\\007\\033[5n'; dd bs=1 count=4 of={} 2>/dev/null; echo ASKED; dd bs=1 count={} of={} 2>/dev/null; echo DONE; cat",
         gate.wait(),
-        reply.display(),
+        status.display(),
         colour.len(),
         reply.display(),
     );
     let host = sandbox.host("latecolours", &script);
     gate.open();
-    eventually(WAIT, || read_file(&reply) == b"\x1b[0n");
+    assert!(
+        eventually(WAIT, || read_file(&status) == STATUS_OK),
+        "the status was never answered"
+    );
     let mut owner = Conn::open(&host.socket, window(Some(colours()))).expect("owner");
     assert!(owner.wait_screen(WAIT, |text| text.contains("ASKED")));
     assert!(
