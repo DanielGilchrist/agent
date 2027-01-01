@@ -1,8 +1,8 @@
 //! The one table of NAV and peek bindings. The footer and the help both
 //! read it, so what they say can't drift apart. The key handlers in
 //! `update` still do the dispatching.
-//! `nav_keys_do_something_exactly_where_the_keymap_table_says`, in the
-//! `view/sidebar.rs` tests, presses every key in every context and fails
+//! `nav_keys_do_something_exactly_where_the_keymap_table_says`, in
+//! `view/sidebar/tests/keys.rs`, presses every key in every context and fails
 //! when a handler and this table disagree. The `{nav}`, `{focus_left}`,
 //! `{focus_right}` and `{actions}` placeholders in a key are the configured
 //! keys.
