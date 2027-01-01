@@ -2099,17 +2099,79 @@ pub trait Harnesses: Send + Sync {
 
 /// A prompt waiting for the agent's next launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredPrompt", into = "StoredPrompt")]
 pub struct PendingPrompt {
-    pub prompt: Prompt,
-    #[serde(alias = "queued")]
+    says: Says,
     pub since: SystemTime,
-    /// Set on the first prompt in a directory made for the agent. An older
-    /// binary ignores it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    opening: Option<Opening>,
 }
 
-/// What the first prompt in a directory made for the agent says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Says {
+    Prompt {
+        prompt: Prompt,
+        /// Set on the first one in a directory made for the agent, and on one
+        /// that another joins.
+        opening: Option<Opening>,
+    },
+    HandedOver(HandedOver),
+}
+
+/// Another harness's conversation, which the agent's hasn't seen. Another
+/// prompt joins what was `typed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HandedOver {
+    handover: Prompt,
+    /// What the user typed that no harness has seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    typed: Option<Prompt>,
+}
+
+/// A [`PendingPrompt`] as it is stored. An older binary ignores `handed_over`
+/// and takes the prompt for one that was moved, which another joins too.
+#[derive(Serialize, Deserialize)]
+struct StoredPrompt {
+    prompt: Prompt,
+    #[serde(alias = "queued")]
+    since: SystemTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opening: Option<Opening>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handed_over: Option<HandedOver>,
+}
+
+impl From<StoredPrompt> for PendingPrompt {
+    fn from(stored: StoredPrompt) -> Self {
+        Self {
+            says: match stored.handed_over {
+                Some(handed) => Says::HandedOver(handed),
+                None => Says::Prompt {
+                    prompt: stored.prompt,
+                    opening: stored.opening,
+                },
+            },
+            since: stored.since,
+        }
+    }
+}
+
+impl From<PendingPrompt> for StoredPrompt {
+    fn from(pending: PendingPrompt) -> Self {
+        let prompt = pending.prompt();
+        let (opening, handed_over) = match pending.says {
+            Says::Prompt { opening, .. } => (opening, None),
+            Says::HandedOver(handed) => (Some(Opening::Moved), Some(handed)),
+        };
+        Self {
+            prompt,
+            since: pending.since,
+            opening,
+            handed_over,
+        }
+    }
+}
+
+/// What the first prompt in a directory made for the agent says, or one that
+/// was carried there or to another harness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Opening {
@@ -2121,9 +2183,9 @@ enum Opening {
     /// the user's words or what stands in for them. It is already in the prompt,
     /// and kept for one that replaces it. An older binary can't read the record.
     Continuing(Inheritance),
-    /// All an agent was asked before it was moved, which its new conversation
-    /// hasn't seen. Another prompt joins it. An older binary can't read the
-    /// record.
+    /// All an agent was asked before it was moved or got another harness, which
+    /// its conversation hasn't seen. Another prompt joins it. An older binary
+    /// can't read the record.
     Moved,
 }
 
@@ -2216,41 +2278,94 @@ impl From<UsersWords> for String {
 
 impl PendingPrompt {
     fn now(prompt: Prompt) -> Self {
+        Self::opened(prompt, None)
+    }
+
+    fn opened(prompt: Prompt, opening: Option<Opening>) -> Self {
         Self {
-            prompt,
+            says: Says::Prompt { prompt, opening },
             since: SystemTime::now(),
-            opening: None,
         }
     }
 
     fn opening(intro: Intro, task: Option<&Prompt>, inheritance: Option<Inheritance>) -> Self {
         let prompt = intro.before(task, inheritance.as_ref());
+        let opening = match (task, inheritance) {
+            (_, Some(inheritance)) => Opening::Continuing(inheritance),
+            (Some(_), None) => Opening::Task,
+            (None, None) => Opening::Intro,
+        };
+        Self::opened(prompt, Some(opening))
+    }
+
+    /// Words no harness has seen, which another prompt joins.
+    fn unseen(words: Prompt) -> Self {
+        Self::opened(words, Some(Opening::Moved))
+    }
+
+    fn handed_over(handover: Prompt, typed: Option<Prompt>) -> Self {
         Self {
-            opening: Some(match (task, inheritance) {
-                (_, Some(inheritance)) => Opening::Continuing(inheritance),
-                (Some(_), None) => Opening::Task,
-                (None, None) => Opening::Intro,
-            }),
-            ..Self::now(prompt)
+            says: Says::HandedOver(HandedOver { handover, typed }),
+            since: SystemTime::now(),
+        }
+    }
+
+    /// All of it, as the harness is told.
+    pub fn prompt(&self) -> Prompt {
+        match &self.says {
+            Says::Prompt { prompt, .. } => prompt.clone(),
+            Says::HandedOver(HandedOver { handover, typed }) => match typed {
+                Some(typed) => handover.clone().then(typed),
+                None => handover.clone(),
+            },
+        }
+    }
+
+    fn handover(&self) -> Option<&Prompt> {
+        match &self.says {
+            Says::Prompt { .. } => None,
+            Says::HandedOver(handed) => Some(&handed.handover),
+        }
+    }
+
+    /// What goes to another harness whatever is handed over to that, as words
+    /// another prompt joins.
+    fn carried(self) -> Option<Self> {
+        match self.says {
+            Says::Prompt { prompt, opening } => {
+                Some(Self::opened(prompt, opening.or(Some(Opening::Moved))))
+            }
+            Says::HandedOver(handed) => handed.typed.map(Self::unseen),
         }
     }
 
     /// As it goes to the repo its agent is moved to.
     fn moved(&self) -> Self {
-        let words = String::from(UsersWords::from(self.prompt.as_str()));
+        let says = match &self.says {
+            Says::Prompt {
+                prompt,
+                opening: Some(_),
+            } => {
+                let words = String::from(UsersWords::from(prompt.as_str()));
+                Says::Prompt {
+                    prompt: words.parse().unwrap_or_else(|_| prompt.clone()),
+                    opening: Some(Opening::Moved),
+                }
+            }
+            says @ (Says::Prompt { opening: None, .. } | Says::HandedOver(_)) => says.clone(),
+        };
         Self {
-            prompt: match self.opening {
-                Some(_) => words.parse().unwrap_or_else(|_| self.prompt.clone()),
-                None => self.prompt.clone(),
-            },
+            says,
             since: self.since,
-            opening: self.opening.as_ref().map(|_| Opening::Moved),
         }
     }
 
     /// Whether it says more than how to begin.
     pub fn has_a_task(&self) -> bool {
-        self.opening != Some(Opening::Intro)
+        match &self.says {
+            Says::Prompt { opening, .. } => *opening != Some(Opening::Intro),
+            Says::HandedOver(_) => true,
+        }
     }
 }
 
@@ -2264,8 +2379,9 @@ pub enum Launches {
     Unrecorded,
     Into(TranscriptRef),
     /// It was never launched under its name, and goes on in the conversation
-    /// of the agent it was moved from. What was reported under its name before
-    /// is another agent's. An older binary can't read the record.
+    /// of the agent it was moved from, or in the one it goes back to after a
+    /// switch. What was reported under its name before is another agent's or
+    /// harness's. An older binary can't read the record.
     Continuing {
         current: InConversation,
         earlier: BTreeMap<TranscriptRef, SystemTime>,
@@ -2274,6 +2390,33 @@ pub enum Launches {
     /// launch and ask the new harness to resume its newest unclaimed
     /// conversation in this directory.
     ResumeLatest,
+}
+
+/// What an agent left by a switch to a harness it isn't known to have done
+/// anything with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CameFrom {
+    /// It was in no conversation that is known to be its own.
+    Unknown,
+    Conversation {
+        harness: HarnessId,
+        current: InConversation,
+        earlier: BTreeMap<TranscriptRef, SystemTime>,
+    },
+}
+
+impl CameFrom {
+    fn leaving(harness: HarnessId, own: &OwnConversation) -> Self {
+        match own {
+            OwnConversation::Last { current, earlier } => Self::Conversation {
+                harness,
+                current: current.clone(),
+                earlier: earlier.clone(),
+            },
+            OwnConversation::NotYet | OwnConversation::Unrecorded { .. } => Self::Unknown,
+        }
+    }
 }
 
 /// The move of an agent's folder to a new repo, stored before anything is
@@ -2349,6 +2492,10 @@ pub struct AgentRecord {
     /// Optional model override passed to the harness on launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<crate::names::ModelName>,
+    /// Set by a switch, until the agent has seen what waited or done anything
+    /// else with its new harness. An older binary drops it as it does `task`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    came_from: Option<CameFrom>,
 }
 
 impl AgentRecord {
@@ -2361,6 +2508,7 @@ impl AgentRecord {
             moved: None,
             home: None,
             model: None,
+            came_from: None,
         }
     }
 
@@ -2412,24 +2560,17 @@ impl AgentRecord {
     pub(crate) fn arriving(&self, by: &Moving, own: &OwnConversation) -> Self {
         let waiting = self.pending.as_ref().map(PendingPrompt::moved);
         let (launches, pending) = match own {
-            OwnConversation::Last { current, earlier } => (
-                Launches::Continuing {
+            OwnConversation::Last { current, earlier } => {
+                let launches = Launches::Continuing {
                     current: current.clone(),
                     earlier: earlier.clone(),
-                },
-                waiting,
-            ),
-            OwnConversation::NotYet | OwnConversation::Unrecorded { .. } => {
-                let waiting = waiting.map(|pending| pending.prompt);
-                let prompt = match (self.task.clone(), waiting) {
-                    (Some(task), Some(waiting)) if waiting != task => Some(task.then(&waiting)),
-                    (Some(task), _) => Some(task),
-                    (None, waiting) => waiting,
                 };
-                let pending = prompt.map(|prompt| PendingPrompt {
-                    prompt,
+                (launches, waiting)
+            }
+            OwnConversation::NotYet | OwnConversation::Unrecorded { .. } => {
+                let pending = self.with_its_task(waiting).map(|pending| PendingPrompt {
                     since: by.since,
-                    opening: Some(Opening::Moved),
+                    ..pending
                 });
                 (Launches::Never, pending)
             }
@@ -2442,8 +2583,31 @@ impl AgentRecord {
             moved: Some(Side::Arrived(by.clone())),
             home: None,
             model: None,
+            came_from: self.came_from.clone(),
         }
         .at_home(by.to.path())
+    }
+
+    /// `waiting` behind the whole task. One that a conversation the agent can go
+    /// back to has is only handed over, so it isn't sent there again.
+    fn with_its_task(&self, waiting: Option<PendingPrompt>) -> Option<PendingPrompt> {
+        let handover = waiting.as_ref().and_then(PendingPrompt::handover).cloned();
+        let typed = waiting.and_then(PendingPrompt::carried).map(|p| p.prompt());
+        let task = self
+            .task
+            .clone()
+            .filter(|task| Some(task) != typed.as_ref());
+        let after = |first: Option<Prompt>, then: Option<Prompt>| match (first, then) {
+            (Some(first), Some(then)) => Some(first.then(&then)),
+            (first, then) => first.or(then),
+        };
+        if handover.is_none() && self.way_back().is_none() {
+            return after(task, typed).map(PendingPrompt::unseen);
+        }
+        match after(task, handover) {
+            Some(handover) => Some(PendingPrompt::handed_over(handover, typed)),
+            None => typed.map(PendingPrompt::unseen),
+        }
     }
 
     /// The record of an agent with no repo that was started to do `task`.
@@ -2466,26 +2630,34 @@ impl AgentRecord {
 
     /// This agent's record for another launch. A new prompt replaces the
     /// pending one, with the intro and inheritance that one has while it is still
-    /// pending, and joins one that was moved. Without one the pending prompt
-    /// stays.
+    /// pending, and joins one that was moved, switched or handed over. Without
+    /// one the pending prompt stays.
     #[must_use]
     pub fn relaunched(self, prompt: Option<Prompt>) -> Self {
         let Some(prompt) = prompt else {
             return self;
         };
-        let waiting = self.pending.as_ref().map(|p| (p, p.opening.clone()));
-        let pending = match waiting {
-            Some((_, Some(Opening::Intro | Opening::Task))) => {
-                PendingPrompt::opening(self.intro(), Some(&prompt), None)
+        let pending = match self.pending.as_ref().map(|pending| pending.says.clone()) {
+            Some(Says::HandedOver(HandedOver { handover, typed })) => {
+                let typed = match typed {
+                    Some(typed) => typed.then(&prompt),
+                    None => prompt,
+                };
+                PendingPrompt::handed_over(handover, Some(typed))
             }
-            Some((_, Some(Opening::Continuing(inheritance)))) => {
-                PendingPrompt::opening(self.intro(), Some(&prompt), Some(inheritance))
-            }
-            Some((moved, Some(Opening::Moved))) => PendingPrompt {
-                opening: Some(Opening::Moved),
-                ..PendingPrompt::now(moved.prompt.clone().then(&prompt))
+            Some(Says::Prompt {
+                prompt: waiting,
+                opening: Some(opening),
+            }) => match opening {
+                Opening::Intro | Opening::Task => {
+                    PendingPrompt::opening(self.intro(), Some(&prompt), None)
+                }
+                Opening::Continuing(inheritance) => {
+                    PendingPrompt::opening(self.intro(), Some(&prompt), Some(inheritance))
+                }
+                Opening::Moved => PendingPrompt::unseen(waiting.then(&prompt)),
             },
-            Some((_, None)) | None => PendingPrompt::now(prompt),
+            Some(Says::Prompt { opening: None, .. }) | None => PendingPrompt::now(prompt),
         };
         Self {
             pending: Some(pending),
@@ -2507,9 +2679,86 @@ impl AgentRecord {
         self
     }
 
-    pub(crate) fn with_task(mut self, task: Option<Prompt>) -> Self {
-        self.task = task;
-        self
+    /// The record of this agent with another harness, which is told what is
+    /// `handed` over, then what the user typed that still waits here. Only with
+    /// nothing to tell it does it go on in one that it finds. `own` is the
+    /// conversation it leaves, unless it has done nothing in that.
+    pub(crate) fn switched(
+        self,
+        harness: HarnessId,
+        handed: Option<Prompt>,
+        own: &OwnConversation,
+    ) -> Self {
+        let carried = self.pending.and_then(PendingPrompt::carried);
+        let pending = match handed {
+            Some(handed) => {
+                let typed = carried.map(|carried| carried.prompt());
+                Some(PendingPrompt::handed_over(handed, typed))
+            }
+            None => carried,
+        };
+        let came_from = self
+            .came_from
+            .unwrap_or_else(|| CameFrom::leaving(self.harness, own));
+        let switched = Self {
+            pending,
+            task: self.task,
+            came_from: Some(came_from),
+            ..Self::new(harness, None).resume_latest()
+        };
+        Self {
+            launches: switched.launches().clone(),
+            ..switched
+        }
+    }
+
+    /// The record of this agent back with `harness`, in the conversation it left
+    /// by a switch, with only what the user typed since.
+    pub(crate) fn switched_back(&self, harness: &HarnessId) -> Option<Self> {
+        let (left, own) = self.way_back()?;
+        let launches = match own {
+            OwnConversation::Last { current, earlier } if left == harness => {
+                Launches::Continuing { current, earlier }
+            }
+            OwnConversation::Last { .. }
+            | OwnConversation::NotYet
+            | OwnConversation::Unrecorded { .. } => return None,
+        };
+        Some(Self {
+            pending: self.pending.clone().and_then(PendingPrompt::carried),
+            launches,
+            task: self.task.clone(),
+            ..Self::new(harness.clone(), None)
+        })
+    }
+
+    /// The conversation it left by a switch, and the harness it had that with,
+    /// while it isn't known to have done anything since.
+    pub(crate) fn way_back(&self) -> Option<(&HarnessId, OwnConversation)> {
+        match self.came_from.as_ref()? {
+            CameFrom::Unknown => None,
+            CameFrom::Conversation {
+                harness,
+                current,
+                earlier,
+            } => {
+                let own = OwnConversation::Last {
+                    current: current.clone(),
+                    earlier: earlier.clone(),
+                };
+                Some((harness, own))
+            }
+        }
+    }
+
+    /// Whether what waits, if anything does, was there before its harness was
+    /// first launched for this agent.
+    pub(crate) fn is_new_to_its_harness(&self) -> bool {
+        self.came_from.is_some()
+    }
+
+    pub(crate) fn handover(&self) -> Option<&Prompt> {
+        self.pending.as_ref()?.handover()
     }
 
     pub fn model(&self) -> Option<&crate::names::ModelName> {
@@ -2537,8 +2786,13 @@ impl AgentRecord {
         self
     }
 
+    /// What waits is never sent into a conversation that was only found, so an
+    /// agent that would resume one starts a new one while a prompt waits.
     pub fn launches(&self) -> &Launches {
-        &self.launches
+        match (&self.launches, &self.pending) {
+            (Launches::ResumeLatest, Some(_)) => &Launches::Never,
+            (launches, _) => launches,
+        }
     }
 
     pub fn harness(&self) -> &HarnessId {
@@ -2560,9 +2814,11 @@ impl AgentRecord {
         self
     }
 
-    /// The agent has seen its pending prompt, so it's no longer sent.
+    /// The agent has seen its pending prompt, so it's no longer sent and there
+    /// is no way back from what it did with it.
     pub fn acknowledge(&mut self, _: Seen) {
         self.pending = None;
+        self.came_from = None;
     }
 }
 
@@ -2941,7 +3197,7 @@ mod tests {
             AgentRecord::with_no_repo(harness.clone(), prompt.clone()),
             AgentRecord::in_new_worktree(harness, None).relaunched(Some(prompt)),
         ] {
-            let sent = &record.pending().expect("waits").prompt;
+            let sent = record.pending().expect("waits").prompt();
             assert_ne!(sent.as_str(), task);
             assert_eq!(String::from(UsersWords::from(sent.as_str())), task);
         }

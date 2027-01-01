@@ -264,7 +264,7 @@ fn new_agents_get_a_worktree_a_record_and_a_bootstrap_for_launch() {
         record
             .pending()
             .expect("succeeds")
-            .prompt
+            .prompt()
             .as_str()
             .ends_with("fix ci")
     );
@@ -287,7 +287,7 @@ fn stored(w: &World) -> AgentRecord {
 }
 
 fn pending_text(record: &AgentRecord) -> Option<String> {
-    record.pending().map(|p| p.prompt.as_str().to_owned())
+    record.pending().map(|p| p.prompt().to_string())
 }
 
 fn start_fix(w: &World, at: &Startable, task: Option<&str>) -> Result<Launch> {
@@ -389,6 +389,7 @@ fn a_new_worktrees_intro_goes_before_every_prompt_until_the_agent_has_seen_it() 
     assert!(sent.ends_with("second"), "{sent}");
     assert!(!sent.contains("first"), "{sent}");
 
+    exec_fix(&w);
     w.harnesses.0.active.store(true, Ordering::SeqCst);
     kill_fix(&w);
     create_fix(&w, Some("third")).expect("starts");
@@ -401,11 +402,11 @@ fn a_first_start_whose_session_cant_be_created_leaves_only_the_intro_pending() {
     create_fails(&w, true);
     assert!(create_fix(&w, Some("withdrawn")).is_err());
     let left = stored(&w).pending().cloned().expect("the intro");
-    assert!(left.prompt.as_str().contains("git checkout -b"));
+    assert!(left.prompt().as_str().contains("git checkout -b"));
     assert!(!left.has_a_task(), "{left:?}");
     create_fails(&w, false);
     let launch = create_fix(&w, None).expect("starts");
-    assert_eq!(launched_with(&w).as_deref(), Some(left.prompt.as_str()));
+    assert_eq!(launched_with(&w).as_deref(), Some(left.prompt().as_str()));
     assert_eq!(launch.delivery, Delivery::None);
 }
 
@@ -462,7 +463,10 @@ fn a_start_that_cannot_mark_its_launch_withdraws_its_prompt_and_creates_nothing(
 fn a_launch_leaves_a_record_replaced_before_it_could_acknowledge_the_prompt() {
     let w = World::new();
     w.records("fix");
-    let pending = stored(&w).relaunched(Some(prompt("seen")));
+    let pending = stored(&w)
+        .relaunched(Some(prompt("seen")))
+        .launched_into(TranscriptRef::new("/t/fix"));
+    *w.harnesses.0.opens.lock().expect("lock") = Some(TranscriptRef::new("/t/next"));
     w.store
         .records
         .lock()
@@ -475,7 +479,7 @@ fn a_launch_leaves_a_record_replaced_before_it_could_acknowledge_the_prompt() {
     assert_eq!(pending_text(&stored(&w)).as_deref(), Some("winner"));
     assert_eq!(
         *stored(&w).launches(),
-        Launches::Into(TranscriptRef::new("/t/fix-1"))
+        Launches::Into(TranscriptRef::new("/t/next"))
     );
 }
 
@@ -729,7 +733,7 @@ fn restarting_with_a_prompt_replaces_the_pending_one() {
         record
             .pending()
             .expect("pending")
-            .prompt
+            .prompt()
             .as_str()
             .ends_with("second")
     );
@@ -2540,6 +2544,7 @@ mod own_record;
 mod removal;
 mod restart;
 mod start_no_repo;
+mod switching;
 mod taken;
 
 fn branches(names: &[&str]) -> BTreeSet<BranchName> {
@@ -2681,228 +2686,6 @@ fn a_missing_harness_is_named_with_where_it_was_looked_for() {
         missing("/opt/claude"),
         "claude isn't installed: /opt/claude isn't a program that can be run"
     );
-}
-
-#[test]
-fn switching_a_repo_session_harness_stops_live_replaces_record_and_checks_target_first() {
-    let w = World::new();
-    let other_id: HarnessId = "other".parse().expect("id");
-    let other = crate::testing::FakeHarness::default().with_id(other_id.clone());
-
-    let name = session("api");
-    let cwd = w.vcs.root.path().to_path_buf();
-    w.add_session(
-        "api",
-        SessionStatus::Live {
-            cwd: Some(cwd.clone()),
-        },
-    );
-    let old_record = AgentRecord::new(w.harness().id().clone(), None)
-        .at_home(&cwd)
-        .launched_into(TranscriptRef::new("/t/old.jsonl"));
-    assert_eq!(
-        w.store
-            .replace_record(&name, None, &old_record)
-            .expect("stores old"),
-        crate::ports::Replaced::Done
-    );
-
-    open_repo_with(w.svc(), &w.vcs.root, w.harness(), RepoSwitch::Switch).expect("joins");
-    assert_eq!(w.host.killed(), Vec::<SessionName>::new());
-
-    other.missing.store(true, Ordering::SeqCst);
-    assert!(not_installed(&open_repo_with(
-        w.svc(),
-        &w.vcs.root,
-        &other,
-        RepoSwitch::Switch
-    )));
-    assert_eq!(w.host.killed(), Vec::<SessionName>::new());
-    assert_eq!(
-        w.store
-            .record(&name)
-            .expect("reads")
-            .expect("some")
-            .harness(),
-        w.harness().id()
-    );
-
-    other.missing.store(false, Ordering::SeqCst);
-    let mut own_svc = w.svc();
-    own_svc.own = Some(&name);
-    assert!(matches!(
-        open_repo_with(own_svc, &w.vcs.root, &other, RepoSwitch::Switch),
-        Err(Error::OwnSession(n)) if n == name
-    ));
-
-    open_repo_with(w.svc(), &w.vcs.root, &other, RepoSwitch::Switch).expect("switches");
-    assert_eq!(w.host.killed(), vec![name.clone()]);
-    let updated = w.store.record(&name).expect("reads").expect("some");
-    assert_eq!(updated.harness(), &other_id);
-    assert_eq!(updated.launches(), &Launches::ResumeLatest);
-    // Even with the old harness's activity still in the store, OwnConversation::of
-    // ignores it and asks the new harness for its newest unclaimed conversation.
-    w.store
-        .report(
-            &name,
-            Reported::main(MainEvent::Started)
-                .at_transcript(Some(TranscriptRef::new("/t/old.jsonl"))),
-        )
-        .expect("reports");
-    assert!(matches!(
-        crate::conversation::OwnConversation::of(&w.store, &name).expect("own"),
-        crate::conversation::OwnConversation::Unrecorded { .. }
-    ));
-}
-
-#[test]
-fn switching_an_idle_repo_with_an_existing_record_replaces_its_harness() {
-    let w = World::new();
-    let other_id: HarnessId = "other".parse().expect("id");
-    let other = crate::testing::FakeHarness::default().with_id(other_id.clone());
-
-    let name = session("api");
-    let cwd = w.vcs.root.path().to_path_buf();
-    let old_record = AgentRecord::new(w.harness().id().clone(), None).at_home(&cwd);
-    assert_eq!(
-        w.store
-            .replace_record(&name, None, &old_record)
-            .expect("stores old"),
-        crate::ports::Replaced::Done
-    );
-
-    open_repo_with(w.svc(), &w.vcs.root, &other, RepoSwitch::Switch).expect("switches idle");
-    let updated = w.store.record(&name).expect("reads").expect("some");
-    assert_eq!(updated.harness(), &other_id);
-}
-
-#[test]
-fn switching_harnesses_with_conversation_history_hands_off_context_and_starts_fresh() {
-    let w = World::new();
-    let other_id: HarnessId = "other".parse().expect("id");
-    let other = crate::testing::FakeHarness::default().with_id(other_id.clone());
-    let history = crate::ports::ConversationHistory::new(
-        vec![
-            crate::ports::TranscriptTurn {
-                speaker: crate::ports::TranscriptSpeaker::User,
-                text: "refactor auth middleware".into(),
-            },
-            crate::ports::TranscriptTurn {
-                speaker: crate::ports::TranscriptSpeaker::Assistant,
-                text: "I moved token parsing into auth.rs".into(),
-            },
-        ],
-        false,
-    )
-    .expect("history");
-    *w.harnesses.0.conversation.lock().expect("lock") = Some(history);
-
-    let name = session("api");
-    let cwd = w.vcs.root.path().to_path_buf();
-    let old_record = AgentRecord::new(w.harness().id().clone(), None)
-        .at_home(&cwd)
-        .launched_into(TranscriptRef::new("/t/old.jsonl"));
-    assert_eq!(
-        w.store
-            .replace_record(&name, None, &old_record)
-            .expect("stores old"),
-        crate::ports::Replaced::Done
-    );
-
-    open_repo_with(w.svc(), &w.vcs.root, &other, RepoSwitch::Switch).expect("switches");
-    let updated = w.store.record(&name).expect("reads").expect("some");
-    assert_eq!(updated.harness(), &other_id);
-    assert_eq!(updated.launches(), &Launches::Never);
-    let pending = updated.pending().expect("handoff prompt");
-    let text = pending.prompt.as_str();
-    assert!(text.contains("refactor auth middleware"));
-    assert!(text.contains("git status"));
-    assert!(matches!(
-        crate::conversation::OwnConversation::of(&w.store, &name).expect("own"),
-        crate::conversation::OwnConversation::NotYet
-    ));
-}
-
-#[test]
-fn switching_a_no_repo_agent_preserves_its_task_and_supports_fresh_mode() {
-    let w = World::new();
-    let other_id: HarnessId = "other".parse().expect("id");
-    let other = crate::testing::FakeHarness::default().with_id(other_id.clone());
-    let task: Prompt = "investigate logs".parse().expect("task");
-    let history = crate::ports::ConversationHistory::new(
-        vec![crate::ports::TranscriptTurn {
-            speaker: crate::ports::TranscriptSpeaker::User,
-            text: "investigate logs".into(),
-        }],
-        false,
-    )
-    .expect("history");
-    *w.harnesses.0.conversation.lock().expect("lock") = Some(history);
-
-    let folder = w
-        .layout
-        .own_folder("notes".parse().expect("valid agent name"));
-    std::fs::create_dir_all(folder.path()).expect("creates folder");
-    let name = folder.name().session();
-    let old_record =
-        AgentRecord::with_no_repo(w.harness().id().clone(), task.clone()).at_home(folder.path());
-    assert_eq!(
-        w.store
-            .replace_record(&name, None, &old_record)
-            .expect("stores"),
-        crate::ports::Replaced::Done
-    );
-    let hosted =
-        crate::model::HostedFolder::admit(w.host.name_limit(), folder).expect("hosted folder");
-    let at = Startable::from(hosted);
-
-    let preview = handoff_preview(w.svc(), &at).expect("preview");
-    assert_eq!(preview.turns, 1);
-
-    let chosen_model: crate::names::ModelName = "sonnet-4".parse().expect("model");
-    switch_harness(
-        w.svc(),
-        &at,
-        &other,
-        Some(&chosen_model),
-        crate::handoff::SwitchMode::Fresh,
-    )
-    .expect("switches");
-    let updated = w.store.record(&name).expect("reads").expect("some");
-    assert_eq!(updated.harness(), &other_id);
-    assert_eq!(updated.model(), Some(&chosen_model));
-    assert_eq!(updated.task(), Some(&task));
-    assert_eq!(updated.launches(), &Launches::ResumeLatest);
-    assert!(updated.pending().is_none());
-}
-
-#[test]
-fn switching_harnesses_when_conversation_read_fails_still_switches() {
-    let w = World::new();
-    let other_id: HarnessId = "other".parse().expect("id");
-    let other = crate::testing::FakeHarness::default().with_id(other_id.clone());
-    w.harnesses
-        .0
-        .conversation_fails
-        .store(true, Ordering::SeqCst);
-
-    let name = session("api");
-    let cwd = w.vcs.root.path().to_path_buf();
-    let old_record = AgentRecord::new(w.harness().id().clone(), None)
-        .at_home(&cwd)
-        .launched_into(TranscriptRef::new("/t/old.jsonl"));
-    assert_eq!(
-        w.store
-            .replace_record(&name, None, &old_record)
-            .expect("stores old"),
-        crate::ports::Replaced::Done
-    );
-
-    open_repo_with(w.svc(), &w.vcs.root, &other, RepoSwitch::Switch).expect("switches");
-    let updated = w.store.record(&name).expect("reads").expect("some");
-    assert_eq!(updated.harness(), &other_id);
-    assert_eq!(updated.launches(), &Launches::ResumeLatest);
-    assert!(updated.pending().is_none());
 }
 
 #[test]

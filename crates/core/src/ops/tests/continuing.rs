@@ -50,7 +50,7 @@ fn continue_from(w: &World, typed: Option<&str>, from: &Predecessor) -> Result<L
 fn sent(w: &World) -> String {
     let record = w.store.record(&session("fix")).expect("reads");
     let record = record.expect("is stored");
-    record.pending().expect("waits").prompt.to_string()
+    record.pending().expect("waits").prompt().to_string()
 }
 
 fn words(sent: &str) -> String {

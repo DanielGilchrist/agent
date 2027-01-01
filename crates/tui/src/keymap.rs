@@ -1242,7 +1242,7 @@ pub const BINDINGS: &[Binding] = &[
             (s.marked.is_none() && s.can(|a| a.switch_harness) == Avail::Offered)
                 .then_some("switch harness")
         }),
-        "Switch a repo's main checkout session to another harness. Stops the session if live and resumes its latest conversation if one exists.",
+        "Switch the agent to another harness, which stops its session. Asks first if that would interrupt it.",
     ),
     Binding::new(
         &["x", "{actions}"],

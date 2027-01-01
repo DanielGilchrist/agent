@@ -14,7 +14,9 @@ use agent_core::config::{KeyField, SavedEntry};
 use agent_core::discover::{RepoFolder, Searched, SourceKind};
 use agent_core::model::{Checkout, Entry, EntryState, RepoKey, Snapshot, Startable, Unremovable};
 use agent_core::names::{CarriageReturn, InvalidPrompt, Prompt, PullRequest, SessionName, clean};
-use agent_core::ops::{Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed};
+use agent_core::ops::{
+    Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed, SwitchTo,
+};
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
     ActivityDetail, ClientId, Listing, Log, Observation, Probe, ReadTo, TitleRead, TranscriptStamp,
@@ -64,6 +66,7 @@ mod marks;
 mod moving;
 mod no_repo;
 mod restart;
+mod switching;
 
 /// How long the pane shows a finished agent, terminal focused, before it
 /// counts as seen.
@@ -334,6 +337,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
         }
         Msg::RemovalPlanned { ticket, result } => on_removal_planned(m, ticket, result),
         Msg::RestartPlanned { ticket, result } => restart::on_restart_planned(m, ticket, result),
+        Msg::SwitchPlanned { ticket, result } => switching::on_planned(m, ticket, result),
         Msg::FleetPlanned { ticket, result } => restart::on_fleet_planned(m, ticket, result),
         Msg::Restarted { name, finish } => restart::on_restarted(m, &name, finish),
         Msg::Launched { ticket, result } => on_launched(m, ticket, result),
@@ -1580,7 +1584,10 @@ fn on_launched(m: &mut Model, ticket: Ticket, result: Result<Arrived, Cause>) ->
             vec![Effect::Connect { shown, ticket }]
         }
         Err(e) => {
-            m.abandon(ticket);
+            if m.pane.awaiting(ticket).is_some() {
+                m.abandon(ticket);
+                m.schedule_preview();
+            }
             for tracked in m.agents.values_mut() {
                 tracked
                     .starting
@@ -4273,7 +4280,7 @@ fn on_handoff_estimated(
         *estimate = crate::model::HandoffEstimate::Available(preview);
     } else {
         *estimate = crate::model::HandoffEstimate::None;
-        *mode = agent_core::handoff::SwitchMode::Fresh;
+        *mode = agent_core::handoff::SwitchMode::ResumeLatest;
     }
 }
 
@@ -4282,8 +4289,12 @@ fn toggle_switch_mode(target: &mut crate::model::HarnessTarget) {
         && matches!(estimate, crate::model::HandoffEstimate::Available(_))
     {
         *mode = match *mode {
-            agent_core::handoff::SwitchMode::Transfer => agent_core::handoff::SwitchMode::Fresh,
-            agent_core::handoff::SwitchMode::Fresh => agent_core::handoff::SwitchMode::Transfer,
+            agent_core::handoff::SwitchMode::Transfer => {
+                agent_core::handoff::SwitchMode::ResumeLatest
+            }
+            agent_core::handoff::SwitchMode::ResumeLatest => {
+                agent_core::handoff::SwitchMode::Transfer
+            }
         };
     }
 }
@@ -4309,22 +4320,8 @@ fn open_switch_harness(m: &mut Model) -> Vec<Effect> {
         m.info(format!("{} is open in another window", m.called(&name)));
         return Vec::new();
     }
-    if entry.presence() == Some(agent_core::model::Presence::Live)
-        && m.activity(&name).is_some_and(|a| {
-            matches!(
-                a.state,
-                agent_core::activity::State::Working { .. }
-                    | agent_core::activity::State::Delegating
-            ) || a.waiting().is_some()
-        })
-    {
-        m.info(format!(
-            "{} is busy · stop it first before switching",
-            m.called(&name)
-        ));
-        return Vec::new();
-    }
     let current = entry.harness().cloned();
+    let shown = entry.session().cloned().map(Box::new);
     let mut field = crate::model::HarnessField::default();
     if let Some(id) = current.clone() {
         field.choose(id);
@@ -4332,8 +4329,8 @@ fn open_switch_harness(m: &mut Model) -> Vec<Effect> {
     let estimate_ticket = m.ticket();
     m.overlay = Overlay::HarnessPicker(crate::model::HarnessPicker {
         target: crate::model::HarnessTarget::SwitchAgent {
-            name,
             at: Box::new(at.clone()),
+            shown,
             current,
             estimate: crate::model::HandoffEstimate::Checking(estimate_ticket),
             mode: agent_core::handoff::SwitchMode::Transfer,
@@ -4354,8 +4351,8 @@ fn on_choose_model_key(
 ) -> Vec<Effect> {
     if key.code == KeyCode::Enter {
         let crate::model::HarnessTarget::SwitchAgent {
-            ref name,
             ref at,
+            ref shown,
             mode,
             step:
                 crate::model::SwitchStep::ChooseModel {
@@ -4376,29 +4373,12 @@ fn on_choose_model_key(
                 return Vec::new();
             }
         };
-        let name = name.clone();
-        let at = (**at).clone();
-        let target = target.clone();
-        m.overlay = Overlay::None;
-        let label = m.harness_label_of(&target).to_owned();
-        let ticket = m.ticket();
-        start_reached(m, &name, Starting::Asked(ticket));
-        await_client(m, &name, ticket, Landing::Preview);
-        m.follow = Some(Follow::Started {
-            name: Some(name.clone()),
-            ticket,
-        });
-        m.launching.push((ticket, name.clone()));
-        m.info(format!("switching {} to {label}…", m.called(&name)));
-        return vec![Effect::Job(Job::SwitchHarness(
-            crate::worker::SwitchRequest {
-                at,
-                harness: target,
-                model: chosen,
-                mode,
-                ticket,
-            },
-        ))];
+        let to = SwitchTo {
+            harness: target.clone(),
+            model: chosen,
+            mode,
+        };
+        return switching::request(m, (**at).clone(), shown.as_deref().cloned(), to);
     }
 
     if let crate::model::HarnessTarget::SwitchAgent {
@@ -4414,9 +4394,9 @@ fn on_choose_model_key(
                 if matches!(estimate, crate::model::HandoffEstimate::Available(_)) {
                     *mode = match *mode {
                         agent_core::handoff::SwitchMode::Transfer => {
-                            agent_core::handoff::SwitchMode::Fresh
+                            agent_core::handoff::SwitchMode::ResumeLatest
                         }
-                        agent_core::handoff::SwitchMode::Fresh => {
+                        agent_core::handoff::SwitchMode::ResumeLatest => {
                             agent_core::handoff::SwitchMode::Transfer
                         }
                     };
@@ -4456,8 +4436,8 @@ fn confirm_harness_picker(m: &mut Model, mut picker: crate::model::HarnessPicker
             Vec::new()
         }
         crate::model::HarnessTarget::SwitchAgent {
-            name,
             at,
+            shown,
             current,
             estimate,
             mode,
@@ -4466,12 +4446,12 @@ fn confirm_harness_picker(m: &mut Model, mut picker: crate::model::HarnessPicker
             let label = m.harness_label_of(&id).to_owned();
             if current.as_ref() == Some(&id) {
                 m.overlay = Overlay::None;
-                m.info(format!("{} already uses {label}", m.called(&name)));
+                m.info(format!("{} already uses {label}", m.called(&at.name())));
                 return Vec::new();
             }
             picker.target = crate::model::HarnessTarget::SwitchAgent {
-                name,
                 at,
+                shown,
                 current,
                 estimate,
                 mode,
@@ -5271,6 +5251,7 @@ fn on_confirm_key(m: &mut Model, confirm: Confirm, key: &KeyEvent) -> Vec<Effect
         }
         (Confirm::Quit(_), KeyCode::Char('y') | KeyCode::Enter) => vec![Effect::Quit],
         (_, KeyCode::Esc | KeyCode::Char('n' | 'q')) => Vec::new(),
+        (Confirm::Switch(ask), code) => switching::on_key(m, ask, code),
         (confirm @ (Confirm::Restart(_) | Confirm::Restarts(_)), code) => {
             restart::on_restart_key(m, confirm, code)
         }
@@ -12529,5 +12510,6 @@ mod tests {
     mod pull_requests;
     mod restart;
     mod send_edit;
+    mod switching;
     mod titles;
 }

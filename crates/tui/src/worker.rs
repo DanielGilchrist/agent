@@ -17,7 +17,7 @@ use agent_core::model::{Checkout, Group, Removable, Snapshot, Startable};
 use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName};
 use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, Fleet, Kill, Launch, MovePlan, Reached, RemovalPlan,
-    Removed, Restart, RestartApproval, Services, StartFailed,
+    Removed, Restart, RestartApproval, Services, StartFailed, Switch, SwitchApproval, SwitchTo,
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
@@ -125,6 +125,10 @@ pub enum Msg {
     RestartPlanned {
         ticket: Ticket,
         result: Result<RestartApproval, Cause>,
+    },
+    SwitchPlanned {
+        ticket: Ticket,
+        result: Result<SwitchApproval, Cause>,
     },
     FleetPlanned {
         ticket: Ticket,
@@ -344,13 +348,13 @@ pub enum ImageError {
     Failed(Cause),
 }
 
-/// Everything needed to switch an agent's harness off the UI thread.
+/// A switch to another harness that was asked for.
 #[derive(Debug)]
-pub struct SwitchRequest {
+pub struct SwitchAsked {
     pub at: Startable,
-    pub harness: HarnessId,
-    pub model: Option<agent_core::names::ModelName>,
-    pub mode: agent_core::handoff::SwitchMode,
+    /// The session it was shown with.
+    pub shown: Option<SessionInfo>,
+    pub to: SwitchTo,
     pub ticket: Ticket,
 }
 
@@ -401,9 +405,12 @@ pub enum Job {
         at: Startable,
         ticket: Ticket,
     },
-    /// Switch a repo main checkout, worktree, or no-repo folder to a different
-    /// harness.
-    SwitchHarness(SwitchRequest),
+    PlanSwitch(SwitchAsked),
+    /// Give an agent another harness.
+    Switch {
+        go: Switch,
+        ticket: Ticket,
+    },
     /// Probe which registered harnesses are currently installed.
     DetectHarnesses {
         ticket: Ticket,
@@ -472,7 +479,7 @@ impl Job {
             Self::Start { .. }
             | Self::Resurrect { .. }
             | Self::Launch { .. }
-            | Self::SwitchHarness { .. }
+            | Self::Switch { .. }
             | Self::Kill(_)
             | Self::Remove(_)
             | Self::Pin(_)
@@ -481,6 +488,7 @@ impl Job {
             Self::PlanRemoval { .. }
             | Self::PlanMove { .. }
             | Self::PlanRestart { .. }
+            | Self::PlanSwitch(_)
             | Self::PlanRestarts { .. }
             | Self::Select(_)
             | Self::MarkHint(_)
@@ -1851,16 +1859,12 @@ fn run_estimate_handoff(svc: agent_core::ops::Services<'_>, at: &Startable, tick
     }
 }
 
-fn run_switch_harness(
-    svc: agent_core::ops::Services<'_>,
-    req: &SwitchRequest,
-    msgs: &Sender<Msg>,
-) -> Option<Msg> {
-    let result = svc
-        .harness(&req.harness)
-        .and_then(|h| ops::switch_harness(svc, &req.at, h, req.model.as_ref(), req.mode))
-        .map_err(|e| Cause::of(&e));
-    launched(req.ticket, result, msgs)
+fn plan_switch(svc: Services<'_>, asked: SwitchAsked) -> Msg {
+    let shown = ops::Asked::Shown(asked.shown);
+    Msg::SwitchPlanned {
+        ticket: asked.ticket,
+        result: ops::plan_switch(svc, asked.at, shown, asked.to).map_err(|e| Cause::of(&e)),
+    }
 }
 
 /// Runs `job`, returning its reply. An action replies later from its own
@@ -1887,7 +1891,10 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
             return launched(ticket, result, msgs);
         }
         Job::EstimateHandoff { at, ticket } => run_estimate_handoff(svc, &at, ticket),
-        Job::SwitchHarness(req) => return run_switch_harness(svc, &req, msgs),
+        Job::PlanSwitch(asked) => plan_switch(svc, asked),
+        Job::Switch { go, ticket } => {
+            return launched(ticket, ops::switch(svc, go).map_err(err), msgs);
+        }
         Job::Launch {
             launch,
             harness,
@@ -2305,7 +2312,7 @@ mod tests {
         dir: &std::path::Path,
         host: impl agent_core::ports::SessionHost + 'static,
     ) -> (Arc<Backend>, RepoRoot) {
-        use agent_core::testing::{FakeForge, FakeHarness, FakeHarnesses, FakeVcs, MemStore};
+        use agent_core::testing::{FakeForge, FakeHarnesses, FakeVcs, MemStore};
         let root = dir.join("src/api");
         std::fs::create_dir_all(&root).expect("creates");
         let vcs = FakeVcs::new(&root);
@@ -2315,7 +2322,7 @@ mod tests {
             forge: Box::new(FakeForge::default()),
             host: Box::new(host),
             store: Box::new(MemStore::default()),
-            harnesses: Box::new(FakeHarnesses(FakeHarness::default())),
+            harnesses: Box::new(FakeHarnesses::default()),
             config: Box::new(agent_core::testing::MemConfigFile::default()),
             layout: agent_core::paths::Layout::new(dir.join("w")).expect("absolute"),
             exe: "/bin/agent".into(),

@@ -42,6 +42,7 @@ mod lineage;
 mod moving;
 mod restart;
 mod session;
+mod switching;
 mod update;
 
 #[derive(Parser)]
@@ -66,13 +67,17 @@ enum Cmd {
     /// Attach to the session for the repo's main checkout, starting it if needed.
     ///
     /// With `--harness`, switches an existing repo session to that harness and carries over its
-    /// conversation context (or resumes its latest conversation if there is none). Inside an agent worktree, attaches that agent instead, whatever --repo says.
-    /// It waits up to 30 seconds for a harness it starts, and says why if that can't run. With no
-    /// terminal to attach, it then returns
+    /// conversation context (or resumes its latest conversation if there is none). Asks first if
+    /// that would interrupt the session. Inside an agent worktree, attaches that agent instead,
+    /// whatever --repo says. It waits up to 30 seconds for a harness it starts, and says why if
+    /// that can't run. With no terminal to attach, it then returns
     Repo {
         /// The repo (defaults to the one containing the cwd)
         #[arg(long)]
         repo: Option<PathBuf>,
+        /// Interrupt a busy session to switch its harness. Needs `--harness`
+        #[arg(short, long)]
+        force: bool,
         /// Print `headless_session:`, `headless_cwd:` and a `headless_arg:` line per argument of
         /// the command that attaches, instead of attaching
         #[arg(long)]
@@ -579,7 +584,7 @@ fn repo_session(
     repo: Option<PathBuf>,
     frontend: Frontend,
     harness: &dyn Harness,
-    switch: ops::RepoSwitch,
+    opening: Opening,
 ) -> Result<()> {
     if let Some((worktree, WorktreeState::Ready | WorktreeState::Initialising)) =
         svc.layout.enclosing_state(&cwd()?)
@@ -594,7 +599,46 @@ fn repo_session(
         return finish(ops::attach_here(svc, &worktree, harness)?, frontend);
     }
     let repo = repo_arg(svc, repo)?.ok_or(ops::Error::NoRepo)?;
-    finish(ops::open_repo_with(svc, &repo, harness, switch)?, frontend)
+    let launch = match opening {
+        Opening::AsItIs => ops::open_repo(svc, &repo, harness)?,
+        Opening::Switched(on_stops) => {
+            let terminal = match frontend {
+                Frontend::Foreground => restart::Terminal::Attached,
+                Frontend::Headless | Frontend::Detached => restart::Terminal::Absent,
+            };
+            let mut ask = |question: &str| confirmed(question).is_ok_and(|yes| yes);
+            switching::repo(
+                svc,
+                &repo,
+                harness.id().clone(),
+                on_stops,
+                terminal,
+                &mut ask,
+            )?
+        }
+    };
+    finish(launch, frontend)
+}
+
+/// What a repo's session that runs another harness than the one given does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Opening {
+    /// It keeps its own.
+    AsItIs,
+    /// It is switched to that one.
+    Switched(restart::OnStops),
+}
+
+impl Opening {
+    /// Clap's `requires` doesn't see a global argument given before the
+    /// subcommand.
+    fn from_args(harness: Option<&HarnessId>, force: bool) -> Result<Self> {
+        match (harness, force) {
+            (Some(_), _) => Ok(Self::Switched(restart::OnStops::from_flag(force))),
+            (None, false) => Ok(Self::AsItIs),
+            (None, true) => bail!("--force needs --harness"),
+        }
+    }
 }
 
 fn add(svc: Services<'_>, path: Option<PathBuf>) -> Result<()> {
@@ -1693,10 +1737,13 @@ fn run(command: Cmd, requested_harness: Option<&HarnessId>) -> Result<()> {
             run_tui(backend, harness, editor, probe)
         }
         Cmd::Keys { explain } => keys(explain.as_deref()),
-        Cmd::Repo { repo, headless } => {
-            let switch =
-                requested_harness.map_or(ops::RepoSwitch::Keep, |_| ops::RepoSwitch::Switch);
-            repo_session(svc, repo, Frontend::from_flag(headless), harness, switch)
+        Cmd::Repo {
+            repo,
+            force,
+            headless,
+        } => {
+            let opening = Opening::from_args(requested_harness, force)?;
+            repo_session(svc, repo, Frontend::from_flag(headless), harness, opening)
         }
         Cmd::Completions { shell } => {
             print!("{}", completion::script(shell, &grammar()));
@@ -1748,12 +1795,7 @@ fn run(command: Cmd, requested_harness: Option<&HarnessId>) -> Result<()> {
             handed_over,
         } => rm_one(svc, name, handed_over, consent(force)),
         Cmd::Move { agent, to, force } => {
-            let on_stops = if force {
-                restart::OnStops::Force
-            } else {
-                restart::OnStops::Ask
-            };
-            moving::command(svc, agent, &to, on_stops)
+            moving::command(svc, agent, &to, restart::OnStops::from_flag(force))
         }
         Cmd::Restart {
             name,
@@ -1892,6 +1934,22 @@ mod tests {
             "x".repeat(10)
         );
         assert_eq!(read_payload(big.as_bytes(), 1000).expect("reads"), big);
+    }
+
+    #[test]
+    fn repo_takes_force_only_with_a_harness_wherever_that_is_given() {
+        let opening = |args: &str| {
+            let cli = Cli::try_parse_from(args.split(' ')).expect("parses");
+            let Some(Cmd::Repo { force, .. }) = cli.command else {
+                panic!("repo");
+            };
+            Opening::from_args(cli.harness.as_ref(), force).ok()
+        };
+        let forced = Some(Opening::Switched(restart::OnStops::Force));
+        assert_eq!(opening("agent repo --force --harness agy"), forced);
+        assert_eq!(opening("agent --harness agy repo --force"), forced);
+        assert_eq!(opening("agent repo"), Some(Opening::AsItIs));
+        assert_eq!(opening("agent repo --force"), None);
     }
 
     #[test]

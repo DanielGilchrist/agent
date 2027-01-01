@@ -3622,6 +3622,12 @@ mod tests {
         )))
     }
 
+    fn switch_of_a_busy_agent(_: &Model) -> Overlay {
+        let windows = Some(crate::model::Windows::unknown());
+        let ask = crate::fixtures::switch_ask("payroll-fix", windows);
+        Overlay::Confirm(crate::model::Confirm::Switch(ask))
+    }
+
     fn restart_of_the_fleet(_: &Model) -> Overlay {
         let world = agent_core::testing::World::new();
         for who in ["a-1", "a-2", "a-3", "a-4", "a-5", "a-6", "a-7"] {
@@ -3684,6 +3690,17 @@ mod tests {
                 "n/Esc cancel",
             ] {
                 assert!(one.contains(wanted), "{wanted:?} at {size:?}\n{one}");
+            }
+            let switch = screen(switch_of_a_busy_agent);
+            for wanted in [
+                "Switch payroll-fix?",
+                "working",
+                "The activity stops. agy starts.",
+                "its window disconnects",
+                " y switch",
+                "n/Esc cancel",
+            ] {
+                assert!(switch.contains(wanted), "{wanted:?} at {size:?}\n{switch}");
             }
             let all = screen(restart_of_the_fleet);
             for wanted in [
@@ -3973,6 +3990,37 @@ mod tests {
         m.overlay = overlay;
         let terminal = render(&mut m, size);
         screen(&terminal).join("\n")
+    }
+
+    #[test]
+    fn the_harness_picker_says_there_is_something_to_transfer_while_a_handover_waits() {
+        use agent_core::handoff::{HandoffPreview, SwitchMode};
+        for size in SIZES {
+            for (mode, says) in [
+                (SwitchMode::Transfer, "transfer an unsent conversation"),
+                (
+                    SwitchMode::ResumeLatest,
+                    "resume latest (skipping an unsent conversation)",
+                ),
+            ] {
+                let world = agent_core::testing::World::new();
+                let at = world.agent("fix", agent_core::testing::Doing::Idle);
+                let target = crate::model::HarnessTarget::SwitchAgent {
+                    at: Box::new(at),
+                    shown: None,
+                    current: None,
+                    estimate: crate::model::HandoffEstimate::Available(HandoffPreview::Waiting),
+                    mode,
+                    step: crate::model::SwitchStep::ChooseHarness,
+                };
+                let picker = crate::model::HarnessPicker {
+                    target,
+                    field: crate::model::HarnessField::default(),
+                };
+                let shown = screen_of(Overlay::HarnessPicker(picker), size);
+                assert!(shown.contains(says), "{says:?} at {size:?}\n{shown}");
+            }
+        }
     }
 
     #[test]
@@ -4490,7 +4538,7 @@ mod tests {
         let palette = SENTINEL;
         let ours = [1, 2, 3, 4, 5].map(|n| Some(Color::Rgb(n, n, n)));
         for size in SIZES {
-            let cases: [Surface; 19] = [
+            let cases: [Surface; 20] = [
                 (Focused::Agents, |_| Overlay::None),
                 (Focused::Agents, |_| {
                     removal_box(&stats_world(&["a", "site/b"], &[("site", work(1, 1))]))
@@ -4506,6 +4554,7 @@ mod tests {
                 }),
                 (Focused::Agents, checkout_of_a_link_to_another_repo),
                 (Focused::Agents, restart_of_a_busy_agent),
+                (Focused::Agents, switch_of_a_busy_agent),
                 (Focused::Agents, restart_of_the_fleet),
                 (Focused::Agents, restart_of_an_idle_agent_with_commands),
                 (command_row_of_a_delegating_agent(), |_| Overlay::None),
@@ -4847,6 +4896,10 @@ mod tests {
                 (Says::Title, Overlay::Confirm(restart))
             }
             Confirm::Restart(_) => {
+                let ask = crate::fixtures::switch_ask(UNSAID, None);
+                (Says::Title, Overlay::Confirm(Confirm::Switch(ask)))
+            }
+            Confirm::Switch(_) => {
                 let ask = FleetAsk {
                     fleet: crate::fixtures::restart_fleet(&unsaid_world(Doing::Working)),
                     elsewhere: 0,
@@ -4910,7 +4963,8 @@ mod tests {
                 planning: asked, ..
             } => match asked {
                 Planning::Removal(_) => (Says::Title, planning(m, Planning::Restart(name(UNSAID)))),
-                Planning::Restart(_) => (Says::Nothing, planning(m, Planning::Restarts)),
+                Planning::Restart(_) => (Says::Title, planning(m, Planning::Switch(name(UNSAID)))),
+                Planning::Switch(_) => (Says::Nothing, planning(m, Planning::Restarts)),
                 Planning::Restarts => {
                     let kill = Confirm::Kill(running_in(m, UNSAID));
                     (Says::Title, Overlay::Confirm(kill))

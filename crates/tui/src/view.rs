@@ -41,8 +41,8 @@ use crate::model::{
     FirstField, FleetAsk, Focus, FormKind, HelpState, Launchable, Load, Mention, Model, NameCheck,
     NameSource, NamingState, NewAgent, OfferEffect, Overlay, Pane, Peek, Phase, Planning, PrBranch,
     Proposal, Pulse, Reach, Recipient, RepoInput, RepoRows, RestartAsk, Screen, StatusKind,
-    Submission, TITLE_MENTIONED, Tab, Unsent, View, Waiting, Watch, WatchView, Windows, WorkRoom,
-    elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars,
+    Submission, SwitchAsk, TITLE_MENTIONED, Tab, Unsent, View, Waiting, Watch, WatchView, Windows,
+    WorkRoom, elsewhere_banner, elsewhere_note, fuzzy_match, invalid_chars,
 };
 use crate::palette::Palette;
 use crate::picker::{Adding, At, Is, QUIET, RepoPicker, Unusable, count_of};
@@ -1916,6 +1916,7 @@ fn harness_line(m: &Model, form: &NewAgent, fields: &Fields, inner: usize) -> Li
 }
 
 fn handoff_context_line(target: &crate::model::HarnessTarget) -> (Option<Line<'static>>, bool) {
+    use agent_core::handoff::{HandoffPreview, SwitchMode};
     let crate::model::HarnessTarget::SwitchAgent { estimate, mode, .. } = target else {
         return (None, false);
     };
@@ -1928,18 +1929,30 @@ fn handoff_context_line(target: &crate::model::HarnessTarget) -> (Option<Line<'s
             false,
         ),
         crate::model::HandoffEstimate::Available(preview) => {
-            let tokens = agent_core::handoff::format_tokens(preview.approx_tokens);
-            let partial = if preview.truncated { " partial" } else { "" };
+            let (transfers, skips) = match preview {
+                HandoffPreview::Read {
+                    approx_tokens,
+                    turns,
+                    from_label,
+                    truncated,
+                } => {
+                    let tokens = agent_core::handoff::format_tokens(*approx_tokens);
+                    let partial = if *truncated { " partial" } else { "" };
+                    let from = format!("{tokens} ({turns} turns{partial}) from {from_label}");
+                    (from, tokens)
+                }
+                HandoffPreview::Waiting => {
+                    let waits = "an unsent conversation";
+                    (waits.to_owned(), waits.to_owned())
+                }
+            };
             let line = match mode {
-                agent_core::handoff::SwitchMode::Transfer => Line::from(vec![
+                SwitchMode::Transfer => Line::from(vec![
                     Span::styled("transfer ", accent()),
-                    Span::raw(format!(
-                        "{tokens} ({} turns{partial}) from {}",
-                        preview.turns, preview.from_label
-                    )),
+                    Span::raw(transfers),
                 ]),
-                agent_core::handoff::SwitchMode::Fresh => {
-                    Line::styled(format!("fresh session (skipping {tokens})"), dim())
+                SwitchMode::ResumeLatest => {
+                    Line::styled(format!("resume latest (skipping {skips})"), dim())
                 }
             };
             (Some(line), true)
@@ -2758,6 +2771,7 @@ fn confirm_card(m: &Model, confirm: &Confirm, space: CardRoom) -> ConfirmCard {
             warn,
         ),
         Confirm::Restart(ask) => restart_card(m, ask, now),
+        Confirm::Switch(ask) => switch_card(m, ask, now),
         Confirm::Restarts(ask) => restarts_card(m, ask, now, room),
         Confirm::MarkedKills(bulk) => marked_kills_card(m, bulk, room),
         Confirm::MarkedRemovals(bulk) => marked_removals_card(m, bulk, space),
@@ -2877,7 +2891,62 @@ fn disconnects(windows: &Windows) -> Line<'static> {
 
 fn restart_card(m: &Model, ask: &RestartAsk, now: SystemTime) -> Card {
     let plan = ask.plan();
-    let stops = ask.stops();
+    let harness = plan.label();
+    let interruption = Interruption {
+        key: "y/⏎",
+        verb: "restart",
+        heading: "Restart ",
+        stopping: "The activity stops. The conversation resumes.".to_string(),
+        idle: format!("Restarts {harness}. The conversation resumes."),
+    };
+    interrupting_card(
+        m.called(&plan.name()),
+        interruption,
+        ask.stops(),
+        ask.windows.as_ref(),
+        now,
+    )
+}
+
+fn switch_card(m: &Model, ask: &SwitchAsk, now: SystemTime) -> Card {
+    let harness = m.harness_label_of(ask.switch().harness());
+    let interruption = Interruption {
+        key: match ask {
+            SwitchAsk::Stops(..) => "y",
+            SwitchAsk::Disconnects(..) => "y/⏎",
+        },
+        verb: "switch",
+        heading: "Switch ",
+        stopping: format!("The activity stops. {harness} starts."),
+        idle: format!("Switches to {harness}."),
+    };
+    interrupting_card(
+        m.called(&ask.switch().name()),
+        interruption,
+        ask.stops(),
+        ask.windows(),
+        now,
+    )
+}
+
+/// How the box about stopping an agent to start it again words it.
+struct Interruption {
+    key: &'static str,
+    verb: &'static str,
+    heading: &'static str,
+    /// What happens to an agent that is doing something.
+    stopping: String,
+    /// What happens to one that isn't.
+    idle: String,
+}
+
+fn interrupting_card(
+    called: Mention,
+    says: Interruption,
+    stops: Option<&Stops>,
+    windows: Option<&Windows>,
+    now: SystemTime,
+) -> Card {
     let mut body = Vec::new();
     match stops.and_then(|stops| Some((stops, stops.activity()?))) {
         Some((stops, interrupts)) => {
@@ -2885,22 +2954,19 @@ fn restart_card(m: &Model, ask: &RestartAsk, now: SystemTime) -> Card {
                 interrupt_glyph(stops, now),
                 Span::raw(format!(" {}", interrupts.label())),
             ]));
-            body.push(Line::raw("The activity stops. The conversation resumes."));
+            body.push(Line::raw(says.stopping));
         }
-        None => body.push(Line::raw(format!(
-            "Restarts {}. The conversation resumes.",
-            plan.label()
-        ))),
+        None => body.push(Line::raw(says.idle)),
     }
     if let Some(commands) = stops.and_then(Stops::commands) {
         body.extend(may_stop_lines(commands));
     }
-    body.extend(ask.windows.as_ref().map(disconnects));
-    let keys = [go_ahead("y/⏎", "restart"), hints(&[("n/Esc", "cancel")])].concat();
+    body.extend(windows.map(disconnects));
+    let keys = [go_ahead(says.key, says.verb), hints(&[("n/Esc", "cancel")])].concat();
     (
         Heading::Agent {
-            before: "Restart ".to_string(),
-            called: m.called(&plan.name()),
+            before: says.heading.to_string(),
+            called,
             after: After::Question,
         },
         body,
@@ -3696,6 +3762,7 @@ fn checking_title(m: &Model, planning: &Planning) -> Heading {
     match planning {
         Planning::Removal(name) => Heading::about("Remove", m.called(name)),
         Planning::Restart(name) => Heading::about("Restart", m.called(name)),
+        Planning::Switch(name) => Heading::about("Switch", m.called(name)),
         Planning::Restarts => Heading::Plain(says("Restart every agent").into_owned()),
     }
 }

@@ -225,6 +225,8 @@ sandbox = false
 auto = false
 ```
 
+Press `H` in the TUI to move an agent to another harness and hand over its conversation. If the agent is working, it asks first.
+
 | | |
 |---|---|
 | `default` | Default harness for new agents (`claude`, `agy`, `opencode` or `grok`). Switch per agent in the TUI form or with `--harness` |
