@@ -2,7 +2,8 @@ name: Nightly
 
 on:
   schedule:
-    - cron: "0 15 * * *"
+    # Due at 15:00 UTC, and tried again each hour until one is published.
+    - cron: "0 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -23,7 +24,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     outputs:
-      since: ${{ steps.compare.outputs.since }}
+      ready: ${{ steps.ci.outputs.passed }}
       platforms: ${{ steps.compare.outputs.platforms }}
     steps:
       - uses: actions/checkout@v4
@@ -31,17 +32,23 @@ jobs:
           fetch-depth: 0
       - id: compare
         name: Compare main with the last nightly
+        env:
+          WHEN: ${{ github.event_name == 'schedule' && 'daily' || 'anytime' }}
         run: |
           echo "platforms=$(jq -c . .github/platforms.json)" >> "$GITHUB_OUTPUT"
-          last="$(gh release view nightly --json body --jq .body | grep -oE '[0-9a-f]{40}' || true)"
-          if [ "$last" != "$GITHUB_SHA" ]; then
-            echo "since=true" >> "$GITHUB_OUTPUT"
+          echo "due=$(.github/scripts/nightly-due.sh "$GITHUB_SHA" "$WHEN")" | tee -a "$GITHUB_OUTPUT"
+      # CI reports its own failure, so a red main doesn't fail this every hour.
+      - id: ci
+        if: steps.compare.outputs.due == 'true'
+        run: |
+          if .github/scripts/ci-passed.sh "$GITHUB_SHA"; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::no nightly was built, since CI didn't pass on $GITHUB_SHA"
           fi
-      - if: steps.compare.outputs.since == 'true'
-        run: .github/scripts/ci-passed.sh "$GITHUB_SHA"
   build:
     needs: changed
-    if: needs.changed.outputs.since == 'true'
+    if: needs.changed.outputs.ready == 'true'
     uses: ./.github/workflows/build.yml
     with:
       channel: nightly
@@ -66,7 +73,7 @@ jobs:
       - name: Replace the files of the nightly release
         run: |
           # Publishes once every file is up, so a failure leaves a draft and
-          # the next night tries again.
+          # the next run tries again.
           if gh release view nightly >/dev/null 2>&1; then
             gh release edit nightly --draft
             gh release upload nightly dist/* --clobber
@@ -74,4 +81,4 @@ jobs:
             gh release create nightly dist/* --draft --prerelease --target "$GITHUB_SHA" --title Nightly
           fi
           gh release edit nightly --draft=false --prerelease \
-            --notes "The newest build of main that passed its tests, replaced each night. Built from $GITHUB_SHA."
+            --notes "Built from $GITHUB_SHA."
