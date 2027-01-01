@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_core::activity::{
-    About, AgentId, CommandListing, Common, Current, Input, MainEvent, Reported, SubagentEvent,
-    Talk, TaskId, ToolId, TranscriptRef,
+    About, AgentId, Common, Current, Input, MainEvent, Reported, SubagentEvent, Talk, TaskId,
+    ToolId, TranscriptRef,
 };
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, Prompt};
@@ -21,7 +21,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::settings::{Word, expand_dirs};
-use crate::shared::{SafeId, bracketed_paste, clip, db_read_to};
+use crate::shared::{
+    NonEmpty, SafeId, bracketed_paste, clip, db_read_to, failure, finished, hook_command,
+    lost_note, permission_question, reported, stopped, text_arg, write_scratch_file,
+    write_users_file,
+};
 use crate::{LONG, SNIPPET};
 
 mod transcript;
@@ -264,9 +268,9 @@ impl Grok {
 
     fn write_hooks_dir(scratch: &Path, report: &Path, session: &str) -> io::Result<PathBuf> {
         let dir = scratch.join(HOOK_DIR_NAME);
-        fs::create_dir_all(&dir)?;
         let filename = format!("{}.json", agent_core::command::installed());
-        write_atomic(&dir.join(filename), hooks_json(report, session).as_bytes())?;
+        let hooks = hooks_json(report, session);
+        write_scratch_file(scratch, HOOK_DIR_NAME, &filename, hooks.as_bytes())?;
         Ok(dir)
     }
 
@@ -320,7 +324,7 @@ impl Grok {
             changed = true;
         }
         if changed {
-            write_atomic(
+            write_users_file(
                 &path,
                 toml::to_string(&table)
                     .map_err(io::Error::other)?
@@ -358,7 +362,7 @@ impl Grok {
         if !next.is_empty() {
             next.push('\n');
         }
-        write_atomic(&path, next.as_bytes())
+        write_users_file(&path, next.as_bytes())
     }
 
     fn apply_settings(
@@ -430,27 +434,14 @@ fn session_id_of(path: &Path) -> Option<SafeId> {
     SafeId::parse(id)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(".{}.tmp", Uuid::new_v4()));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
-}
-
 fn new_session_id() -> SafeId {
     SafeId::parse(&Uuid::new_v4().hyphenated().to_string()).expect("valid session id")
 }
 
 fn hooks_json(report: &Path, session: &str) -> String {
-    let report_text = report.to_string_lossy();
-    let report = shell_words::quote(&report_text);
-    let session = shell_words::quote(session);
-    let command = format!("{report} event {session} >/dev/null 2>&1; printf '{{}}'");
     let handler = json!({
         "type": "command",
-        "command": command,
+        "command": hook_command(report, session),
         "timeout": 10,
     });
     let mut hooks = serde_json::Map::new();
@@ -480,10 +471,7 @@ fn tool_target(tool: &str, input: Option<&Value>) -> Option<String> {
             "target_file",
         ],
     };
-    keys.iter()
-        .find_map(|key| input.get(*key).and_then(Value::as_str))
-        .filter(|text| !text.trim().is_empty())
-        .map(|text| clip(text, SNIPPET))
+    text_arg(input.as_object(), keys, SNIPPET)
 }
 
 fn first_question(input: Option<&Value>) -> Option<String> {
@@ -505,19 +493,6 @@ fn first_question(input: Option<&Value>) -> Option<String> {
                 .and_then(Value::as_str)
         })
         .map(|question| clip(question, SNIPPET))
-}
-
-fn permission_question(tool: &str, input: Option<&Value>, message: Option<&str>) -> String {
-    if let Some(msg) = message.map(str::trim).filter(|text| !text.is_empty()) {
-        return clip(msg, SNIPPET);
-    }
-    let resources = permission_resources(input);
-    match resources.as_slice() {
-        [first] => clip(&format!("{tool} {first}"), SNIPPET),
-        [first, rest @ ..] => clip(&format!("{tool} {first} (+{} more)", rest.len()), SNIPPET),
-        [] if !tool.is_empty() => clip(tool, SNIPPET),
-        [] => "permission requested".into(),
-    }
 }
 
 fn permission_resources(input: Option<&Value>) -> Vec<String> {
@@ -569,15 +544,6 @@ fn belongs_to_known(event: &RawEvent, known: &BTreeSet<String>) -> bool {
         .is_some_and(|id| known.contains(id.as_str()))
 }
 
-fn subagent_of(event: &RawEvent) -> Option<AgentId> {
-    event
-        .agent_id
-        .as_deref()
-        .or(event.subagent_id.as_deref())
-        .filter(|id| !id.is_empty())
-        .map(|id| AgentId::new(id.to_owned()))
-}
-
 fn grok_event(payload: &str, known: &[&TranscriptRef]) -> Option<(SafeId, Reported)> {
     let event = RawEvent::parse(payload)?;
     let known = known_ids(known);
@@ -594,7 +560,7 @@ fn grok_event(payload: &str, known: &[&TranscriptRef]) -> Option<(SafeId, Report
                 .as_deref()
                 .and_then(|path| session_id_of(Path::new(path)))
         })?;
-    let subagent = subagent_of(&event);
+    let subagent = event.agent_id.clone().map(AgentId::new);
     let reported = convert_event(&event, subagent)?;
     Some((session, reported))
 }
@@ -627,25 +593,23 @@ fn convert_event(event: &RawEvent, subagent: Option<AgentId>) -> Option<Reported
         }
         "PreToolUse" => pre_tool_use(event, subagent),
         "PostToolUse" | "PostToolUseFailure" => {
-            let id = event.tool_use_id.as_deref().filter(|id| !id.is_empty())?;
-            Some(route_common(
+            let id = event.tool_use_id.clone()?;
+            Some(reported(
                 subagent,
                 Common::ToolFinished {
-                    id: ToolId::new(id.to_owned()),
+                    id: ToolId::new(id),
                 },
             ))
         }
-        "PermissionDenied" => Some(
-            match event.tool_use_id.as_deref().filter(|id| !id.is_empty()) {
-                Some(id) => route_common(
-                    subagent,
-                    Common::ToolFinished {
-                        id: ToolId::new(id.to_owned()),
-                    },
-                ),
-                None => route_common(subagent, Common::Declined),
-            },
-        ),
+        "PermissionDenied" => Some(match event.tool_use_id.clone() {
+            Some(id) => reported(
+                subagent,
+                Common::ToolFinished {
+                    id: ToolId::new(id),
+                },
+            ),
+            None => reported(subagent, Common::Declined),
+        }),
         "Notification" => notification_event(event, subagent),
         "SubagentStart" => {
             let id = subagent?;
@@ -665,21 +629,15 @@ fn convert_event(event: &RawEvent, subagent: Option<AgentId>) -> Option<Reported
         }
         "Stop" => stop_event(event, subagent),
         "StopFailure" => Some(stop_failure(event, subagent)),
-        "StopCancelled" => Some(match subagent {
-            Some(id) => Reported::subagent(id, SubagentEvent::Stopped),
-            None => Reported::main(MainEvent::Interrupted),
-        }),
-        "SessionEnd" => Some(match subagent {
-            Some(id) => Reported::subagent(id, SubagentEvent::Stopped),
-            None => Reported::main(MainEvent::Ended),
-        }),
+        "StopCancelled" => Some(stopped(subagent, MainEvent::Interrupted)),
+        "SessionEnd" => Some(stopped(subagent, MainEvent::Ended)),
         _ => None,
     }
 }
 
 fn pre_tool_use(event: &RawEvent, subagent: Option<AgentId>) -> Option<Reported> {
-    let id = event.tool_use_id.as_deref().filter(|id| !id.is_empty())?;
-    let tool = event.tool_name.as_deref().filter(|name| !name.is_empty())?;
+    let id = ToolId::new(event.tool_use_id.clone()?);
+    let tool = event.tool_name.as_ref()?.as_str();
     let common = if matches!(
         tool,
         "AskUserQuestion" | "ask_question" | "ask_user_question"
@@ -687,16 +645,16 @@ fn pre_tool_use(event: &RawEvent, subagent: Option<AgentId>) -> Option<Reported>
         Common::Asked {
             question: first_question(event.tool_input.as_ref())
                 .unwrap_or_else(|| "has a question".into()),
-            about: About::Tool(ToolId::new(id.to_owned())),
+            about: About::Tool(id),
         }
     } else {
         Common::ToolStarted {
-            id: ToolId::new(id.to_owned()),
+            id,
             target: tool_target(tool, event.tool_input.as_ref()),
             tool: tool.to_owned(),
         }
     };
-    Some(route_common(subagent, common))
+    Some(reported(subagent, common))
 }
 
 fn notification_event(event: &RawEvent, subagent: Option<AgentId>) -> Option<Reported> {
@@ -706,57 +664,36 @@ fn notification_event(event: &RawEvent, subagent: Option<AgentId>) -> Option<Rep
     if kind != "permission_prompt" {
         return None;
     }
-    let tool = event.tool_name.as_deref().unwrap_or("");
-    let question = permission_question(tool, event.tool_input.as_ref(), event.message.as_deref());
+    let tool = event.tool_name.as_ref().map_or("", NonEmpty::as_str);
+    let question = permission_question(
+        tool,
+        &permission_resources(event.tool_input.as_ref()),
+        event.message.as_deref(),
+    );
     let about = event
         .tool_use_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .map_or(About::Unknown, |id| About::Tool(ToolId::new(id.to_owned())));
-    Some(route_common(subagent, Common::Asked { question, about }))
+        .clone()
+        .map_or(About::Unknown, |id| About::Tool(ToolId::new(id)));
+    Some(reported(subagent, Common::Asked { question, about }))
 }
 
 fn stop_failure(event: &RawEvent, subagent: Option<AgentId>) -> Reported {
-    if let Some(id) = subagent {
-        return Reported::subagent(id, SubagentEvent::Stopped);
-    }
     let error = event
         .error
         .as_deref()
         .or(event.error_details.as_deref())
-        .unwrap_or("")
-        .trim();
-    Reported::main(MainEvent::Failed(if error.is_empty() {
-        "error".into()
-    } else {
-        clip(error, LONG)
-    }))
+        .unwrap_or("");
+    stopped(subagent, MainEvent::Failed(failure(error)))
 }
 
 fn stop_event(event: &RawEvent, subagent: Option<AgentId>) -> Option<Reported> {
     if event.reason.as_deref() == Some("shutdown") {
         return None;
     }
-    Some(match subagent {
-        Some(id) => Reported::subagent(id, SubagentEvent::Stopped),
-        None => Reported::main(MainEvent::Finished {
-            summary: event
-                .last_assistant_message
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(|text| clip(text, LONG)),
-            running: Vec::new(),
-            commands: CommandListing::Unknown,
-        }),
-    })
-}
-
-fn route_common(subagent: Option<AgentId>, common: Common) -> Reported {
-    match subagent {
-        Some(agent) => Reported::subagent(agent, common),
-        None => Reported::main(common),
-    }
+    Some(stopped(
+        subagent,
+        finished(event.last_assistant_message.as_deref()),
+    ))
 }
 
 /// Grok's daemon route writes both the `snake_case` and `camelCase` names.
@@ -812,11 +749,10 @@ struct RawEvent {
     session_id: Option<String>,
     transcript_path: Option<String>,
     prompt: Option<String>,
-    tool_name: Option<String>,
-    tool_use_id: Option<String>,
+    tool_name: Option<NonEmpty>,
+    tool_use_id: Option<NonEmpty>,
     tool_input: Option<Value>,
-    agent_id: Option<String>,
-    subagent_id: Option<String>,
+    agent_id: Option<NonEmpty>,
     agent_type: Option<String>,
     notification_type: Option<String>,
     message: Option<String>,
@@ -839,11 +775,12 @@ impl RawEvent {
             session_id: first(wire.session_id, wire.session_id_camel),
             transcript_path: first(wire.transcript_path, wire.transcript_path_camel),
             prompt: wire.prompt,
-            tool_name: first(wire.tool_name, wire.tool_name_camel),
-            tool_use_id: first(wire.tool_use_id, wire.tool_use_id_camel),
+            tool_name: first(wire.tool_name, wire.tool_name_camel).and_then(NonEmpty::parse),
+            tool_use_id: first(wire.tool_use_id, wire.tool_use_id_camel).and_then(NonEmpty::parse),
             tool_input: wire.tool_input.or(wire.tool_input_camel),
-            agent_id: first(wire.agent_id, wire.agent_id_camel),
-            subagent_id: first(wire.subagent_id, wire.subagent_id_camel),
+            agent_id: first(wire.agent_id, wire.agent_id_camel)
+                .or(first(wire.subagent_id, wire.subagent_id_camel))
+                .and_then(NonEmpty::parse),
             agent_type: first(
                 wire.agent_type,
                 first(wire.agent_type_camel, wire.subagent_type_camel),
@@ -953,7 +890,7 @@ impl Harness for Grok {
                 Some(id) if self.session_exists(&id) => (id, current.current.talk, true),
                 Some(_) | None => {
                     if current.current.talk == Talk::Spoken {
-                        missing = Some(current.current.at.as_str().to_owned());
+                        missing = Some(&current.current.at);
                     }
                     (new_session_id(), Talk::Unspoken, false)
                 }
@@ -976,10 +913,7 @@ impl Harness for Grok {
             ctx.model,
         );
         if let Some(at) = missing {
-            spec = spec.noting(format!(
-                "{}: its conversation at {at} can't be resumed, so it starts a new one",
-                ctx.session
-            ));
+            spec = spec.noting(lost_note(ctx.session, at));
         }
         spec = if resume {
             spec.args(["--resume", id.as_str()])
@@ -1181,11 +1115,12 @@ impl Harness for Grok {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::create_db;
     use std::time::SystemTime;
 
     use agent_core::activity::Event;
     use agent_core::names::SessionName;
-    use agent_core::ports::Startup;
+    use agent_core::ports::{Outcome, Progress, Startup};
 
     fn parse_settings(text: &str) -> Result<GrokSettings, GrokSettingsError> {
         GrokSettings::parse(text.parse().expect("toml"), Path::new("/h"))
@@ -1193,16 +1128,6 @@ mod tests {
 
     fn grok_at(home: &Path) -> Grok {
         Grok::with_dirs(home.join(".grok"), "grok".into(), GrokSettings::default())
-    }
-
-    fn create_db(db: &Path, sql: &str) {
-        fs::create_dir_all(db.parent().expect("parent")).expect("dir");
-        let status = std::process::Command::new("sqlite3")
-            .arg(db)
-            .arg(sql)
-            .status()
-            .expect("sqlite3 runs");
-        assert!(status.success());
     }
 
     fn write_session(grok: &Grok, id: &str, workdir: &Path, updated: u64, title: &str) {
@@ -1778,5 +1703,200 @@ mod tests {
                 .expect("seen")
                 .is_some()
         );
+    }
+
+    fn read_lines(lines: &[&str]) -> (ActivityDetail, Log) {
+        let temp = tempfile::tempdir().expect("temp");
+        let grok = grok_at(temp.path());
+        let id = "11111111-1111-4111-8111-111111111111";
+        let sid = SafeId::parse(id).expect("id");
+        let dir = grok
+            .data_dir
+            .join("agent-host/projects/slug/agent-transcripts")
+            .join(id);
+        fs::create_dir_all(&dir).expect("jsonl dir");
+        fs::write(dir.join(format!("{id}.jsonl")), lines.join("\n")).expect("jsonl");
+        let own = agent_core::testing::last_in(
+            Current {
+                at: grok.transcript_ref(&sid),
+                talk: Talk::Spoken,
+            },
+            [],
+        );
+        let detail = grok
+            .activity_detail(temp.path(), &own)
+            .expect("reads")
+            .expect("detail");
+        let log = grok
+            .subagent(temp.path(), &own, &AgentId::new(id))
+            .expect("reads")
+            .expect("log");
+        (detail, log)
+    }
+
+    const PROMPT: &str = r#"{"role":"user","content":"<user_query>\ngo\n</user_query>"}"#;
+    const CALL: &str = r#"{"role":"assistant","content":[{"type":"text","text":"looking"},{"type":"tool-call","toolCallId":"t1","toolName":"Shell","args":{"command":"ls"}}]}"#;
+    const RESULT: &str = r#"{"role":"tool","content":[{"type":"tool-result","toolCallId":"t1","toolName":"Shell","result":"ok"}]}"#;
+    const ANSWER: &str = r#"{"role":"assistant","content":"done"}"#;
+    const CANCELLED: &str = r#"{"type":"cancelled"}"#;
+    const FAILED: &str = r#"{"type":"error","error":"no credit"}"#;
+
+    fn finished_with(report: &str) -> Outcome {
+        Outcome::Finished {
+            report: Some(report.into()),
+        }
+    }
+
+    fn stopped_by(reason: &str) -> Outcome {
+        Outcome::Stopped {
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn a_turn_is_going_until_it_is_answered() {
+        for lines in [
+            &[PROMPT][..],
+            &[PROMPT, CALL],
+            &[PROMPT, CALL, RESULT],
+            &[PROMPT, ANSWER, PROMPT],
+        ] {
+            let (detail, log) = read_lines(lines);
+            assert_eq!(
+                detail.progress,
+                Progress::Running { asked: None },
+                "{lines:?}"
+            );
+            assert_eq!(detail.log.outcome, Outcome::Running, "{lines:?}");
+            assert_eq!(log.outcome, Outcome::Running, "{lines:?}");
+        }
+        let (detail, log) = read_lines(&[PROMPT, CALL, RESULT, ANSWER]);
+        assert_eq!(detail.progress, Progress::Finished { took: None });
+        assert_eq!(log.outcome, finished_with("done"));
+    }
+
+    #[test]
+    fn a_turn_that_was_cut_short_does_not_stop_the_next() {
+        for (cut, reason) in [(CANCELLED, "interrupted"), (FAILED, "no credit")] {
+            let (detail, log) = read_lines(&[PROMPT, CALL, cut]);
+            assert_eq!(detail.progress, Progress::Stopped);
+            assert_eq!(log.outcome, stopped_by(reason));
+
+            let (_, log) = read_lines(&[PROMPT, CALL, cut, PROMPT]);
+            assert_eq!(log.outcome, Outcome::Running);
+
+            let (_, log) = read_lines(&[PROMPT, CALL, cut, PROMPT, ANSWER]);
+            assert_eq!(log.outcome, finished_with("done"));
+        }
+    }
+
+    #[test]
+    fn an_interrupt_is_the_reason_whatever_else_the_turn_ends_with() {
+        for lines in [
+            [PROMPT, CANCELLED, FAILED, ANSWER],
+            [PROMPT, FAILED, CANCELLED, ANSWER],
+        ] {
+            assert_eq!(read_lines(&lines).1.outcome, stopped_by("interrupted"));
+        }
+    }
+
+    #[test]
+    fn each_prompt_has_a_mark_of_its_own_that_stays_as_the_turn_grows() {
+        let mark = |lines: &[&str]| read_lines(lines).0.mark;
+        let first = mark(&[PROMPT]);
+        assert!(first.is_some());
+        assert_eq!(mark(&[PROMPT, CALL, RESULT, ANSWER]), first);
+        let second = mark(&[PROMPT, CALL, RESULT, ANSWER, PROMPT]);
+        assert_ne!(second, first);
+        assert_eq!(
+            mark(&[PROMPT, CALL, RESULT, ANSWER, PROMPT, ANSWER]),
+            second
+        );
+    }
+
+    #[test]
+    fn what_is_said_beside_a_call_without_an_id_is_no_answer() {
+        let call = CALL.replace(r#""toolCallId":"t1","#, "");
+        assert_eq!(
+            read_lines(&[PROMPT, &call]).0.progress,
+            Progress::Running { asked: None }
+        );
+        assert_eq!(
+            read_lines(&[PROMPT, &call, ANSWER]).1.outcome,
+            finished_with("done")
+        );
+    }
+
+    #[test]
+    fn the_first_question_still_open_is_the_one_asked() {
+        let ask = |id: &str| {
+            CALL.replace("t1", id)
+                .replace(r#""Shell""#, r#""ask_user_question""#)
+        };
+        let asked = |lines: &[&str]| match read_lines(lines).0.progress {
+            Progress::Running { asked } => asked.map(|asked| asked.call),
+            other => panic!("not running: {other:?}"),
+        };
+        let (first, second) = (ask("t1"), ask("t2"));
+        assert_eq!(
+            asked(&[PROMPT, &first, &second]),
+            Some(ToolId::new("t1".to_owned()))
+        );
+        assert_eq!(
+            asked(&[PROMPT, &first, &second, RESULT]),
+            Some(ToolId::new("t2".to_owned()))
+        );
+    }
+
+    #[test]
+    fn linked_files_of_grok_stay_links_and_keep_their_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().expect("temp");
+        let work = temp.path().join("work");
+        let scratch = temp.path().join("scratch");
+        let dotfiles = temp.path().join("dotfiles");
+        for dir in [&work, &scratch, &dotfiles, &temp.path().join(".grok")] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+        let names = ["trusted_folders.toml", "hooks-paths"];
+        for name in names {
+            let file = dotfiles.join(name);
+            fs::write(&file, "").expect("file");
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("mode");
+            symlink(
+                Path::new("../dotfiles").join(name),
+                temp.path().join(".grok").join(name),
+            )
+            .expect("link");
+        }
+        launch_args(
+            &grok_at(temp.path()),
+            &work,
+            &agent_core::testing::never_launched(),
+            None,
+            Some(&scratch),
+        );
+        for name in names {
+            assert!(temp.path().join(".grok").join(name).is_symlink(), "{name}");
+            let file = dotfiles.join(name);
+            let written = fs::read_to_string(&file).expect("file");
+            assert!(written.contains("scratch"), "{name}: {written}");
+            let mode = fs::metadata(&file).expect("file").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_stamped_with_an_hour_no_clock_has_gives_no_time() {
+        let started = |hour: &str| {
+            let stamp = format!("<timestamp>Monday, Dec 28, 2026, {hour}:41 PM (UTC)</timestamp>");
+            let prompt = PROMPT.replace("<user_query>", &format!("{stamp}<user_query>"));
+            read_lines(&[&prompt]).0.log.started
+        };
+        assert!(started("11").is_some());
+        for hour in ["13", "18446744073709551615"] {
+            assert_eq!(started(hour), None, "{hour}");
+        }
     }
 }

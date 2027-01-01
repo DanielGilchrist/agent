@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use agent_core::activity::{
-    About, AgentId, CommandListing, Common, Current, Input, MainEvent, Reported, SubagentEvent,
-    Talk, TaskId, ToolId, TranscriptRef,
+    About, AgentId, Common, Current, Input, MainEvent, Reported, SubagentEvent, Talk, TaskId,
+    ToolId, TranscriptRef,
 };
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, Prompt};
@@ -21,7 +21,10 @@ use uuid::Uuid;
 
 use crate::output::tail_bytes;
 use crate::settings::{Word, expand_dirs};
-use crate::shared::{SafeId, bracketed_paste, clip, db_read_to, sqlite_query_json};
+use crate::shared::{
+    NonEmpty, SafeId, bracketed_paste, clip, db_read_to, failure, finished, first_question,
+    permission_question, reported, sqlite_query_json, stopped, write_scratch_file,
+};
 use crate::{LONG, SNIPPET};
 
 mod transcript;
@@ -180,11 +183,12 @@ impl OpenCode {
         target_session: &SafeId,
     ) -> io::Result<PathBuf> {
         let dir = scratch.join(PLUGIN_DIR_NAME);
-        std::fs::create_dir_all(&dir)?;
         let parents = self.known_parents();
-        std::fs::write(
-            dir.join("index.js"),
-            plugin_js(report, session, target_session.as_str(), &parents),
+        write_scratch_file(
+            scratch,
+            PLUGIN_DIR_NAME,
+            "index.js",
+            plugin_js(report, session, target_session.as_str(), &parents).as_bytes(),
         )?;
         Ok(dir)
     }
@@ -288,23 +292,16 @@ fn convert_event(event: RawEventKind, subagent: Option<AgentId>) -> Option<Repor
                 UsersWords::from(text.as_str()).cut_to(LONG),
             )))
         }
-        RawEventKind::ToolBefore { id, tool, input } => {
-            if id.is_empty() || tool.is_empty() {
-                return None;
-            }
-            route_common(subagent, tool_before_common(id, tool, input.as_ref()))
-        }
-        RawEventKind::ToolAfter { id } => {
-            if id.is_empty() {
-                return None;
-            }
-            route_common(
-                subagent,
-                Common::ToolFinished {
-                    id: ToolId::new(id),
-                },
-            )
-        }
+        RawEventKind::ToolBefore { id, tool, input } => reported(
+            subagent,
+            tool_before_common(ToolId::new(id), tool.into(), input.as_ref()),
+        ),
+        RawEventKind::ToolAfter { id } => reported(
+            subagent,
+            Common::ToolFinished {
+                id: ToolId::new(id),
+            },
+        ),
         RawEventKind::PermissionAsked {
             id,
             action,
@@ -327,7 +324,7 @@ fn convert_event(event: RawEventKind, subagent: Option<AgentId>) -> Option<Repor
         }
         RawEventKind::FormReplied { id } => {
             let id = id.filter(|s| !s.is_empty())?;
-            route_common(
+            reported(
                 subagent,
                 Common::ToolFinished {
                     id: ToolId::new(id),
@@ -340,51 +337,20 @@ fn convert_event(event: RawEventKind, subagent: Option<AgentId>) -> Option<Repor
                     .map_or(Common::Declined, |id| Common::ToolFinished {
                         id: ToolId::new(id),
                     });
-            route_common(subagent, common)
+            reported(subagent, common)
         }
-        RawEventKind::ExecutionSucceeded { text } => {
-            execution_succeeded_event(subagent, text.as_deref())
+        RawEventKind::ExecutionSucceeded { text } => stopped(subagent, finished(text.as_deref())),
+        RawEventKind::ExecutionFailed { message } => {
+            stopped(subagent, MainEvent::Failed(failure(&message)))
         }
-        RawEventKind::ExecutionFailed { message } => execution_failed_event(subagent, &message),
         RawEventKind::ExecutionInterrupted { reason } => {
-            execution_interrupted_event(subagent, &reason)?
+            if subagent.is_none() && reason != "user" {
+                return None;
+            }
+            stopped(subagent, MainEvent::Interrupted)
         }
     };
     Some(reported)
-}
-
-fn execution_succeeded_event(subagent: Option<AgentId>, text: Option<&str>) -> Reported {
-    match subagent {
-        Some(agent) => Reported::subagent(agent, SubagentEvent::Stopped),
-        None => Reported::main(MainEvent::Finished {
-            summary: text
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| clip(s, LONG)),
-            running: Vec::new(),
-            commands: CommandListing::Unknown,
-        }),
-    }
-}
-
-fn execution_failed_event(subagent: Option<AgentId>, message: &str) -> Reported {
-    if let Some(agent) = subagent {
-        return Reported::subagent(agent, SubagentEvent::Stopped);
-    }
-    let msg = message.trim();
-    Reported::main(MainEvent::Failed(if msg.is_empty() {
-        "error".into()
-    } else {
-        clip(msg, LONG)
-    }))
-}
-
-fn execution_interrupted_event(subagent: Option<AgentId>, reason: &str) -> Option<Reported> {
-    match subagent {
-        Some(agent) => Some(Reported::subagent(agent, SubagentEvent::Stopped)),
-        None if reason == "user" => Some(Reported::main(MainEvent::Interrupted)),
-        None => None,
-    }
 }
 
 fn permission_asked_event(
@@ -401,7 +367,7 @@ fn permission_asked_event(
         .filter(|s| !s.is_empty())
         .or_else(|| id.filter(|s| !s.is_empty()))
         .map_or(About::Unknown, |s| About::Tool(ToolId::new(s)));
-    route_common(subagent, Common::Asked { question, about })
+    reported(subagent, Common::Asked { question, about })
 }
 
 fn permission_replied_event(
@@ -410,10 +376,10 @@ fn permission_replied_event(
     reply: &str,
 ) -> Option<Reported> {
     if reply == "reject" {
-        return Some(route_common(subagent, Common::Declined));
+        return Some(reported(subagent, Common::Declined));
     }
     let id = request_id.filter(|s| !s.is_empty())?;
-    Some(route_common(
+    Some(reported(
         subagent,
         Common::ToolFinished {
             id: ToolId::new(id),
@@ -433,41 +399,22 @@ fn form_created_event(
     let about = id
         .filter(|s| !s.is_empty())
         .map_or(About::Unknown, |s| About::Tool(ToolId::new(s)));
-    route_common(subagent, Common::Asked { question, about })
+    reported(subagent, Common::Asked { question, about })
 }
 
-fn tool_before_common(id: String, tool: String, input: Option<&Value>) -> Common {
-    let tool_id = ToolId::new(id);
+fn tool_before_common(id: ToolId, tool: String, input: Option<&Value>) -> Common {
     if tool == "question" {
         Common::Asked {
-            question: transcript::first_question(input).unwrap_or_else(|| "has a question".into()),
-            about: About::Tool(tool_id),
+            question: first_question(input.and_then(Value::as_object))
+                .unwrap_or_else(|| "has a question".into()),
+            about: About::Tool(id),
         }
     } else {
         Common::ToolStarted {
-            id: tool_id,
+            id,
             target: transcript::tool_target_text(&tool, input),
             tool,
         }
-    }
-}
-
-fn permission_question(action: &str, resources: &[String], message: Option<&str>) -> String {
-    if let Some(msg) = message.map(str::trim).filter(|s| !s.is_empty()) {
-        return clip(msg, SNIPPET);
-    }
-    match resources {
-        [first] => clip(&format!("{action} {first}"), SNIPPET),
-        [first, rest @ ..] => clip(&format!("{action} {first} (+{} more)", rest.len()), SNIPPET),
-        [] if !action.is_empty() => clip(action, SNIPPET),
-        [] => "permission requested".into(),
-    }
-}
-
-fn route_common(subagent: Option<AgentId>, common: Common) -> Reported {
-    match subagent {
-        Some(agent) => Reported::subagent(agent, common),
-        None => Reported::main(common),
     }
 }
 
@@ -709,12 +656,12 @@ enum RawEventKind {
     Prompt { text: String },
     #[serde(rename = "tool.before")]
     ToolBefore {
-        id: String,
-        tool: String,
+        id: NonEmpty,
+        tool: NonEmpty,
         input: Option<Value>,
     },
     #[serde(rename = "tool.after")]
-    ToolAfter { id: String },
+    ToolAfter { id: NonEmpty },
     #[serde(rename = "permission.asked")]
     PermissionAsked {
         id: Option<String>,
@@ -1073,21 +1020,12 @@ impl Harness for OpenCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::create_db;
     use agent_core::activity::Event;
     use agent_core::names::SessionName;
 
     fn parse_settings(text: &str) -> Result<OpenCodeSettings, OpenCodeSettingsError> {
         OpenCodeSettings::parse(text.parse().expect("toml"), Path::new("/h"))
-    }
-
-    fn create_test_db(db: &Path, sql: &str) {
-        std::fs::create_dir_all(db.parent().expect("parent")).expect("dir");
-        let status = std::process::Command::new("sqlite3")
-            .arg(db)
-            .arg(sql)
-            .status()
-            .expect("sqlite3 runs");
-        assert!(status.success());
     }
 
     #[test]
@@ -1366,7 +1304,7 @@ mod tests {
     }
 
     fn sample_sqlite_db(oc: &OpenCode) {
-        create_test_db(
+        create_db(
             &oc.db_path(),
             r#"
 CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, title text, time_updated integer NOT NULL);
@@ -1516,7 +1454,7 @@ INSERT INTO job VALUES ('sh_123', 'ses_main', 'line 1\nline 2\n', NULL, 17984920
             OpenCodeSettings::default(),
         );
         let db = oc.db_path();
-        create_test_db(
+        create_db(
             &db,
             r#"
 CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
@@ -1585,7 +1523,7 @@ INSERT INTO session_part VALUES ('l2', 'ses_len', 0, 'text', NULL, 2000, 3000, '
             "opencode".into(),
             OpenCodeSettings::default(),
         );
-        create_test_db(
+        create_db(
             &oc.db_path(),
             &format!(
                 "CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, directory text NOT NULL, time_updated integer NOT NULL, time_archived integer); \
@@ -1610,5 +1548,32 @@ INSERT INTO session_part VALUES ('l2', 'ses_len', 0, 'text', NULL, 2000, 3000, '
             oc.session_ref(&new_id).to_string_lossy(),
         ));
         assert_eq!(oc.newest_unclaimed(&work_canon, &others), Some(old_id));
+    }
+
+    #[test]
+    fn a_plugin_being_read_stays_whole_when_it_is_written_again() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let oc = OpenCode::with_dirs(
+            temp.path().join("opencode"),
+            "opencode".into(),
+            OpenCodeSettings::default(),
+        );
+        let report = Path::new("/bin/agent");
+        let id = SafeId::parse("ses_main").expect("safe");
+        let write = |session| {
+            oc.write_plugin_dir(temp.path(), report, session, &id)
+                .expect("writes")
+        };
+        let file = write("first").join("index.js");
+        let reading = std::fs::File::open(&file).expect("opens");
+        write("second");
+        assert_eq!(
+            io::read_to_string(reading).expect("reads"),
+            plugin_js(report, "first", "ses_main", &[])
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            plugin_js(report, "second", "ses_main", &[])
+        );
     }
 }

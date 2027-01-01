@@ -1,20 +1,19 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use agent_core::activity::{ToolId, TranscriptRef};
 use agent_core::ports::{
-    ActivityDetail, ActivityMark, Call, CallKind, CallState, ConversationHistory, Log, LogEntry,
-    Outcome, Progress, Target, TranscriptSpeaker, TranscriptTurn,
+    ActivityDetail, ActivityMark, Call, CallKind, CallState, ConversationHistory, Log, Target,
+    TranscriptSpeaker,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::log::{self, LogBuilder, spoken};
 use crate::output::tail_bytes;
-use crate::shared::{
-    INPUT, LOG_ENTRIES, OUTPUT, SAID, TARGET, clip, sqlite_query_json, summary_of,
-};
+use crate::shared::{INPUT, TARGET, clip, failure, sqlite_query_json, text_arg, utc_time};
 
 #[derive(Deserialize)]
 struct BlobRow {
@@ -49,12 +48,8 @@ pub(super) fn read_activity(
     if records.is_empty() {
         return Ok(None);
     }
-    let last_user = records.iter().rposition(Record::is_user);
-    let slice = match last_user {
-        Some(idx) => &records[idx..],
-        None => records.as_slice(),
-    };
-    Ok(Some(detail_of(slice, transcript)))
+    let newest = records.iter().rposition(Record::is_user).unwrap_or(0);
+    Ok(Some(log_of(&records, newest).detail(transcript.clone())))
 }
 
 pub(super) fn read_log(
@@ -66,7 +61,7 @@ pub(super) fn read_log(
     if records.is_empty() {
         return Ok(None);
     }
-    Ok(Some(detail_of(&records, transcript).log))
+    Ok(Some(log_of(&records, 0).detail(transcript.clone()).log))
 }
 
 pub(super) fn read_conversation(
@@ -80,21 +75,9 @@ pub(super) fn read_conversation(
     let turns: Vec<_> = records
         .into_iter()
         .filter_map(|record| match record {
-            Record::User { text, .. } => {
-                let text = text.trim().to_owned();
-                (!text.is_empty()).then_some(TranscriptTurn {
-                    speaker: TranscriptSpeaker::User,
-                    text,
-                })
-            }
-            Record::Assistant { text, .. } => {
-                let text = text.trim().to_owned();
-                (!text.is_empty()).then_some(TranscriptTurn {
-                    speaker: TranscriptSpeaker::Assistant,
-                    text,
-                })
-            }
-            Record::Tool { .. } | Record::Error { .. } => None,
+            Record::User { text, .. } => spoken(TranscriptSpeaker::User, &text),
+            Record::Assistant { text, .. } => spoken(TranscriptSpeaker::Assistant, &text),
+            Record::Tool { .. } | Record::Interrupted | Record::Failed(_) => None,
         })
         .collect();
     Ok(ConversationHistory::new(turns, false))
@@ -107,7 +90,10 @@ pub(super) fn last_user_prompt(
     let records = load_records(sqlite, jsonl)?;
     Ok(records.iter().rev().find_map(|record| match record {
         Record::User { text, at } => Some((text.clone(), *at)),
-        Record::Assistant { .. } | Record::Tool { .. } | Record::Error { .. } => None,
+        Record::Assistant { .. }
+        | Record::Tool { .. }
+        | Record::Interrupted
+        | Record::Failed(_) => None,
     }))
 }
 
@@ -118,11 +104,12 @@ pub(super) fn command_text(
 ) -> io::Result<Option<String>> {
     let records = load_records(sqlite, jsonl)?;
     Ok(records.into_iter().rev().find_map(|record| match record {
-        Record::Tool { id, output, .. } if id == task => Some(output),
+        Record::Tool { bits, output, .. } if bits.id == task => Some(output),
         Record::User { .. }
         | Record::Assistant { .. }
         | Record::Tool { .. }
-        | Record::Error { .. } => None,
+        | Record::Interrupted
+        | Record::Failed(_) => None,
     }))
 }
 
@@ -193,19 +180,16 @@ enum Record {
     },
     Assistant {
         text: String,
-        calls: Vec<CallBits>,
-        at: Option<SystemTime>,
+        /// `None` for a call without an id, which no result can name.
+        calls: Vec<Option<CallBits>>,
     },
     Tool {
-        id: String,
-        name: String,
+        bits: CallBits,
         output: String,
         failed: bool,
     },
-    Error {
-        text: String,
-        interrupted: bool,
-    },
+    Interrupted,
+    Failed(String),
 }
 
 struct CallBits {
@@ -267,22 +251,14 @@ fn assistant_of(value: &Value) -> Record {
                             text.push_str(piece);
                         }
                     }
-                    "tool_use" | "tool-call" => {
-                        if let Some(call) = call_of(part) {
-                            calls.push(call);
-                        }
-                    }
+                    "tool_use" | "tool-call" => calls.push(call_of(part)),
                     _ => {}
                 }
             }
         }
         Some(_) | None => {}
     }
-    Record::Assistant {
-        text,
-        calls,
-        at: None,
-    }
+    Record::Assistant { text, calls }
 }
 
 fn call_of(part: &Value) -> Option<CallBits> {
@@ -339,8 +315,11 @@ fn tool_records(value: &Value) -> Vec<Record> {
             let failed = part.get("isError").and_then(Value::as_bool) == Some(true)
                 || part.get("error").is_some();
             Some(Record::Tool {
-                id,
-                name,
+                bits: CallBits {
+                    id,
+                    name,
+                    input: String::new(),
+                },
                 output,
                 failed,
             })
@@ -355,10 +334,7 @@ fn error_record(value: &Value) -> Option<Record> {
         .and_then(Value::as_str)
         .unwrap_or("");
     if kind.contains("interrupt") || kind.contains("cancel") {
-        return Some(Record::Error {
-            text: content_text(value.get("content").or_else(|| value.get("message"))),
-            interrupted: true,
-        });
+        return Some(Record::Interrupted);
     }
     if kind.contains("error") || value.get("error").is_some() {
         let text = value
@@ -366,175 +342,49 @@ fn error_record(value: &Value) -> Option<Record> {
             .map(value_text)
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| content_text(value.get("content")));
-        return Some(Record::Error {
-            text,
-            interrupted: false,
-        });
+        return Some(Record::Failed(text));
     }
     None
 }
 
-struct Walk {
-    prompt: Option<String>,
-    turns: usize,
-    entries: Vec<LogEntry>,
-    started: Option<SystemTime>,
-    last_heard: Option<SystemTime>,
-    last_said: Option<String>,
-    interrupted: bool,
-    failed: Option<String>,
-}
-
-fn walk(records: &[Record]) -> Walk {
-    let mut state = Walk {
-        prompt: None,
-        turns: 0,
-        entries: Vec::new(),
-        started: None,
-        last_heard: None,
-        last_said: None,
-        interrupted: false,
-        failed: None,
-    };
-    for record in records {
-        apply_record(&mut state, record);
-    }
-    state
-}
-
-fn apply_record(state: &mut Walk, record: &Record) {
-    match record {
-        Record::User { text, at } => {
-            state.turns += 1;
-            if state.prompt.is_none() {
-                state.prompt = Some(text.clone());
+/// The log from the record at `from` on. A prompt is marked by its place among
+/// all the records, which stays as the transcript grows.
+fn log_of(records: &[Record], from: usize) -> LogBuilder {
+    let mut log = LogBuilder::default();
+    for (at_record, record) in records.iter().enumerate().skip(from) {
+        match record {
+            Record::User { text, at } => {
+                log.heard(*at);
+                log.prompted(
+                    Some(text.clone()),
+                    Some(ActivityMark::new(at_record.to_string())),
+                );
             }
-            if state.started.is_none() {
-                state.started = *at;
-            }
-            state.last_heard = at.or(state.last_heard);
-        }
-        Record::Assistant {
-            text,
-            calls: made,
-            at,
-        } => {
-            state.last_heard = at.or(state.last_heard);
-            if !text.trim().is_empty() {
-                state.last_said = Some(clip(text, crate::LONG));
-                state.entries.push(LogEntry::Said {
-                    text: clip(text, SAID),
-                    at: *at,
-                });
-            }
-            for call in made {
-                state
-                    .entries
-                    .push(LogEntry::Called(Box::new(open_call(call))));
-            }
-        }
-        Record::Tool {
-            id,
-            name,
-            output,
-            failed: tool_failed,
-        } => apply_tool(state, id, name, output, *tool_failed),
-        Record::Error {
-            text,
-            interrupted: stop,
-        } => {
-            if *stop {
-                state.interrupted = true;
-            } else {
-                state.failed = Some(if text.trim().is_empty() {
-                    "error".into()
+            Record::Assistant { text, calls } => {
+                log.said(text, None);
+                for call in calls.iter().flatten().map(open_call) {
+                    if call.kind == CallKind::Ask {
+                        log.asked(call, Vec::new());
+                    } else {
+                        log.called(call);
+                    }
+                }
+                if calls.is_empty() {
+                    log.answered();
                 } else {
-                    clip(text, crate::LONG)
-                });
+                    log.calling();
+                }
             }
+            Record::Tool {
+                bits,
+                output,
+                failed,
+            } => finish_call(&mut log, bits, output, *failed),
+            Record::Interrupted => log.interrupted(),
+            Record::Failed(why) => log.failed(failure(why)),
         }
     }
-}
-
-fn apply_tool(state: &mut Walk, id: &str, name: &str, output: &str, failed: bool) {
-    if let Some(LogEntry::Called(call)) = state
-        .entries
-        .iter_mut()
-        .rev()
-        .find(|entry| matches!(entry, LogEntry::Called(call) if call.id.as_str() == id))
-    {
-        finish_call(call, output, failed);
-        return;
-    }
-    let mut call = open_call(&CallBits {
-        id: id.to_owned(),
-        name: name.to_owned(),
-        input: String::new(),
-    });
-    finish_call(&mut call, output, failed);
-    state.entries.push(LogEntry::Called(Box::new(call)));
-}
-
-fn detail_of(records: &[Record], transcript: &TranscriptRef) -> ActivityDetail {
-    let mut walked = walk(records);
-    let mut asked = None;
-    let mut running = false;
-    for entry in &walked.entries {
-        if let LogEntry::Called(call) = entry
-            && matches!(call.state, CallState::Running)
-        {
-            running = true;
-            if call.kind == CallKind::Ask {
-                asked = Some(agent_core::ports::Asked {
-                    call: call.id.clone(),
-                    questions: Vec::new(),
-                });
-            }
-        }
-    }
-
-    let truncated = walked.entries.len() > LOG_ENTRIES;
-    if truncated {
-        walked.entries = walked.entries.split_off(walked.entries.len() - LOG_ENTRIES);
-    }
-    let outcome = if walked.interrupted {
-        Outcome::Stopped {
-            reason: "interrupted".into(),
-        }
-    } else if let Some(reason) = walked.failed {
-        Outcome::Stopped { reason }
-    } else if running {
-        Outcome::Running
-    } else {
-        Outcome::Finished {
-            report: walked.last_said.clone(),
-        }
-    };
-    let progress = if matches!(outcome, Outcome::Stopped { .. }) {
-        Progress::Stopped
-    } else if running || asked.is_some() {
-        Progress::Running { asked }
-    } else {
-        Progress::Finished { took: None }
-    };
-    let mark = walked
-        .prompt
-        .as_ref()
-        .map(|_| ActivityMark::new(format!("turn-{}", walked.turns)));
-    ActivityDetail {
-        log: Log {
-            prompt: walked.prompt,
-            log: walked.entries,
-            transcript: transcript.clone(),
-            outcome,
-            model: None,
-            started: walked.started,
-            last_heard: walked.last_heard,
-            truncated,
-        },
-        mark,
-        progress,
-    }
+    log
 }
 
 fn open_call(call: &CallBits) -> Call {
@@ -550,20 +400,23 @@ fn open_call(call: &CallBits) -> Call {
     }
 }
 
-fn finish_call(call: &mut Call, output: &str, failed: bool) {
-    call.output = clip(output, OUTPUT);
-    call.state = if failed {
-        CallState::Failed {
-            code: None,
-            excerpt: crate::shared::excerpt(output),
-            took: None,
-        }
+fn finish_call(log: &mut LogBuilder, bits: &CallBits, output: &str, failed: bool) {
+    let (state, output) = if failed {
+        log::failed(output, None)
     } else {
-        CallState::Done {
-            summary: summary_of(output),
-            took: None,
-        }
+        log::done(output, None)
     };
+    if let Some(call) = log.call(&bits.id) {
+        call.state = state;
+        call.output = output;
+        return;
+    }
+    let call = Call {
+        state,
+        output,
+        ..open_call(bits)
+    };
+    log.called(call);
 }
 
 fn kind_of(name: &str) -> CallKind {
@@ -585,12 +438,7 @@ fn target_of(name: &str, input: &str) -> Target {
             Target::Other(clip(input, TARGET))
         };
     };
-    let text = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|key| value.get(*key).and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| clip(s, TARGET))
-    };
+    let text = |keys: &[&str]| text_arg(value.as_object(), keys, TARGET);
     match name {
         "Bash" | "run_terminal_command" | "Shell" => {
             text(&["command"]).map_or(Target::None, Target::Command)
@@ -654,27 +502,22 @@ fn parse_stamp(raw: &str) -> Option<SystemTime> {
     let (year, time) = rest.split_once(", ")?;
     let (month, day) = month_day.split_once(' ')?;
     let month = month_number(month)?;
-    let day: u32 = day.parse().ok()?;
-    let year: i32 = year.parse().ok()?;
+    let day: i64 = day.parse().ok()?;
+    let year: i64 = year.parse().ok()?;
     let (clock, ampm) = time.rsplit_once(' ')?;
     let (hour, minute) = clock.split_once(':')?;
-    let mut hour: u32 = hour.parse().ok()?;
-    let minute: u32 = minute.parse().ok()?;
+    let mut hour: u64 = hour.parse().ok().filter(|hour| *hour <= 12)?;
+    let minute: u64 = minute.parse().ok()?;
     match ampm {
         "AM" if hour == 12 => hour = 0,
         "PM" if hour != 12 => hour += 12,
         "AM" | "PM" => {}
         _ => return None,
     }
-    let days = days_from_civil(year, month, day)?;
-    let secs = days
-        .checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3_600)?
-        .checked_add(i64::from(minute) * 60)?;
-    UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(secs).ok()?))
+    utc_time((year, month, day), (hour, minute, 0))
 }
 
-fn month_number(name: &str) -> Option<u32> {
+fn month_number(name: &str) -> Option<i64> {
     Some(match name {
         "Jan" => 1,
         "Feb" => 2,
@@ -690,19 +533,6 @@ fn month_number(name: &str) -> Option<u32> {
         "Dec" => 12,
         _ => return None,
     })
-}
-
-fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let year = i64::from(year) - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let yoe = year.rem_euclid(400);
-    let mp = i64::from(month) + if month > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
 }
 
 pub(super) fn command_output_of(text: &str) -> agent_core::ports::CommandOutput {

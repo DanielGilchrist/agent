@@ -2,29 +2,20 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use agent_core::activity::{ToolId, TranscriptRef};
+use agent_core::activity::ToolId;
 use agent_core::ports::{
-    ActivityDetail, ActivityMark, Asked, Call, CallKind, CallState, Choice, ConversationHistory,
-    Log, LogEntry, Outcome, Progress, Question, Target, TranscriptSpeaker, TranscriptTurn,
+    ActivityDetail, ActivityMark, Call, CallKind, CallState, ConversationHistory, Log, Target,
+    TranscriptSpeaker,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::shared::{
-    INPUT, LOG_ENTRIES, OUTPUT, SAID, SUMMARY, SafeId, TARGET, clip, excerpt, sqlite_query_json,
-    summary_of,
-};
+use crate::log::{self, LogBuilder, spoken};
+use crate::shared::{INPUT, SafeId, TARGET, clip, parse_questions, sqlite_query_json, text_arg};
+use crate::transcript_ref;
 
 pub(super) fn epoch_ms_to_system_time(ms: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_millis(ms)
-}
-
-fn string_arg(args: Option<&Value>, keys: &[&str]) -> Option<String> {
-    let obj = args?.as_object()?;
-    keys.iter()
-        .find_map(|key| obj.get(*key).and_then(Value::as_str))
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| clip(s, TARGET))
 }
 
 pub(super) fn tool_target_text(name: &str, args: Option<&Value>) -> Option<String> {
@@ -42,21 +33,17 @@ pub(super) fn tool_target_text(name: &str, args: Option<&Value>) -> Option<Strin
 }
 
 fn tool_target(name: &str, args: Option<&Value>) -> Target {
+    let text = |keys: &[&str]| text_arg(args.and_then(Value::as_object), keys, TARGET);
     match name {
-        "shell" | "bash" => string_arg(args, &["command"]).map_or(Target::None, Target::Command),
-        "read" | "edit" | "write" | "patch" => string_arg(args, &["path", "filePath"])
+        "shell" | "bash" => text(&["command"]).map_or(Target::None, Target::Command),
+        "read" | "edit" | "write" | "patch" => text(&["path", "filePath"])
             .map_or(Target::None, |path| Target::Path { path, range: None }),
         "grep" | "glob" | "websearch" => {
-            string_arg(args, &["pattern", "query"]).map_or(Target::None, Target::Query)
+            text(&["pattern", "query"]).map_or(Target::None, Target::Query)
         }
-        "subagent" | "task" => {
-            string_arg(args, &["description", "prompt"]).map_or(Target::None, Target::Task)
-        }
-        _ => string_arg(
-            args,
-            &["command", "path", "pattern", "query", "url", "description"],
-        )
-        .map_or(Target::None, Target::Other),
+        "subagent" | "task" => text(&["description", "prompt"]).map_or(Target::None, Target::Task),
+        _ => text(&["command", "path", "pattern", "query", "url", "description"])
+            .map_or(Target::None, Target::Other),
     }
 }
 
@@ -68,59 +55,6 @@ fn tool_kind(name: &str) -> CallKind {
         "question" => CallKind::Ask,
         _ => CallKind::Other,
     }
-}
-
-pub(super) fn first_question(args: Option<&Value>) -> Option<String> {
-    let questions = args?.get("questions")?.as_array()?;
-    let text = questions.first()?.get("question")?.as_str()?.trim();
-    (!text.is_empty()).then(|| clip(text, SUMMARY))
-}
-
-fn parse_questions(args: Option<&Value>) -> Vec<Question> {
-    let Some(items) = args
-        .and_then(|a| a.get("questions"))
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .take(4)
-        .filter_map(|item| {
-            let text = item.get("question")?.as_str()?.to_owned();
-            let header = item
-                .get("header")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let multi = item
-                .get("multiple")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let options = item
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .take(8)
-                .filter_map(|opt| {
-                    let label = opt.get("label")?.as_str()?.to_owned();
-                    let description = opt
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    Some(Choice { label, description })
-                })
-                .collect();
-            Some(Question {
-                header,
-                text,
-                options,
-                multi,
-            })
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -178,14 +112,6 @@ impl ToolStatus {
     }
 }
 
-#[derive(Debug, Default)]
-enum TurnState {
-    #[default]
-    Running,
-    Finished,
-    Stopped(String),
-}
-
 #[derive(Debug, Deserialize)]
 struct MessageRow {
     id: String,
@@ -216,29 +142,11 @@ pub(super) fn read_activity(
     let Some((messages, parts)) = load_session(db, session_id)? else {
         return Ok(None);
     };
-    if messages.is_empty() {
-        return Ok(None);
-    }
-    let last_user_idx = messages.iter().rposition(|m| m.kind == MessageKind::User);
-    let slice = match last_user_idx {
-        Some(idx) => &messages[idx..],
-        None => &messages[..],
-    };
-    let (log, mark, asked, state) = build_log(session_ref, slice, &parts);
-    let took = match (log.started, log.last_heard) {
-        (Some(start), Some(end)) => end.duration_since(start).ok(),
-        _ => None,
-    };
-    let progress = match state {
-        TurnState::Finished => Progress::Finished { took },
-        TurnState::Stopped(_) => Progress::Stopped,
-        TurnState::Running => Progress::Running { asked },
-    };
-    Ok(Some(ActivityDetail {
-        log,
-        mark,
-        progress,
-    }))
+    let newest = messages
+        .iter()
+        .rposition(|m| m.kind == MessageKind::User)
+        .unwrap_or(0);
+    Ok(Some(detail_of(session_ref, &messages[newest..], &parts)))
 }
 
 pub(super) fn read_subagent(
@@ -249,11 +157,7 @@ pub(super) fn read_subagent(
     let Some((messages, parts)) = load_session(db, session_id)? else {
         return Ok(None);
     };
-    if messages.is_empty() {
-        return Ok(None);
-    }
-    let (log, _, _, _) = build_log(session_ref, &messages, &parts);
-    Ok(Some(log))
+    Ok(Some(detail_of(session_ref, &messages, &parts).log))
 }
 
 pub(super) fn read_conversation(
@@ -263,56 +167,22 @@ pub(super) fn read_conversation(
     let Some((messages, parts)) = load_session(db, session_id)? else {
         return Ok(None);
     };
-    if messages.is_empty() {
-        return Ok(None);
-    }
-    let mut turns = Vec::new();
-    for msg in &messages {
-        match msg.kind {
-            MessageKind::User => {
-                let data: Value = serde_json::from_str(&msg.data).unwrap_or(Value::Null);
-                let text = data
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
-                if let Some(text) = text {
-                    turns.push(TranscriptTurn {
-                        speaker: TranscriptSpeaker::User,
-                        text,
-                    });
-                }
-            }
+    let turns = messages
+        .iter()
+        .filter_map(|msg| match msg.kind {
+            MessageKind::User => spoken(TranscriptSpeaker::User, text_of(&json_of(&msg.data))),
             MessageKind::Assistant => {
-                let mut combined = String::new();
-                for part in parts
+                let said: Vec<String> = parts
                     .iter()
                     .filter(|p| p.message_id == msg.id && p.kind == PartKind::Text)
-                {
-                    let data: Value = serde_json::from_str(&part.data).unwrap_or(Value::Null);
-                    let chunk = data
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .trim();
-                    if !chunk.is_empty() {
-                        if !combined.is_empty() {
-                            combined.push('\n');
-                        }
-                        combined.push_str(chunk);
-                    }
-                }
-                if !combined.is_empty() {
-                    turns.push(TranscriptTurn {
-                        speaker: TranscriptSpeaker::Assistant,
-                        text: combined,
-                    });
-                }
+                    .map(|p| text_of(&json_of(&p.data)).trim().to_owned())
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                spoken(TranscriptSpeaker::Assistant, &said.join("\n"))
             }
-            MessageKind::Idle | MessageKind::Other => {}
-        }
-    }
+            MessageKind::Idle | MessageKind::Other => None,
+        })
+        .collect();
     Ok(ConversationHistory::new(turns, false))
 }
 
@@ -329,7 +199,7 @@ fn load_session(
         return Ok(None);
     };
     if messages.is_empty() {
-        return Ok(Some((messages, Vec::new())));
+        return Ok(None);
     }
     let parts_sql = format!(
         "SELECT message_id, type, call_id, time_created, time_updated, data \
@@ -363,253 +233,139 @@ fn extract_error(value: Option<&Value>) -> Option<String> {
         .map(|s| clip(s, crate::LONG))
 }
 
-#[derive(Default)]
-struct LogBuilder {
-    prompt: Option<String>,
-    mark: Option<ActivityMark>,
-    model: Option<String>,
-    started: Option<SystemTime>,
-    last_heard: Option<SystemTime>,
-    entries: Vec<LogEntry>,
-    last_said: Option<String>,
-    asked: Option<Asked>,
-    has_running_tool: bool,
-    turn_state: TurnState,
+fn json_of(data: &str) -> Value {
+    serde_json::from_str(data).unwrap_or(Value::Null)
 }
 
-impl LogBuilder {
-    fn touch(&mut self, at: SystemTime) {
-        self.last_heard = Some(self.last_heard.map_or(at, |prev| prev.max(at)));
-    }
+fn text_of(data: &Value) -> &str {
+    data.get("text").and_then(Value::as_str).unwrap_or("")
+}
 
-    fn push_message(&mut self, msg: &MessageRow, parts: &[PartRow]) {
-        let msg_start = epoch_ms_to_system_time(msg.time_created);
-        let msg_end = epoch_ms_to_system_time(msg.time_updated);
-        if self.started.is_none() {
-            self.started = Some(msg_start);
-        }
-        self.touch(msg_end);
-        let data: Value = serde_json::from_str(&msg.data).unwrap_or(Value::Null);
-
+fn detail_of(session_ref: &Path, messages: &[MessageRow], parts: &[PartRow]) -> ActivityDetail {
+    let mut log = LogBuilder::default();
+    for msg in messages {
+        log.heard(Some(epoch_ms_to_system_time(msg.time_created)));
+        log.heard(Some(epoch_ms_to_system_time(msg.time_updated)));
+        let data = json_of(&msg.data);
         match msg.kind {
-            MessageKind::User => self.push_user(msg, &data),
-            MessageKind::Assistant => self.push_assistant(msg, &data, parts),
-            MessageKind::Idle => self.push_idle(&data),
+            MessageKind::User => {
+                let prompt = text_of(&data).trim();
+                log.prompted(
+                    (!prompt.is_empty()).then(|| prompt.to_owned()),
+                    Some(ActivityMark::new(msg.seq.to_string())),
+                );
+            }
+            MessageKind::Assistant => {
+                let own = parts.iter().filter(|p| p.message_id == msg.id);
+                push_assistant(&mut log, &data, own);
+            }
+            MessageKind::Idle => push_idle(&mut log, &data),
             MessageKind::Other => {}
         }
     }
+    log.detail(transcript_ref(session_ref))
+}
 
-    fn push_user(&mut self, msg: &MessageRow, data: &Value) {
-        if self.prompt.is_none() {
-            self.prompt = data
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-        }
-        if self.mark.is_none() {
-            self.mark = Some(ActivityMark::new(msg.seq.to_string()));
-        }
-        self.turn_state = TurnState::Running;
-        self.has_running_tool = false;
-        self.asked = None;
+fn push_assistant<'a>(
+    log: &mut LogBuilder,
+    data: &Value,
+    parts: impl Iterator<Item = &'a PartRow>,
+) {
+    if let Some(model) = data.get("model")
+        && let Some(id) = model.get("id").and_then(Value::as_str)
+    {
+        log.model = Some(match model.get("providerID").and_then(Value::as_str) {
+            Some(provider) => format!("{provider}/{id}"),
+            None => id.to_owned(),
+        });
     }
-
-    fn push_assistant(&mut self, msg: &MessageRow, data: &Value, parts: &[PartRow]) {
-        if let Some(m) = data.get("model") {
-            let provider = m.get("providerID").and_then(Value::as_str);
-            let id = m.get("id").and_then(Value::as_str);
-            if let (Some(p), Some(i)) = (provider, id) {
-                self.model = Some(format!("{p}/{i}"));
-            } else if let Some(i) = id {
-                self.model = Some(i.to_owned());
-            }
-        }
-        self.has_running_tool = false;
-        for part in parts.iter().filter(|p| p.message_id == msg.id) {
-            self.push_part(part);
-        }
-        let error = extract_error(data.get("error"));
-        let finish = data
-            .get("finish")
-            .and_then(Value::as_str)
-            .and_then(FinishReason::parse);
-        if let Some(reason) = error {
-            self.turn_state = TurnState::Stopped(reason);
-        } else if finish == Some(FinishReason::Error) {
-            self.turn_state = TurnState::Stopped("error".into());
-        } else if finish == Some(FinishReason::Terminal) && !self.has_running_tool {
-            self.turn_state = TurnState::Finished;
-        } else {
-            self.turn_state = TurnState::Running;
-        }
-    }
-
-    fn push_idle(&mut self, data: &Value) {
-        if let Some(reason) = extract_error(data.get("error")) {
-            self.turn_state = TurnState::Stopped(reason);
-            return;
-        }
-        match data.get("outcome").and_then(Value::as_str) {
-            Some("failed") => self.turn_state = TurnState::Stopped("failed".into()),
-            Some("interrupted") => self.turn_state = TurnState::Stopped("interrupted".into()),
-            _ => {
-                if !matches!(self.turn_state, TurnState::Stopped(_)) {
-                    self.turn_state = TurnState::Finished;
-                }
-            }
-        }
-    }
-
-    fn push_part(&mut self, part: &PartRow) {
-        let part_start = epoch_ms_to_system_time(part.time_created);
-        let part_end = epoch_ms_to_system_time(part.time_updated);
-        self.touch(part_end);
-        let pdata: Value = serde_json::from_str(&part.data).unwrap_or(Value::Null);
+    let mut calling = false;
+    for part in parts {
+        let started = epoch_ms_to_system_time(part.time_created);
+        log.heard(Some(epoch_ms_to_system_time(part.time_updated)));
+        let data = json_of(&part.data);
         match part.kind {
-            PartKind::Text => {
-                if let Some(text) = pdata.get("text").and_then(Value::as_str)
-                    && !text.trim().is_empty()
-                {
-                    self.last_said = Some(clip(text, crate::LONG));
-                    self.entries.push(LogEntry::Said {
-                        text: clip(text, SAID),
-                        at: Some(part_start),
-                    });
+            PartKind::Text => log.said(text_of(&data), Some(started)),
+            PartKind::Tool => {
+                if let Some(call) = call_of(part, &data, started) {
+                    calling |= call.state == CallState::Running;
+                    if call.kind == CallKind::Ask {
+                        let args = data.pointer("/state/input").and_then(Value::as_object);
+                        log.asked(call, parse_questions(args));
+                    } else {
+                        log.called(call);
+                    }
                 }
             }
-            PartKind::Tool => self.push_tool(part, &pdata, part_start, part_end),
             PartKind::Other => {}
         }
     }
-
-    fn push_tool(
-        &mut self,
-        part: &PartRow,
-        pdata: &Value,
-        part_start: SystemTime,
-        part_end: SystemTime,
-    ) {
-        let Some(name) = pdata.get("name").and_then(Value::as_str) else {
-            return;
-        };
-        let Some(raw_id) = part
-            .call_id
-            .as_deref()
-            .or_else(|| pdata.get("id").and_then(Value::as_str))
-            .filter(|id| !id.is_empty())
-        else {
-            return;
-        };
-        let id = ToolId::new(raw_id);
-        let state_obj = pdata.get("state");
-        let status = state_obj
-            .and_then(|s| s.get("status"))
-            .and_then(Value::as_str)
-            .and_then(ToolStatus::parse)
-            .unwrap_or(ToolStatus::Running);
-        let input_val = state_obj.and_then(|s| s.get("input"));
-        let input = input_val
-            .map(|v| {
-                if let Some(s) = v.as_str() {
-                    clip(s, INPUT)
-                } else {
-                    clip(&serde_json::to_string(v).unwrap_or_default(), INPUT)
-                }
-            })
-            .unwrap_or_default();
-        let took = part_end.duration_since(part_start).ok();
-        let kind = tool_kind(name);
-        let (state, output) = match status {
-            ToolStatus::Completed => {
-                let text = extract_content_text(state_obj.and_then(|s| s.get("content")));
-                (
-                    CallState::Done {
-                        summary: summary_of(&text),
-                        took,
-                    },
-                    clip(&text, OUTPUT),
-                )
-            }
-            ToolStatus::Failed => {
-                let err_text = extract_error(state_obj.and_then(|s| s.get("error")))
-                    .unwrap_or_else(|| "failed".into());
-                (
-                    CallState::Failed {
-                        code: None,
-                        excerpt: excerpt(&err_text),
-                        took,
-                    },
-                    clip(&err_text, OUTPUT),
-                )
-            }
-            ToolStatus::Running => {
-                self.has_running_tool = true;
-                if matches!(kind, CallKind::Ask) && self.asked.is_none() {
-                    self.asked = Some(Asked {
-                        call: id.clone(),
-                        questions: parse_questions(input_val),
-                    });
-                }
-                (CallState::Running, String::new())
-            }
-        };
-        self.entries.push(LogEntry::Called(Box::new(Call {
-            id,
-            tool: name.to_owned(),
-            kind,
-            target: tool_target(name, input_val),
-            state,
-            started: Some(part_start),
-            input,
-            output,
-        })));
-    }
-
-    fn finish(
-        mut self,
-        session_ref: &Path,
-    ) -> (Log, Option<ActivityMark>, Option<Asked>, TurnState) {
-        let outcome = match &self.turn_state {
-            TurnState::Stopped(reason) => Outcome::Stopped {
-                reason: reason.clone(),
-            },
-            TurnState::Finished => Outcome::Finished {
-                report: self.last_said,
-            },
-            TurnState::Running => Outcome::Running,
-        };
-        let truncated = self.entries.len() > LOG_ENTRIES;
-        if truncated {
-            self.entries.drain(..self.entries.len() - LOG_ENTRIES);
-        }
-        (
-            Log {
-                prompt: self.prompt,
-                log: self.entries,
-                transcript: TranscriptRef::new(session_ref.to_string_lossy()),
-                outcome,
-                model: self.model,
-                started: self.started,
-                last_heard: self.last_heard,
-                truncated,
-            },
-            self.mark,
-            self.asked,
-            self.turn_state,
-        )
+    let finish = data
+        .get("finish")
+        .and_then(Value::as_str)
+        .and_then(FinishReason::parse);
+    log.resumed();
+    match (extract_error(data.get("error")), finish) {
+        (Some(reason), _) => log.failed(reason),
+        (None, Some(FinishReason::Error)) => log.failed("error".into()),
+        (None, Some(FinishReason::Terminal)) if !calling => log.finished(),
+        (None, Some(FinishReason::Terminal | FinishReason::ToolCalls) | None) => {}
     }
 }
 
-fn build_log(
-    session_ref: &Path,
-    messages: &[MessageRow],
-    parts: &[PartRow],
-) -> (Log, Option<ActivityMark>, Option<Asked>, TurnState) {
-    let mut builder = LogBuilder::default();
-    for msg in messages {
-        builder.push_message(msg, parts);
+fn push_idle(log: &mut LogBuilder, data: &Value) {
+    if let Some(reason) = extract_error(data.get("error")) {
+        log.failed(reason);
+        return;
     }
-    builder.finish(session_ref)
+    match data.get("outcome").and_then(Value::as_str) {
+        Some("failed") => log.failed("failed".into()),
+        Some("interrupted") => log.interrupted(),
+        _ => log.finished(),
+    }
+}
+
+fn call_of(part: &PartRow, data: &Value, started: SystemTime) -> Option<Call> {
+    let name = data.get("name").and_then(Value::as_str)?;
+    let id = part
+        .call_id
+        .as_deref()
+        .or_else(|| data.get("id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())?;
+    let state = data.get("state");
+    let status = state
+        .and_then(|s| s.get("status"))
+        .and_then(Value::as_str)
+        .and_then(ToolStatus::parse)
+        .unwrap_or(ToolStatus::Running);
+    let args = state.and_then(|s| s.get("input"));
+    let input = match args {
+        Some(Value::String(text)) => clip(text, INPUT),
+        Some(args) => clip(&args.to_string(), INPUT),
+        None => String::new(),
+    };
+    let took = epoch_ms_to_system_time(part.time_updated)
+        .duration_since(started)
+        .ok();
+    let (state, output) = match status {
+        ToolStatus::Completed => log::done(
+            &extract_content_text(state.and_then(|s| s.get("content"))),
+            took,
+        ),
+        ToolStatus::Failed => log::failed(
+            &extract_error(state.and_then(|s| s.get("error"))).unwrap_or_else(|| "failed".into()),
+            took,
+        ),
+        ToolStatus::Running => (CallState::Running, String::new()),
+    };
+    Some(Call {
+        id: ToolId::new(id),
+        tool: name.to_owned(),
+        kind: tool_kind(name),
+        target: tool_target(name, args),
+        state,
+        started: Some(started),
+        input,
+        output,
+    })
 }
