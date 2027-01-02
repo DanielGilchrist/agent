@@ -23,6 +23,7 @@ mod conversation;
 #[cfg(test)]
 mod fixtures;
 mod grok;
+mod launching;
 mod log;
 mod opencode;
 mod output;

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_core::activity::{
-    About, AgentId, Common, Current, Input, MainEvent, Reported, SubagentEvent, Talk, TaskId,
-    ToolId, TranscriptRef,
+    About, AgentId, Common, Input, MainEvent, Reported, SubagentEvent, TaskId, ToolId,
+    TranscriptRef,
 };
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, Prompt};
@@ -15,15 +15,16 @@ use agent_core::ports::{
     ActivityDetail, CommandOutput, Harness, HarnessError, HarnessIcon, HarnessId, LaunchCtx,
     Launching, Log, Maker, PendingPrompt, ReadTo, Seen, TitleRead, UsersWords,
 };
-use agent_core::process::{LaunchSpec, output_within, quiet};
+use agent_core::process::{LaunchSpec, quiet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::launching::{Opening, answer_of, model_or_configured, resolved_workdir, scratch_of};
 use crate::settings::{Word, expand_dirs};
 use crate::shared::{
-    NonEmpty, SafeId, bracketed_paste, db_read_to, failure, finished, first_question, hook_command,
-    lost_note, permission_question, reported, stopped, text_arg, write_scratch_file,
+    NonEmpty, SafeId, bracketed_paste, db_read_to, failed, failure, finished, first_question,
+    hook_command, made_under, permission_question, reported, stopped, text_arg, write_scratch_file,
     write_users_file,
 };
 use crate::tool::Does;
@@ -33,7 +34,6 @@ mod transcript;
 
 use transcript::tool_of;
 
-const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 const HOOK_DIR_NAME: &str = ".grok-hooks";
 const HOOK_EVENTS: &[&str] = &[
     "SessionStart",
@@ -372,7 +372,7 @@ impl Grok {
         &self,
         spec: LaunchSpec,
         add_dirs: &[PathBuf],
-        model_override: Option<&agent_core::names::ModelName>,
+        model: Option<&str>,
     ) -> LaunchSpec {
         let mut spec = spec.arg("--trust");
         for dir in add_dirs {
@@ -381,10 +381,7 @@ impl Grok {
         if let Some(mode) = self.settings.permission_mode {
             spec = spec.args(["--permission-mode", mode.as_str()]);
         }
-        if let Some(model) = model_override
-            .map(agent_core::names::ModelName::as_str)
-            .or_else(|| self.settings.model.as_ref().map(Word::as_str))
-        {
+        if let Some(model) = model {
             spec = spec.args(["--model", model]);
         }
         if let Some(effort) = self.settings.effort {
@@ -803,11 +800,7 @@ impl Harness for Grok {
     }
 
     fn maker(&self, inside: &Path) -> Maker {
-        if inside.starts_with(HOOK_DIR_NAME) {
-            Maker::Harness
-        } else {
-            Maker::Agent
-        }
+        made_under(inside, HOOK_DIR_NAME)
     }
 
     fn program(&self) -> &OsStr {
@@ -815,81 +808,52 @@ impl Harness for Grok {
     }
 
     fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<Launching, HarnessError> {
-        let workdir = ctx.workdir.canonicalize().map_err(|source| HarnessError {
-            context: format!("resolving {}", ctx.workdir.display()),
-            source,
-        })?;
+        let workdir = resolved_workdir(ctx)?;
+        let scratch = scratch_of(ctx);
         let mut add_dirs = self.settings.add_dirs.clone();
-        if let Some(scratch) = ctx.scratch {
-            let scratch = scratch
-                .canonicalize()
-                .unwrap_or_else(|_| scratch.to_path_buf());
+        if let Some(scratch) = scratch {
             add_dirs.push(scratch.clone());
-            let hook_dir = Self::write_hooks_dir(&scratch, ctx.report, ctx.session.as_str())
-                .map_err(|source| HarnessError {
-                    context: format!("writing grok hooks under {}", scratch.display()),
-                    source,
-                })?;
-            self.register_hooks(&hook_dir)
-                .map_err(|source| HarnessError {
-                    context: format!("registering grok hooks in {}", self.data_dir.display()),
-                    source,
-                })?;
+            let hook_dir =
+                Self::write_hooks_dir(&scratch, ctx.report, ctx.session.as_str()).map_err(
+                    failed(format!("writing grok hooks under {}", scratch.display())),
+                )?;
+            self.register_hooks(&hook_dir).map_err(failed(format!(
+                "registering grok hooks in {}",
+                self.data_dir.display()
+            )))?;
         }
-        self.trust_folders(&add_dirs)
-            .map_err(|source| HarnessError {
-                context: format!("trusting grok folders in {}", self.data_dir.display()),
-                source,
-            })?;
+        self.trust_folders(&add_dirs).map_err(failed(format!(
+            "trusting grok folders in {}",
+            self.data_dir.display()
+        )))?;
 
-        let mut missing = None;
-        let (id, talk, resume) = match ctx.conversation {
-            OwnConversation::Last { current, .. } => match session_id_of(current.current.at.path())
-            {
-                Some(id) if self.session_exists(&id) => (id, current.current.talk, true),
-                Some(_) | None => {
-                    if current.current.talk == Talk::Spoken {
-                        missing = Some(&current.current.at);
-                    }
-                    (new_session_id(), Talk::Unspoken, false)
-                }
+        let opening = Opening::of(
+            ctx.conversation,
+            |last| {
+                let id = session_id_of(last.at.path()).filter(|id| self.session_exists(id))?;
+                Some((id, last.talk))
             },
-            OwnConversation::Unrecorded { others, .. } => {
-                match self.newest_unclaimed(&workdir, others) {
-                    Some(id) => (id, Talk::Spoken, true),
-                    None => (new_session_id(), Talk::Unspoken, false),
-                }
-            }
-            OwnConversation::NotYet { .. } => (new_session_id(), Talk::Unspoken, false),
-        };
-
+            |others| self.newest_unclaimed(&workdir, others),
+            new_session_id,
+        );
         // Grok refuses `--add-dir` with `--resume`. A resumed session keeps
         // the folders it was created with.
-        let launch_dirs = if resume { &[] } else { add_dirs.as_slice() };
-        let mut spec = self.apply_settings(
-            LaunchSpec::new(self.program.as_os_str()).cwd(&workdir),
-            launch_dirs,
-            ctx.model,
-        );
-        if let Some(at) = missing {
-            spec = spec.noting(lost_note(ctx.session, at));
-        }
-        spec = if resume {
-            spec.args(["--resume", id.as_str()])
-        } else {
-            spec.args(["--session-id", id.as_str()])
+        let (launch_dirs, flag) = match &opening {
+            Opening::Resume { .. } => (&[][..], "--resume"),
+            Opening::New { .. } => (add_dirs.as_slice(), "--session-id"),
         };
+        let mut spec = self
+            .apply_settings(
+                LaunchSpec::new(self.program.as_os_str()).cwd(&workdir),
+                launch_dirs,
+                model_or_configured(ctx, self.settings.model.as_ref()),
+            )
+            .args([flag, opening.id().as_str()]);
         if let Some(prompt) = ctx.bootstrap {
             spec = spec.arg(prompt.as_str());
         }
 
-        Ok(Launching::new(
-            spec,
-            Current {
-                at: self.transcript_ref(&id),
-                talk,
-            },
-        ))
+        Ok(opening.launching(spec, ctx.session, |id| self.transcript_ref(id)))
     }
 
     fn event(&self, payload: &str, known: &[&TranscriptRef]) -> Option<Reported> {
@@ -908,10 +872,7 @@ impl Harness for Grok {
         };
         let Some((text, at)) =
             transcript::last_user_prompt(&self.session_db(&id), self.jsonl_of(&id).as_deref())
-                .map_err(|source| HarnessError {
-                    context: "checking grok prompt acknowledgement".into(),
-                    source,
-                })?
+                .map_err(failed("checking grok prompt acknowledgement"))?
         else {
             return Ok(None);
         };
@@ -940,15 +901,7 @@ impl Harness for Grok {
             cmd.args(["--model", model.as_str()]);
         }
         cmd.arg("--always-approve").arg(question.as_str());
-        let out = output_within(&mut cmd, ASK_TIMEOUT).map_err(|e| HarnessError {
-            context: "asking grok".into(),
-            source: io::Error::other(e),
-        })?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        Ok((!text.trim().is_empty()).then_some(text))
+        answer_of(&mut cmd, "grok")
     }
 
     fn subagent(
@@ -968,10 +921,7 @@ impl Harness for Grok {
             self.jsonl_of(&session).as_deref(),
             &self.transcript_ref(&session),
         )
-        .map_err(|source| HarnessError {
-            context: format!("reading grok subagent {}", id.as_str()),
-            source,
-        })
+        .map_err(failed(format!("reading grok subagent {}", id.as_str())))
     }
 
     fn activity_detail(
@@ -987,10 +937,7 @@ impl Harness for Grok {
             self.jsonl_of(&id).as_deref(),
             &self.transcript_ref(&id),
         )
-        .map_err(|source| HarnessError {
-            context: "reading grok activity detail".into(),
-            source,
-        })
+        .map_err(failed("reading grok activity detail"))
     }
 
     fn conversation(
@@ -1001,12 +948,8 @@ impl Harness for Grok {
         let Some(id) = Self::resumable(own) else {
             return Ok(None);
         };
-        transcript::read_conversation(&self.session_db(&id), self.jsonl_of(&id).as_deref()).map_err(
-            |source| HarnessError {
-                context: "reading grok conversation".into(),
-                source,
-            },
-        )
+        transcript::read_conversation(&self.session_db(&id), self.jsonl_of(&id).as_deref())
+            .map_err(failed("reading grok conversation"))
     }
 
     fn command_output(
@@ -1024,10 +967,10 @@ impl Harness for Grok {
             self.jsonl_of(&id).as_deref(),
             task.as_str(),
         )
-        .map_err(|source| HarnessError {
-            context: format!("reading grok command output {}", task.as_str()),
-            source,
-        })?
+        .map_err(failed(format!(
+            "reading grok command output {}",
+            task.as_str()
+        )))?
         else {
             return Ok(CommandOutput::Unlocated);
         };
@@ -1049,10 +992,7 @@ impl Harness for Grok {
         if from == Some(&to) {
             return Ok(Some(TitleRead { newest: None, to }));
         }
-        let newest = transcript::read_title(&db).map_err(|source| HarnessError {
-            context: "reading grok session title".into(),
-            source,
-        })?;
+        let newest = transcript::read_title(&db).map_err(failed("reading grok session title"))?;
         let Some(title) = newest else {
             return Ok(None);
         };
@@ -1075,6 +1015,7 @@ impl Harness for Grok {
 mod tests {
     use super::*;
     use crate::fixtures::create_db;
+    use agent_core::activity::{Current, Talk};
     use std::time::SystemTime;
 
     use agent_core::activity::Event;

@@ -9,6 +9,7 @@ use agent_core::activity::Pid;
 use agent_core::ports::HarnessError;
 
 use crate::background::{JobId, ProcStart, Survivor};
+use crate::shared::failed;
 
 /// What stopping needs from the machine, so the logic runs without signalling
 /// anything.
@@ -70,12 +71,10 @@ pub(crate) fn stop(
         return Ok(());
     }
     if !gone(procs, survivor) {
-        procs
-            .terminate(survivor.pid)
-            .map_err(|source| HarnessError {
-                context: format!("signalling claude (pid {})", survivor.pid.get()),
-                source,
-            })?;
+        procs.terminate(survivor.pid).map_err(failed(format!(
+            "signalling claude (pid {})",
+            survivor.pid.get()
+        )))?;
         gone_within(procs, survivor, term);
     }
     let _ = procs.stop_job(&survivor.job);

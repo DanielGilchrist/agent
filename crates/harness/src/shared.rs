@@ -8,7 +8,9 @@ use agent_core::activity::{
     AgentId, CommandListing, Common, MainEvent, Reported, SubagentEvent, TranscriptRef,
 };
 use agent_core::names::{Prompt, SessionName};
-use agent_core::ports::{Choice, Excerpt, Question, ReadTo, Summary, TranscriptStamp};
+use agent_core::ports::{
+    Choice, Excerpt, HarnessError, Maker, Question, ReadTo, Summary, TranscriptStamp,
+};
 use agent_core::process::{output_within, quiet};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -134,6 +136,21 @@ pub(crate) fn hook_command(report: &Path, session: &str) -> String {
     let report = shell_words::quote(&report);
     let session = shell_words::quote(session);
     format!("{report} event {session} >/dev/null 2>&1; printf '{{}}'")
+}
+
+pub(crate) fn failed(context: impl Into<String>) -> impl FnOnce(io::Error) -> HarnessError {
+    let context = context.into();
+    move |source| HarnessError { context, source }
+}
+
+/// Whose a file at `inside` the scratch directory is, for a harness that keeps
+/// its own in `dir`.
+pub(crate) fn made_under(inside: &Path, dir: &str) -> Maker {
+    if inside.starts_with(dir) {
+        Maker::Harness
+    } else {
+        Maker::Agent
+    }
 }
 
 pub(crate) fn lost_note(session: &SessionName, at: &TranscriptRef) -> String {

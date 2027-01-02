@@ -2,11 +2,11 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use agent_core::activity::{
-    About, AgentId, CommandListing, Common, Current, Input, MainEvent, Reported, SubagentEvent,
-    Talk, TaskId, ToolId, TranscriptRef,
+    About, AgentId, CommandListing, Common, Input, MainEvent, Reported, SubagentEvent, Talk,
+    TaskId, ToolId, TranscriptRef,
 };
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, Prompt};
@@ -14,16 +14,17 @@ use agent_core::ports::{
     ActivityDetail, CommandOutput, Harness, HarnessError, HarnessIcon, HarnessId, LaunchCtx,
     Launching, Log, Maker, PendingPrompt, ReadTo, Seen, TitleRead, UsersWords,
 };
-use agent_core::process::{LaunchSpec, output_within, quiet};
+use agent_core::process::{LaunchSpec, quiet};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::LONG;
+use crate::launching::{Opening, answer_of, model_or_configured, resolved_workdir, scratch_of};
 use crate::output::{Refusal, tail_regular};
 use crate::settings::{Word, expand_dirs};
 use crate::shared::{
-    SafeId, bracketed_paste, db_read_to, failure, first_question, hook_command, lost_note,
+    SafeId, bracketed_paste, db_read_to, failed, failure, first_question, hook_command, made_under,
     reported, sqlite_query_json, sqlite_query_text, write_scratch_file,
 };
 use crate::tool::Does;
@@ -32,7 +33,6 @@ mod transcript;
 
 use transcript::tool_of;
 
-const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 const HOOK_DIR_NAME: &str = ".agy-hooks";
 const DEFAULT_QUICK_MODEL: &str = "gemini-helium-low";
 
@@ -451,11 +451,7 @@ impl Harness for Agy {
     }
 
     fn maker(&self, inside: &Path) -> Maker {
-        if inside.starts_with(HOOK_DIR_NAME) {
-            Maker::Harness
-        } else {
-            Maker::Agent
-        }
+        made_under(inside, HOOK_DIR_NAME)
     }
 
     fn program(&self) -> &OsStr {
@@ -463,23 +459,17 @@ impl Harness for Agy {
     }
 
     fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<Launching, HarnessError> {
-        let workdir = ctx.workdir.canonicalize().map_err(|source| HarnessError {
-            context: format!("resolving {}", ctx.workdir.display()),
-            source,
-        })?;
+        let workdir = resolved_workdir(ctx)?;
+        let scratch = scratch_of(ctx);
         let mut trusted = vec![workdir.clone()];
         let mut add_dirs = self.settings.add_dirs.clone();
-        if let Some(scratch) = ctx.scratch {
-            let scratch = scratch
-                .canonicalize()
-                .unwrap_or_else(|_| scratch.to_path_buf());
+        if let Some(scratch) = scratch {
             trusted.push(scratch.clone());
             add_dirs.push(scratch.clone());
-            let hook_dir = Self::write_hooks_dir(&scratch, ctx.report, ctx.session.as_str())
-                .map_err(|source| HarnessError {
-                    context: format!("writing agy hooks under {}", scratch.display()),
-                    source,
-                })?;
+            let hook_dir =
+                Self::write_hooks_dir(&scratch, ctx.report, ctx.session.as_str()).map_err(
+                    failed(format!("writing agy hooks under {}", scratch.display())),
+                )?;
             trusted.push(hook_dir.clone());
             add_dirs.push(hook_dir);
         }
@@ -492,11 +482,7 @@ impl Harness for Agy {
         if let Some(mode) = self.settings.mode {
             spec = spec.args(["--mode", mode.as_str()]);
         }
-        if let Some(model) = ctx
-            .model
-            .map(agent_core::names::ModelName::as_str)
-            .or_else(|| self.settings.model.as_ref().map(Word::as_str))
-        {
+        if let Some(model) = model_or_configured(ctx, self.settings.model.as_ref()) {
             spec = spec.args(["--model", model]);
         }
         if let Some(effort) = self.settings.effort {
@@ -506,57 +492,26 @@ impl Harness for Agy {
             spec = spec.arg("--sandbox");
         }
 
-        let opens = match ctx.conversation {
-            OwnConversation::Last { current, .. } => {
-                let path = current.current.at.path();
-                if let Some(id) = conversation_id_of(path)
-                    && path.is_file()
-                {
-                    spec = spec.args(["--conversation", &id.hyphenated().to_string()]);
-                    Current {
-                        at: TranscriptRef::new(self.transcript_path(id).to_string_lossy()),
-                        talk: Talk::Spoken,
-                    }
-                } else {
-                    if current.current.talk == Talk::Spoken {
-                        spec = spec.noting(lost_note(ctx.session, &current.current.at));
-                    }
-                    let placeholder = Uuid::new_v4();
-                    Current {
-                        at: TranscriptRef::new(self.transcript_path(placeholder).to_string_lossy()),
-                        talk: Talk::Unspoken,
-                    }
-                }
-            }
-            OwnConversation::Unrecorded { others, .. } => {
-                if let Some(id) = self.newest_unclaimed(&workdir, others) {
-                    spec = spec.args(["--conversation", &id.hyphenated().to_string()]);
-                    Current {
-                        at: TranscriptRef::new(self.transcript_path(id).to_string_lossy()),
-                        talk: Talk::Spoken,
-                    }
-                } else {
-                    let placeholder = Uuid::new_v4();
-                    Current {
-                        at: TranscriptRef::new(self.transcript_path(placeholder).to_string_lossy()),
-                        talk: Talk::Unspoken,
-                    }
-                }
-            }
-            OwnConversation::NotYet { .. } => {
-                let placeholder = Uuid::new_v4();
-                Current {
-                    at: TranscriptRef::new(self.transcript_path(placeholder).to_string_lossy()),
-                    talk: Talk::Unspoken,
-                }
-            }
-        };
+        let opening = Opening::of(
+            ctx.conversation,
+            |last| {
+                let id = conversation_id_of(last.at.path()).filter(|_| last.at.path().is_file())?;
+                Some((id, Talk::Spoken))
+            },
+            |others| self.newest_unclaimed(&workdir, others),
+            Uuid::new_v4,
+        );
+        if let Opening::Resume { id, .. } = &opening {
+            spec = spec.args(["--conversation", &id.hyphenated().to_string()]);
+        }
 
         if let Some(prompt) = ctx.bootstrap {
             spec = spec.args(["-i", prompt.as_str()]);
         }
 
-        let launching = Launching::new(spec, opens);
+        let launching = opening.launching(spec, ctx.session, |id| {
+            TranscriptRef::new(self.transcript_path(*id).to_string_lossy())
+        });
         Ok(if ctx.bootstrap.is_none() {
             launching.silent()
         } else {
@@ -590,14 +545,7 @@ impl Harness for Agy {
             "30s",
         ])
         .arg(question.as_str());
-        let out = output_within(&mut cmd, ASK_TIMEOUT).map_err(|e| HarnessError {
-            context: "asking agy".into(),
-            source: io::Error::other(e),
-        })?;
-        Ok(out
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
+        answer_of(&mut cmd, "agy")
     }
 
     fn subagent(
@@ -613,10 +561,8 @@ impl Harness for Agy {
         if !path.is_file() {
             return Ok(None);
         }
-        transcript::read_subagent(&path).map_err(|source| HarnessError {
-            context: format!("reading agy subagent {}", id.as_str()),
-            source,
-        })
+        transcript::read_subagent(&path)
+            .map_err(failed(format!("reading agy subagent {}", id.as_str())))
     }
 
     fn activity_detail(
@@ -631,10 +577,8 @@ impl Harness for Agy {
         if !path.is_file() {
             return Ok(None);
         }
-        transcript::read_activity(path).map_err(|source| HarnessError {
-            context: format!("reading agy transcript {}", path.display()),
-            source,
-        })
+        transcript::read_activity(path)
+            .map_err(failed(format!("reading agy transcript {}", path.display())))
     }
 
     fn conversation(
@@ -649,10 +593,10 @@ impl Harness for Agy {
         if !path.is_file() {
             return Ok(None);
         }
-        transcript::read_conversation(path).map_err(|source| HarnessError {
-            context: format!("reading agy conversation {}", path.display()),
-            source,
-        })
+        transcript::read_conversation(path).map_err(failed(format!(
+            "reading agy conversation {}",
+            path.display()
+        )))
     }
 
     fn command_output(
@@ -682,10 +626,10 @@ impl Harness for Agy {
             Err(Refusal::NotRegular | Refusal::Outside | Refusal::Misnamed | Refusal::NotOurs) => {
                 Ok(CommandOutput::Unlocated)
             }
-            Err(Refusal::Unreadable(kind)) => Err(HarnessError {
-                context: format!("reading agy task log {}", log_path.display()),
-                source: io::Error::from(kind),
-            }),
+            Err(Refusal::Unreadable(kind)) => Err(failed(format!(
+                "reading agy task log {}",
+                log_path.display()
+            ))(io::Error::from(kind))),
         }
     }
 
@@ -708,10 +652,8 @@ impl Harness for Agy {
             "SELECT title FROM conversation_summaries WHERE conversation_id = '{}' LIMIT 1;",
             id.hyphenated()
         );
-        let Some(text) = sqlite_query_text(&db, &sql).map_err(|source| HarnessError {
-            context: "reading agy conversation title".into(),
-            source,
-        })?
+        let Some(text) =
+            sqlite_query_text(&db, &sql).map_err(failed("reading agy conversation title"))?
         else {
             return Ok(None);
         };
@@ -732,6 +674,7 @@ impl Harness for Agy {
 mod tests {
     use super::*;
     use crate::fixtures::create_db;
+    use agent_core::activity::Current;
     use agent_core::activity::Event;
     use agent_core::names::SessionName;
 

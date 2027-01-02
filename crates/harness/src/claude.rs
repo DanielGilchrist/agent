@@ -23,13 +23,13 @@ use serde::Deserialize;
 
 use crate::background::{Found, JobId, ProcStart, Survivor};
 use crate::conversation::{Chains, Conversation, SessionId};
+use crate::launching::{answer_of, resolved_workdir};
 use crate::output::{Located, Locations, OUTPUT_BYTES, OutputFile, Refusal, TaskFiles};
 use crate::settings::ClaudeSettings;
-use crate::shared::{NonEmpty, lost_note, reported};
+use crate::shared::{NonEmpty, failed, lost_note, reported};
 use crate::stopping::{Patience, Processes};
 use crate::{LONG, SNIPPET, activity, background, shared, stopping, transcript, transcript_ref};
 
-const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub(super) const PS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The hook events that move an agent's state. Notification only matters
@@ -720,10 +720,7 @@ impl Harness for Claude {
     }
 
     fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<Launching, HarnessError> {
-        let workdir = ctx.workdir.canonicalize().map_err(|source| HarnessError {
-            context: format!("resolving {}", ctx.workdir.display()),
-            source,
-        })?;
+        let workdir = resolved_workdir(ctx)?;
         let looking = |source| HarnessError {
             context: "looking for a conversation to resume".into(),
             source,
@@ -897,16 +894,10 @@ impl Harness for Claude {
         pending: &PendingPrompt,
     ) -> Result<Option<Seen>, HarnessError> {
         let context = || format!("reading transcripts for {}", workdir.display());
-        let workdir = workdir.canonicalize().map_err(|source| HarnessError {
-            context: context(),
-            source,
-        })?;
+        let workdir = workdir.canonicalize().map_err(failed(context()))?;
         let latest = self
             .last_written(&workdir, own, pending.since)
-            .map_err(|source| HarnessError {
-                context: context(),
-                source,
-            })?;
+            .map_err(failed(context()))?;
         Ok(latest.filter(|m| *m >= pending.since).map(Seen::at))
     }
 
@@ -915,16 +906,7 @@ impl Harness for Claude {
         let mut cmd = self.command();
         cmd.args(["-p", "--model", self.settings.quick_model.as_str()])
             .arg(question.as_str());
-        let out = agent_core::process::output_within(&mut cmd, ASK_TIMEOUT).map_err(|e| {
-            HarnessError {
-                context: "asking claude".into(),
-                source: io::Error::other(e),
-            }
-        })?;
-        Ok(out
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
+        answer_of(&mut cmd, "claude")
     }
 
     /// Claude Code writes each subagent's transcript beside the session's,
@@ -942,19 +924,11 @@ impl Harness for Claude {
         let context = || format!("reading the transcript of subagent {}", id.as_str());
         let Some(file) = self
             .subagent_file(&workdir, own, id)
-            .map_err(|source| HarnessError {
-                context: context(),
-                source,
-            })?
+            .map_err(failed(context()))?
         else {
             return Ok(None);
         };
-        read_subagent(&file)
-            .map(Some)
-            .map_err(|source| HarnessError {
-                context: context(),
-                source,
-            })
+        read_subagent(&file).map(Some).map_err(failed(context()))
     }
 
     fn activity_detail(
