@@ -27,7 +27,6 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path_from};
 use agent_core::predecessor::Predecessor;
-use agent_core::pulls::{BranchPullRequest, ChecksRollup, PullChecks};
 use agent_core::revision::{BaseRef, BranchBase, BranchRange, Commit, CommitSha, DiffRange};
 use agent_core::sentence::Sentence;
 use agent_core::sessions::{ClientId, Observation, Place};
@@ -36,16 +35,19 @@ use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal, truncate
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 
+use crate::bell::Bell;
 use crate::branches::{
     BranchList, BranchRow, BranchSpot, BranchTree, Foldable, MissingBranch, NoStack, Room, Rung,
     Shows, Unbased,
 };
+use crate::catalogue::Catalogue;
 use crate::cause::Cause;
 use crate::document::{
     BranchKey, CommitKey, DiffKey, DiffOf, Documents, FolderKey, Hover, Key, RangeBranchKey,
     StackKey,
 };
 use crate::folders::{PathField, place_of, stepped};
+use crate::harnesses::{HarnessFields, Harnesses};
 use crate::in_flight::{InFlight, Underway};
 use crate::keyspec::Sendable;
 use crate::log::Nav;
@@ -54,10 +56,11 @@ use crate::moving::{MoveBox, Moves};
 use crate::output::OutputWatch;
 use crate::palette::Palette;
 use crate::picker::RepoPicker;
+use crate::pull_checks::PullChecksReads;
 use crate::touched::{self, Roots, TouchedFile};
 use crate::track::{
-    Ask, BranchesFrom, CachedBranches, CachedTree, CommitsRead, Compose, Content, Facts,
-    FactsEpoch, FactsRead, RangeRead, Reread, Starting, TreeSource,
+    BranchesFrom, CachedBranches, CachedTree, CommitsRead, Compose, Content, Facts, FactsEpoch,
+    FactsRead, RangeRead, Starting, TreeSource,
 };
 pub use crate::track::{Inspected, Tracked, Watched};
 use crate::tree::{self, ChangesView, Node, TreeRow};
@@ -973,6 +976,13 @@ fn folds(sizes: &[usize], origin: usize, spare: usize) -> Vec<Fold> {
 pub enum Mode {
     Agent,
     Nav,
+}
+
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Receipt {
+    Awaited,
+    Stale,
 }
 
 /// Identifies one request to connect, so a late reply to an abandoned
@@ -2173,79 +2183,6 @@ pub enum Written<'a> {
     Sending,
 }
 
-/// Which registered harnesses are currently installed on this machine.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum DetectedHarnesses {
-    #[default]
-    Pending,
-    None,
-    One(HarnessId),
-    Many {
-        first: HarnessId,
-        rest: Vec<HarnessId>,
-    },
-}
-
-impl DetectedHarnesses {
-    pub fn from_installed(ids: Vec<HarnessId>) -> Self {
-        let mut iter = ids.into_iter();
-        match iter.next() {
-            None => Self::None,
-            Some(first) => {
-                let rest: Vec<HarnessId> = iter.collect();
-                if rest.is_empty() {
-                    Self::One(first)
-                } else {
-                    Self::Many { first, rest }
-                }
-            }
-        }
-    }
-
-    pub fn installed(&self) -> Vec<&HarnessId> {
-        match self {
-            Self::Pending | Self::None => Vec::new(),
-            Self::One(id) => vec![id],
-            Self::Many { first, rest } => std::iter::once(first).chain(rest).collect(),
-        }
-    }
-
-    pub fn has_picker(&self) -> bool {
-        matches!(self, Self::Many { .. })
-    }
-
-    pub fn contains(&self, id: &HarnessId) -> bool {
-        self.installed().contains(&id)
-    }
-
-    pub fn first(&self) -> Option<&HarnessId> {
-        match self {
-            Self::Pending | Self::None => None,
-            Self::One(id) | Self::Many { first: id, .. } => Some(id),
-        }
-    }
-}
-
-/// Whether the configured default harness is currently installed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DefaultHarness {
-    Installed,
-    Missing,
-}
-
-/// Filtered harness rows and the highlighted row index, if any.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HarnessRows {
-    pub rows: Vec<(HarnessId, String)>,
-    pub at: Option<usize>,
-}
-
-impl HarnessRows {
-    pub fn highlighted(&self) -> Option<&HarnessId> {
-        self.at.and_then(|i| self.rows.get(i)).map(|(id, _)| id)
-    }
-}
-
 /// Whether switching harnesses transfers the previous conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandoffEstimate {
@@ -2748,17 +2685,7 @@ pub struct Model {
     pub areas: Areas,
     pub start_dir: PathBuf,
     pub own_session: Option<SessionName>,
-    pub harness: HarnessId,
-    /// Registered harnesses (used to label existing agents and detect a mix).
-    pub harnesses: Vec<(HarnessId, String)>,
-    /// Fixed 3-character fallback tags per harness.
-    pub harness_tags: HashMap<HarnessId, agent_core::ports::HarnessTag>,
-    /// Harnesses that have inline graphics icons available on this terminal.
-    pub harness_icons: HashSet<HarnessId>,
-    /// Advisory detection result used by pickers.
-    pub detected_harnesses: DetectedHarnesses,
-    pub harnesses_ticket: Option<Ticket>,
-    pub default_harness_ticket: Option<Ticket>,
+    pub harnesses: Harnesses,
     pub last_warnings: Vec<String>,
     pub scroll: ListScroll,
     pub panel: Panel,
@@ -2790,11 +2717,7 @@ pub struct Model {
     /// `$HOME`, read once at startup to abbreviate paths.
     pub home: Option<PathBuf>,
     pub config_path: PathBuf,
-    /// The repos of each entry of `[repos] dirs`, for the pickers to offer
-    /// beyond the snapshot, once those were read.
-    pub catalogued: Option<Vec<Searched>>,
-    /// What couldn't be read under `[repos] dirs`, as last reported.
-    pub catalogue_warnings: Vec<String>,
+    pub catalogue: Catalogue,
     /// How many snapshots have loaded, to give a follow a deadline.
     pub snapshots: u64,
     /// What each agent's harness last reported, once the first report of
@@ -2813,11 +2736,9 @@ pub struct Model {
     pub activity_tab: ActivityTab,
     /// What is known about each agent, dropped when it leaves the snapshot.
     pub agents: HashMap<SessionName, Tracked>,
+    pub bell: Bell,
     /// The finished activity last marked seen, so it's marked once.
     pub acknowledged: Option<(SessionName, u64)>,
-    pub last_bell: Option<Instant>,
-    /// A bell held back by the rate limit, to ring when it allows.
-    pub bell_due: Option<Instant>,
     /// When to look for other windows again, set by an action that may have
     /// opened one.
     pub elsewhere_due: Option<Instant>,
@@ -2843,31 +2764,9 @@ pub struct Model {
     pub broadcast: Broadcast,
     /// Each repo's open pull requests when forge integration is enabled.
     pub pulls: crate::switcher::PullIndex,
-    pub pull_checks: HashMap<PullRequest, ChecksLoad>,
+    pub pull_checks: PullChecksReads,
     pub repo_refs: HashMap<RepoRoot, RefsLoad>,
 }
-
-/// A pull request's checks and review threads.
-pub type ChecksLoad = Reread<PullChecks, ListedAs, String>;
-
-/// What a pull request was listed with when its checks were asked for. They are
-/// out of date once it is listed with something else.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListedAs {
-    head: CommitSha,
-    rollup: Option<ChecksRollup>,
-}
-
-impl ListedAs {
-    pub fn of(pull: &BranchPullRequest) -> Self {
-        Self {
-            head: pull.head_sha.clone(),
-            rollup: pull.checks,
-        }
-    }
-}
-
-impl Ask for ListedAs {}
 
 /// Where a range's head and base and the trunk were, which is all that
 /// decides what reading it gives. None for a commit's.
@@ -3037,13 +2936,7 @@ impl Model {
             areas: Areas::default(),
             start_dir,
             own_session,
-            harnesses: vec![(harness.clone(), harness_label)],
-            harness_tags: HashMap::new(),
-            harness_icons: HashSet::new(),
-            detected_harnesses: DetectedHarnesses::Pending,
-            harnesses_ticket: None,
-            default_harness_ticket: None,
-            harness,
+            harnesses: Harnesses::new(harness, harness_label),
             last_warnings: Vec::new(),
             scroll: ListScroll::default(),
             panel: Panel::Agents,
@@ -3062,8 +2955,7 @@ impl Model {
             keys: Sendable::default(),
             palette: Palette::DEFAULT,
             config_path: PathBuf::new(),
-            catalogued: None,
-            catalogue_warnings: Vec::new(),
+            catalogue: Catalogue::default(),
             snapshots: 0,
             activities: None,
             clock,
@@ -3074,8 +2966,7 @@ impl Model {
             changes_cursor: ChangesCursor::default(),
             activity_tab: ActivityTab::default(),
             acknowledged: None,
-            last_bell: None,
-            bell_due: None,
+            bell: Bell::default(),
             elsewhere_due: None,
             terminal: TerminalFocus::Focused,
             visibility: Visibility::Active,
@@ -3090,7 +2981,7 @@ impl Model {
             screen: Screen::Split,
             broadcast: Broadcast::Idle,
             pulls: crate::switcher::PullIndex::default(),
-            pull_checks: HashMap::new(),
+            pull_checks: PullChecksReads::default(),
             repo_refs: HashMap::new(),
         }
     }
@@ -3451,149 +3342,6 @@ impl Model {
         HarnessMix::Uniform
     }
 
-    pub fn harness_label(&self) -> &str {
-        self.harness_label_of(&self.harness)
-    }
-
-    pub fn harness_label_of<'a>(&'a self, id: &'a HarnessId) -> &'a str {
-        self.harnesses
-            .iter()
-            .find(|(h, _)| h == id)
-            .map_or_else(|| id.as_str(), |(_, label)| label.as_str())
-    }
-
-    pub fn harness_tag(&self, id: &HarnessId) -> agent_core::ports::HarnessTag {
-        self.harness_tags
-            .get(id)
-            .copied()
-            .unwrap_or_else(|| agent_core::ports::HarnessTag::from_id(id))
-    }
-
-    pub fn has_icon(&self, id: &HarnessId) -> bool {
-        self.harness_icons.contains(id)
-    }
-
-    pub fn uses_harness_icons(&self) -> bool {
-        !self.harness_icons.is_empty()
-    }
-
-    pub fn default_harness_status(&self) -> DefaultHarness {
-        match &self.detected_harnesses {
-            DetectedHarnesses::Pending => DefaultHarness::Installed,
-            DetectedHarnesses::None => DefaultHarness::Missing,
-            DetectedHarnesses::One(_) | DetectedHarnesses::Many { .. } => {
-                if self.detected_harnesses.contains(&self.harness) {
-                    DefaultHarness::Installed
-                } else {
-                    DefaultHarness::Missing
-                }
-            }
-        }
-    }
-
-    /// Harnesses shown in pickers: detected installed ones once known, else
-    /// all registered harnesses while detection is pending.
-    pub fn selectable_harnesses(&self) -> Vec<(HarnessId, String)> {
-        match &self.detected_harnesses {
-            DetectedHarnesses::Pending => self.harnesses.clone(),
-            DetectedHarnesses::None => Vec::new(),
-            DetectedHarnesses::One(_) | DetectedHarnesses::Many { .. } => self
-                .detected_harnesses
-                .installed()
-                .into_iter()
-                .map(|id| (id.clone(), self.harness_label_of(id).to_owned()))
-                .collect(),
-        }
-    }
-
-    pub fn has_harness_picker(&self) -> bool {
-        match &self.detected_harnesses {
-            DetectedHarnesses::Pending => self.harnesses.len() > 1,
-            other => other.has_picker(),
-        }
-    }
-
-    pub fn harness_fields(&self) -> HarnessFields {
-        if self.has_harness_picker() {
-            HarnessFields::Included
-        } else {
-            HarnessFields::Omitted
-        }
-    }
-
-    pub fn active_default_harness(&self) -> Option<&HarnessId> {
-        match &self.detected_harnesses {
-            DetectedHarnesses::Pending => Some(&self.harness),
-            DetectedHarnesses::None => None,
-            DetectedHarnesses::One(_) | DetectedHarnesses::Many { .. } => {
-                if self.detected_harnesses.contains(&self.harness) {
-                    Some(&self.harness)
-                } else {
-                    self.detected_harnesses.first()
-                }
-            }
-        }
-    }
-
-    /// The harness `form` will use for launch and name suggestions.
-    pub fn form_harness<'a>(&'a self, form: &'a NewAgent) -> &'a HarnessId {
-        form.harness
-            .chosen()
-            .or_else(|| self.active_default_harness())
-            .unwrap_or(&self.harness)
-    }
-
-    /// The harness the one-off composer will launch with, or `None` when no
-    /// harness is installed.
-    pub fn errand_harness(&self) -> Option<&HarnessId> {
-        if matches!(self.detected_harnesses, DetectedHarnesses::None) {
-            return None;
-        }
-        self.errand
-            .harness()
-            .or_else(|| self.active_default_harness())
-    }
-
-    pub fn harness_rows(&self, field: &Choice<HarnessId>) -> HarnessRows {
-        let query = field.text().trim().to_ascii_lowercase();
-        let mut ranked: Vec<(u8, (HarnessId, String))> = self
-            .selectable_harnesses()
-            .into_iter()
-            .filter_map(|(id, label)| {
-                if query.is_empty() {
-                    return Some((0, (id, label)));
-                }
-                let matches = label.to_ascii_lowercase().contains(&query)
-                    || id.as_str().to_ascii_lowercase().contains(&query);
-                if !matches {
-                    return None;
-                }
-                let rank = match_rank(&label, &query).min(match_rank(id.as_str(), &query));
-                Some((rank, (id, label)))
-            })
-            .collect();
-        ranked.sort_by_key(|(rank, _)| *rank);
-        let rows: Vec<(HarnessId, String)> = ranked.into_iter().map(|(_, item)| item).collect();
-        let at = if let Some(chosen) = field.chosen() {
-            rows.iter().position(|(id, _)| id == chosen)
-        } else if !query.is_empty() && !rows.is_empty() {
-            Some(0)
-        } else {
-            self.active_default_harness()
-                .and_then(|def| rows.iter().position(|(id, _)| id == def))
-                .or_else(|| (!rows.is_empty()).then_some(0))
-        };
-        HarnessRows { rows, at }
-    }
-
-    pub fn highlighted_harness(&self, field: &Choice<HarnessId>) -> Option<HarnessId> {
-        self.harness_rows(field).highlighted().cloned()
-    }
-
-    pub fn set_harness(&mut self, id: HarnessId) {
-        self.harness = id;
-    }
-
     pub fn snapshot(&self) -> Option<&Snapshot> {
         match &self.load {
             Load::Ready { snapshot, .. } => Some(snapshot),
@@ -3713,19 +3461,17 @@ impl Model {
         self.mru.insert(0, name.clone());
     }
 
-    pub fn catalogue(&self) -> &[Searched] {
-        self.catalogued.as_deref().unwrap_or_default()
-    }
-
     /// Every repo an agent can be started in without typing a path.
     pub fn known_repos(&self) -> Vec<RepoRoot> {
-        repo_matches(self.snapshot(), self.catalogue(), "")
+        repo_matches(self.snapshot(), self.catalogue.searched(), "")
     }
 
     /// Neither the snapshot nor the catalogue has a repo. Never so before the
     /// first of each.
     pub fn no_repo_known(&self) -> bool {
-        self.snapshot().is_some() && self.catalogued.is_some() && self.known_repos().is_empty()
+        self.snapshot().is_some()
+            && self.catalogue.read().is_some()
+            && self.known_repos().is_empty()
     }
 
     pub fn selected(&self) -> Option<(&Repo, Option<&Entry>)> {
@@ -6425,14 +6171,6 @@ pub fn fuzzy_match(query: &str, text: &str) -> Option<Vec<usize>> {
     Some(indices)
 }
 
-/// A field of the new-agent form.
-/// Whether the new-agent form includes the harness field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HarnessFields {
-    Included,
-    Omitted,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Task,
@@ -7268,7 +7006,7 @@ impl NewAgent {
 
     pub fn derive(&self, m: &Model) -> Derived {
         use agent_core::naming::for_checkout;
-        let (snapshot, catalogue) = (m.snapshot(), m.catalogue());
+        let (snapshot, catalogue) = (m.snapshot(), m.catalogue.searched());
         let (own, limit) = (m.own_session.as_ref(), m.name_limit);
         let target = self.task.trim().parse::<Checkout>().ok();
         let suggestion = match &self.kind {
@@ -7739,26 +7477,33 @@ mod tests {
             None,
             Moment::now(),
         );
-        m.harnesses = vec![
-            (claude.clone(), "claude".into()),
-            (agy.clone(), "agy".into()),
-        ];
-        m.detected_harnesses = DetectedHarnesses::from_installed(vec![claude.clone()]);
-        assert!(!m.has_harness_picker());
-        m.detected_harnesses = DetectedHarnesses::from_installed(vec![claude.clone(), agy.clone()]);
-        assert!(m.has_harness_picker());
+        m.harnesses.register(vec![
+            crate::harnesses::Registered::named(claude.clone(), "claude".into()),
+            crate::harnesses::Registered::named(agy.clone(), "agy".into()),
+        ]);
+        let ticket = m.ticket();
+        m.harnesses.detecting(ticket);
+        assert_eq!(
+            m.harnesses.detected(ticket, vec![claude.clone()]),
+            Receipt::Awaited
+        );
+        assert!(!m.harnesses.has_picker());
+        m.harnesses.detecting(ticket);
+        let both = vec![claude.clone(), agy.clone()];
+        assert_eq!(m.harnesses.detected(ticket, both), Receipt::Awaited);
+        assert!(m.harnesses.has_picker());
 
         let mut field = Choice::default();
-        assert_eq!(m.harness_rows(&field).rows.len(), 2);
+        assert_eq!(m.harnesses.rows(&field).rows.len(), 2);
         field.paste("a");
-        assert_eq!(m.highlighted_harness(&field), Some(agy.clone()));
+        assert_eq!(m.harnesses.highlighted(&field), Some(agy.clone()));
         field.paste("g");
-        assert_eq!(m.harness_rows(&field).rows.len(), 1);
+        assert_eq!(m.harnesses.rows(&field).rows.len(), 1);
         field.paste("z");
-        assert_eq!(m.harness_rows(&field).rows, []);
-        assert_eq!(m.highlighted_harness(&field), None);
+        assert_eq!(m.harnesses.rows(&field).rows, []);
+        assert_eq!(m.harnesses.highlighted(&field), None);
         field = Choice::of(agy.clone());
-        assert_eq!(m.highlighted_harness(&field), Some(agy.clone()));
+        assert_eq!(m.harnesses.highlighted(&field), Some(agy.clone()));
     }
 
     #[test]

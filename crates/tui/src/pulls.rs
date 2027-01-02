@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 
 use agent_core::pulls::{BranchPullRequest, CheckState, Checks, ChecksRollup, ReviewDecision};
 
-use crate::model::{ChecksLoad, ListedAs};
+use crate::pull_checks::{ChecksLoad, ListedAs};
 
 /// Checks are counted once they were read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

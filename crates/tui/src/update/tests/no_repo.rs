@@ -1,5 +1,6 @@
 use super::*;
 use crate::fixtures::{fleet, fleet_doing, fleet_with};
+use crate::harnesses::Registered;
 use crate::model::{Tab, Unsent};
 
 const TASK: &str = "pull stats";
@@ -496,19 +497,19 @@ fn picking_a_harness_for_a_one_off_does_not_overwrite_the_configured_default() {
     let mut m = fleet(8);
     let claude: agent_core::names::HarnessId = "claude".parse().expect("id");
     let agy: agent_core::names::HarnessId = "agy".parse().expect("id");
-    m.harness = claude.clone();
-    m.harnesses = vec![
-        (claude.clone(), "Claude".into()),
-        (agy.clone(), "agy".into()),
-    ];
+    m.harnesses.set_default(claude.clone());
+    m.harnesses.register(vec![
+        Registered::named(claude.clone(), "Claude".into()),
+        Registered::named(agy.clone(), "agy".into()),
+    ]);
     update(&mut m, key(KeyCode::Char('N')));
     update(&mut m, key(KeyCode::Tab));
     assert!(matches!(m.overlay, Overlay::HarnessPicker(_)));
     update(&mut m, key(KeyCode::Down));
     update(&mut m, key(KeyCode::Enter));
     assert!(matches!(m.overlay, Overlay::Talk(Recipient::NoRepo)));
-    assert_eq!(m.harness, claude);
-    assert_eq!(m.errand_harness(), Some(&agy));
+    assert_eq!(m.harnesses.default_id(), &claude);
+    assert_eq!(m.harnesses.of_errand(&m.errand), Some(&agy));
 }
 
 #[test]
@@ -516,10 +517,13 @@ fn detecting_one_harness_closes_the_harness_picker_and_clears_the_ticket() {
     let mut m = fleet(8);
     let claude: agent_core::names::HarnessId = "claude".parse().expect("id");
     let agy: agent_core::names::HarnessId = "agy".parse().expect("id");
-    m.harness = claude.clone();
-    m.harnesses = vec![(claude.clone(), "Claude".into()), (agy, "agy".into())];
+    m.harnesses.set_default(claude.clone());
+    m.harnesses.register(vec![
+        Registered::named(claude.clone(), "Claude".into()),
+        Registered::named(agy, "agy".into()),
+    ]);
     let ticket = m.ticket();
-    m.harnesses_ticket = Some(ticket);
+    m.harnesses.detecting(ticket);
     update(&mut m, key(KeyCode::Char('N')));
     update(&mut m, key(KeyCode::Tab));
     assert!(matches!(m.overlay, Overlay::HarnessPicker(_)));
@@ -530,7 +534,10 @@ fn detecting_one_harness_closes_the_harness_picker_and_clears_the_ticket() {
             installed: vec![claude],
         },
     );
-    assert_eq!(m.harnesses_ticket, None);
+    assert_eq!(
+        m.harnesses.detected(ticket, Vec::new()),
+        crate::model::Receipt::Stale
+    );
     assert!(matches!(m.overlay, Overlay::Talk(Recipient::NoRepo)));
 }
 
@@ -539,11 +546,11 @@ fn switch_harness_key_opens_picker_for_main_checkout_and_emits_switch_repo_job()
     let mut m = fleet(8);
     let claude: agent_core::names::HarnessId = "claude".parse().expect("id");
     let agy: agent_core::names::HarnessId = "agy".parse().expect("id");
-    m.harness = claude.clone();
-    m.harnesses = vec![
-        (claude.clone(), "Claude".into()),
-        (agy.clone(), "agy".into()),
-    ];
+    m.harnesses.set_default(claude.clone());
+    m.harnesses.register(vec![
+        Registered::named(claude.clone(), "Claude".into()),
+        Registered::named(agy.clone(), "agy".into()),
+    ]);
     for _ in 0..20 {
         if m.selected_entry()
             .is_some_and(agent_core::model::Entry::is_main)
@@ -592,8 +599,11 @@ fn switch_harness_model_step_toggles_mode_and_passes_model_override() {
     let mut m = fleet(8);
     let claude: agent_core::names::HarnessId = "claude".parse().expect("id");
     let agy: agent_core::names::HarnessId = "agy".parse().expect("id");
-    m.harness = claude.clone();
-    m.harnesses = vec![(claude, "Claude".into()), (agy.clone(), "agy".into())];
+    m.harnesses.set_default(claude.clone());
+    m.harnesses.register(vec![
+        Registered::named(claude, "Claude".into()),
+        Registered::named(agy.clone(), "agy".into()),
+    ]);
     for _ in 0..20 {
         if m.selected_entry()
             .is_some_and(agent_core::model::Entry::is_main)

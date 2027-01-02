@@ -419,7 +419,7 @@ fn move_with_repos_to_choose_from(m: &Model) -> Overlay {
 }
 
 fn continuing_form(m: &Model) -> Overlay {
-    let repo = crate::model::repo_matches(m.snapshot(), m.catalogue(), "").swap_remove(0);
+    let repo = crate::model::repo_matches(m.snapshot(), m.catalogue.searched(), "").swap_remove(0);
     let mut from = crate::fixtures::before("stats");
     from.title = agent_core::names::Title::of(&"pull the stats".parse().expect("a prompt"));
     let now = m.clock.mono();

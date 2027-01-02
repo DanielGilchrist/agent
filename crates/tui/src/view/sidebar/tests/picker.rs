@@ -409,14 +409,15 @@ fn the_picker_shows_repos_under_the_folder_they_come_from() {
     for size in SIZES {
         let mut m = fleet(2);
         m.home = Some("/home/d".into());
-        m.catalogued = Some(vec![
+        let searched = vec![
             Searched::Folder(SearchedFolder::new(
                 "/home/d/repos".into(),
                 "/disk/repos".into(),
                 [root("/disk/repos/api"), root("/disk/repos/org/web")],
             )),
             Searched::Repo(root("/disk/dots")),
-        ]);
+        ];
+        m.catalogue.replace(searched, Vec::new());
         press(&mut m, crossterm::event::KeyCode::Char('p'));
         let rows = screen(&render(&mut m, size));
         let row = |said: &str| {

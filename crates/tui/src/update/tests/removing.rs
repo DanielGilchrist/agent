@@ -1,5 +1,6 @@
 use super::*;
 use crate::fixtures::{fleet_doing, painted, planned_removal};
+use crate::harnesses::Registered;
 use crate::in_flight::Underway;
 use crate::marks::Mark;
 use agent_core::testing::{Doing, World};
@@ -50,9 +51,9 @@ fn failed(m: &mut Model, agent: &str) {
 }
 
 fn refuses_every_key(m: &mut Model) {
-    m.harnesses = ["claude", "agy"]
-        .map(|id| (id.parse().expect("id"), id.into()))
-        .into();
+    m.harnesses.register(
+        ["claude", "agy"].map(|id| Registered::named(id.parse().expect("id"), id.into())),
+    );
     for c in ACTING {
         m.status = None;
         assert!(press(m, c).is_empty(), "{c:?}");

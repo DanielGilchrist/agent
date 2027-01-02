@@ -441,13 +441,13 @@ impl<'m> Deck<'m> {
 
     fn shows_left_icons(&self) -> bool {
         self.harness_mix == crate::model::HarnessMix::Mixed
-            && self.m.uses_harness_icons()
+            && self.m.harnesses.uses_icons()
             && self.content >= SHORT_BELOW
     }
 
     fn shows_left_tags(&self) -> bool {
         self.harness_mix == crate::model::HarnessMix::Mixed
-            && !self.m.uses_harness_icons()
+            && !self.m.harnesses.uses_icons()
             && self.content >= SHORT_BELOW
     }
 
@@ -507,12 +507,12 @@ impl<'m> Deck<'m> {
             let icon_col = u16::try_from(line_width(left)).unwrap_or(0);
             left.push(Span::raw(" ".repeat(crate::icons::ICON_WIDTH + 1)));
             return match entry.harness() {
-                Some(id) if self.m.has_icon(id) => RowHarness::Icon(RowIcon {
+                Some(id) if self.m.harnesses.has_icon(id) => RowHarness::Icon(RowIcon {
                     col_offset: icon_col,
                     harness: id.clone(),
                     tone: super::icon_tone(status),
                 }),
-                Some(id) => RowHarness::Tag(self.m.harness_tag(id)),
+                Some(id) => RowHarness::Tag(self.m.harnesses.tag(id)),
                 None => RowHarness::None,
             };
         }
@@ -520,7 +520,7 @@ impl<'m> Deck<'m> {
             let muted = super::icon_tone(status) == crate::icons::IconTone::Dim;
             match entry.harness() {
                 Some(id) => {
-                    left.extend(tag_spans(self.m.harness_tag(id), muted));
+                    left.extend(tag_spans(self.m.harnesses.tag(id), muted));
                     left.push(Span::raw(" "));
                 }
                 None => left.push(Span::raw(" ".repeat(TAG_WIDTH + 1))),
@@ -530,7 +530,7 @@ impl<'m> Deck<'m> {
         if self.harness_mix == crate::model::HarnessMix::Mixed
             && let Some(id) = entry.harness()
         {
-            return RowHarness::Tag(self.m.harness_tag(id));
+            return RowHarness::Tag(self.m.harnesses.tag(id));
         }
         RowHarness::None
     }

@@ -25,7 +25,7 @@ fn selected() -> Model {
 }
 
 fn repos(m: &Model) -> Vec<RepoRoot> {
-    crate::model::repo_matches(m.snapshot(), m.catalogue(), "")
+    crate::model::repo_matches(m.snapshot(), m.catalogue.searched(), "")
 }
 
 fn refused(enter: Enter) -> Option<Cause> {

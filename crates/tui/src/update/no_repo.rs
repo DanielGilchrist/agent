@@ -9,7 +9,7 @@ use crate::worker::Making;
 /// `⏎` in the box `N` opens, which stays until the agent is made.
 pub(super) fn start(m: &mut Model) -> Vec<Effect> {
     m.overlay = Overlay::Talk(Recipient::NoRepo);
-    let Some(harness) = m.errand_harness().cloned() else {
+    let Some(harness) = m.harnesses.of_errand(&m.errand).cloned() else {
         m.error("no installed harness found on PATH");
         return Vec::new();
     };

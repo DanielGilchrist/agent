@@ -40,10 +40,9 @@ use crate::document::{
     Placed, RangeBranchKey, Resolved, StackKey,
 };
 use crate::log::first_printable_line;
-use crate::model::{
-    ActivityFiles, AgentStatus, Asking, ChecksLoad, LogKey, MainLayout, Model, Presence,
-};
+use crate::model::{ActivityFiles, AgentStatus, Asking, LogKey, MainLayout, Model, Presence};
 use crate::output::{OutputWatch, Wrapped};
+use crate::pull_checks::ChecksLoad;
 use crate::pulls::{Reason, reasons};
 use crate::review::{self, DiffView, LineInfo};
 use crate::track::RangeRead;
@@ -1783,7 +1782,7 @@ mod tests {
     use agent_core::testing::{commit, sha};
 
     use super::*;
-    use crate::model::ListedAs;
+    use crate::pull_checks::ListedAs;
 
     #[test]
     fn a_new_file_says_new_before_its_lines_and_alone_when_it_has_none() {
