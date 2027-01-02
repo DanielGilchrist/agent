@@ -2,8 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use agent_core::paths::{Typed, typed_path};
 use serde::Deserialize;
+
+use crate::kit::settings::{SettingsError, Word, expand_dirs};
 
 /// What an agent is launched with. The defaults add nothing to what Claude
 /// Code does by itself.
@@ -23,42 +24,9 @@ impl Default for ClaudeSettings {
         Self {
             permission_mode: None,
             add_dirs: Vec::new(),
-            quick_model: Word("haiku".into()),
+            quick_model: Word::new("haiku"),
         }
     }
-}
-
-/// The value of a command-line flag: never empty, and never read as a flag
-/// itself. Claude Code says which values it knows.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "String")]
-pub struct Word(String);
-
-impl Word {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for Word {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, String> {
-        if text.is_empty() || text.starts_with('-') || text.contains(char::is_whitespace) {
-            return Err(format!(
-                "{text:?} must be one word that doesn't start with '-'"
-            ));
-        }
-        Ok(Self(text))
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum SettingsError {
-    #[error("harness.claude: {0}")]
-    Toml(#[from] toml::de::Error),
-    #[error("harness.claude.add_dirs: {0:?} must be absolute, or start with ~/")]
-    Dir(String),
 }
 
 #[derive(Deserialize)]
@@ -70,24 +38,10 @@ struct Raw {
     quick_model: Option<Word>,
 }
 
-pub(crate) fn expand_dirs(dirs: Vec<String>, home: &Path) -> Result<Vec<PathBuf>, String> {
-    dirs.into_iter()
-        .map(|dir| {
-            if !dir.starts_with(['/', '~']) {
-                return Err(dir);
-            }
-            match typed_path(&dir, home, Some(home)) {
-                Some(Typed::Path(path)) => Ok(path),
-                Some(Typed::Unsupported | Typed::NoHome) | None => Err(dir),
-            }
-        })
-        .collect()
-}
-
 impl ClaudeSettings {
     pub fn parse(table: toml::Table, home: &Path) -> Result<Self, SettingsError> {
         let raw: Raw = table.try_into()?;
-        let add_dirs = expand_dirs(raw.add_dirs, home).map_err(SettingsError::Dir)?;
+        let add_dirs = expand_dirs(raw.add_dirs, home)?;
         Ok(Self {
             permission_mode: raw.permission_mode,
             add_dirs,

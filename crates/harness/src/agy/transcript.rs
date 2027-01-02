@@ -8,11 +8,11 @@ use agent_core::transcript::{
 };
 use serde_json::Value;
 
-use crate::log::{self, LogBuilder, spoken};
-use crate::shared::{INPUT, OUTPUT, clip, elapsed, parse_questions};
-use crate::tool::{Does, Tool};
-use crate::transcript::parse_time;
-use crate::transcript_ref;
+use crate::kit::log::{self, LogBuilder, spoken};
+use crate::kit::text::{INPUT, OUTPUT, clip};
+use crate::kit::time::{elapsed, parse_time};
+use crate::kit::tool::{Does, Tool, parse_questions};
+use crate::kit::transcript_ref;
 
 pub(super) fn tool_of(name: &str) -> Tool<'_> {
     let (does, target): (_, &[_]) = match name {
@@ -46,7 +46,7 @@ pub(super) fn last_assistant_message(path: &Path) -> Option<String> {
             return None;
         }
         let content = content_of(&obj).trim();
-        (!content.is_empty()).then(|| clip(content, crate::LONG))
+        (!content.is_empty()).then(|| clip(content, crate::kit::text::LONG))
     })
 }
 
@@ -160,7 +160,7 @@ fn planner_response(log: &mut LogBuilder, record: &Value, at: Option<SystemTime>
             input,
             output: String::new(),
         };
-        log.called(call, || parse_questions(args));
+        log.called(call, || parse_questions(args, "is_multi_select"));
     }
 }
 

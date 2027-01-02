@@ -12,7 +12,8 @@ use agent_core::transcript::{
 };
 use serde_json::Value;
 
-use crate::shared::{EXCERPT, INPUT, LOG_ENTRIES, OUTPUT, SAID, SUMMARY, TARGET, utc_time};
+use crate::kit::text::{EXCERPT, INPUT, LOG_ENTRIES, OUTPUT, SAID, SUMMARY, TARGET};
+use crate::kit::time::parse_time;
 
 /// How much of a report is kept.
 const REPORT: usize = 8000;
@@ -129,7 +130,7 @@ pub(crate) fn is_interrupt(record: &Value) -> bool {
         _ => None,
     };
     record.get("interruptedMessageId").is_some()
-        || single_text.is_some_and(|text| text.starts_with(crate::INTERRUPTED))
+        || single_text.is_some_and(|text| text.starts_with(crate::claude::INTERRUPTED))
 }
 
 /// The newest conversational record of a transcript.
@@ -176,7 +177,7 @@ pub(crate) fn parse(text: &str) -> Parsed {
             if record.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true) {
                 let text = record
                     .pointer("/message/content")
-                    .map(crate::text_of)
+                    .map(crate::claude::text_of)
                     .unwrap_or_default();
                 out.stopped = Some(first_line(&text, SUMMARY));
             } else {
@@ -251,7 +252,10 @@ pub(crate) fn parse(text: &str) -> Parsed {
 /// Records how `call` came out from the `tool_result` part that answers it
 /// and the record's `toolUseResult`.
 fn record_result(call: &mut Call, part: &Value, result: Option<&Value>, at: Option<SystemTime>) {
-    let text = part.get("content").map(crate::text_of).unwrap_or_default();
+    let text = part
+        .get("content")
+        .map(crate::claude::text_of)
+        .unwrap_or_default();
     let is_error = part.get("is_error").and_then(Value::as_bool) == Some(true);
     let took = call
         .started
@@ -296,9 +300,9 @@ fn queued_message(record: &Value) -> Option<String> {
     if attachment.get("type")?.as_str()? != "queued_command" {
         return None;
     }
-    let text = crate::text_of(attachment.get("prompt")?);
+    let text = crate::claude::text_of(attachment.get("prompt")?);
     let text = text.trim();
-    let own = crate::NOTIFICATION_PREFIXES
+    let own = crate::claude::NOTIFICATION_PREFIXES
         .iter()
         .any(|prefix| text.starts_with(prefix));
     (!text.is_empty() && !own).then(|| text.chars().take(SAID).collect())
@@ -664,24 +668,10 @@ fn text_summary(lines: &[&str]) -> Summary {
     }
 }
 
-/// `2026-11-08T15:55:57.721Z` as a time.
-pub(crate) fn parse_time(stamp: &str) -> Option<SystemTime> {
-    let stamp = stamp.strip_suffix('Z')?;
-    let (date, time) = stamp.split_once('T')?;
-    let mut d = date.split('-').map(str::parse::<i64>);
-    let (year, month, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    let (clock, fraction) = time.split_once('.').unwrap_or((time, "0"));
-    let mut t = clock.split(':').map(str::parse::<u64>);
-    let (hour, minute, second) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
-    let millis: u64 = format!("{fraction:0<3}")[..3].parse().ok()?;
-    let whole = utc_time((year, month, day), (hour, minute, second))?;
-    Some(whole + Duration::from_millis(millis))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{record, result_of, use_of};
+    use crate::claude::fixtures::{record, result_of, use_of};
 
     fn calls(parsed: &Parsed) -> Vec<&Call> {
         parsed

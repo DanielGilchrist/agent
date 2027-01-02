@@ -5,28 +5,36 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use agent_core::activity::{
-    About, AgentId, Common, Input, MainEvent, Reported, SubagentEvent, Talk, TaskId, ToolId,
-    TranscriptRef,
+    About, AgentId, Common, Input, MainEvent, Reported, Standing, SubagentEvent, Talk, TaskId,
+    ToolId, TranscriptRef,
 };
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, HarnessId, Prompt};
-use agent_core::ports::{Harness, HarnessError, HarnessIcon, LaunchCtx, Launching, Maker};
-use agent_core::process::{LaunchSpec, quiet};
+use agent_core::ports::{
+    Conversations, HarnessError, HarnessIcon, LaunchCtx, Launching, Lookup, Maker, Profile,
+    Program, Reports, Startup,
+};
+use agent_core::process::{Argv, LaunchSpec, quiet};
 use agent_core::record::{PendingPrompt, Seen, UsersWords};
-use agent_core::transcript::{ActivityDetail, CommandOutput, Log, ReadTo, TitleRead};
+use agent_core::transcript::{
+    ActivityDetail, CommandOutput, Log, Probe, ReadTo, TitleRead, TranscriptStamp,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::launching::{Opening, answer_of, model_or_configured, resolved_workdir, scratch_of};
-use crate::output::tail_bytes;
-use crate::settings::{Word, expand_dirs};
-use crate::shared::{
-    NonEmpty, SafeId, bracketed_paste, clip, db_read_to, failed, failure, finished, first_question,
-    made_under, permission_question, reported, sqlite_query_json, stopped, write_scratch_file,
+use crate::kit::events::{NonEmpty, failure, finished, permission_question, reported, stopped};
+use crate::kit::files::{made_under, resolved, write_scratch_file};
+use crate::kit::launching::{
+    Opening, answer_of, bracketed_paste, model_or_configured, program_of, resolved_workdir,
+    scratch_of,
 };
-use crate::tool::Does;
-use crate::{LONG, SNIPPET};
+use crate::kit::output::tail_bytes;
+use crate::kit::settings::{AutoApprove, SettingsError, Word, expand_dirs};
+use crate::kit::sqlite::{SafeId, db_read_to, sqlite_query_json};
+use crate::kit::text::{LONG, SNIPPET, clip};
+use crate::kit::{failed, transcript_ref};
+use crate::registry::Builtin;
 
 mod transcript;
 
@@ -34,28 +42,13 @@ use transcript::tool_of;
 
 const PLUGIN_DIR_NAME: &str = ".opencode-plugin";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum AutoApprove {
-    #[default]
-    Off,
-    On,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OpenCodeSettings {
+pub(crate) struct OpenCodeSettings {
     pub model: Option<Word>,
     pub agent: Option<Word>,
     pub quick_model: Option<Word>,
     pub add_dirs: Vec<PathBuf>,
     pub auto: AutoApprove,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum OpenCodeSettingsError {
-    #[error("harness.opencode: {0}")]
-    Toml(#[from] toml::de::Error),
-    #[error("harness.opencode.add_dirs: {0:?} must be absolute, or start with ~/")]
-    Dir(String),
 }
 
 #[derive(Deserialize)]
@@ -67,32 +60,24 @@ struct RawOpenCode {
     #[serde(default)]
     add_dirs: Vec<String>,
     #[serde(default)]
-    auto: bool,
+    auto: AutoApprove,
 }
 
 impl OpenCodeSettings {
-    pub fn parse(table: toml::Table, home: &Path) -> Result<Self, OpenCodeSettingsError> {
+    pub fn parse(table: toml::Table, home: &Path) -> Result<Self, SettingsError> {
         let raw: RawOpenCode = table.try_into()?;
-        let add_dirs = expand_dirs(raw.add_dirs, home).map_err(OpenCodeSettingsError::Dir)?;
+        let add_dirs = expand_dirs(raw.add_dirs, home)?;
         Ok(Self {
             model: raw.model,
             agent: raw.agent,
             quick_model: raw.quick_model,
             add_dirs,
-            auto: if raw.auto {
-                AutoApprove::On
-            } else {
-                AutoApprove::Off
-            },
+            auto: raw.auto,
         })
     }
 }
 
-pub fn opencode_id() -> HarnessId {
-    "opencode".parse().expect("valid id")
-}
-
-pub struct OpenCode {
+pub(crate) struct OpenCode {
     id: HarnessId,
     program: OsString,
     data_dir: PathBuf,
@@ -101,8 +86,7 @@ pub struct OpenCode {
 
 impl OpenCode {
     pub fn new(home: &Path, settings: OpenCodeSettings) -> Self {
-        let program = std::env::var_os(agent_core::command::variable("OPENCODE"))
-            .unwrap_or_else(|| "opencode".into());
+        let program = program_of(Self::ID, Self::PROGRAM);
         let data_dir = std::env::var_os("XDG_DATA_HOME")
             .filter(|v| !v.is_empty())
             .map_or_else(|| home.join(".local/share"), PathBuf::from)
@@ -112,7 +96,7 @@ impl OpenCode {
 
     fn with_dirs(data_dir: PathBuf, program: OsString, settings: OpenCodeSettings) -> Self {
         Self {
-            id: opencode_id(),
+            id: Self::harness_id(),
             program,
             data_dir,
             settings,
@@ -147,18 +131,33 @@ impl OpenCode {
         let rows = sqlite_query_json::<Row>(&self.db_path(), sql).ok()??;
         for row in rows {
             let dir = Path::new(&row.directory);
-            if dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()) != workdir {
+            if resolved(dir) != workdir {
                 continue;
             }
             let Some(id) = SafeId::parse(&row.id) else {
                 continue;
             };
-            let tr = TranscriptRef::new(self.session_ref(&id).to_string_lossy());
+            let tr = transcript_ref(&self.session_ref(&id));
             if !others.contains(&tr) {
                 return Some(id);
             }
         }
         None
+    }
+
+    /// Whether the session is there, or may be because the database couldn't
+    /// be read.
+    fn may_have(&self, id: &SafeId) -> bool {
+        #[derive(Deserialize)]
+        struct Found {}
+        let sql = format!(
+            "SELECT id FROM session_v2 WHERE id = '{}' LIMIT 1;",
+            id.as_str()
+        );
+        match sqlite_query_json::<Found>(&self.db_path(), &sql) {
+            Ok(rows) => rows.is_some_and(|rows| !rows.is_empty()),
+            Err(_) => true,
+        }
     }
 
     fn known_parents(&self) -> Vec<(String, String)> {
@@ -245,7 +244,7 @@ impl OpenCode {
             }
             None => EventOrigin::Main(session),
         };
-        let transcript = TranscriptRef::new(self.session_ref(origin.root()).to_string_lossy());
+        let transcript = transcript_ref(&self.session_ref(origin.root()));
         let reported = convert_event(env.kind, origin.subagent())?;
         Some(reported.at_transcript(Some(transcript)))
     }
@@ -406,19 +405,7 @@ fn form_created_event(
 
 fn tool_before_common(id: ToolId, name: &str, input: Option<&Value>) -> Common {
     let input = input.and_then(Value::as_object);
-    let tool = tool_of(name);
-    if tool.does() == Does::Ask {
-        Common::Asked {
-            question: first_question(input).unwrap_or_else(|| "has a question".into()),
-            about: About::Tool(id),
-        }
-    } else {
-        Common::ToolStarted {
-            id,
-            target: tool.live_target(input),
-            tool: tool.name(),
-        }
-    }
+    tool_of(name).called(id, input)
 }
 
 fn session_id_of(path: &Path) -> Option<SafeId> {
@@ -723,7 +710,28 @@ fn parse_run_json_text(stdout: &str) -> String {
     text
 }
 
-impl Harness for OpenCode {
+impl Builtin for OpenCode {
+    const ID: &'static str = "opencode";
+
+    fn configured(home: &Path, table: toml::Table) -> Result<Self, SettingsError> {
+        Ok(Self::new(home, OpenCodeSettings::parse(table, home)?))
+    }
+
+    fn outlives_its_agent(_: &Argv) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn bench(home: &Path) -> Box<dyn crate::contract::Bench> {
+        Box::new(Self::with_dirs(
+            home.join("opencode"),
+            Self::PROGRAM.into(),
+            OpenCodeSettings::default(),
+        ))
+    }
+}
+
+impl Profile for OpenCode {
     fn id(&self) -> &HarnessId {
         &self.id
     }
@@ -744,11 +752,9 @@ impl Harness for OpenCode {
             light_dim: include_bytes!("../icons/opencode_light_dim.png"),
         })
     }
+}
 
-    fn maker(&self, inside: &Path) -> Maker {
-        made_under(inside, PLUGIN_DIR_NAME)
-    }
-
+impl Program for OpenCode {
     fn program(&self) -> &OsStr {
         &self.program
     }
@@ -758,7 +764,10 @@ impl Harness for OpenCode {
         let scratch = scratch_of(ctx);
         let opening = Opening::of(
             ctx.conversation,
-            |last| Some((session_id_of(last.at.path())?, last.talk)),
+            |last| {
+                let id = session_id_of(last.at.path())?;
+                (last.talk == Talk::Unspoken || self.may_have(&id)).then_some((id, last.talk))
+            },
             |others| self.newest_unclaimed(&workdir, others),
             new_session_id,
         );
@@ -791,11 +800,44 @@ impl Harness for OpenCode {
             spec = spec.args(["--prompt", prompt.as_str()]);
         }
 
-        Ok(opening.launching(spec, ctx.session, |id| {
-            TranscriptRef::new(self.session_ref(id).to_string_lossy())
-        }))
+        Ok(
+            opening.launching(spec, ctx.session, Startup::Reports, |id| {
+                transcript_ref(&self.session_ref(id))
+            }),
+        )
     }
 
+    fn submit(&self, prompt: &Prompt) -> Vec<u8> {
+        bracketed_paste(prompt)
+    }
+
+    fn paste_image(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn ask(&self, question: &Prompt) -> Result<Option<String>, HarnessError> {
+        let mut cmd = quiet(&self.program);
+        cmd.args(["--standalone", "run", "--archived", "--format", "json"]);
+        if let Some(model) = &self.settings.quick_model {
+            cmd.args(["--model", model.as_str()]);
+        }
+        cmd.arg("--").arg(question.as_str());
+        let printed = answer_of(&mut cmd, Self::ID)?;
+        Ok(printed
+            .map(|lines| parse_run_json_text(&lines))
+            .filter(|text| !text.trim().is_empty()))
+    }
+
+    fn maker(&self, inside: &Path) -> Maker {
+        made_under(inside, PLUGIN_DIR_NAME)
+    }
+
+    fn survivor(&self, _: Option<&Path>, _: &OwnConversation) -> Result<Lookup, HarnessError> {
+        Ok(Lookup::Gone)
+    }
+}
+
+impl Reports for OpenCode {
     fn event(&self, payload: &str, _known: &[&TranscriptRef]) -> Option<Reported> {
         self.opencode_event(payload)
     }
@@ -837,30 +879,31 @@ impl Harness for OpenCode {
         Ok(Some(Seen::at(at)))
     }
 
-    fn ask(&self, question: &Prompt) -> Result<Option<String>, HarnessError> {
-        let mut cmd = quiet(&self.program);
-        cmd.args(["--standalone", "run", "--archived", "--format", "json"]);
-        if let Some(model) = &self.settings.quick_model {
-            cmd.args(["--model", model.as_str()]);
-        }
-        cmd.arg("--").arg(question.as_str());
-        let printed = answer_of(&mut cmd, "opencode")?;
-        Ok(printed
-            .map(|lines| parse_run_json_text(&lines))
-            .filter(|text| !text.trim().is_empty()))
+    fn probe(
+        &self,
+        _: &TranscriptRef,
+        _: &Standing,
+        _: Option<&TranscriptStamp>,
+    ) -> Result<Probe, HarnessError> {
+        Ok(Probe::NoTranscript)
+    }
+}
+
+impl Conversations for OpenCode {
+    fn continued(&self, _: &TranscriptRef, _: &TranscriptRef) -> bool {
+        false
     }
 
-    fn subagent(
+    fn conversation(
         &self,
         _workdir: &Path,
-        _own: &OwnConversation,
-        id: &AgentId,
-    ) -> Result<Option<Log>, HarnessError> {
-        let Some(session_id) = SafeId::parse(id.as_str()) else {
+        own: &OwnConversation,
+    ) -> Result<Option<agent_core::transcript::ConversationHistory>, HarnessError> {
+        let Some((session_id, _)) = Self::resumable(own) else {
             return Ok(None);
         };
-        transcript::read_subagent(&self.db_path(), &self.session_ref(&session_id), &session_id)
-            .map_err(failed(format!("reading opencode subagent {}", id.as_str())))
+        transcript::read_conversation(&self.db_path(), &session_id)
+            .map_err(failed("reading opencode conversation"))
     }
 
     fn activity_detail(
@@ -875,16 +918,52 @@ impl Harness for OpenCode {
             .map_err(failed("reading opencode activity detail"))
     }
 
-    fn conversation(
+    fn title(
         &self,
-        _workdir: &Path,
-        own: &OwnConversation,
-    ) -> Result<Option<agent_core::transcript::ConversationHistory>, HarnessError> {
-        let Some((session_id, _)) = Self::resumable(own) else {
+        at: &TranscriptRef,
+        from: Option<&ReadTo>,
+    ) -> Result<Option<TitleRead>, HarnessError> {
+        #[derive(Deserialize)]
+        struct TitleRow {
+            title: Option<String>,
+        }
+        let db = self.db_path();
+        let Some(to) = db_read_to(&db) else {
             return Ok(None);
         };
-        transcript::read_conversation(&self.db_path(), &session_id)
-            .map_err(failed("reading opencode conversation"))
+        if from == Some(&to) {
+            return Ok(Some(TitleRead { newest: None, to }));
+        }
+        let Some(id) = session_id_of(at.path()) else {
+            return Ok(None);
+        };
+        let sql = format!(
+            "SELECT title FROM session_v2 WHERE id = '{}' LIMIT 1;",
+            id.as_str()
+        );
+        let Some(rows) = sqlite_query_json::<TitleRow>(&db, &sql)
+            .map_err(failed("reading opencode session title"))?
+        else {
+            return Ok(None);
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let newest: Option<GivenTitle> = row.title.and_then(|t| t.trim().parse().ok());
+        Ok(Some(TitleRead { newest, to }))
+    }
+
+    fn subagent(
+        &self,
+        _workdir: &Path,
+        _own: &OwnConversation,
+        id: &AgentId,
+    ) -> Result<Option<Log>, HarnessError> {
+        let Some(session_id) = SafeId::parse(id.as_str()) else {
+            return Ok(None);
+        };
+        transcript::read_subagent(&self.db_path(), &self.session_ref(&session_id), &session_id)
+            .map_err(failed(format!("reading opencode subagent {}", id.as_str())))
     }
 
     fn command_output(
@@ -929,49 +1008,6 @@ impl Harness for OpenCode {
         Ok(tail_bytes(text.as_bytes())
             .changed_at(transcript::epoch_ms_to_system_time(row.time_updated)))
     }
-
-    fn title(
-        &self,
-        at: &TranscriptRef,
-        from: Option<&ReadTo>,
-    ) -> Result<Option<TitleRead>, HarnessError> {
-        #[derive(Deserialize)]
-        struct TitleRow {
-            title: Option<String>,
-        }
-        let db = self.db_path();
-        let Some(to) = db_read_to(&db) else {
-            return Ok(None);
-        };
-        if from == Some(&to) {
-            return Ok(Some(TitleRead { newest: None, to }));
-        }
-        let Some(id) = session_id_of(at.path()) else {
-            return Ok(None);
-        };
-        let sql = format!(
-            "SELECT title FROM session_v2 WHERE id = '{}' LIMIT 1;",
-            id.as_str()
-        );
-        let Some(rows) = sqlite_query_json::<TitleRow>(&db, &sql)
-            .map_err(failed("reading opencode session title"))?
-        else {
-            return Ok(None);
-        };
-        let Some(row) = rows.into_iter().next() else {
-            return Ok(None);
-        };
-        let newest: Option<GivenTitle> = row.title.and_then(|t| t.trim().parse().ok());
-        Ok(Some(TitleRead { newest, to }))
-    }
-
-    fn submit(&self, prompt: &Prompt) -> Vec<u8> {
-        bracketed_paste(prompt)
-    }
-
-    fn paste_image(&self) -> Option<Vec<u8>> {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -980,12 +1016,48 @@ mod tests {
     use agent_core::activity::Current;
     use std::time::Duration;
 
-    use crate::fixtures::create_db;
+    use crate::contract::{Bench, Held, create_db};
     use agent_core::activity::Event;
     use agent_core::names::SessionName;
 
-    fn parse_settings(text: &str) -> Result<OpenCodeSettings, OpenCodeSettingsError> {
+    fn parse_settings(text: &str) -> Result<OpenCodeSettings, SettingsError> {
         OpenCodeSettings::parse(text.parse().expect("toml"), Path::new("/h"))
+    }
+
+    impl Bench for OpenCode {
+        fn hold(&self, workdir: &Path, held: &Held) -> TranscriptRef {
+            let id = SafeId::parse(&format!("ses_{}", held.hour)).expect("safe");
+            let (ses, at) = (id.as_str(), held.millis());
+            let asked = json!({ "text": held.prompt });
+            let answered = json!({ "text": held.answer });
+            create_db(
+                &self.db_path(),
+                &format!(
+                    r#"
+CREATE TABLE IF NOT EXISTS session_v2 (id text PRIMARY KEY, parent_id text, directory text NOT NULL, title text, time_updated integer NOT NULL, time_archived integer);
+CREATE TABLE IF NOT EXISTS session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+CREATE TABLE IF NOT EXISTS session_part (message_id text NOT NULL, session_id text NOT NULL, ordinal integer NOT NULL, type text NOT NULL, call_id text, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+CREATE TABLE IF NOT EXISTS job (id text NOT NULL, session_id text NOT NULL, output text, error text, time_updated integer NOT NULL);
+INSERT INTO session_v2 VALUES ('{ses}', NULL, '{}', '{}', {at}, NULL);
+INSERT INTO session_message VALUES ('{ses}_u', '{ses}', 'user', 0, {at}, {at}, '{asked}');
+INSERT INTO session_message VALUES ('{ses}_a', '{ses}', 'assistant', 1, {at}, {at}, '{{"finish":"stop"}}');
+INSERT INTO session_part VALUES ('{ses}_a', '{ses}', 0, 'text', NULL, {at}, {at}, '{answered}');
+"#,
+                    workdir.display(),
+                    held.title,
+                ),
+            );
+            TranscriptRef::new(self.session_ref(&id).to_string_lossy())
+        }
+
+        fn prompted(&self, at: &TranscriptRef, prompt: &str) -> String {
+            json!({
+                "kind": "prompt",
+                "sessionID": session_id_of(at.path()).expect("an id").as_str(),
+                "text": prompt,
+            })
+            .to_string()
+        }
     }
 
     #[test]
@@ -1042,10 +1114,11 @@ mod tests {
             },
         );
         let session: SessionName = "fix-auth".parse().expect("session");
-        let existing_id = SafeId::parse("ses_0123456789abcdef0123456789abcdef").expect("safe");
+        let existing = oc.hold(&work, &Held::at(1));
+        let existing_id = session_id_of(existing.path()).expect("an id");
         let conversation = agent_core::testing::last_in(
             Current {
-                at: TranscriptRef::new(oc.session_ref(&existing_id).to_string_lossy()),
+                at: existing,
                 talk: Talk::Spoken,
             },
             [],
@@ -1511,6 +1584,20 @@ INSERT INTO session_part VALUES ('l2', 'ses_len', 0, 'text', NULL, 2000, 3000, '
             oc.session_ref(&new_id).to_string_lossy(),
         ));
         assert_eq!(oc.newest_unclaimed(&work_canon, &others), Some(old_id));
+    }
+
+    #[test]
+    fn a_session_is_gone_without_a_database_and_kept_when_that_cannot_be_read() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let oc = OpenCode::with_dirs(
+            temp.path().to_path_buf(),
+            "opencode".into(),
+            OpenCodeSettings::default(),
+        );
+        let id = SafeId::parse("ses_main").expect("safe");
+        assert!(!oc.may_have(&id));
+        std::fs::write(oc.db_path(), "not a database").expect("writes");
+        assert!(oc.may_have(&id));
     }
 
     #[test]

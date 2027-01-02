@@ -12,7 +12,8 @@ use std::time::SystemTime;
 
 use serde::Deserialize;
 
-use crate::{TAIL_BYTES, has_user_prompt, read_tail};
+use super::{TAIL_BYTES, has_user_prompt};
+use crate::claude::reading::read_tail;
 
 /// How much of the end of a transcript is searched for `continued-in`
 /// records. They are written when the session moves, after which nothing
@@ -218,7 +219,7 @@ fn continuation(dir: &Path, id: &SessionId) -> io::Result<Option<SessionId>> {
 mod tests {
     use super::*;
 
-    use crate::fixtures::{continued, user_line, write_at};
+    use crate::claude::fixtures::{continued, user_line, write_at};
 
     fn id(raw: &str) -> SessionId {
         SessionId::parse(raw).expect("a session id")

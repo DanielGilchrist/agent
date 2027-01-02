@@ -5,28 +5,36 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use agent_core::activity::{
-    About, AgentId, CommandListing, Common, Input, MainEvent, Reported, SubagentEvent, Talk,
-    TaskId, ToolId, TranscriptRef,
+    AgentId, Common, Input, MainEvent, Reported, Standing, SubagentEvent, Talk, TaskId, ToolId,
+    TranscriptRef,
 };
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, HarnessId, Prompt};
-use agent_core::ports::{Harness, HarnessError, HarnessIcon, LaunchCtx, Launching, Maker};
-use agent_core::process::{LaunchSpec, quiet};
+use agent_core::ports::{
+    Conversations, HarnessError, HarnessIcon, LaunchCtx, Launching, Lookup, Maker, Profile,
+    Program, Reports, Startup,
+};
+use agent_core::process::{Argv, LaunchSpec, quiet};
 use agent_core::record::{PendingPrompt, Seen, UsersWords};
-use agent_core::transcript::{ActivityDetail, CommandOutput, Log, ReadTo, TitleRead};
+use agent_core::transcript::{
+    ActivityDetail, CommandOutput, Log, Probe, ReadTo, TitleRead, TranscriptStamp,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::LONG;
-use crate::launching::{Opening, answer_of, model_or_configured, resolved_workdir, scratch_of};
-use crate::output::{Refusal, tail_regular};
-use crate::settings::{Word, expand_dirs};
-use crate::shared::{
-    SafeId, bracketed_paste, db_read_to, failed, failure, first_question, hook_command, made_under,
-    reported, sqlite_query_json, sqlite_query_text, write_scratch_file,
+use crate::kit::events::{failure, finished, reported};
+use crate::kit::files::{made_under, write_scratch_file};
+use crate::kit::launching::{
+    Opening, answer_of, bracketed_paste, hook_command, model_or_configured, program_of,
+    resolved_workdir, scratch_of,
 };
-use crate::tool::Does;
+use crate::kit::output::{Unread, tail_regular};
+use crate::kit::settings::{Sandbox, SettingsError, Word, expand_dirs};
+use crate::kit::sqlite::{SafeId, db_read_to, sqlite_query_json, sqlite_query_text};
+use crate::kit::text::LONG;
+use crate::kit::{failed, transcript_ref};
+use crate::registry::Builtin;
 
 mod transcript;
 
@@ -77,15 +85,8 @@ impl AgyEffort {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Sandbox {
-    #[default]
-    Off,
-    On,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgySettings {
+pub(crate) struct AgySettings {
     pub mode: Option<AgyMode>,
     pub model: Option<Word>,
     pub effort: Option<AgyEffort>,
@@ -100,19 +101,11 @@ impl Default for AgySettings {
             mode: None,
             model: None,
             effort: None,
-            quick_model: Word::try_from(DEFAULT_QUICK_MODEL.to_owned()).expect("valid model"),
+            quick_model: Word::new(DEFAULT_QUICK_MODEL),
             add_dirs: Vec::new(),
             sandbox: Sandbox::Off,
         }
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum AgySettingsError {
-    #[error("harness.agy: {0}")]
-    Toml(#[from] toml::de::Error),
-    #[error("harness.agy.add_dirs: {0:?} must be absolute, or start with ~/")]
-    Dir(String),
 }
 
 #[derive(Deserialize)]
@@ -125,13 +118,13 @@ struct RawAgy {
     #[serde(default)]
     add_dirs: Vec<String>,
     #[serde(default)]
-    sandbox: bool,
+    sandbox: Sandbox,
 }
 
 impl AgySettings {
-    pub fn parse(table: toml::Table, home: &Path) -> Result<Self, AgySettingsError> {
+    pub fn parse(table: toml::Table, home: &Path) -> Result<Self, SettingsError> {
         let raw: RawAgy = table.try_into()?;
-        let add_dirs = expand_dirs(raw.add_dirs, home).map_err(AgySettingsError::Dir)?;
+        let add_dirs = expand_dirs(raw.add_dirs, home)?;
         Ok(Self {
             mode: raw.mode,
             model: raw.model,
@@ -140,20 +133,12 @@ impl AgySettings {
                 .quick_model
                 .unwrap_or_else(|| Self::default().quick_model),
             add_dirs,
-            sandbox: if raw.sandbox {
-                Sandbox::On
-            } else {
-                Sandbox::Off
-            },
+            sandbox: raw.sandbox,
         })
     }
 }
 
-pub fn agy_id() -> HarnessId {
-    "agy".parse().expect("valid id")
-}
-
-pub struct Agy {
+pub(crate) struct Agy {
     id: HarnessId,
     program: OsString,
     data_dir: PathBuf,
@@ -162,14 +147,13 @@ pub struct Agy {
 
 impl Agy {
     pub fn new(home: &Path, settings: AgySettings) -> Self {
-        let program =
-            std::env::var_os(agent_core::command::variable("AGY")).unwrap_or_else(|| "agy".into());
+        let program = program_of(Self::ID, Self::PROGRAM);
         Self::with_program(home, program, settings)
     }
 
     fn with_program(home: &Path, program: OsString, settings: AgySettings) -> Self {
         Self {
-            id: agy_id(),
+            id: Self::harness_id(),
             program,
             data_dir: home.join(".gemini/antigravity-cli"),
             settings,
@@ -235,7 +219,7 @@ impl Agy {
             if !path.is_file() {
                 continue;
             }
-            let tr = TranscriptRef::new(path.to_string_lossy());
+            let tr = transcript_ref(&path);
             if !others.contains(&tr) {
                 return Some(uuid);
             }
@@ -375,21 +359,7 @@ fn agy_event(payload: &str) -> Option<Reported> {
             let call = event.tool_call?;
             let id = ToolId::new(call.id.filter(|id| !id.is_empty())?);
             let name = call.name?;
-            let tool = tool_of(&name);
-            let common = if tool.does() == Does::Ask {
-                Common::Asked {
-                    question: first_question(call.args.as_ref())
-                        .unwrap_or_else(|| "has a question".into()),
-                    about: About::Tool(id),
-                }
-            } else {
-                Common::ToolStarted {
-                    id,
-                    target: tool.live_target(call.args.as_ref()),
-                    tool: tool.name(),
-                }
-            };
-            reported(subagent, common)
+            reported(subagent, tool_of(&name).called(id, call.args.as_ref()))
         }
         "PostToolUse" => {
             let call = event.tool_call?;
@@ -406,15 +376,14 @@ fn agy_event(payload: &str) -> Option<Reported> {
                     "USER_CANCELED" => MainEvent::Interrupted,
                     "ERROR" => MainEvent::Failed(failure(error)),
                     _ if !error.is_empty() => MainEvent::Failed(failure(error)),
-                    _ => MainEvent::Finished {
-                        summary: event
-                            .transcript_path
-                            .as_deref()
-                            .map(Path::new)
-                            .and_then(transcript::last_assistant_message),
-                        running: Vec::new(),
-                        commands: CommandListing::Unknown,
-                    },
+                    _ => {
+                        let transcript = event.transcript_path.as_deref().map(Path::new);
+                        finished(
+                            transcript
+                                .and_then(transcript::last_assistant_message)
+                                .as_deref(),
+                        )
+                    }
                 };
                 Reported::main(main)
             }
@@ -425,7 +394,28 @@ fn agy_event(payload: &str) -> Option<Reported> {
     Some(reported.at_transcript(transcript))
 }
 
-impl Harness for Agy {
+impl Builtin for Agy {
+    const ID: &'static str = "agy";
+
+    fn configured(home: &Path, table: toml::Table) -> Result<Self, SettingsError> {
+        Ok(Self::new(home, AgySettings::parse(table, home)?))
+    }
+
+    fn outlives_its_agent(_: &Argv) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn bench(home: &Path) -> Box<dyn crate::contract::Bench> {
+        Box::new(Self::with_program(
+            home,
+            Self::PROGRAM.into(),
+            AgySettings::default(),
+        ))
+    }
+}
+
+impl Profile for Agy {
     fn id(&self) -> &HarnessId {
         &self.id
     }
@@ -448,11 +438,9 @@ impl Harness for Agy {
             light_dim: DIM,
         })
     }
+}
 
-    fn maker(&self, inside: &Path) -> Maker {
-        made_under(inside, HOOK_DIR_NAME)
-    }
-
+impl Program for Agy {
     fn program(&self) -> &OsStr {
         &self.program
     }
@@ -508,16 +496,47 @@ impl Harness for Agy {
             spec = spec.args(["-i", prompt.as_str()]);
         }
 
-        let launching = opening.launching(spec, ctx.session, |id| {
-            TranscriptRef::new(self.transcript_path(*id).to_string_lossy())
-        });
-        Ok(if ctx.bootstrap.is_none() {
-            launching.silent()
-        } else {
-            launching
-        })
+        let startup = match ctx.bootstrap {
+            Some(_) => Startup::Reports,
+            None => Startup::Silent,
+        };
+        Ok(opening.launching(spec, ctx.session, startup, |id| {
+            transcript_ref(&self.transcript_path(*id))
+        }))
     }
 
+    fn submit(&self, prompt: &Prompt) -> Vec<u8> {
+        bracketed_paste(prompt)
+    }
+
+    fn paste_image(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn ask(&self, question: &Prompt) -> Result<Option<String>, HarnessError> {
+        let mut cmd = quiet(&self.program);
+        cmd.args([
+            "-p",
+            "--model",
+            self.settings.quick_model.as_str(),
+            "--disable-slash-commands",
+            "--print-timeout",
+            "30s",
+        ])
+        .arg(question.as_str());
+        answer_of(&mut cmd, Self::ID)
+    }
+
+    fn maker(&self, inside: &Path) -> Maker {
+        made_under(inside, HOOK_DIR_NAME)
+    }
+
+    fn survivor(&self, _: Option<&Path>, _: &OwnConversation) -> Result<Lookup, HarnessError> {
+        Ok(Lookup::Gone)
+    }
+}
+
+impl Reports for Agy {
     fn event(&self, payload: &str, _known: &[&TranscriptRef]) -> Option<Reported> {
         agy_event(payload)
     }
@@ -533,51 +552,19 @@ impl Harness for Agy {
             .map(Seen::at))
     }
 
-    fn ask(&self, question: &Prompt) -> Result<Option<String>, HarnessError> {
-        let mut cmd = quiet(&self.program);
-        cmd.args([
-            "-p",
-            "--model",
-            self.settings.quick_model.as_str(),
-            "--disable-slash-commands",
-            "--print-timeout",
-            "30s",
-        ])
-        .arg(question.as_str());
-        answer_of(&mut cmd, "agy")
-    }
-
-    fn subagent(
+    fn probe(
         &self,
-        _workdir: &Path,
-        _own: &OwnConversation,
-        id: &AgentId,
-    ) -> Result<Option<Log>, HarnessError> {
-        let Ok(uuid) = Uuid::try_parse(id.as_str()) else {
-            return Ok(None);
-        };
-        let path = self.transcript_path(uuid);
-        if !path.is_file() {
-            return Ok(None);
-        }
-        transcript::read_subagent(&path)
-            .map_err(failed(format!("reading agy subagent {}", id.as_str())))
+        _: &TranscriptRef,
+        _: &Standing,
+        _: Option<&TranscriptStamp>,
+    ) -> Result<Probe, HarnessError> {
+        Ok(Probe::NoTranscript)
     }
+}
 
-    fn activity_detail(
-        &self,
-        _workdir: &Path,
-        own: &OwnConversation,
-    ) -> Result<Option<ActivityDetail>, HarnessError> {
-        let OwnConversation::Last { current, .. } = own else {
-            return Ok(None);
-        };
-        let path = current.current.at.path();
-        if !path.is_file() {
-            return Ok(None);
-        }
-        transcript::read_activity(path)
-            .map_err(failed(format!("reading agy transcript {}", path.display())))
+impl Conversations for Agy {
+    fn continued(&self, _: &TranscriptRef, _: &TranscriptRef) -> bool {
+        false
     }
 
     fn conversation(
@@ -598,38 +585,20 @@ impl Harness for Agy {
         )))
     }
 
-    fn command_output(
+    fn activity_detail(
         &self,
         _workdir: &Path,
-        _scratch: Option<&Path>,
         own: &OwnConversation,
-        task: &TaskId,
-    ) -> Result<CommandOutput, HarnessError> {
+    ) -> Result<Option<ActivityDetail>, HarnessError> {
         let OwnConversation::Last { current, .. } = own else {
-            return Ok(CommandOutput::Unlocated);
+            return Ok(None);
         };
-        let Some(id) = conversation_id_of(current.current.at.path()) else {
-            return Ok(CommandOutput::Unlocated);
-        };
-        let Some(name) = SafeId::parse(task.as_str()) else {
-            return Ok(CommandOutput::Unlocated);
-        };
-        let log_path = self
-            .brain_dir()
-            .join(id.hyphenated().to_string())
-            .join(".system_generated/tasks")
-            .join(format!("{}.log", name.as_str()));
-        match tail_regular(&log_path) {
-            Ok(output) => Ok(output),
-            Err(Refusal::Gone) => Ok(CommandOutput::Gone),
-            Err(Refusal::NotRegular | Refusal::Outside | Refusal::Misnamed | Refusal::NotOurs) => {
-                Ok(CommandOutput::Unlocated)
-            }
-            Err(Refusal::Unreadable(kind)) => Err(failed(format!(
-                "reading agy task log {}",
-                log_path.display()
-            ))(io::Error::from(kind))),
+        let path = current.current.at.path();
+        if !path.is_file() {
+            return Ok(None);
         }
+        transcript::read_activity(path)
+            .map_err(failed(format!("reading agy transcript {}", path.display())))
     }
 
     fn title(
@@ -660,24 +629,119 @@ impl Harness for Agy {
         Ok(Some(TitleRead { newest, to }))
     }
 
-    fn submit(&self, prompt: &Prompt) -> Vec<u8> {
-        bracketed_paste(prompt)
+    fn subagent(
+        &self,
+        _workdir: &Path,
+        _own: &OwnConversation,
+        id: &AgentId,
+    ) -> Result<Option<Log>, HarnessError> {
+        let Ok(uuid) = Uuid::try_parse(id.as_str()) else {
+            return Ok(None);
+        };
+        let path = self.transcript_path(uuid);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        transcript::read_subagent(&path)
+            .map_err(failed(format!("reading agy subagent {}", id.as_str())))
     }
 
-    fn paste_image(&self) -> Option<Vec<u8>> {
-        None
+    fn command_output(
+        &self,
+        _workdir: &Path,
+        _scratch: Option<&Path>,
+        own: &OwnConversation,
+        task: &TaskId,
+    ) -> Result<CommandOutput, HarnessError> {
+        let OwnConversation::Last { current, .. } = own else {
+            return Ok(CommandOutput::Unlocated);
+        };
+        let Some(id) = conversation_id_of(current.current.at.path()) else {
+            return Ok(CommandOutput::Unlocated);
+        };
+        let Some(name) = SafeId::parse(task.as_str()) else {
+            return Ok(CommandOutput::Unlocated);
+        };
+        let log_path = self
+            .brain_dir()
+            .join(id.hyphenated().to_string())
+            .join(".system_generated/tasks")
+            .join(format!("{}.log", name.as_str()));
+        match tail_regular(&log_path) {
+            Ok(output) => Ok(output),
+            Err(Unread::Gone) => Ok(CommandOutput::Gone),
+            Err(Unread::NotRegular) => Ok(CommandOutput::Unlocated),
+            Err(Unread::Unreadable(kind)) => Err(failed(format!(
+                "reading agy task log {}",
+                log_path.display()
+            ))(io::Error::from(kind))),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
-    use crate::fixtures::create_db;
+    use crate::contract::{Bench, Held, create_db};
     use agent_core::activity::{Current, Event};
     use agent_core::names::SessionName;
 
-    fn parse_settings(text: &str) -> Result<AgySettings, AgySettingsError> {
+    fn parse_settings(text: &str) -> Result<AgySettings, SettingsError> {
         AgySettings::parse(text.parse().expect("toml"), Path::new("/h"))
+    }
+
+    impl Bench for Agy {
+        fn hold(&self, workdir: &Path, held: &Held) -> TranscriptRef {
+            let id = Uuid::new_v4();
+            let path = self.transcript_path(id);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("logs dir");
+            let step = |index: u32, source: &str, kind: &str, content: &str| {
+                json!({
+                    "step_index": index,
+                    "source": source,
+                    "type": kind,
+                    "status": "DONE",
+                    "created_at": held.stamp(),
+                    "content": content,
+                })
+            };
+            let asked = format!("<USER_REQUEST>\n{}\n</USER_REQUEST>", held.prompt);
+            let steps = [
+                step(0, "USER_EXPLICIT", "USER_INPUT", &asked),
+                step(1, "MODEL", "PLANNER_RESPONSE", held.answer),
+            ];
+            let file = std::fs::File::create(&path).expect("transcript");
+            for step in steps {
+                writeln!(&file, "{step}").expect("writes");
+            }
+            file.set_modified(held.time()).expect("sets mtime");
+            create_db(
+                &self.summaries_db(),
+                &format!(
+                    "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL, workspace_uris text NOT NULL, non_top_level numeric NOT NULL, last_modified_time datetime NOT NULL); \
+                     INSERT INTO conversation_summaries VALUES ('{id}', '{}', '[\"file://{}\"]', 0, '{}');",
+                    held.title,
+                    workdir.display(),
+                    held.stamp(),
+                ),
+            );
+            TranscriptRef::new(path.to_string_lossy())
+        }
+
+        fn prompted(&self, at: &TranscriptRef, prompt: &str) -> String {
+            let id = conversation_id_of(at.path()).expect("an id").to_string();
+            json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": id,
+                "rootConversationId": id,
+                "transcriptPath": at.as_str(),
+                "invocationNum": 0,
+                "lastUserInput": prompt,
+            })
+            .to_string()
+        }
     }
 
     #[test]
@@ -978,35 +1042,6 @@ mod tests {
     }
 
     #[test]
-    fn title_reads_from_conversation_summaries_db() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let agy = Agy::with_program(temp.path(), "agy".into(), AgySettings::default());
-        let id = Uuid::new_v4();
-        let db = agy.summaries_db();
-        create_db(
-            &db,
-            &format!(
-                "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT ''); \
-                 INSERT INTO conversation_summaries (conversation_id, title) VALUES ('{}', 'Fix auth redirect');",
-                id.hyphenated()
-            ),
-        );
-        let transcript = agy.transcript_path(id);
-        let at = TranscriptRef::new(transcript.to_string_lossy());
-        let read = agy.title(&at, None).expect("reads").expect("some");
-        assert_eq!(
-            read.newest.as_ref().map(|t| t.title().as_str()),
-            Some("Fix auth redirect")
-        );
-        let cached = agy
-            .title(&at, Some(&read.to))
-            .expect("cached")
-            .expect("some");
-        assert_eq!(cached.newest, None);
-        assert_eq!(cached.to, read.to);
-    }
-
-    #[test]
     fn pre_tool_use_without_id_is_ignored() {
         let payload = json!({
             "hook_event_name": "PreToolUse",
@@ -1084,50 +1119,6 @@ mod tests {
             calls[1].state,
             agent_core::transcript::CallState::Done { .. }
         ));
-    }
-
-    #[test]
-    fn unrecorded_launch_resumes_newest_unclaimed_conversation_for_workdir() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let work = temp.path().join("repo");
-        std::fs::create_dir_all(&work).expect("work");
-        let work_canon = work.canonicalize().expect("canon");
-        let agy = Agy::with_program(temp.path(), "agy".into(), AgySettings::default());
-
-        let older = Uuid::new_v4();
-        let newer = Uuid::new_v4();
-        for id in [older, newer] {
-            let p = agy.transcript_path(id);
-            std::fs::create_dir_all(p.parent().expect("parent")).expect("dir");
-            std::fs::write(&p, "{}\n").expect("writes");
-        }
-        let db = agy.summaries_db();
-        let uris =
-            serde_json::to_string(&vec![format!("file://{}", work_canon.display())]).expect("json");
-        create_db(
-            &db,
-            &format!(
-                "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, workspace_uris text NOT NULL, non_top_level numeric NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL); \
-                 INSERT INTO conversation_summaries VALUES ('{}', '{}', 0, '2026-12-28 10:00:00+00:00'); \
-                 INSERT INTO conversation_summaries VALUES ('{}', '{}', 0, '2026-12-28 11:00:00+00:00');",
-                older.hyphenated(),
-                uris.replace('\'', "''"),
-                newer.hyphenated(),
-                uris.replace('\'', "''"),
-            ),
-        );
-
-        // With `newer` claimed by another agent, resumes `older`.
-        let mut others = BTreeSet::new();
-        others.insert(TranscriptRef::new(
-            agy.transcript_path(newer).to_string_lossy(),
-        ));
-        assert_eq!(agy.newest_unclaimed(&work_canon, &others), Some(older));
-        // With nothing claimed, resumes `newer`.
-        assert_eq!(
-            agy.newest_unclaimed(&work_canon, &BTreeSet::new()),
-            Some(newer)
-        );
     }
 
     #[test]

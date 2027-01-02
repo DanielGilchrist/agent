@@ -13,7 +13,9 @@ use agent_core::transcript::{
 };
 use serde_json::Value;
 
-use crate::{LONG, TAIL_BYTES, TAIL_BYTES_MAX, read_tail, text_of, transcript};
+use super::{TAIL_BYTES, TAIL_BYTES_MAX, text_of, transcript};
+use crate::claude::reading::read_tail;
+use crate::kit::text::LONG;
 
 /// What the user typed to start an activity.
 #[derive(Debug, PartialEq, Eq)]
@@ -74,7 +76,7 @@ fn said(record: &Value) -> Option<Said> {
     let text = text_of(content);
     let harness = NOT_PROMPTS
         .iter()
-        .chain(crate::NOTIFICATION_PREFIXES)
+        .chain(crate::claude::NOTIFICATION_PREFIXES)
         .any(|prefix| text.starts_with(prefix));
     if text.is_empty() || harness {
         return None;
@@ -274,7 +276,7 @@ pub(crate) fn read_conversation(path: &Path) -> io::Result<Option<ConversationHi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{answer, ended, said, typed, use_of, user, write};
+    use crate::claude::fixtures::{answer, ended, said, typed, use_of, user, write};
     use agent_core::activity::{Event, Input, MainEvent, ToolId};
     use agent_core::record::AgentRecord;
     use agent_core::transcript::{CallState, LogEntry};
@@ -381,7 +383,7 @@ mod tests {
             Some(task)
         );
         let hook = serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": sent});
-        let reported = crate::claude_event(&hook.to_string()).expect("an event");
+        let reported = crate::claude::claude_event(&hook.to_string()).expect("an event");
         assert_eq!(
             reported.event,
             Event::Main(MainEvent::Prompted(Input::User(task.into())))
@@ -420,7 +422,7 @@ mod tests {
         assert!(!detail.log.truncated);
         assert_eq!(
             detail.log.started,
-            transcript::parse_time("2026-11-08T10:00:00.000Z")
+            crate::kit::time::parse_time("2026-11-08T10:00:00.000Z")
         );
         let [
             LogEntry::Said { text, .. },
