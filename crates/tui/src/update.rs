@@ -61,7 +61,9 @@ use crate::pull_checks::ListedAs;
 pub(crate) use marks::{Untypeable, untypeable};
 
 use crate::picker::{Adding, At, Is, RepoPicker, count_of};
-use crate::switcher::{self, PULLS_REFRESH, PULLS_STALE_ON_OPEN, PullAsk, SwitchRow, Switcher};
+use crate::switcher::{
+    self, AskedWith, PULLS_REFRESH, PULLS_STALE_ON_OPEN, PullAsk, SwitchRow, Switcher,
+};
 use crate::touched::Baseline;
 use crate::track::{
     CommitsRead, Compose, Content, Found, ImagePaste, Probed, RangeRead, Seen, Starting,
@@ -462,7 +464,14 @@ fn on_subagent(
 }
 
 fn on_focus(m: &mut Model, focus: TerminalFocus) -> Vec<Effect> {
-    m.terminal = focus;
+    let before = std::mem::replace(&mut m.terminal, focus);
+    if (before, focus) != (TerminalFocus::Unfocused, TerminalFocus::Focused) {
+        return Vec::new();
+    }
+    let selected = m.selected().and_then(|(repo, _)| repo.key().root());
+    if let Some(root) = selected.cloned() {
+        m.pulls.came_back(&root);
+    }
     Vec::new()
 }
 
@@ -5217,8 +5226,9 @@ fn request_pull_checks(m: &mut Model) -> Vec<Effect> {
 }
 
 /// Asks for the pull requests of each repo's branches, for every repo answered
-/// longer ago than `max_age`, or with branches it wasn't asked about. One with
-/// no session and no selected entry is asked only about what is checked out.
+/// longer ago than `max_age`, or with branches it wasn't asked about, or whose
+/// branches on origin changed since. One with no session and no selected entry
+/// is asked only about what is checked out.
 fn list_pull_requests(m: &mut Model, max_age: Duration) -> Vec<Effect> {
     let Some(snapshot) = m.snapshot() else {
         return Vec::new();
@@ -5230,15 +5240,18 @@ fn list_pull_requests(m: &mut Model, max_age: Duration) -> Vec<Effect> {
             let repo = r.key().root()?.clone();
             let heads = r.entries().iter().filter_map(|e| e.head()?.branch());
             let in_use = in_use(m, r);
-            let refs = m.repo_refs(&repo).filter(|_| in_use);
-            let local = refs.into_iter().flat_map(|refs| &refs.branches().local);
+            let refs = m.repo_refs.get(&repo).and_then(RefsLoad::refs);
+            let local = refs.filter(|_| in_use).into_iter();
+            let local = local.flat_map(|refs| &refs.branches().local);
             let created = r.entries().iter().filter(|_| in_use);
             let created = created
                 .filter_map(|e| m.tracked(e.name()))
                 .flat_map(|t| &t.created_branches);
             let branches = heads.chain(created).chain(local.map(LocalBranch::name));
             let branches = with_bases(m, &repo, branches);
-            Some(PullAsk { repo, branches })
+            let refs = refs.cloned();
+            let with = AskedWith { branches, refs };
+            Some(PullAsk { repo, with })
         })
         .collect();
     m.pulls

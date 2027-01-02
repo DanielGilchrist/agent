@@ -51,7 +51,7 @@ fn asked_branches(effects: &[Effect]) -> Vec<(String, Vec<String>)> {
         .filter_map(|effect| match effect {
             Effect::ListPullRequests(ask) => Some((
                 ask.repo.path().display().to_string(),
-                ask.branches.iter().map(ToString::to_string).collect(),
+                ask.with.branches.iter().map(ToString::to_string).collect(),
             )),
             _ => None,
         })
@@ -432,6 +432,105 @@ fn a_repo_is_asked_again_when_its_agents_branches_change_but_not_while_asking() 
 fn api_ask(effects: &[Effect]) -> Option<Vec<String>> {
     let mut asked = asked_branches(effects).into_iter();
     asked.find_map(|(repo, branches)| (repo == "/src/api").then_some(branches))
+}
+
+fn fetched(m: &mut Model, on_origin: &[(&str, &str)]) {
+    use agent_core::testing::{edited_refs, remote_branch};
+
+    let refs = crate::fixtures::refs(["fix-login", "main", "chore/invoices"]);
+    let on_origin = on_origin.iter().map(|(name, tip)| remote_branch(name, tip));
+    let refs = edited_refs(&refs, |b| b.on_origin = on_origin.collect());
+    let (repo, result) = (root("/src/api"), Ok(refs));
+    update(m, Msg::RepoRefs { repo, result });
+}
+
+#[test]
+fn a_repo_is_asked_again_once_its_branches_on_origin_changed_even_while_asking() {
+    let answered = |m: &mut Model| listed(m, "/src/api", Vec::new());
+    let mut m = indexed();
+    fetched(&mut m, &[("main", "a1"), ("fix-login", "b1")]);
+    assert!(
+        api_ask(&tick(&mut m)).is_some(),
+        "asked before they were read"
+    );
+    answered(&mut m);
+    assert_eq!(api_ask(&tick(&mut m)), None, "nothing moved");
+
+    fetched(&mut m, &[("main", "a2"), ("fix-login", "b1")]);
+    assert!(api_ask(&tick(&mut m)).is_some(), "main moved");
+
+    fetched(&mut m, &[("main", "a2")]);
+    assert_eq!(api_ask(&tick(&mut m)), None, "not while asking");
+    answered(&mut m);
+    assert!(api_ask(&tick(&mut m)).is_some(), "fix-login went meanwhile");
+    answered(&mut m);
+    assert_eq!(api_ask(&tick(&mut m)), None);
+}
+
+#[test]
+fn a_failed_ask_waits_whatever_is_fetched_and_however_often_the_user_comes_back() {
+    let mut m = indexed();
+    fetched(&mut m, &[("main", "a1")]);
+    assert!(api_ask(&tick(&mut m)).is_some());
+    unlisted(&mut m, "/src/api", Unlisted::RateLimited, "slow down");
+    fetched(&mut m, &[("main", "a2")]);
+    come_back(&mut m);
+    let second = Duration::from_secs(1);
+    let early = tick_after(&mut m, PULLS_REFRESH.saturating_sub(second));
+    assert_eq!(api_ask(&early), None);
+    assert!(api_ask(&tick_after(&mut m, second)).is_some());
+}
+
+fn come_back(m: &mut Model) {
+    update(m, Msg::Focus(TerminalFocus::Unfocused));
+    update(m, Msg::Focus(TerminalFocus::Focused));
+}
+
+#[test]
+fn coming_back_to_the_terminal_asks_again_about_the_selected_repo_alone() {
+    let second = Duration::from_secs(1);
+    let almost = switcher::PULLS_STALE_ON_RETURN.saturating_sub(second);
+    let none = Vec::<String>::new();
+
+    let mut m = indexed();
+    update(&mut m, Msg::Focus(TerminalFocus::Focused));
+    let later = tick_after(&mut m, switcher::PULLS_STALE_ON_RETURN);
+    assert_eq!(asked(&later), none, "it never left");
+    come_back(&mut m);
+    assert_eq!(asked(&tick(&mut m)), ["/src/api"]);
+
+    come_back(&mut m);
+    assert_eq!(asked(&tick(&mut m)), none, "not while asking");
+    listed(&mut m, "/src/api", Vec::new());
+    assert_eq!(asked(&tick_after(&mut m, almost)), none, "just answered");
+    assert_eq!(asked(&tick_after(&mut m, second)), ["/src/api"]);
+
+    listed(&mut m, "/src/api", Vec::new());
+    let later = tick_after(&mut m, switcher::PULLS_STALE_ON_RETURN);
+    assert_eq!(asked(&later), none, "once for each time back");
+}
+
+#[test]
+fn coming_back_with_a_repos_own_row_selected_asks_about_it() {
+    let mut m = indexed();
+    for _ in 0..50 {
+        if matches!(m.selected(), Some((_, None))) {
+            break;
+        }
+        update(&mut m, key(KeyCode::Up));
+    }
+    let (repo, entry) = m.selected().expect("selected");
+    assert!(entry.is_none(), "on the row of a repo");
+    let repo = repo
+        .key()
+        .root()
+        .expect("root")
+        .path()
+        .display()
+        .to_string();
+    tick_after(&mut m, switcher::PULLS_STALE_ON_RETURN);
+    come_back(&mut m);
+    assert_eq!(asked(&tick(&mut m)), [repo]);
 }
 
 #[test]

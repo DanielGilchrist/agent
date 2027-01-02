@@ -1018,7 +1018,7 @@ fn the_branches_open_pull_requests_are_onto_are_asked_about_down_to_the_trunk() 
         crate::fixtures::hear_pulls(&mut m, &root, found);
         let asks = list_pull_requests(&mut m, Duration::MAX / 4);
         asks.into_iter().find_map(|effect| match effect {
-            Effect::ListPullRequests(ask) if ask.repo == root => Some(ask.branches),
+            Effect::ListPullRequests(ask) if ask.repo == root => Some(ask.with.branches),
             _ => None,
         })
     };

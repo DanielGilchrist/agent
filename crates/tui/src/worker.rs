@@ -730,7 +730,7 @@ impl Workers {
 
     /// Asks the forge for the pull requests of a repo's branches.
     pub fn list_pull_requests(&self, ask: PullAsk) {
-        self.pulls.request(ask.repo, ask.branches);
+        self.pulls.request(ask.repo, ask.with.branches);
     }
 
     pub fn read_repo_refs(&self, repo: RepoRoot) {

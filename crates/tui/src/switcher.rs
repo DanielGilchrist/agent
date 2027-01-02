@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agent_core::branches::RepoRefs;
 use agent_core::model::{Called, Entry, EntryKind, Repo};
 use agent_core::names::{BranchName, Checkout, PullRequest, SessionName, Title};
 use agent_core::paths::RepoRoot;
@@ -17,7 +18,10 @@ use crate::model::{Enter, HeadLookup, Model, Query, fuzzy_match};
 /// How old a repo's pull requests may be before opening the switcher asks
 /// for them again.
 pub const PULLS_STALE_ON_OPEN: Duration = Duration::from_mins(2);
-/// How often a repo's pull requests are asked for while the switcher is shut.
+/// How long the selected repo's hold once the user comes back to the terminal,
+/// which can be from merging one in a browser.
+pub const PULLS_STALE_ON_RETURN: Duration = Duration::from_secs(15);
+/// How often they are asked for when nothing else says they changed.
 pub const PULLS_REFRESH: Duration = Duration::from_mins(5);
 
 /// How soon they are asked for again when the forge couldn't be reached.
@@ -353,8 +357,10 @@ struct Listings {
 #[derive(Debug)]
 enum Listing {
     Asking {
-        asked: BTreeSet<BranchName>,
+        with: AskedWith,
         last: Option<Listed>,
+        /// How long the answer will hold.
+        holds: Duration,
     },
     Listed(Listed),
 }
@@ -362,11 +368,31 @@ enum Listing {
 #[derive(Debug)]
 struct Listed {
     at: Instant,
-    /// How long after `at` to ask again.
-    wait: Duration,
-    /// The branches last asked about, whether or not that was answered.
-    asked: BTreeSet<BranchName>,
+    again: Again,
+    /// What was last asked with, whether or not that was answered.
+    with: AskedWith,
     answer: Result<Answer, Unlisted>,
+}
+
+/// When to ask again, as long after `Listed::at`.
+#[derive(Debug)]
+enum Again {
+    /// Or at once when origin's branches changed.
+    After(Duration),
+    /// The ask failed, so neither a fetch nor coming back makes it sooner.
+    Retry(Duration),
+}
+
+impl Listed {
+    fn is_stale(&self, newer: &AskedWith, now: Instant, max_age: Duration) -> bool {
+        let (wait, changed) = match self.again {
+            Again::After(wait) => (wait, !self.with.same_origin(newer)),
+            Again::Retry(wait) => (wait, false),
+        };
+        changed
+            || !newer.branches.is_subset(&self.with.branches)
+            || now >= self.at + wait.min(max_age)
+    }
 }
 
 /// What was last answered of each branch, which stays while asking about it
@@ -424,11 +450,33 @@ impl Listing {
     }
 }
 
-/// The branches of a repo that are due to be asked about.
+/// What is due to be asked of a repo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullAsk {
     pub repo: RepoRoot,
+    pub with: AskedWith,
+}
+
+/// What was known of a repo when it was asked about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedWith {
+    /// The ones the forge is asked about.
     pub branches: BTreeSet<BranchName>,
+    /// `None` until they were read.
+    pub refs: Option<Arc<RepoRefs>>,
+}
+
+impl AskedWith {
+    /// Whether origin's branches are as they were, as last fetched. One that
+    /// moved or went can be a merge.
+    fn same_origin(&self, newer: &Self) -> bool {
+        match (&self.refs, &newer.refs) {
+            (Some(then), Some(now)) => {
+                Arc::ptr_eq(then, now) || then.branches().on_origin == now.branches().on_origin
+            }
+            (then, now) => then.is_none() && now.is_none(),
+        }
+    }
 }
 
 impl PullIndex {
@@ -463,9 +511,10 @@ impl PullIndex {
     }
 
     /// The repos in `wanted` last answered longer ago than `max_age`, or with
-    /// branches the last ask wasn't about, or never answered, now marked as
-    /// being asked about. One already being asked about isn't asked again,
-    /// since every ask is answered. None are while the forge is disabled.
+    /// branches the last ask wasn't about, or whose branches on origin changed
+    /// since, or never answered, now marked as being asked about. One already
+    /// being asked about isn't asked again, since every ask is answered. None
+    /// are while the forge is disabled.
     pub fn due(
         &mut self,
         wanted: impl IntoIterator<Item = PullAsk>,
@@ -480,10 +529,7 @@ impl PullIndex {
             let stale = match repos.get(&ask.repo) {
                 None => true,
                 Some(Listing::Asking { .. }) => false,
-                Some(Listing::Listed(listed)) => {
-                    now >= listed.at + listed.wait.min(max_age)
-                        || !ask.branches.is_subset(&listed.asked)
-                }
+                Some(Listing::Listed(listed)) => listed.is_stale(&ask.with, now, max_age),
             };
             if stale {
                 let last = match repos.remove(&ask.repo) {
@@ -491,12 +537,36 @@ impl PullIndex {
                     Some(Listing::Asking { last, .. }) => last,
                     None => None,
                 };
-                let asked = ask.branches.clone();
-                repos.insert(ask.repo.clone(), Listing::Asking { asked, last });
+                let asking = Listing::Asking {
+                    with: ask.with.clone(),
+                    last,
+                    holds: PULLS_REFRESH,
+                };
+                repos.insert(ask.repo.clone(), asking);
                 due.push(ask);
             }
         }
         due
+    }
+
+    /// The user came back to `root`, so its answer holds for less, also one
+    /// that is still to come, since the forge may have read it before.
+    pub fn came_back(&mut self, root: &RepoRoot) {
+        let listing = self.listings_mut().and_then(|l| l.repos.get_mut(root));
+        match listing {
+            Some(
+                Listing::Asking { holds, .. }
+                | Listing::Listed(Listed {
+                    again: Again::After(holds),
+                    ..
+                }),
+            ) => *holds = PULLS_STALE_ON_RETURN,
+            Some(Listing::Listed(Listed {
+                again: Again::Retry(_),
+                ..
+            }))
+            | None => {}
+        }
     }
 
     /// The forge answered for `root`. A failure is returned the first time
@@ -504,10 +574,10 @@ impl PullIndex {
     /// any previously listed pull requests across transient failures.
     pub fn answered(&mut self, root: RepoRoot, now: Instant, heard: Heard) -> Option<ListError> {
         let Listings { repos, told } = self.listings_mut()?;
-        let Listing::Asking { asked, last } = repos.get_mut(&root)? else {
+        let Listing::Asking { with, last, holds } = repos.get_mut(&root)? else {
             return None;
         };
-        let (asked, last) = (std::mem::take(asked), last.take());
+        let (with, last, holds) = (with.clone(), last.take(), *holds);
         let Heard {
             about,
             found,
@@ -515,16 +585,16 @@ impl PullIndex {
         } = heard;
         let last = last.and_then(|last| last.answer.ok());
         let nothing_new = about.is_empty();
-        let answer = Answer::over(last.as_ref(), about, found, &asked);
+        let answer = Answer::over(last.as_ref(), about, found, &with.branches);
         let failure = failed.as_ref().map(|failed| failed.kind);
         let listed = Listed {
             at: now,
-            wait: if failure == Some(Unlisted::Unreachable) {
-                PULLS_RETRY
-            } else {
-                PULLS_REFRESH
+            again: match failure {
+                None => Again::After(holds),
+                Some(Unlisted::Unreachable) => Again::Retry(PULLS_RETRY),
+                Some(_) => Again::Retry(PULLS_REFRESH),
             },
-            asked,
+            with,
             answer: match failure {
                 Some(kind) if nothing_new && answer.found.is_empty() => Err(kind),
                 _ => Ok(answer),
@@ -537,7 +607,7 @@ impl PullIndex {
     #[cfg(test)]
     pub fn asking(&self, root: &RepoRoot) -> BTreeSet<BranchName> {
         match self.listing(root) {
-            Some(Listing::Asking { asked, .. }) => asked.clone(),
+            Some(Listing::Asking { with, .. }) => with.branches.clone(),
             Some(Listing::Listed(_)) | None => BTreeSet::new(),
         }
     }
@@ -691,7 +761,10 @@ mod tests {
         let mut ask = |branches: &[&BranchName], heard| {
             let ask = PullAsk {
                 repo: root.clone(),
-                branches: branches.iter().copied().cloned().collect(),
+                with: AskedWith {
+                    branches: branches.iter().copied().cloned().collect(),
+                    refs: None,
+                },
             };
             let _ = pulls.due([ask], now, Duration::ZERO);
             pulls.answered(root.clone(), now, heard);
