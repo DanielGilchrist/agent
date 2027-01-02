@@ -9,10 +9,11 @@ use agent_core::transcript::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::log::{self, LogBuilder, spoken};
-use crate::shared::{INPUT, SafeId, clip, parse_questions, sqlite_query_json};
-use crate::tool::{Does, Tool};
-use crate::transcript_ref;
+use crate::kit::log::{self, LogBuilder, spoken};
+use crate::kit::sqlite::{SafeId, sqlite_query_json};
+use crate::kit::text::{INPUT, clip};
+use crate::kit::tool::{Does, Tool, parse_questions};
+use crate::kit::transcript_ref;
 
 pub(super) fn epoch_ms_to_system_time(ms: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_millis(ms)
@@ -207,7 +208,7 @@ fn extract_error(value: Option<&Value>) -> Option<String> {
         .or_else(|| err.get("message").and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| clip(s, crate::LONG))
+        .map(|s| clip(s, crate::kit::text::LONG))
 }
 
 fn json_of(data: &str) -> Value {
@@ -267,7 +268,10 @@ fn push_assistant<'a>(
                 if let Some(call) = call_of(part, &data, started) {
                     calling |= call.state == CallState::Running;
                     log.called(call, || {
-                        parse_questions(data.pointer("/state/input").and_then(Value::as_object))
+                        parse_questions(
+                            data.pointer("/state/input").and_then(Value::as_object),
+                            "multiple",
+                        )
                     });
                 }
             }

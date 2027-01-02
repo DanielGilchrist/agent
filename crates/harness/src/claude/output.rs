@@ -6,24 +6,21 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufReader, Seek, SeekFrom};
 use std::ops::Range;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use agent_core::activity::TaskId;
-use agent_core::transcript::{CommandOutput, Cut};
-use nix::errno::Errno;
-use nix::fcntl::OFlag;
+use agent_core::transcript::CommandOutput;
 use nix::unistd::Uid;
 use serde_json::Value;
 
-use crate::{Window, contains, read_whole_lines, read_window, resolved_inside, text_of};
-
-/// How much of the end of a command's output is read.
-pub(crate) const OUTPUT_BYTES: u64 = 64 * 1024;
+use super::text_of;
+use crate::claude::reading::{contains, read_whole_lines, resolved_inside};
+use crate::kit::output::{Unread, open_regular, tail_file};
 
 /// How much of each transcript line is parsed when looking for where a
 /// command writes. The record that says so is small.
@@ -43,25 +40,27 @@ const MOVED: &str = "moved to the background (ID: ";
 /// Why a path the transcript named isn't read.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
-    Gone,
     Outside,
     Misnamed,
-    NotRegular,
     /// Claude Code's directory for the task, or the file, belongs to another
     /// user than the one running this.
     NotOurs,
-    Unreadable(io::ErrorKind),
+    Unread(Unread),
+}
+
+impl From<Unread> for Refusal {
+    fn from(why: Unread) -> Self {
+        Self::Unread(why)
+    }
 }
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Gone => f.write_str("there is nothing at the path"),
             Self::Outside => f.write_str("the path is not under the task output directory"),
             Self::Misnamed => f.write_str("the file is not named for the task"),
-            Self::NotRegular => f.write_str("the path is not a regular file"),
             Self::NotOurs => f.write_str("the output belongs to another user"),
-            Self::Unreadable(kind) => write!(f, "the file can't be opened: {kind}"),
+            Self::Unread(why) => why.fmt(f),
         }
     }
 }
@@ -108,16 +107,20 @@ impl OutputFile {
             return Err(Refusal::Outside);
         }
         root.canonicalize()
-            .map_err(|e| Refusal::Unreadable(e.kind()))?;
+            .map_err(|e| Refusal::Unread(Unread::Unreadable(e.kind())))?;
         match std::fs::symlink_metadata(claimed) {
-            Ok(meta) if meta.is_symlink() => return Err(Refusal::NotRegular),
+            Ok(meta) if meta.is_symlink() => return Err(Refusal::Unread(Unread::NotRegular)),
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Refusal::Gone),
-            Err(e) => return Err(Refusal::Unreadable(e.kind())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Refusal::Unread(Unread::Gone));
+            }
+            Err(e) => return Err(Refusal::Unread(Unread::Unreadable(e.kind()))),
         }
         let (path, inside) = match resolved_inside(root, claimed) {
             Ok(Some(found)) => found,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Refusal::Gone),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Refusal::Unread(Unread::Gone));
+            }
             Ok(None) | Err(_) => return Err(Refusal::Outside),
         };
         let parts: Vec<&str> = inside
@@ -141,7 +144,7 @@ impl OutputFile {
         }
         let directory = path.ancestors().nth(4).ok_or(Refusal::Outside)?;
         let directory_owner = std::fs::metadata(directory)
-            .map_err(|e| Refusal::Unreadable(e.kind()))?
+            .map_err(|e| Refusal::Unread(Unread::Unreadable(e.kind())))?
             .uid();
         if owner != me.as_raw() || directory_owner != owner {
             return Err(Refusal::NotOurs);
@@ -149,7 +152,7 @@ impl OutputFile {
         let file = open_regular(&path)?;
         let file_owner = file
             .metadata()
-            .map_err(|e| Refusal::Unreadable(e.kind()))?
+            .map_err(|e| Refusal::Unread(Unread::Unreadable(e.kind())))?
             .uid();
         if file_owner != owner {
             return Err(Refusal::NotOurs);
@@ -162,89 +165,6 @@ impl OutputFile {
     pub(crate) fn tail(self, window: u64) -> io::Result<CommandOutput> {
         tail_file(self.file, window)
     }
-}
-
-/// Opens `path` as a regular file without following symlinks and reads its
-/// last [`OUTPUT_BYTES`] bytes on a UTF-8/line boundary.
-pub(crate) fn tail_regular(path: &Path) -> Result<CommandOutput, Refusal> {
-    let file = open_regular(path)?;
-    tail_file(file, OUTPUT_BYTES).map_err(|e| Refusal::Unreadable(e.kind()))
-}
-
-/// Decodes the last [`OUTPUT_BYTES`] of an in-memory buffer with the same
-/// line-boundary and UTF-8 rules as [`tail_regular`].
-pub(crate) fn tail_bytes(bytes: &[u8]) -> CommandOutput {
-    let total = bytes.len() as u64;
-    if total <= OUTPUT_BYTES {
-        return decode(bytes, 0);
-    }
-    let start = total - OUTPUT_BYTES;
-    let from = usize::try_from(start - 1).unwrap_or(0);
-    decode(&bytes[from..], start)
-}
-
-fn tail_file(mut file: File, window: u64) -> io::Result<CommandOutput> {
-    let meta = file.metadata()?;
-    let Window { bytes, start } = read_window(&mut file, meta.len(), window)?;
-    let output = decode(&bytes, start);
-    Ok(match meta.modified() {
-        Ok(modified) => output.changed_at(modified),
-        Err(_) => output,
-    })
-}
-
-/// `path` opened for reading without following a link or waiting on a pipe,
-/// if it is a regular file.
-fn open_regular(path: &Path) -> Result<File, Refusal> {
-    let flags = (OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits();
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)
-        .map_err(|e| match e.raw_os_error() {
-            Some(code) if code == Errno::ELOOP as i32 => Refusal::NotRegular,
-            _ if e.kind() == io::ErrorKind::NotFound => Refusal::Gone,
-            _ => Refusal::Unreadable(e.kind()),
-        })?;
-    let regular = file
-        .metadata()
-        .map_err(|e| Refusal::Unreadable(e.kind()))?
-        .is_file();
-    if regular {
-        Ok(file)
-    } else {
-        Err(Refusal::NotRegular)
-    }
-}
-
-/// What `bytes`, read from `start` in the file with one byte before them when
-/// `start` isn't 0, say as text. The byte before tells whether the first
-/// line starts at the window's edge.
-fn decode(bytes: &[u8], start: u64) -> CommandOutput {
-    if start == 0 {
-        return CommandOutput::of(String::from_utf8_lossy(bytes).into_owned(), Cut::Whole);
-    }
-    let window = &bytes[1..];
-    let first_break = bytes
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .filter(|at| at + 1 < bytes.len());
-    let (skipped, shown) = if let Some(at) = first_break {
-        (at, &bytes[at + 1..])
-    } else {
-        let half = window
-            .iter()
-            .take_while(|byte| **byte & 0b1100_0000 == 0b1000_0000)
-            .count();
-        (half, &window[half..])
-    };
-    CommandOutput::of(
-        String::from_utf8_lossy(shown).into_owned(),
-        Cut::Last {
-            bytes: window.len() as u64,
-            from: start + skipped as u64,
-        },
-    )
 }
 
 /// Where `task`'s output file is, if a session of `project` has one under
@@ -608,6 +528,8 @@ fn result_texts(record: &Value) -> Vec<String> {
 mod tests {
     use std::os::unix::fs::symlink;
 
+    use agent_core::transcript::Cut;
+
     use super::*;
 
     fn task(id: &str) -> TaskId {
@@ -739,7 +661,10 @@ mod tests {
         let target = tasks.write("other", b"x");
         let link = tasks.dir.join("b1.output");
         symlink(&target, &link).expect("symlink");
-        assert_eq!(tasks.open(&link, "b1").unwrap_err(), Refusal::NotRegular);
+        assert_eq!(
+            tasks.open(&link, "b1").unwrap_err(),
+            Refusal::Unread(Unread::NotRegular)
+        );
     }
 
     #[test]
@@ -748,7 +673,7 @@ mod tests {
         let key = tasks.write("key", b"secret");
         let link = tasks.dir.join("b1.output");
         symlink(&key, &link).expect("symlink");
-        assert_eq!(open_regular(&link).unwrap_err(), Refusal::NotRegular);
+        assert_eq!(open_regular(&link).unwrap_err(), Unread::NotRegular);
     }
 
     #[test]
@@ -760,7 +685,7 @@ mod tests {
             .status()
             .expect("mkfifo runs");
         assert!(made.success());
-        assert_eq!(open_regular(&path).unwrap_err(), Refusal::NotRegular);
+        assert_eq!(open_regular(&path).unwrap_err(), Unread::NotRegular);
     }
 
     #[test]
@@ -772,7 +697,10 @@ mod tests {
             .status()
             .expect("mkfifo runs");
         assert!(made.success());
-        assert_eq!(tasks.open(&path, "b1").unwrap_err(), Refusal::NotRegular);
+        assert_eq!(
+            tasks.open(&path, "b1").unwrap_err(),
+            Refusal::Unread(Unread::NotRegular)
+        );
     }
 
     #[test]
@@ -780,7 +708,10 @@ mod tests {
         let tasks = Tasks::new();
         let path = tasks.dir.join("b1.output");
         std::fs::create_dir(&path).expect("dir");
-        assert_eq!(tasks.open(&path, "b1").unwrap_err(), Refusal::NotRegular);
+        assert_eq!(
+            tasks.open(&path, "b1").unwrap_err(),
+            Refusal::Unread(Unread::NotRegular)
+        );
     }
 
     #[test]
@@ -791,7 +722,7 @@ mod tests {
         let opened = OutputFile::open(&missing, &path, &task("b1"), me());
         assert_eq!(
             opened.unwrap_err(),
-            Refusal::Unreadable(io::ErrorKind::NotFound)
+            Refusal::Unread(Unread::Unreadable(io::ErrorKind::NotFound))
         );
     }
 
@@ -799,7 +730,10 @@ mod tests {
     fn a_missing_file_is_gone() {
         let tasks = Tasks::new();
         let path = tasks.dir.join("b1.output");
-        assert_eq!(tasks.open(&path, "b1").unwrap_err(), Refusal::Gone);
+        assert_eq!(
+            tasks.open(&path, "b1").unwrap_err(),
+            Refusal::Unread(Unread::Gone)
+        );
     }
 
     #[test]

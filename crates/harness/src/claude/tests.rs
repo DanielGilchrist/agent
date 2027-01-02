@@ -4,6 +4,46 @@ use agent_core::testing::{MemStore, last_in, never_launched, unrecorded};
 use agent_core::transcript::{CallState, LogEntry};
 
 use super::*;
+use crate::claude::reading::Tail;
+use crate::contract::{Bench, Held};
+
+impl Bench for Claude {
+    fn hold(&self, workdir: &Path, held: &Held) -> TranscriptRef {
+        let id = SessionId::unused();
+        let dir = self.project_dir(workdir);
+        std::fs::create_dir_all(&dir).expect("a project");
+        let path = dir.join(format!("{}.jsonl", id.as_str()));
+        let title = serde_json::json!({
+            "type": "ai-title",
+            "aiTitle": held.title,
+            "sessionId": id.as_str(),
+        });
+        let lines = [
+            fixtures::typed("p", &held.stamp(), held.prompt),
+            fixtures::said(&held.stamp(), held.answer),
+            fixtures::ended(&held.stamp(), 1000),
+            title.to_string(),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").expect("writes");
+        let file = std::fs::File::open(&path).expect("opens");
+        // One last written before the worktree was made is a previous agent's.
+        let made = std::fs::metadata(workdir).and_then(|m| m.modified());
+        let hours = std::time::Duration::from_hours(held.hour.into());
+        file.set_modified(made.expect("a time") + hours)
+            .expect("sets mtime");
+        transcript_ref(&path)
+    }
+
+    fn prompted(&self, at: &TranscriptRef, prompt: &str) -> String {
+        serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": session_of(at.path()).expect("an id").as_str(),
+            "transcript_path": at.as_str(),
+            "prompt": prompt,
+        })
+        .to_string()
+    }
+}
 
 fn last<const N: usize>(at: &TranscriptRef, earlier: [&TranscriptRef; N]) -> OwnConversation {
     let current = Current {
@@ -247,15 +287,15 @@ mod background_sessions {
     use agent_core::process::Argv;
 
     use super::*;
-    use crate::background::{Found, JobField, ProcStart, Unaddressed};
-    use crate::conversation::SessionId;
-    use crate::fixtures::{continued, user_line, write_at};
+    use crate::claude::background::{Found, JobField, ProcStart, Unaddressed};
+    use crate::claude::conversation::SessionId;
+    use crate::claude::fixtures::{continued, user_line, write_at};
     use agent_core::ports::SurvivorState;
     use std::sync::{Arc, Mutex};
 
     fn is_background(argv: &[&str]) -> bool {
         let argv = Argv::new(argv.iter().map(|&arg| arg.to_owned()));
-        crate::is_background(&argv.expect("a program"))
+        background::is_background(&argv.expect("a program"))
     }
 
     #[test]
@@ -405,12 +445,12 @@ mod background_sessions {
             args[args.len().saturating_sub(n)..].to_vec()
         }
 
-        fn search(&self, ids: &[&str]) -> crate::background::Search {
+        fn search(&self, ids: &[&str]) -> crate::claude::background::Search {
             let mut ids = ids.iter().map(|id| SessionId::parse(id).expect("an id"));
             let first = ids.next().expect("an id");
             let conversation =
-                crate::conversation::Conversation::of(&self.dir, first).expect("reads");
-            crate::background::find(
+                crate::claude::conversation::Conversation::of(&self.dir, first).expect("reads");
+            crate::claude::background::find(
                 &self.claude.sessions,
                 &conversation,
                 Some(&self.work.path().canonicalize().expect("exists")),
@@ -994,8 +1034,10 @@ mod background_sessions {
     #[test]
     fn a_prompt_is_seen_only_once_a_conversation_of_the_agents_own_is_written_to() {
         let project = Project::new();
-        let pending =
-            agent_core::record::AgentRecord::new(claude_id(), Some("go".parse().expect("parses")));
+        let pending = agent_core::record::AgentRecord::new(
+            Claude::harness_id(),
+            Some("go".parse().expect("parses")),
+        );
         let pending = pending.pending().expect("a prompt");
         let seen = |own: &OwnConversation| {
             project
@@ -1032,7 +1074,7 @@ mod background_sessions {
     }
 
     fn prompted(text: &str) -> String {
-        crate::fixtures::typed("p", "2026-11-08T10:00:00.000Z", text)
+        crate::claude::fixtures::typed("p", "2026-11-08T10:00:00.000Z", text)
     }
 
     #[test]
@@ -1065,7 +1107,7 @@ mod background_sessions {
             "new",
             &[
                 prompted("go"),
-                crate::fixtures::stopped(
+                crate::claude::fixtures::stopped(
                     "p",
                     "2026-11-08T10:00:05.000Z",
                     "[Request interrupted by user]",
@@ -1087,7 +1129,7 @@ fn hooked(previous: Option<Activity>, event: impl Into<MainEvent>, stamp: &str) 
         Reported::main(event)
             .interrupted_in_transcript()
             .at_transcript(Some(TranscriptRef::new("/p/s.jsonl"))),
-        transcript::parse_time(stamp).expect("a time"),
+        crate::kit::time::parse_time(stamp).expect("a time"),
     )
 }
 
@@ -1412,7 +1454,12 @@ fn a_conversation_resumed_in_a_moved_folder_stays_at_the_transcript_it_has() {
     let old = projects.join("-w--no-repo-stats");
     std::fs::create_dir_all(&old).expect("creates");
     for session in ["s0", "s1"] {
-        crate::fixtures::write_at(&old, session, &[crate::fixtures::user_line()], 0);
+        crate::claude::fixtures::write_at(
+            &old,
+            session,
+            &[crate::claude::fixtures::user_line()],
+            0,
+        );
     }
     let real = |session: &str| transcript_ref(&old.join(format!("{session}.jsonl")));
     let new = projects.join("-repos-stats");
@@ -1632,7 +1679,7 @@ fn a_subagent_transcript_reads_as_a_prompt_and_a_log() {
 
 #[test]
 fn the_log_keeps_only_the_newest_entries() {
-    let text: String = (0..crate::shared::LOG_ENTRIES + 5)
+    let text: String = (0..crate::kit::text::LOG_ENTRIES + 5)
         .map(|i| {
             format!(
                 r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"t{i}"}}]}}}}"#
@@ -1640,7 +1687,7 @@ fn the_log_keeps_only_the_newest_entries() {
         })
         .collect();
     let parsed = transcript::parse(&text);
-    assert_eq!(parsed.log.len(), crate::shared::LOG_ENTRIES);
+    assert_eq!(parsed.log.len(), crate::kit::text::LOG_ENTRIES);
     assert!(parsed.dropped);
     assert!(matches!(&parsed.log[0], LogEntry::Said { text, .. } if text == "t5"));
 }
@@ -2543,7 +2590,7 @@ mod titles {
 
 mod probing {
     use super::*;
-    use crate::fixtures::{call_started, result_of, said, stopped, typed, user, write};
+    use crate::claude::fixtures::{call_started, result_of, said, stopped, typed, user, write};
     use agent_core::transcript::CallSeen;
 
     const BEFORE: &str = "2026-11-08T10:00:00.000Z";
@@ -2570,7 +2617,7 @@ mod probing {
     }
 
     fn since(stamp: &str) -> SystemTime {
-        transcript::parse_time(stamp).expect("a time")
+        crate::kit::time::parse_time(stamp).expect("a time")
     }
 
     fn probe(s: &Setup, standing: &Standing, seen: Option<&TranscriptStamp>) -> Probe {
@@ -2598,7 +2645,7 @@ mod probing {
     #[test]
     fn a_marker_later_than_the_activity_began_is_an_interrupt_whatever_bookkeeping_follows() {
         let mut lines = marker();
-        lines.extend(["last-prompt", "cost-state"].map(crate::fixtures::bookkeeping));
+        lines.extend(["last-prompt", "cost-state"].map(crate::claude::fixtures::bookkeeping));
         let s = setup(&lines);
         assert!(matches!(asked(&s, BEFORE, None), Probe::Interrupted(..)));
     }
@@ -2664,7 +2711,7 @@ mod probing {
                 r#"{{"type":"attachment","pad":"{}"}}"#,
                 "x".repeat(usize::try_from(TAIL_BYTES).expect("fits") * 2)
             ),
-            crate::fixtures::bookkeeping("last-prompt"),
+            crate::claude::fixtures::bookkeeping("last-prompt"),
         ]);
         assert_eq!(asked(&none, BEFORE, None), Probe::Unchanged);
     }
@@ -2782,7 +2829,7 @@ mod probing {
     }
 
     fn call(id: &str) -> String {
-        crate::fixtures::use_of(id, "Bash", r#"{"command":"make"}"#, MARKER)
+        crate::claude::fixtures::use_of(id, "Bash", r#"{"command":"make"}"#, MARKER)
     }
 
     #[test]
@@ -2799,7 +2846,7 @@ mod probing {
                 ran.clone(),
                 other,
                 said(AFTER, "Also this."),
-                crate::fixtures::bookkeeping("last-prompt"),
+                crate::claude::fixtures::bookkeeping("last-prompt"),
             ],
             vec![ran],
         ] {

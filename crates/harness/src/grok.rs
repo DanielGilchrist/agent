@@ -6,28 +6,36 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_core::activity::{
-    About, AgentId, Common, Input, MainEvent, Reported, SubagentEvent, TaskId, ToolId,
+    About, AgentId, Common, Input, MainEvent, Reported, Standing, SubagentEvent, TaskId, ToolId,
     TranscriptRef,
 };
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, HarnessId, Prompt};
-use agent_core::ports::{Harness, HarnessError, HarnessIcon, LaunchCtx, Launching, Maker};
-use agent_core::process::{LaunchSpec, quiet};
+use agent_core::ports::{
+    Conversations, HarnessError, HarnessIcon, LaunchCtx, Launching, Lookup, Maker, Profile,
+    Program, Reports, Startup,
+};
+use agent_core::process::{Argv, LaunchSpec, quiet};
 use agent_core::record::{PendingPrompt, Seen, UsersWords};
-use agent_core::transcript::{ActivityDetail, CommandOutput, Log, ReadTo, TitleRead};
+use agent_core::transcript::{
+    ActivityDetail, CommandOutput, Log, Probe, ReadTo, TitleRead, TranscriptStamp,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::launching::{Opening, answer_of, model_or_configured, resolved_workdir, scratch_of};
-use crate::settings::{Word, expand_dirs};
-use crate::shared::{
-    NonEmpty, SafeId, bracketed_paste, db_read_to, failed, failure, finished, first_question,
-    hook_command, made_under, permission_question, reported, stopped, text_arg, write_scratch_file,
-    write_users_file,
+use crate::kit::events::{NonEmpty, failure, finished, permission_question, reported, stopped};
+use crate::kit::files::{made_under, resolved, write_scratch_file, write_users_file};
+use crate::kit::launching::{
+    Opening, answer_of, bracketed_paste, hook_command, model_or_configured, program_of,
+    resolved_workdir, scratch_of,
 };
-use crate::tool::Does;
-use crate::{LONG, SNIPPET};
+use crate::kit::settings::{AutoApprove, Sandbox, SettingsError, Word, expand_dirs};
+use crate::kit::sqlite::{SafeId, db_read_to};
+use crate::kit::text::{LONG, SNIPPET};
+use crate::kit::tool::{Does, text_arg};
+use crate::kit::{failed, transcript_ref};
+use crate::registry::Builtin;
 
 mod transcript;
 
@@ -105,22 +113,8 @@ impl GrokEffort {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Sandbox {
-    #[default]
-    Off,
-    On,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum AutoApprove {
-    #[default]
-    Off,
-    On,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct GrokSettings {
+pub(crate) struct GrokSettings {
     pub permission_mode: Option<GrokMode>,
     pub model: Option<Word>,
     pub effort: Option<GrokEffort>,
@@ -128,14 +122,6 @@ pub struct GrokSettings {
     pub add_dirs: Vec<PathBuf>,
     pub sandbox: Sandbox,
     pub auto: AutoApprove,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum GrokSettingsError {
-    #[error("harness.grok: {0}")]
-    Toml(#[from] toml::de::Error),
-    #[error("harness.grok.add_dirs: {0:?} must be absolute, or start with ~/")]
-    Dir(String),
 }
 
 #[derive(Deserialize)]
@@ -148,40 +134,28 @@ struct RawGrok {
     #[serde(default)]
     add_dirs: Vec<String>,
     #[serde(default)]
-    sandbox: bool,
+    sandbox: Sandbox,
     #[serde(default)]
-    auto: bool,
+    auto: AutoApprove,
 }
 
 impl GrokSettings {
-    pub fn parse(table: toml::Table, home: &Path) -> Result<Self, GrokSettingsError> {
+    pub fn parse(table: toml::Table, home: &Path) -> Result<Self, SettingsError> {
         let raw: RawGrok = table.try_into()?;
-        let add_dirs = expand_dirs(raw.add_dirs, home).map_err(GrokSettingsError::Dir)?;
+        let add_dirs = expand_dirs(raw.add_dirs, home)?;
         Ok(Self {
             permission_mode: raw.permission_mode,
             model: raw.model,
             effort: raw.effort,
             quick_model: raw.quick_model,
             add_dirs,
-            sandbox: if raw.sandbox {
-                Sandbox::On
-            } else {
-                Sandbox::Off
-            },
-            auto: if raw.auto {
-                AutoApprove::On
-            } else {
-                AutoApprove::Off
-            },
+            sandbox: raw.sandbox,
+            auto: raw.auto,
         })
     }
 }
 
-pub fn grok_id() -> HarnessId {
-    "grok".parse().expect("valid id")
-}
-
-pub struct Grok {
+pub(crate) struct Grok {
     id: HarnessId,
     program: OsString,
     data_dir: PathBuf,
@@ -190,8 +164,7 @@ pub struct Grok {
 
 impl Grok {
     pub fn new(home: &Path, settings: GrokSettings) -> Self {
-        let program = std::env::var_os(agent_core::command::variable("GROK"))
-            .unwrap_or_else(|| "grok".into());
+        let program = program_of(Self::ID, Self::PROGRAM);
         let data_dir = std::env::var_os("GROK_HOME")
             .filter(|v| !v.is_empty())
             .map_or_else(|| home.join(".grok"), PathBuf::from);
@@ -200,7 +173,7 @@ impl Grok {
 
     fn with_dirs(data_dir: PathBuf, program: OsString, settings: GrokSettings) -> Self {
         Self {
-            id: grok_id(),
+            id: Self::harness_id(),
             program,
             data_dir,
             settings,
@@ -224,7 +197,7 @@ impl Grok {
     }
 
     fn transcript_ref(&self, id: &SafeId) -> TranscriptRef {
-        TranscriptRef::new(self.session_db(id).to_string_lossy())
+        transcript_ref(&self.session_db(id))
     }
 
     fn session_exists(&self, id: &SafeId) -> bool {
@@ -308,7 +281,7 @@ impl Grok {
         let decided_at = i64::try_from(decided_at).unwrap_or(i64::MAX);
         let mut changed = false;
         for dir in dirs {
-            let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            let canon = resolved(dir);
             let key = canon.to_string_lossy().into_owned();
             let already = folders
                 .get(&key)
@@ -338,9 +311,7 @@ impl Grok {
 
     fn register_hooks(&self, hook_dir: &Path) -> io::Result<()> {
         fs::create_dir_all(&self.data_dir)?;
-        let target = hook_dir
-            .canonicalize()
-            .unwrap_or_else(|_| hook_dir.to_path_buf());
+        let target = resolved(hook_dir);
         let line = target.to_string_lossy().into_owned();
         let path = self.data_dir.join("hooks-paths");
         let existing = fs::read_to_string(&path).unwrap_or_default();
@@ -410,7 +381,7 @@ impl SessionMeta {
     fn matches_workdir(&self, workdir: &Path) -> bool {
         self.workspace_paths.iter().any(|raw| {
             let path = Path::new(raw);
-            path.canonicalize().unwrap_or_else(|_| path.to_path_buf()) == workdir
+            resolved(path) == workdir
         })
     }
 }
@@ -595,19 +566,15 @@ fn pre_tool_use(event: &RawEvent, subagent: Option<AgentId>) -> Option<Reported>
     let name = event.tool_name.as_ref()?.as_str();
     let tool = tool_of(name);
     let input = event.tool_input.as_ref().and_then(Value::as_object);
-    let common = if tool.does() == Does::Ask {
-        Common::Asked {
-            question: text_arg(input, &["question", "prompt"], SNIPPET)
-                .or_else(|| first_question(input))
-                .unwrap_or_else(|| "has a question".into()),
+    let asked = (tool.does() == Does::Ask)
+        .then(|| text_arg(input, &["question", "prompt"], SNIPPET))
+        .flatten();
+    let common = match asked {
+        Some(question) => Common::Asked {
+            question,
             about: About::Tool(id),
-        }
-    } else {
-        Common::ToolStarted {
-            id,
-            target: tool.live_target(input),
-            tool: tool.name(),
-        }
+        },
+        None => tool.called(id, input),
     };
     Some(reported(subagent, common))
 }
@@ -776,7 +743,28 @@ fn canonical_hook(name: &str) -> String {
     }
 }
 
-impl Harness for Grok {
+impl Builtin for Grok {
+    const ID: &'static str = "grok";
+
+    fn configured(home: &Path, table: toml::Table) -> Result<Self, SettingsError> {
+        Ok(Self::new(home, GrokSettings::parse(table, home)?))
+    }
+
+    fn outlives_its_agent(_: &Argv) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn bench(home: &Path) -> Box<dyn crate::contract::Bench> {
+        Box::new(Self::with_dirs(
+            home.join(".grok"),
+            Self::PROGRAM.into(),
+            GrokSettings::default(),
+        ))
+    }
+}
+
+impl Profile for Grok {
     fn id(&self) -> &HarnessId {
         &self.id
     }
@@ -797,11 +785,9 @@ impl Harness for Grok {
             light_dim: include_bytes!("../icons/grok_light_dim.png"),
         })
     }
+}
 
-    fn maker(&self, inside: &Path) -> Maker {
-        made_under(inside, HOOK_DIR_NAME)
-    }
-
+impl Program for Grok {
     fn program(&self) -> &OsStr {
         &self.program
     }
@@ -852,9 +838,41 @@ impl Harness for Grok {
             spec = spec.arg(prompt.as_str());
         }
 
-        Ok(opening.launching(spec, ctx.session, |id| self.transcript_ref(id)))
+        Ok(
+            opening.launching(spec, ctx.session, Startup::Reports, |id| {
+                self.transcript_ref(id)
+            }),
+        )
     }
 
+    fn submit(&self, prompt: &Prompt) -> Vec<u8> {
+        bracketed_paste(prompt)
+    }
+
+    fn paste_image(&self) -> Option<Vec<u8>> {
+        Some(vec![0x16])
+    }
+
+    fn ask(&self, question: &Prompt) -> Result<Option<String>, HarnessError> {
+        let mut cmd = quiet(&self.program);
+        cmd.arg("-p");
+        if let Some(model) = &self.settings.quick_model {
+            cmd.args(["--model", model.as_str()]);
+        }
+        cmd.arg("--always-approve").arg(question.as_str());
+        answer_of(&mut cmd, Self::ID)
+    }
+
+    fn maker(&self, inside: &Path) -> Maker {
+        made_under(inside, HOOK_DIR_NAME)
+    }
+
+    fn survivor(&self, _: Option<&Path>, _: &OwnConversation) -> Result<Lookup, HarnessError> {
+        Ok(Lookup::Gone)
+    }
+}
+
+impl Reports for Grok {
     fn event(&self, payload: &str, known: &[&TranscriptRef]) -> Option<Reported> {
         let (session, reported) = grok_event(payload, known)?;
         Some(reported.at_transcript(Some(self.transcript_ref(&session))))
@@ -893,34 +911,31 @@ impl Harness for Grok {
         }
     }
 
-    fn ask(&self, question: &Prompt) -> Result<Option<String>, HarnessError> {
-        let mut cmd = quiet(&self.program);
-        cmd.arg("-p");
-        if let Some(model) = &self.settings.quick_model {
-            cmd.args(["--model", model.as_str()]);
-        }
-        cmd.arg("--always-approve").arg(question.as_str());
-        answer_of(&mut cmd, "grok")
+    fn probe(
+        &self,
+        _: &TranscriptRef,
+        _: &Standing,
+        _: Option<&TranscriptStamp>,
+    ) -> Result<Probe, HarnessError> {
+        Ok(Probe::NoTranscript)
+    }
+}
+
+impl Conversations for Grok {
+    fn continued(&self, _: &TranscriptRef, _: &TranscriptRef) -> bool {
+        false
     }
 
-    fn subagent(
+    fn conversation(
         &self,
         _workdir: &Path,
-        _own: &OwnConversation,
-        id: &AgentId,
-    ) -> Result<Option<Log>, HarnessError> {
-        let Some(session) = SafeId::parse(id.as_str()) else {
+        own: &OwnConversation,
+    ) -> Result<Option<agent_core::transcript::ConversationHistory>, HarnessError> {
+        let Some(id) = Self::resumable(own) else {
             return Ok(None);
         };
-        if !self.session_exists(&session) && self.jsonl_of(&session).is_none() {
-            return Ok(None);
-        }
-        transcript::read_log(
-            &self.session_db(&session),
-            self.jsonl_of(&session).as_deref(),
-            &self.transcript_ref(&session),
-        )
-        .map_err(failed(format!("reading grok subagent {}", id.as_str())))
+        transcript::read_conversation(&self.session_db(&id), self.jsonl_of(&id).as_deref())
+            .map_err(failed("reading grok conversation"))
     }
 
     fn activity_detail(
@@ -937,43 +952,6 @@ impl Harness for Grok {
             &self.transcript_ref(&id),
         )
         .map_err(failed("reading grok activity detail"))
-    }
-
-    fn conversation(
-        &self,
-        _workdir: &Path,
-        own: &OwnConversation,
-    ) -> Result<Option<agent_core::transcript::ConversationHistory>, HarnessError> {
-        let Some(id) = Self::resumable(own) else {
-            return Ok(None);
-        };
-        transcript::read_conversation(&self.session_db(&id), self.jsonl_of(&id).as_deref())
-            .map_err(failed("reading grok conversation"))
-    }
-
-    fn command_output(
-        &self,
-        _workdir: &Path,
-        _scratch: Option<&Path>,
-        own: &OwnConversation,
-        task: &TaskId,
-    ) -> Result<CommandOutput, HarnessError> {
-        let Some(id) = Self::resumable(own) else {
-            return Ok(CommandOutput::Unlocated);
-        };
-        let Some(text) = transcript::command_text(
-            &self.session_db(&id),
-            self.jsonl_of(&id).as_deref(),
-            task.as_str(),
-        )
-        .map_err(failed(format!(
-            "reading grok command output {}",
-            task.as_str()
-        )))?
-        else {
-            return Ok(CommandOutput::Unlocated);
-        };
-        Ok(transcript::command_output_of(&text))
     }
 
     fn title(
@@ -1001,19 +979,56 @@ impl Harness for Grok {
         }))
     }
 
-    fn submit(&self, prompt: &Prompt) -> Vec<u8> {
-        bracketed_paste(prompt)
+    fn subagent(
+        &self,
+        _workdir: &Path,
+        _own: &OwnConversation,
+        id: &AgentId,
+    ) -> Result<Option<Log>, HarnessError> {
+        let Some(session) = SafeId::parse(id.as_str()) else {
+            return Ok(None);
+        };
+        if !self.session_exists(&session) && self.jsonl_of(&session).is_none() {
+            return Ok(None);
+        }
+        transcript::read_log(
+            &self.session_db(&session),
+            self.jsonl_of(&session).as_deref(),
+            &self.transcript_ref(&session),
+        )
+        .map_err(failed(format!("reading grok subagent {}", id.as_str())))
     }
 
-    fn paste_image(&self) -> Option<Vec<u8>> {
-        Some(vec![0x16])
+    fn command_output(
+        &self,
+        _workdir: &Path,
+        _scratch: Option<&Path>,
+        own: &OwnConversation,
+        task: &TaskId,
+    ) -> Result<CommandOutput, HarnessError> {
+        let Some(id) = Self::resumable(own) else {
+            return Ok(CommandOutput::Unlocated);
+        };
+        let Some(text) = transcript::command_text(
+            &self.session_db(&id),
+            self.jsonl_of(&id).as_deref(),
+            task.as_str(),
+        )
+        .map_err(failed(format!(
+            "reading grok command output {}",
+            task.as_str()
+        )))?
+        else {
+            return Ok(CommandOutput::Unlocated);
+        };
+        Ok(transcript::command_output_of(&text))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::create_db;
+    use crate::contract::{Bench, Held, create_db};
     use agent_core::activity::{Current, Talk};
     use std::time::SystemTime;
 
@@ -1022,7 +1037,7 @@ mod tests {
     use agent_core::ports::Startup;
     use agent_core::transcript::{LogEntry, Outcome, Progress};
 
-    fn parse_settings(text: &str) -> Result<GrokSettings, GrokSettingsError> {
+    fn parse_settings(text: &str) -> Result<GrokSettings, SettingsError> {
         GrokSettings::parse(text.parse().expect("toml"), Path::new("/h"))
     }
 
@@ -1050,6 +1065,39 @@ mod tests {
                  INSERT INTO ItemTable VALUES ('agentHost:listingProjection', '{{\"title\":\"{title}\"}}');"
             ),
         );
+    }
+
+    impl Bench for Grok {
+        fn hold(&self, workdir: &Path, held: &Held) -> TranscriptRef {
+            let id = new_session_id();
+            let updated = held.millis().try_into().expect("fits");
+            write_session(self, id.as_str(), workdir, updated, held.title);
+            let asked = json!({
+                "role": "user",
+                "content": format!(
+                    "<timestamp>Monday, Dec 28, 2026, {}:00 AM (UTC)</timestamp>\n<user_query>\n{}\n</user_query>",
+                    held.hour, held.prompt
+                ),
+            });
+            let answered = json!({
+                "role": "assistant",
+                "content": [{ "type": "text", "text": held.answer }],
+            });
+            create_db(
+                &self.session_db(&id),
+                &format!("INSERT INTO cursorDiskKV VALUES ('a', '{asked}'), ('b', '{answered}');"),
+            );
+            self.transcript_ref(&id)
+        }
+
+        fn prompted(&self, at: &TranscriptRef, prompt: &str) -> String {
+            json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": session_id_of(at.path()).expect("an id").as_str(),
+                "prompt": prompt,
+            })
+            .to_string()
+        }
     }
 
     fn launch_args(

@@ -1,8 +1,4 @@
-//! Transcript records for the tests of the parser and the activity reader,
-//! and the databases of the harnesses that keep one.
-
-use std::path::Path;
-use std::process::Command;
+//! Transcript records for the tests of the parser and the activity reader.
 
 pub fn record(kind: &str, at: &str, content: &str, extra: &str) -> String {
     format!(r#"{{"type":"{kind}","timestamp":"{at}"{extra},"message":{{"content":{content}}}}}"#)
@@ -125,14 +121,4 @@ pub fn write_at(dir: &std::path::Path, id: &str, lines: &[String], secs: u64) {
         .expect("opens")
         .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(secs))
         .expect("sets mtime");
-}
-
-pub fn create_db(db: &Path, sql: &str) {
-    std::fs::create_dir_all(db.parent().expect("parent")).expect("dir");
-    let status = Command::new("sqlite3")
-        .arg(db)
-        .arg(sql)
-        .status()
-        .expect("sqlite3 runs");
-    assert!(status.success());
 }

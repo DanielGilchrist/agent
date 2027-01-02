@@ -310,9 +310,8 @@ pub struct LaunchCtx<'a> {
 }
 
 /// Whether a harness reports its own startup event once ready for input.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Startup {
-    #[default]
     Reports,
     /// The harness emits no event when idle on launch or resume, so `agent`
     /// transitions the session directly to live once the launch is recorded.
@@ -330,18 +329,12 @@ pub struct Launching {
 }
 
 impl Launching {
-    pub fn new(spec: LaunchSpec, opens: Current) -> Self {
+    pub fn new(spec: LaunchSpec, opens: Current, startup: Startup) -> Self {
         Self {
             spec,
             opens,
-            startup: Startup::Reports,
+            startup,
         }
-    }
-
-    #[must_use]
-    pub fn silent(mut self) -> Self {
-        self.startup = Startup::Silent;
-        self
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -532,9 +525,7 @@ impl HarnessTag {
     }
 }
 
-/// A coding agent (Claude Code, …): how to start or resume it in a worktree
-/// and how to type into it.
-pub trait Harness: Send + Sync {
+pub trait Profile: Send + Sync {
     fn id(&self) -> &HarnessId;
     /// A human name, e.g. "Claude Code" or "Antigravity".
     fn label(&self) -> &'static str;
@@ -546,15 +537,9 @@ pub trait Harness: Send + Sync {
     fn icon(&self) -> Option<HarnessIcon> {
         None
     }
-    /// What the user is told to expect when an agent is first started in a new
-    /// repo.
-    fn new_repo_notice(&self) -> Option<&'static str> {
-        None
-    }
-    /// Who made what is at `inside`, a path within a scratch directory.
-    fn maker(&self, _inside: &Path) -> Maker {
-        Maker::Agent
-    }
+}
+
+pub trait Program: Send + Sync {
     /// The program `launch` starts, as a path or a name to find on the
     /// `PATH`. Nothing is created or stopped for a launch it is missing for.
     fn program(&self) -> &OsStr;
@@ -563,27 +548,11 @@ pub trait Harness: Send + Sync {
     /// the spec, and never replaced by another found in the folder. Either way `bootstrap`, if
     /// any, is sent as the next prompt.
     fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<Launching, HarnessError>;
-    /// What a hook payload reported through `agent event` means, if it's
-    /// anything the TUI shows. `known` are the conversations the agent was in,
-    /// the last first, for a harness that can say where one will be before it
-    /// is there. Reads files.
-    fn event(&self, _payload: &str, _known: &[&TranscriptRef]) -> Option<Reported> {
+    /// What the user is told to expect when an agent is first started in a new
+    /// repo.
+    fn new_repo_notice(&self) -> Option<&'static str> {
         None
     }
-    /// Whether the conversation recorded at `from` went on at `to`, for a
-    /// harness that can move one to another process. Reads files.
-    fn continued(&self, from: &TranscriptRef, to: &TranscriptRef) -> bool {
-        let _ = (from, to);
-        false
-    }
-    /// Evidence the agent was active after `pending` was recorded, so it has
-    /// seen the prompt.
-    fn acknowledged(
-        &self,
-        workdir: &Path,
-        own: &OwnConversation,
-        pending: &PendingPrompt,
-    ) -> Result<Option<Seen>, HarnessError>;
     /// The bytes that type `prompt` into a running agent and submit it.
     fn submit(&self, prompt: &Prompt) -> Vec<u8>;
     /// The bytes that make a running agent attach the image on the clipboard
@@ -593,71 +562,37 @@ pub trait Harness: Send + Sync {
     /// A one-shot, non-interactive answer to `question` from the harness's
     /// quickest model (`claude -p`, `codex exec`, …), or `None` if it can't
     /// answer one-off questions. May take seconds: call it off the UI thread.
-    fn ask(&self, question: &Prompt) -> Result<Option<String>, HarnessError> {
-        let _ = question;
-        Ok(None)
-    }
+    fn ask(&self, question: &Prompt) -> Result<Option<String>, HarnessError>;
+    /// Who made what is at `inside`, a path within a scratch directory.
+    fn maker(&self, inside: &Path) -> Maker;
     /// The process still running the agent's conversation after its session
-    /// was killed, for a harness that keeps one. The default is right for a
-    /// harness whose process dies with its session. Reads files: call it off
+    /// was killed. [`Lookup::Gone`] for a harness whose process dies with its
+    /// session. Reads files: call it off
     /// the UI thread. `workdir` is the agent's, `None` when it isn't known.
     fn survivor(
         &self,
         workdir: Option<&Path>,
         own: &OwnConversation,
-    ) -> Result<Lookup, HarnessError> {
-        let _ = (workdir, own);
-        Ok(Lookup::Gone)
-    }
-    /// What subagent `id` of the agent working in `workdir` was told and has
-    /// done, or `None` when the harness keeps no record of it (yet). Reads
-    /// files: call it off the UI thread.
-    fn subagent(
+    ) -> Result<Lookup, HarnessError>;
+}
+
+pub trait Reports: Send + Sync {
+    /// What a hook payload reported through `agent event` means, if it's
+    /// anything the TUI shows. `known` are the conversations the agent was in,
+    /// the last first, for a harness that can say where one will be before it
+    /// is there. Reads files.
+    fn event(&self, payload: &str, known: &[&TranscriptRef]) -> Option<Reported>;
+    /// Evidence the agent was active after `pending` was recorded, so it has
+    /// seen the prompt.
+    fn acknowledged(
         &self,
         workdir: &Path,
         own: &OwnConversation,
-        id: &AgentId,
-    ) -> Result<Option<Log>, HarnessError> {
-        let _ = (workdir, own, id);
-        Ok(None)
-    }
-    /// The agent's current activity, cut at its last prompt, or `None` when the
-    /// harness keeps no record of one. Reads files: call it off the UI thread.
-    fn activity_detail(
-        &self,
-        workdir: &Path,
-        own: &OwnConversation,
-    ) -> Result<Option<ActivityDetail>, HarnessError> {
-        let _ = (workdir, own);
-        Ok(None)
-    }
-    /// Recent user and assistant turns from the agent's conversation, for
-    /// handing context to another harness on switch. Reads files: call it off
-    /// the UI thread.
-    fn conversation(
-        &self,
-        workdir: &Path,
-        own: &OwnConversation,
-    ) -> Result<Option<ConversationHistory>, HarnessError> {
-        let _ = (workdir, own);
-        Ok(None)
-    }
-    /// The end of what the background command `task` of the agent working in
-    /// `workdir` has printed. `scratch` is the agent's scratch directory, as
-    /// [`LaunchCtx::scratch`] gave it. The default says the harness doesn't
-    /// know where its commands write. Reads files: call it off the UI thread.
-    fn command_output(
-        &self,
-        workdir: &Path,
-        scratch: Option<&Path>,
-        own: &OwnConversation,
-        task: &TaskId,
-    ) -> Result<CommandOutput, HarnessError> {
-        let _ = (workdir, scratch, own, task);
-        Ok(CommandOutput::Unlocated)
-    }
+        pending: &PendingPrompt,
+    ) -> Result<Option<Seen>, HarnessError>;
     /// What the end of the transcript at `at` shows of what `standing` asks,
-    /// for a harness that sends no event for it. A record written before
+    /// for a harness that sends no event when the user interrupts it or
+    /// answers it. [`Probe::NoTranscript`] for one that sends them all. A record written before
     /// [`Standing::after`] counts only as a start or an end of
     /// [`Standing::calls`]. One that can't be read, or lies further back than
     /// the harness reads, is not reported. It reads nothing when `seen` still
@@ -667,10 +602,28 @@ pub trait Harness: Send + Sync {
         at: &TranscriptRef,
         standing: &Standing,
         seen: Option<&TranscriptStamp>,
-    ) -> Result<Probe, HarnessError> {
-        let _ = (at, standing, seen);
-        Ok(Probe::NoTranscript)
-    }
+    ) -> Result<Probe, HarnessError>;
+}
+
+pub trait Conversations: Send + Sync {
+    /// Whether the conversation recorded at `from` went on at `to`, for a
+    /// harness that can move one to another process. Reads files.
+    fn continued(&self, from: &TranscriptRef, to: &TranscriptRef) -> bool;
+    /// Recent user and assistant turns from the agent's conversation, for
+    /// handing context to another harness on switch. Reads files: call it off
+    /// the UI thread.
+    fn conversation(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+    ) -> Result<Option<ConversationHistory>, HarnessError>;
+    /// The agent's current activity, cut at its last prompt, or `None` when it
+    /// had none yet. Reads files: call it off the UI thread.
+    fn activity_detail(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+    ) -> Result<Option<ActivityDetail>, HarnessError>;
     /// The newest title written in the conversation at `at` past `from`, or
     /// anywhere in it without one, for a harness that gives them. `None` when
     /// there is no transcript. Reads files: call it off the UI thread.
@@ -678,11 +631,33 @@ pub trait Harness: Send + Sync {
         &self,
         at: &TranscriptRef,
         from: Option<&ReadTo>,
-    ) -> Result<Option<TitleRead>, HarnessError> {
-        let _ = (at, from);
-        Ok(None)
-    }
+    ) -> Result<Option<TitleRead>, HarnessError>;
+    /// What subagent `id` of the agent working in `workdir` was told and has
+    /// done, or `None` when the harness keeps no record of it (yet). Reads
+    /// files: call it off the UI thread.
+    fn subagent(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+        id: &AgentId,
+    ) -> Result<Option<Log>, HarnessError>;
+    /// The end of what the background command `task` of the agent working in
+    /// `workdir` has printed. `scratch` is the agent's scratch directory, as
+    /// [`LaunchCtx::scratch`] gave it. [`CommandOutput::Unlocated`]
+    /// is the answer of a harness that doesn't know where its commands write.
+    /// Reads files: call it off the UI thread.
+    fn command_output(
+        &self,
+        workdir: &Path,
+        scratch: Option<&Path>,
+        own: &OwnConversation,
+        task: &TaskId,
+    ) -> Result<CommandOutput, HarnessError>;
 }
+
+pub trait Harness: Profile + Program + Reports + Conversations {}
+
+impl<T: Profile + Program + Reports + Conversations> Harness for T {}
 
 pub trait Harnesses: Send + Sync {
     fn get(&self, id: &HarnessId) -> Option<&dyn Harness>;

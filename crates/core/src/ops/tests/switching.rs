@@ -5,7 +5,7 @@ use super::*;
 use crate::activity::{Busy, Current, Input, Talk};
 use crate::handoff::{HandoffPreview, SwitchMode};
 use crate::ops::switching::switch_within;
-use crate::ports::SurvivorState;
+use crate::ports::{Profile, SurvivorState};
 use crate::testing::{FakeHarness, Lurking, Step};
 use crate::transcript::{ConversationHistory, TranscriptSpeaker, TranscriptTurn};
 

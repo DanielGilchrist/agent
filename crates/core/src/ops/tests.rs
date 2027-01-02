@@ -2704,7 +2704,8 @@ fn silent_launching_marks_the_session_live_immediately_and_keeps_its_join() {
         at: TranscriptRef::new("/t/agy.jsonl"),
         talk: Talk::Spoken,
     };
-    let launching = crate::ports::Launching::new(LaunchSpec::new("agy"), opens).silent();
+    let launching =
+        crate::ports::Launching::new(LaunchSpec::new("agy"), opens, crate::ports::Startup::Silent);
     let expected_join = launching.spec().join();
     launching
         .recorded(&w.store, &name, Run::Again, record.clone(), record)

@@ -252,7 +252,7 @@ fn host(args: HostArgs) -> Result<()> {
 fn fate(argv: &Argv) -> Fate {
     let host = matches!(argv.args(), [session, host, ..] if session == "session" && host == "host");
     let ours = argv.runs(command::installed()) || argv.runs(command::name());
-    if host || (ours && settles_agents(argv.args())) || agent_harness::is_background(argv) {
+    if host || (ours && settles_agents(argv.args())) || agent_harness::outlives_its_agent(argv) {
         Fate::Keep
     } else {
         Fate::Stop

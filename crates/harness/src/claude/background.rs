@@ -10,8 +10,9 @@ use agent_core::ports::{HarnessError, SurvivorState};
 use agent_core::process::{Argv, quiet};
 use serde::{Deserialize, Deserializer};
 
-use crate::PS_TIMEOUT;
-use crate::conversation::{Conversation, SessionId};
+use crate::claude::conversation::{Conversation, SessionId};
+use crate::claude::{Claude, PS_TIMEOUT};
+use crate::registry::Builtin;
 
 /// The short id `claude attach` and `claude stop` take. They refuse the full
 /// session id, and the charset rule is a session id's, which also keeps a
@@ -48,19 +49,16 @@ impl<'de> Deserialize<'de> for JobField {
     }
 }
 
-/// What Claude Code's file is called, and what its processes title themselves.
-const PROGRAM: &str = "claude";
-
 /// Whether an argv is one of the processes Claude Code runs its background
 /// sessions in: the daemon every session shares, and the pty host and worker
 /// of each. Those two put their mode in `argv[0]`, as in
 /// `["claude bg-spare", "--bg-spare", ..]`.
 pub fn is_background(argv: &Argv) -> bool {
-    let words: Vec<&str> = if argv.runs(PROGRAM) {
+    let words: Vec<&str> = if argv.runs(Claude::PROGRAM) {
         argv.args().iter().map(String::as_str).collect()
     } else {
         let mut title = argv.program().split_whitespace();
-        if title.next() != Some(PROGRAM) {
+        if title.next() != Some(Claude::PROGRAM) {
             return false;
         }
         title.collect()

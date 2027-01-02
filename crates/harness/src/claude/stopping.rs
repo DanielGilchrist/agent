@@ -8,8 +8,8 @@ use std::time::Duration;
 use agent_core::activity::Pid;
 use agent_core::ports::HarnessError;
 
-use crate::background::{JobId, ProcStart, Survivor};
-use crate::shared::failed;
+use crate::claude::background::{JobId, ProcStart, Survivor};
+use crate::kit::failed;
 
 /// What stopping needs from the machine, so the logic runs without signalling
 /// anything.
@@ -101,7 +101,7 @@ mod tests {
     use agent_core::ports::SurvivorState;
 
     use super::*;
-    use crate::background::JobField;
+    use crate::claude::background::JobField;
 
     struct Fake {
         alive: AtomicBool,

@@ -1,8 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, Read, Seek, SeekFrom};
-use std::ops::Range;
+use std::io::{self, BufRead, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -13,8 +12,11 @@ use agent_core::activity::{
 };
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, HarnessId, Prompt};
-use agent_core::ports::{Harness, HarnessError, HarnessIcon, LaunchCtx, Launching, Lookup, Maker};
-use agent_core::process::{LaunchSpec, quiet};
+use agent_core::ports::{
+    Conversations, HarnessError, HarnessIcon, LaunchCtx, Launching, Lookup, Maker, Profile,
+    Program, Reports, Startup,
+};
+use agent_core::process::{Argv, LaunchSpec, quiet};
 use agent_core::record::{PendingPrompt, Seen, UsersWords};
 use agent_core::transcript::{
     ActivityDetail, CommandOutput, Log, Outcome, Probe, ReadTo, TitleRead, TranscriptStamp,
@@ -22,17 +24,36 @@ use agent_core::transcript::{
 };
 use serde::Deserialize;
 
-use crate::background::{Found, JobId, ProcStart, Survivor};
-use crate::conversation::{Chains, Conversation, SessionId};
-use crate::launching::{answer_of, resolved_workdir};
-use crate::output::{Located, Locations, OUTPUT_BYTES, OutputFile, Refusal, TaskFiles};
-use crate::settings::ClaudeSettings;
-use crate::shared::{NonEmpty, failed, lost_note, reported};
-use crate::stopping::{Patience, Processes};
-use crate::{LONG, SNIPPET, activity, background, shared, stopping, transcript, transcript_ref};
+use self::background::{Found, JobId, ProcStart, Survivor};
+use self::conversation::{Chains, Conversation, SessionId};
+use self::output::{Located, Locations, OutputFile, Refusal, TaskFiles};
+use self::settings::ClaudeSettings;
+use self::stopping::{Patience, Processes};
+use crate::claude::reading::{
+    LinePrefixes, contains, read_tail, read_whole_lines, resolved_inside,
+};
+use crate::kit::events::{NonEmpty, reported};
+use crate::kit::files::resolved;
+use crate::kit::launching::{answer_of, lost_note, program_of, resolved_workdir};
+use crate::kit::output::{OUTPUT_BYTES, Unread};
+use crate::kit::settings::SettingsError;
+use crate::kit::text::{LONG, SNIPPET};
+use crate::kit::{failed, transcript_ref};
+use crate::registry::Builtin;
+
+mod activity;
+mod background;
+mod conversation;
+#[cfg(test)]
+mod fixtures;
+mod output;
+mod reading;
+mod settings;
+mod stopping;
+mod transcript;
 
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-pub(super) const PS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const PS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The hook events that move an agent's state. Notification only matters
 /// for questions: permission prompts arrive as `PermissionRequest` with more
 /// detail, and `idle_prompt` fires while background work still runs.
@@ -53,8 +74,8 @@ const HOOKS: &[(&str, Option<&str>)] = &[
 ];
 /// How much of the end of a subagent's transcript is read for its log, and
 /// the most it widens to when that holds no whole record.
-pub(super) const TAIL_BYTES: u64 = 1024 * 1024;
-pub(super) const TAIL_BYTES_MAX: u64 = 8 * 1024 * 1024;
+const TAIL_BYTES: u64 = 1024 * 1024;
+const TAIL_BYTES_MAX: u64 = 8 * 1024 * 1024;
 /// How much of its start is read for the prompt.
 const HEAD_BYTES: u64 = 256 * 1024;
 
@@ -123,7 +144,7 @@ fn made_in_temp_root(inside: &Path, uid: &str) -> Maker {
     if own { Maker::Harness } else { Maker::Agent }
 }
 
-pub struct Claude {
+pub(crate) struct Claude {
     id: HarnessId,
     /// The `claude` executable: `$AGENT_CLAUDE` (see [`agent_core::command::variable`]), or `claude` on the PATH.
     program: Arc<OsString>,
@@ -148,18 +169,14 @@ impl Claude {
     pub fn new(home: &Path, settings: ClaudeSettings) -> Self {
         Self {
             settings,
-            ..Self::with_program(
-                home,
-                std::env::var_os(agent_core::command::variable("CLAUDE"))
-                    .unwrap_or_else(|| "claude".into()),
-            )
+            ..Self::with_program(home, program_of(Self::ID, Self::PROGRAM))
         }
     }
 
     fn with_program(home: &Path, program: OsString) -> Self {
         let program = Arc::new(program);
         Self {
-            id: claude_id(),
+            id: Self::harness_id(),
             program: Arc::clone(&program),
             projects: home.join(".claude/projects"),
             sessions: home.join(".claude/sessions"),
@@ -246,9 +263,7 @@ impl Claude {
     /// for a path reached through a link, or one too long to be a directory
     /// name, is not verified.
     fn project_dir(&self, workdir: &Path) -> PathBuf {
-        let workdir = workdir
-            .canonicalize()
-            .unwrap_or_else(|_| workdir.to_path_buf());
+        let workdir = resolved(workdir);
         let slug: String = workdir
             .to_string_lossy()
             .chars()
@@ -684,7 +699,24 @@ impl agent_core::ports::Stop for ClaudeStop {
     }
 }
 
-impl Harness for Claude {
+impl Builtin for Claude {
+    const ID: &'static str = "claude";
+
+    fn configured(home: &Path, table: toml::Table) -> Result<Self, SettingsError> {
+        Ok(Self::new(home, ClaudeSettings::parse(table, home)?))
+    }
+
+    fn outlives_its_agent(argv: &Argv) -> bool {
+        background::is_background(argv)
+    }
+
+    #[cfg(test)]
+    fn bench(home: &Path) -> Box<dyn crate::contract::Bench> {
+        Box::new(Self::with_program(home, Self::PROGRAM.into()))
+    }
+}
+
+impl Profile for Claude {
     fn id(&self) -> &HarnessId {
         &self.id
     }
@@ -707,13 +739,11 @@ impl Harness for Claude {
             light_dim: DIM,
         })
     }
+}
 
+impl Program for Claude {
     fn new_repo_notice(&self) -> Option<&'static str> {
         Some("Claude Code will ask you to trust the new folder")
-    }
-
-    fn maker(&self, inside: &Path) -> Maker {
-        made_in_temp_root(inside, &nix::unistd::getuid().to_string())
     }
 
     fn program(&self) -> &OsStr {
@@ -758,6 +788,7 @@ impl Harness for Claude {
                     return Ok(Launching::new(
                         notes.into_iter().fold(spec, LaunchSpec::noting),
                         own.current().map_err(looking)?,
+                        Startup::Reports,
                     ));
                 }
                 Some(_) => stopping::stop(
@@ -815,7 +846,33 @@ impl Harness for Claude {
             Some(prompt) => spec.arg("--").arg(prompt.as_str()),
             None => spec,
         };
-        Ok(Launching::new(spec, opens.current().map_err(looking)?))
+        Ok(Launching::new(
+            spec,
+            opens.current().map_err(looking)?,
+            Startup::Reports,
+        ))
+    }
+
+    /// Bracketed paste keeps a multi-line prompt as one message. Enter submits it.
+    fn submit(&self, prompt: &Prompt) -> Vec<u8> {
+        crate::kit::launching::bracketed_paste(prompt)
+    }
+
+    /// Claude Code reads the clipboard's image itself on ctrl-v.
+    fn paste_image(&self) -> Option<Vec<u8>> {
+        Some(vec![0x16])
+    }
+
+    /// `claude -p` with the quick model: print one answer and exit.
+    fn ask(&self, question: &Prompt) -> Result<Option<String>, HarnessError> {
+        let mut cmd = self.command();
+        cmd.args(["-p", "--model", self.settings.quick_model.as_str()])
+            .arg(question.as_str());
+        answer_of(&mut cmd, Self::ID)
+    }
+
+    fn maker(&self, inside: &Path) -> Maker {
+        made_in_temp_root(inside, &nix::unistd::getuid().to_string())
     }
 
     fn survivor(
@@ -862,7 +919,9 @@ impl Harness for Claude {
             }),
         }
     }
+}
 
+impl Reports for Claude {
     /// Claude Code resumes a session in another directory where its transcript
     /// is, but its `SessionStart` names one in the project of the new
     /// directory, which it never writes.
@@ -880,14 +939,6 @@ impl Harness for Claude {
         Some(reported)
     }
 
-    fn continued(&self, from: &TranscriptRef, to: &TranscriptRef) -> bool {
-        let Some(to) = session_of(to.path()) else {
-            return false;
-        };
-        self.kept(from)
-            .is_ok_and(|found| found.is_some_and(|kept| kept.conversation.holds(&to)))
-    }
-
     fn acknowledged(
         &self,
         workdir: &Path,
@@ -900,112 +951,6 @@ impl Harness for Claude {
             .last_written(&workdir, own, pending.since)
             .map_err(failed(context()))?;
         Ok(latest.filter(|m| *m >= pending.since).map(Seen::at))
-    }
-
-    /// `claude -p` with the quick model: print one answer and exit.
-    fn ask(&self, question: &Prompt) -> Result<Option<String>, HarnessError> {
-        let mut cmd = self.command();
-        cmd.args(["-p", "--model", self.settings.quick_model.as_str()])
-            .arg(question.as_str());
-        answer_of(&mut cmd, "claude")
-    }
-
-    /// Claude Code writes each subagent's transcript beside the session's,
-    /// in `<session>/subagents/agent-<id>.jsonl`. The hooks name the
-    /// subagent but not the session, so the project's sessions are searched.
-    fn subagent(
-        &self,
-        workdir: &Path,
-        own: &OwnConversation,
-        id: &AgentId,
-    ) -> Result<Option<Log>, HarnessError> {
-        let workdir = workdir
-            .canonicalize()
-            .unwrap_or_else(|_| workdir.to_path_buf());
-        let context = || format!("reading the transcript of subagent {}", id.as_str());
-        let Some(file) = self
-            .subagent_file(&workdir, own, id)
-            .map_err(failed(context()))?
-        else {
-            return Ok(None);
-        };
-        read_subagent(&file).map(Some).map_err(failed(context()))
-    }
-
-    fn activity_detail(
-        &self,
-        workdir: &Path,
-        own: &OwnConversation,
-    ) -> Result<Option<ActivityDetail>, HarnessError> {
-        let context = |source| HarnessError {
-            context: "reading the transcript of the current activity".into(),
-            source,
-        };
-        let Some(file) = self.activity_file(workdir, own).map_err(context)? else {
-            return Ok(None);
-        };
-        activity::read(&file).map_err(context)
-    }
-
-    fn conversation(
-        &self,
-        workdir: &Path,
-        own: &OwnConversation,
-    ) -> Result<Option<agent_core::transcript::ConversationHistory>, HarnessError> {
-        let context = |source| HarnessError {
-            context: "reading the conversation transcript".into(),
-            source,
-        };
-        let Some(file) = self.activity_file(workdir, own).map_err(context)? else {
-            return Ok(None);
-        };
-        activity::read_conversation(&file).map_err(context)
-    }
-
-    fn command_output(
-        &self,
-        workdir: &Path,
-        scratch: Option<&Path>,
-        own: &OwnConversation,
-        task: &TaskId,
-    ) -> Result<CommandOutput, HarnessError> {
-        let context = |source| HarnessError {
-            context: format!("reading the output of command {}", task.as_str()),
-            source,
-        };
-        let me = nix::unistd::getuid();
-        let roots = self.temp_roots(scratch);
-        let named = self.task_output_in_project(workdir, &roots, task);
-        let refused = match named
-            .as_deref()
-            .map(|path| OutputFile::open_under(&roots, path, task, me))
-        {
-            Some(Ok(file)) => return file.tail(OUTPUT_BYTES).map_err(context),
-            Some(Err(refusal)) => {
-                if let Some(slug) = self.project_dir(workdir).file_name() {
-                    self.task_files.forget(slug, task);
-                }
-                Some(refusal)
-            }
-            None => None,
-        };
-        let claimed = match self.output_named_by_transcripts(workdir, own, task) {
-            Ok(Located::At(claimed)) => claimed,
-            Ok(Located::Nowhere) => {
-                return match refused {
-                    Some(Refusal::Gone) | None => Ok(CommandOutput::Unlocated),
-                    Some(refusal) => Err(context(io::Error::other(refusal.to_string()))),
-                };
-            }
-            Ok(Located::Searching) => return Ok(CommandOutput::Searching),
-            Err(e) => return Err(context(e)),
-        };
-        let file = match OutputFile::open_under(&roots, &claimed, task, me) {
-            Ok(file) => file,
-            Err(Refusal::Gone) => return Ok(CommandOutput::Gone),
-            Err(refusal) => return Err(context(io::Error::other(refusal.to_string()))),
-        };
-        file.tail(OUTPUT_BYTES).map_err(context)
     }
 
     fn probe(
@@ -1052,6 +997,46 @@ impl Harness for Claude {
             }
         }
     }
+}
+
+impl Conversations for Claude {
+    fn continued(&self, from: &TranscriptRef, to: &TranscriptRef) -> bool {
+        let Some(to) = session_of(to.path()) else {
+            return false;
+        };
+        self.kept(from)
+            .is_ok_and(|found| found.is_some_and(|kept| kept.conversation.holds(&to)))
+    }
+
+    fn conversation(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+    ) -> Result<Option<agent_core::transcript::ConversationHistory>, HarnessError> {
+        let context = |source| HarnessError {
+            context: "reading the conversation transcript".into(),
+            source,
+        };
+        let Some(file) = self.activity_file(workdir, own).map_err(context)? else {
+            return Ok(None);
+        };
+        activity::read_conversation(&file).map_err(context)
+    }
+
+    fn activity_detail(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+    ) -> Result<Option<ActivityDetail>, HarnessError> {
+        let context = |source| HarnessError {
+            context: "reading the transcript of the current activity".into(),
+            source,
+        };
+        let Some(file) = self.activity_file(workdir, own).map_err(context)? else {
+            return Ok(None);
+        };
+        activity::read(&file).map_err(context)
+    }
 
     fn title(
         &self,
@@ -1068,19 +1053,71 @@ impl Harness for Claude {
             .transpose()
     }
 
-    /// Bracketed paste keeps a multi-line prompt as one message. Enter submits it.
-    fn submit(&self, prompt: &Prompt) -> Vec<u8> {
-        shared::bracketed_paste(prompt)
+    /// Claude Code writes each subagent's transcript beside the session's,
+    /// in `<session>/subagents/agent-<id>.jsonl`. The hooks name the
+    /// subagent but not the session, so the project's sessions are searched.
+    fn subagent(
+        &self,
+        workdir: &Path,
+        own: &OwnConversation,
+        id: &AgentId,
+    ) -> Result<Option<Log>, HarnessError> {
+        let workdir = resolved(workdir);
+        let context = || format!("reading the transcript of subagent {}", id.as_str());
+        let Some(file) = self
+            .subagent_file(&workdir, own, id)
+            .map_err(failed(context()))?
+        else {
+            return Ok(None);
+        };
+        read_subagent(&file).map(Some).map_err(failed(context()))
     }
 
-    /// Claude Code reads the clipboard's image itself on ctrl-v.
-    fn paste_image(&self) -> Option<Vec<u8>> {
-        Some(vec![0x16])
+    fn command_output(
+        &self,
+        workdir: &Path,
+        scratch: Option<&Path>,
+        own: &OwnConversation,
+        task: &TaskId,
+    ) -> Result<CommandOutput, HarnessError> {
+        let context = |source| HarnessError {
+            context: format!("reading the output of command {}", task.as_str()),
+            source,
+        };
+        let me = nix::unistd::getuid();
+        let roots = self.temp_roots(scratch);
+        let named = self.task_output_in_project(workdir, &roots, task);
+        let refused = match named
+            .as_deref()
+            .map(|path| OutputFile::open_under(&roots, path, task, me))
+        {
+            Some(Ok(file)) => return file.tail(OUTPUT_BYTES).map_err(context),
+            Some(Err(refusal)) => {
+                if let Some(slug) = self.project_dir(workdir).file_name() {
+                    self.task_files.forget(slug, task);
+                }
+                Some(refusal)
+            }
+            None => None,
+        };
+        let claimed = match self.output_named_by_transcripts(workdir, own, task) {
+            Ok(Located::At(claimed)) => claimed,
+            Ok(Located::Nowhere) => {
+                return match refused {
+                    Some(Refusal::Unread(Unread::Gone)) | None => Ok(CommandOutput::Unlocated),
+                    Some(refusal) => Err(context(io::Error::other(refusal.to_string()))),
+                };
+            }
+            Ok(Located::Searching) => return Ok(CommandOutput::Searching),
+            Err(e) => return Err(context(e)),
+        };
+        let file = match OutputFile::open_under(&roots, &claimed, task, me) {
+            Ok(file) => file,
+            Err(Refusal::Unread(Unread::Gone)) => return Ok(CommandOutput::Gone),
+            Err(refusal) => return Err(context(io::Error::other(refusal.to_string()))),
+        };
+        file.tail(OUTPUT_BYTES).map_err(context)
     }
-}
-
-pub(super) fn claude_id() -> HarnessId {
-    "claude".parse().expect("valid id")
 }
 
 /// What the newest conversational record says, if it is later than `after`.
@@ -1096,111 +1133,9 @@ fn verdict(last: transcript::Last, after: SystemTime, stamp: TranscriptStamp) ->
 /// whole file or tool result, and what is searched for comes first.
 const LINE_PREFIX_BYTES: u64 = 64 * 1024;
 
-/// The start of a line, and how it ended.
-struct LinePrefix {
-    text: Vec<u8>,
-    /// The bytes of the whole line, with its line break.
-    len: u64,
-    ended: Ended,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Ended {
-    AtLineBreak,
-    /// The file ended first, so it may still be being written.
-    AtTheEnd,
-}
-
-/// The first `max` bytes of each line of `reader`, so a line of any length
-/// costs at most that much memory.
-struct LinePrefixes<R> {
-    reader: R,
-    max: u64,
-}
-
-impl<R: BufRead> LinePrefixes<R> {
-    fn new(reader: R, max: u64) -> Self {
-        Self { reader, max }
-    }
-
-    fn skip_rest_of_line(&mut self) -> io::Result<(u64, Ended)> {
-        let mut skipped = 0;
-        loop {
-            let buf = self.reader.fill_buf()?;
-            let end = buf.iter().position(|b| *b == b'\n').map(|at| at + 1);
-            let used = end.unwrap_or(buf.len());
-            self.reader.consume(used);
-            skipped += used as u64;
-            if end.is_some() {
-                return Ok((skipped, Ended::AtLineBreak));
-            }
-            if used == 0 {
-                return Ok((skipped, Ended::AtTheEnd));
-            }
-        }
-    }
-
-    fn read(&mut self) -> io::Result<LinePrefix> {
-        let mut text = Vec::new();
-        let read = (&mut self.reader)
-            .take(self.max)
-            .read_until(b'\n', &mut text)? as u64;
-        let (skipped, ended) = if text.ends_with(b"\n") {
-            (0, Ended::AtLineBreak)
-        } else if read == self.max {
-            self.skip_rest_of_line()?
-        } else {
-            (0, Ended::AtTheEnd)
-        };
-        Ok(LinePrefix {
-            text,
-            len: read + skipped,
-            ended,
-        })
-    }
-}
-
-impl<R: BufRead> Iterator for LinePrefixes<R> {
-    type Item = io::Result<LinePrefix>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.read()
-            .map(|line| (line.len > 0).then_some(line))
-            .transpose()
-    }
-}
-
-/// Gives `each` the first `max` bytes of every whole line of `reader` that
-/// starts in `within`, where `reader` is at its start. Returns where the first
-/// line that wasn't read starts. One still being written is not read, nor is
-/// anything written after it while this reads.
-pub(super) fn read_whole_lines(
-    reader: impl BufRead,
-    within: Range<u64>,
-    max: u64,
-    mut each: impl FnMut(&[u8]),
-) -> io::Result<u64> {
-    let mut lines = LinePrefixes::new(reader, max);
-    let mut at = within.start;
-    while at < within.end {
-        match lines.next().transpose()? {
-            Some(line) if line.ended == Ended::AtLineBreak => {
-                each(&line.text);
-                at += line.len;
-            }
-            Some(_) | None => break,
-        }
-    }
-    Ok(at)
-}
-
-pub(super) fn contains(line: &[u8], marker: &[u8]) -> bool {
-    line.windows(marker.len()).any(|window| window == marker)
-}
-
 /// Whether the user has said anything in the transcript at `path`. The
 /// first user prompt comes early, so this reads little of a long file.
-pub(super) fn has_user_prompt(path: &Path) -> io::Result<bool> {
+fn has_user_prompt(path: &Path) -> io::Result<bool> {
     const MARKER: &[u8] = br#""type":"user""#;
     let file = std::fs::File::open(path)?;
     for line in LinePrefixes::new(io::BufReader::new(file), LINE_PREFIX_BYTES) {
@@ -1340,91 +1275,6 @@ fn outcome_of(parsed: &mut transcript::Parsed, finished: bool) -> Outcome {
     }
 }
 
-/// The whole records read from the end of a transcript.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Tail {
-    /// They reach the start of the file.
-    FromStart(String),
-    /// Older records were left unread.
-    Partial(String),
-}
-
-impl Tail {
-    pub(super) fn text(&self) -> &str {
-        match self {
-            Self::FromStart(text) | Self::Partial(text) => text,
-        }
-    }
-
-    pub(super) fn reaches_start(&self) -> bool {
-        matches!(self, Self::FromStart(_))
-    }
-}
-
-/// The last `window` bytes of a `len` byte file, and one byte before them
-/// when there is one, so a line starting exactly at the window's edge is known
-/// to start there.
-pub(super) struct Window {
-    pub(super) bytes: Vec<u8>,
-    /// Where in the file the last `window` bytes start.
-    pub(super) start: u64,
-}
-
-pub(super) fn read_window(file: &mut std::fs::File, len: u64, window: u64) -> io::Result<Window> {
-    let start = len.saturating_sub(window);
-    let back = start.min(1);
-    file.seek(SeekFrom::Start(start - back))?;
-    let mut bytes = Vec::new();
-    file.by_ref().take(window + back).read_to_end(&mut bytes)?;
-    Ok(Window { bytes, start })
-}
-
-/// `path` resolved through links, with where it lies under `root` (resolved
-/// too), or `None` when it isn't under it.
-pub(super) fn resolved_inside(root: &Path, path: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
-    let root = root.canonicalize()?;
-    let path = path.canonicalize()?;
-    Ok(path
-        .strip_prefix(&root)
-        .ok()
-        .map(PathBuf::from)
-        .map(|inside| (path, inside)))
-}
-
-/// The whole records in the last `window` bytes of a `len` byte file,
-/// widening the window fourfold up to `max` while it holds none (one huge
-/// record).
-/// The window reaches one byte back so a record starting exactly at its edge
-/// is kept, and the partial one before it is dropped.
-pub(super) fn read_tail(
-    file: &mut std::fs::File,
-    len: u64,
-    mut window: u64,
-    max: u64,
-) -> io::Result<Tail> {
-    loop {
-        let Window { bytes, start } = read_window(file, len, window)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let whole = match (start, text.find('\n')) {
-            (0, _) => Some(&text[..]),
-            (_, Some(newline)) => Some(&text[newline + 1..]),
-            (_, None) => None,
-        };
-        match whole {
-            Some(whole) if whole.contains('\n') || start == 0 || window >= max => {
-                let whole = whole.to_string();
-                return Ok(if start == 0 {
-                    Tail::FromStart(whole)
-                } else {
-                    Tail::Partial(whole)
-                });
-            }
-            None if window >= max => return Ok(Tail::Partial(String::new())),
-            _ => window = (window * 4).min(max),
-        }
-    }
-}
-
 /// The prompt in a subagent transcript's first record.
 fn prompt_of(record: &serde_json::Value) -> Option<String> {
     let text = text_of(record.pointer("/message/content")?);
@@ -1432,7 +1282,7 @@ fn prompt_of(record: &serde_json::Value) -> Option<String> {
 }
 
 /// Message content as text: a string, or the text parts of a list.
-pub(super) fn text_of(content: &serde_json::Value) -> String {
+fn text_of(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(text) => text.trim().to_string(),
         serde_json::Value::Array(parts) => parts
@@ -1505,7 +1355,7 @@ fn long(text: &str) -> String {
 
 /// What the text of the record Claude Code writes for the user stopping a
 /// turn starts with (`[Request interrupted by user]`, or `… for tool use]`).
-pub(crate) const INTERRUPTED: &str = "[Request interrupted by user";
+const INTERRUPTED: &str = "[Request interrupted by user";
 
 /// How much of the end of a transcript is read to see whether it ends in an
 /// interrupt, widened while it holds no conversational record.
@@ -1513,7 +1363,7 @@ const PROBE_BYTES: u64 = 64 * 1024;
 
 /// Prompts Claude Code writes to tell the agent something, like a
 /// background subagent finishing.
-pub(super) const NOTIFICATION_PREFIXES: &[&str] = &["<agent-message", "<task-notification"];
+const NOTIFICATION_PREFIXES: &[&str] = &["<agent-message", "<task-notification"];
 
 /// A background task's id. One with nothing visible in it can't be told
 /// from another or shown, so a task carrying one is skipped.
@@ -1746,7 +1596,7 @@ enum Routed {
 /// Hooks only the agent itself fires, like `Stop`, are dropped when they
 /// name a subagent, and the other way round. So are payloads that aren't
 /// one of the hooks above or lack an id or tool name they need.
-pub(super) fn claude_event(payload: &str) -> Option<Reported> {
+fn claude_event(payload: &str) -> Option<Reported> {
     let Payload {
         agent_id,
         transcript_path,

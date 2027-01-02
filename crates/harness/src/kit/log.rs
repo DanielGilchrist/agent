@@ -9,8 +9,8 @@ use agent_core::transcript::{
     Progress, Question, TranscriptSpeaker, TranscriptTurn,
 };
 
-use crate::LONG;
-use crate::shared::{LOG_ENTRIES, OUTPUT, SAID, clip, elapsed, excerpt, summary_of};
+use crate::kit::text::{LOG_ENTRIES, LONG, OUTPUT, SAID, clip, excerpt, summary_of};
+use crate::kit::time::elapsed;
 
 /// How a turn ended, if it did.
 #[derive(Debug, Default)]

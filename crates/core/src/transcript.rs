@@ -221,7 +221,7 @@ pub enum ReadTo {
     },
 }
 
-/// What [`Harness::title`](crate::ports::Harness::title) read, and where the next read starts.
+/// What [`Conversations::title`](crate::ports::Conversations::title) read, and where the next read starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitleRead {
     pub newest: Option<GivenTitle>,
@@ -246,7 +246,7 @@ pub enum Probe {
     Calls(TranscriptStamp, CallsSeen),
     /// The last record is older than [`Standing::after`](crate::activity::Standing::after).
     Older(TranscriptStamp),
-    /// There is no transcript to read.
+    /// There is no transcript to read, or none of this is only in there.
     NoTranscript,
 }
 

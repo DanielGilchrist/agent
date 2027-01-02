@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::activity::{
-    Activity, Current, Event, InConversation, Input, Launched, MainEvent, Move, Reported, Standing,
-    Talk, TaskId, ToolId, TranscriptRef,
+    Activity, AgentId, Current, Event, InConversation, Input, Launched, MainEvent, Move, Reported,
+    Standing, Talk, TaskId, ToolId, TranscriptRef,
 };
 use crate::branches::{
     Backing, Base, BranchAge, BranchState, Branches, Checkout, LocalBranch, RemoteBranch, RepoRefs,
@@ -30,10 +30,10 @@ use crate::names::{
 use crate::ops::{Backend, Services};
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Searchable};
 use crate::ports::{
-    ClientControl, ConfigFile, Diffs, Forge, Handover, Harness, HarnessError, Harnesses, Hint,
-    HostError, LaunchCtx, Launching, Listing, Lookup, Maker, NestedRepos, OtherCase, Refs,
-    ReplaceError, Replaced, Reserved, SessionHost, Stop, Store, StoreError, Survivor,
-    SurvivorState, Unlisting, Worktrees,
+    ClientControl, ConfigFile, Conversations, Diffs, Forge, Handover, Harness, HarnessError,
+    Harnesses, Hint, HostError, LaunchCtx, Launching, Listing, Lookup, Maker, NestedRepos,
+    OtherCase, Profile, Program, Refs, ReplaceError, Replaced, Reports, Reserved, SessionHost,
+    Startup, Stop, Store, StoreError, Survivor, SurvivorState, Unlisting, Worktrees,
 };
 use crate::process::{CommandError, LaunchSpec};
 use crate::pulls::{
@@ -47,7 +47,8 @@ use crate::sessions::{
 };
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
 use crate::transcript::{
-    CallSeen, CallsSeen, CommandOutput, Probe, ReadTo, TitleRead, TranscriptStamp,
+    ActivityDetail, CallSeen, CallsSeen, CommandOutput, Log, Probe, ReadTo, TitleRead,
+    TranscriptStamp,
 };
 
 /// What the fakes did to the world, in order, so a test can assert that one
@@ -1712,35 +1713,19 @@ impl Stop for FakeProcess {
     }
 }
 
-impl Harness for FakeHarness {
+impl Profile for FakeHarness {
     fn id(&self) -> &HarnessId {
         &self.id
-    }
-
-    fn new_repo_notice(&self) -> Option<&'static str> {
-        Some(FAKE_NOTICE)
-    }
-
-    fn acknowledged(
-        &self,
-        _: &Path,
-        own: &OwnConversation,
-        _: &PendingPrompt,
-    ) -> Result<Option<Seen>, HarnessError> {
-        let seen = self.active.load(Ordering::SeqCst) && *own != OwnConversation::NotYet;
-        Ok(seen.then(|| Seen::at(SystemTime::now())))
     }
 
     fn label(&self) -> &'static str {
         "fake"
     }
+}
 
-    fn maker(&self, inside: &Path) -> Maker {
-        if inside.starts_with("harness") {
-            Maker::Harness
-        } else {
-            Maker::Agent
-        }
+impl Program for FakeHarness {
+    fn new_repo_notice(&self) -> Option<&'static str> {
+        Some(FAKE_NOTICE)
     }
 
     fn program(&self) -> &OsStr {
@@ -1782,7 +1767,7 @@ impl Harness for FakeHarness {
             }
         };
         let spec = LaunchSpec::new("fake").args(ctx.bootstrap.map(Prompt::as_str));
-        Ok(Launching::new(spec, opens))
+        Ok(Launching::new(spec, opens, Startup::Reports))
     }
 
     fn submit(&self, prompt: &Prompt) -> Vec<u8> {
@@ -1793,36 +1778,16 @@ impl Harness for FakeHarness {
         (!self.no_image_paste.load(Ordering::SeqCst)).then(|| b"<image>".to_vec())
     }
 
-    fn command_output(
-        &self,
-        _: &Path,
-        scratch: Option<&Path>,
-        _: &OwnConversation,
-        _: &TaskId,
-    ) -> Result<CommandOutput, HarnessError> {
-        self.outputs_read_in
-            .lock()
-            .expect("lock")
-            .push(scratch.map(Path::to_path_buf));
-        Ok(CommandOutput::Unlocated)
+    fn ask(&self, _: &Prompt) -> Result<Option<String>, HarnessError> {
+        Ok(None)
     }
 
-    fn conversation(
-        &self,
-        _workdir: &Path,
-        own: &OwnConversation,
-    ) -> Result<Option<crate::transcript::ConversationHistory>, HarnessError> {
-        if let Some(does) = self.while_read.lock().expect("lock").take() {
-            does();
+    fn maker(&self, inside: &Path) -> Maker {
+        if inside.starts_with("harness") {
+            Maker::Harness
+        } else {
+            Maker::Agent
         }
-        if self.conversation_fails.load(Ordering::SeqCst) {
-            return Err(HarnessError {
-                context: "reading the conversation".into(),
-                source: std::io::Error::other("unreadable"),
-            });
-        }
-        let read = self.conversation.lock().expect("lock").clone();
-        Ok(read.filter(|_| *own != OwnConversation::NotYet))
     }
 
     fn survivor(
@@ -1868,6 +1833,22 @@ impl Harness for FakeHarness {
             Some(Lurking::Elsewhere) => Lookup::Elsewhere,
         })
     }
+}
+
+impl Reports for FakeHarness {
+    fn event(&self, _: &str, _: &[&TranscriptRef]) -> Option<Reported> {
+        None
+    }
+
+    fn acknowledged(
+        &self,
+        _: &Path,
+        own: &OwnConversation,
+        _: &PendingPrompt,
+    ) -> Result<Option<Seen>, HarnessError> {
+        let seen = self.active.load(Ordering::SeqCst) && *own != OwnConversation::NotYet;
+        Ok(seen.then(|| Seen::at(SystemTime::now())))
+    }
 
     fn probe(
         &self,
@@ -1884,6 +1865,38 @@ impl Harness for FakeHarness {
             None => self.probe.lock().expect("lock").clone(),
         })
     }
+}
+
+impl Conversations for FakeHarness {
+    fn continued(&self, _: &TranscriptRef, _: &TranscriptRef) -> bool {
+        false
+    }
+
+    fn conversation(
+        &self,
+        _workdir: &Path,
+        own: &OwnConversation,
+    ) -> Result<Option<crate::transcript::ConversationHistory>, HarnessError> {
+        if let Some(does) = self.while_read.lock().expect("lock").take() {
+            does();
+        }
+        if self.conversation_fails.load(Ordering::SeqCst) {
+            return Err(HarnessError {
+                context: "reading the conversation".into(),
+                source: std::io::Error::other("unreadable"),
+            });
+        }
+        let read = self.conversation.lock().expect("lock").clone();
+        Ok(read.filter(|_| *own != OwnConversation::NotYet))
+    }
+
+    fn activity_detail(
+        &self,
+        _: &Path,
+        _: &OwnConversation,
+    ) -> Result<Option<ActivityDetail>, HarnessError> {
+        Ok(None)
+    }
 
     fn title(
         &self,
@@ -1896,6 +1909,29 @@ impl Harness for FakeHarness {
             bytes: 10,
         };
         Ok(Some(TitleRead { newest, to }))
+    }
+
+    fn subagent(
+        &self,
+        _: &Path,
+        _: &OwnConversation,
+        _: &AgentId,
+    ) -> Result<Option<Log>, HarnessError> {
+        Ok(None)
+    }
+
+    fn command_output(
+        &self,
+        _: &Path,
+        scratch: Option<&Path>,
+        _: &OwnConversation,
+        _: &TaskId,
+    ) -> Result<CommandOutput, HarnessError> {
+        self.outputs_read_in
+            .lock()
+            .expect("lock")
+            .push(scratch.map(Path::to_path_buf));
+        Ok(CommandOutput::Unlocated)
     }
 }
 

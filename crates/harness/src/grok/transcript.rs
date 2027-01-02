@@ -11,10 +11,13 @@ use agent_core::transcript::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::log::{self, LogBuilder, spoken};
-use crate::output::tail_bytes;
-use crate::shared::{INPUT, TARGET, clip, failure, sqlite_query_json, utc_time};
-use crate::tool::{Does, Tool};
+use crate::kit::events::failure;
+use crate::kit::log::{self, LogBuilder, spoken};
+use crate::kit::output::tail_bytes;
+use crate::kit::sqlite::sqlite_query_json;
+use crate::kit::text::{INPUT, TARGET, clip};
+use crate::kit::time::utc_time;
+use crate::kit::tool::{Does, Tool};
 
 #[derive(Deserialize)]
 struct BlobRow {
