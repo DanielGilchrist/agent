@@ -1202,3 +1202,29 @@ fn a_branchs_checks_and_threads_are_quoted_opened_and_copied() {
         m.overlay = Overlay::None;
     }
 }
+
+#[test]
+fn a_main_checkout_lists_the_local_branches_no_worktree_has() {
+    let mut m = crate::fixtures::main_checkout_on_a_feature_branch();
+    let root = crate::fixtures::root(&m);
+    let here = ["main", "chore/enums", "fix-login", "old", "spike"];
+    let refs = agent_core::testing::edited_refs(&crate::fixtures::refs(here), |b| {
+        b.in_worktrees = ["chore/enums", "fix-login"]
+            .map(|b| b.parse().expect("parses"))
+            .into();
+    });
+    crate::fixtures::set_refs(&mut m, &root, refs);
+    for (agent, listed) in [
+        ("api", &["chore/enums", "old", "spike"][..]),
+        ("auth", &["fix-login"]),
+    ] {
+        let (_, entry) = m
+            .snapshot()
+            .expect("loaded")
+            .entry(&name(agent))
+            .expect("there");
+        let tree = m.branch_tree(entry).expect("built");
+        let names: Vec<_> = tree.branches().iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, listed, "{agent}");
+    }
+}

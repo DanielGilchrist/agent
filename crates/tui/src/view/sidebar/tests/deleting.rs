@@ -1,5 +1,5 @@
 use super::*;
-use agent_core::ports::Backing;
+use agent_core::ports::{Backing, Unpushed};
 
 use crate::model::{BranchesAsk, Confirm, Proposal};
 
@@ -10,8 +10,11 @@ const STATES: [(Backing, &str); 6] = [
     (Backing::RemoteGone, "remote gone"),
     (Backing::Merged, "merged"),
     (Backing::New, "new"),
-    (Backing::NeverPushed, "never pushed"),
-    (Backing::Unpushed(NonZeroUsize::MIN), "1 unpushed"),
+    (Backing::Unpushed(Unpushed::Never), "never pushed"),
+    (
+        Backing::Unpushed(Unpushed::Commits(NonZeroUsize::MIN)),
+        "1 unpushed",
+    ),
     (Backing::Pushed, "pushed"),
 ];
 

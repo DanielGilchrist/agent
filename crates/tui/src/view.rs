@@ -58,6 +58,7 @@ mod deleting;
 mod folders;
 mod log;
 mod moving;
+mod only_here;
 mod page;
 mod sidebar;
 pub(crate) use sidebar::{activity_message, vacancy};

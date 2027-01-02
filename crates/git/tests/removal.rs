@@ -407,15 +407,20 @@ fn the_branches_made_in_a_worktree_take_three_commands_however_many_there_are() 
 }
 
 #[test]
-fn a_repos_branches_and_trunk_take_one_command_and_so_does_the_repo_of_a_folder() {
+fn a_repos_branches_take_two_commands_however_many_there_are_and_the_repo_of_a_folder_one() {
     if let Some(worktree) = counted() {
         let repo = Git.repo_of(worktree.searchable()).expect("asks");
         Git.refs(&repo.expect("a repo")).expect("reads");
         return;
     }
-    let name = "a_repos_branches_and_trunk_take_one_command_and_so_does_the_repo_of_a_folder";
-    let ran = commands_of(name, &Fixture::new());
-    assert_eq!(ran, ["worktree", "for-each-ref"]);
+    let name =
+        "a_repos_branches_take_two_commands_however_many_there_are_and_the_repo_of_a_folder_one";
+    let f = Fixture::new();
+    for k in 0..12 {
+        f.agent(210 + k, &["checkout", "-q", "-b", &format!("b{k}")]);
+    }
+    let ran = commands_of(name, &f);
+    assert_eq!(ran, ["worktree", "for-each-ref", "for-each-ref"]);
 }
 
 fn expire_reflogs(repo: &RepoRoot) {

@@ -26,6 +26,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::log::plural;
+use super::only_here::OnlyHere;
 use super::page::{base_name, count_spans, read_against};
 use super::{
     COMMAND_GLYPH, NAME_MIN, accent, ago, at_least, bold, dim, error, fit, glyph, justify,
@@ -2015,29 +2016,12 @@ fn lower_panels(
     (agent, changes)
 }
 
-/// What to look at first in what is checked out, beside its name when there
-/// is room.
-fn checked_out_facts(m: &Model, entry: &Entry) -> Option<Span<'static>> {
-    let facts = m.facts(entry.name())?;
-    if facts.dirty() > 0 {
-        Some(Span::styled(format!("dirty {}", facts.dirty()), warning()))
-    } else if facts.ahead > 0 {
-        Some(Span::styled(format!("ahead {}", facts.ahead), dim()))
-    } else {
-        None
-    }
-}
-
 pub(super) fn branch_mark(
     m: &Model,
     root: Option<&RepoRoot>,
     branch: &BranchName,
 ) -> Option<Span<'static>> {
-    let root = root?;
-    let Some(pr) = m.pulls.for_branch(root, branch) else {
-        let none = m.pulls.has_none_for(root, branch);
-        return none.then(|| Span::styled("no PR", dim()));
-    };
+    let pr = m.pulls.for_branch(root?, branch)?;
     Some(PrStatus::of(m, pr).branch_mark(pr.pr.number))
 }
 
@@ -2094,12 +2078,17 @@ fn branch_row_line(
     // Two fifths of the row at most, so a name keeps some of it however deep
     // the splits go.
     let most = (deck.content / 10).max(1);
+    let only_here = |b: &OwnedBranch| OnlyHere::of(m, root, entry, b).map(|_| OnlyHere::mark());
     let mut more = String::new();
     let (name, work, lines, right) = match row {
-        BranchRow::Trunk(b) => (&b.name, b.work, String::new(), Vec::new()),
+        BranchRow::Trunk(b) => {
+            let right = only_here(b).into_iter().collect::<Vec<_>>();
+            (&b.name, b.work, String::new(), right)
+        }
         BranchRow::Branch(b, lead) => {
             let lost = b.wrong().map(|word| Span::styled(word, warning()));
-            let right = lost.into_iter().chain(branch_mark(m, root, &b.name));
+            let mark = branch_mark(m, root, &b.name);
+            let right = lost.into_iter().chain(only_here(b)).chain(mark);
             (&b.name, b.work, lead.drawn(most), right.collect())
         }
         BranchRow::Listed(b) => {
@@ -2114,7 +2103,8 @@ fn branch_row_line(
         BranchRow::Stack { lowest, above, arm } => {
             let all = lowest.owned().into_iter().chain(above);
             more = format!(" +{}", above.len());
-            let right = stack_right(m, root, all);
+            let here = all.clone().find_map(only_here);
+            let right = here.into_iter().chain(stack_right(m, root, all)).collect();
             let work = lowest.owned().map_or(branches::Work::Finished, |b| b.work);
             (lowest.name(), work, arm.folded(), right)
         }
@@ -2146,11 +2136,7 @@ fn branch_row_line(
     let name = name.as_str();
     let beside = checked_out.width() + lines.width() + more.width() + 1;
     let room = |right: &[Span<'_>]| deck.content.saturating_sub(beside + line_width(right));
-    let facts = checked_out_facts(m, entry).filter(|_| is_head);
-    let right = facts
-        .map(|facts| apart(std::iter::once(facts).chain(right.iter().cloned())))
-        .filter(|with| name.width() <= room(with))
-        .unwrap_or_else(|| apart(right));
+    let right = apart(right);
     let left = vec![
         checked_out,
         Span::styled(lines, dim()),

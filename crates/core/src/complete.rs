@@ -447,6 +447,7 @@ mod tests {
                 remote_branch("main", "a1"),
                 remote_branch("feature/x", "c3"),
             ],
+            ..Branches::default()
         };
         let done = branches(w.svc(), w.layout.root());
         assert_eq!(

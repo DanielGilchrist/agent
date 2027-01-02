@@ -1374,6 +1374,7 @@ pub fn refs<'a>(branches: impl IntoIterator<Item = &'a str>) -> agent_core::port
             .map(|name| agent_core::testing::local_branch(name, "a1"))
             .collect(),
         on_origin: vec![main.clone()],
+        ..Default::default()
     };
     agent_core::ports::RepoRefs::new(branches, Some(main.name()))
 }

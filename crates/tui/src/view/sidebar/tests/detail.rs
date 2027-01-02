@@ -3,7 +3,7 @@ use std::time::Duration;
 use agent_core::activity::{About, Common, Reported, State, Tool, ToolId};
 use agent_core::ports::{
     ActivityDetail, Asked, CallState, ChecksRollup, Choice, LogEntry, Outcome, Progress, Question,
-    Summary, Target,
+    Summary, Target, Unpushed,
 };
 
 use super::*;
@@ -1210,7 +1210,7 @@ fn branches_are_drawn_as_they_were_started_from_each_other() {
                 "▌* │ └ forecast-cache       #42~",
                 "   ├─┐ auth-types           #50✓",
                 "   │ └ auth-login           #51~",
-                "   └── try-sqlite          no PR",
+                "   └── try-sqlite",
             ],
         ),
         (
@@ -1347,45 +1347,6 @@ fn a_level_left_out_of_a_narrow_panel_is_marked_where_it_was() {
 }
 
 #[test]
-fn at_the_narrowest_the_uncommitted_count_goes_before_a_stacked_name_is_cut() {
-    let branches = [
-        ("feat/switch-harness", "main", 3, READY, PASS),
-        (
-            "fix/background-read-order",
-            "feat/switch-harness",
-            5,
-            READY,
-            PASS,
-        ),
-        (
-            "feat/review-mode",
-            "fix/background-read-order",
-            1,
-            READY,
-            PASS,
-        ),
-    ];
-    let mut m = on_branches("feat/review-mode", &branches, &[]);
-    let agent = name("auth-refresh-2");
-    let mut facts = facts();
-    facts.pending = facts.changed.clone();
-    facts.compared = Compared::Branch {
-        branch: branch_name("feat/review-mode"),
-        base: crate::fixtures::origin_main(),
-    };
-    m.set_test_facts(&agent, Ok(facts));
-    assert_eq!(
-        drawn_at(&mut m, (80, 24)),
-        [
-            "   main",
-            "   └─┐ feat/switch-har… #3✓",
-            "     │ fix/background-… #5✓",
-            "▌*   └ feat/review-mode #1✓",
-        ]
-    );
-}
-
-#[test]
 fn a_stack_folds_and_expands_with_the_cursor_in_it() {
     let mut m = on_branches("forecast-cache", &SPLIT, &[]);
     press(&mut m, KeyCode::Char('-'));
@@ -1406,6 +1367,31 @@ fn a_stack_folds_and_expands_with_the_cursor_in_it() {
     press(&mut m, KeyCode::Enter);
     assert_eq!(drawn(&mut m).len(), 7);
     assert!(m.place().drill().is_none(), "⏎ only expands it");
+}
+
+#[test]
+fn a_folded_stack_has_the_mark_of_any_branch_in_it_and_its_page_says_which() {
+    let mut m = on_branches("forecast-cache", &SPLIT, &[]);
+    let root = crate::fixtures::root(&m);
+    let refs = agent_core::testing::edited_refs(m.repo_refs(&root).expect("set"), |b| {
+        let one = Unpushed::Commits(NonZeroUsize::MIN);
+        b.unpushed = [(branch_name("cache-store"), one)].into();
+    });
+    crate::fixtures::set_refs(&mut m, &root, refs);
+    press(&mut m, KeyCode::Char('-'));
+    let rows = drawn(&mut m);
+    let marked: Vec<_> = rows.iter().filter(|row| row.contains('↑')).collect();
+    assert!(
+        matches!(marked[..], [row] if row.contains("─▸ cache-key +")),
+        "{rows:?}"
+    );
+    press(&mut m, KeyCode::Char('='));
+    press(&mut m, KeyCode::Char('S'));
+    let page = page_of(&mut m, "cache-store", (140, 40)).join("\n");
+    assert!(
+        page.contains("Whole stack") && page.contains("1 unpushed"),
+        "{page}"
+    );
 }
 
 #[test]
@@ -1445,23 +1431,67 @@ fn the_cursor_stays_on_its_branch_when_the_rows_change() {
     assert_ne!(m.changes_row(), was, "a row went in above it");
 }
 
+/// `branch` checked out with two uncommitted files.
+fn with_uncommitted(m: &mut Model, branch: &str) {
+    let mut facts = facts();
+    facts.pending = facts.changed.clone();
+    facts.compared = Compared::Branch {
+        branch: branch_name(branch),
+        base: crate::fixtures::origin_main(),
+    };
+    m.set_test_facts(&name("auth-refresh-2"), Ok(facts));
+}
+
 #[test]
-fn what_is_uncommitted_shows_beside_what_is_checked_out_while_its_name_fits() {
-    let long = "a-name-that-takes-the-whole-row";
-    for (branch, shows) in [("fix", true), (long, false)] {
-        let mut m = on_branches(branch, &[(branch, "main", 42, READY, PASS)], &[]);
-        let agent = name("auth-refresh-2");
-        let mut facts = facts();
-        facts.pending = facts.changed.clone();
-        facts.compared = Compared::Branch {
-            branch: branch_name(branch),
-            base: crate::fixtures::origin_main(),
-        };
-        m.set_test_facts(&agent, Ok(facts));
-        let shown = drawn(&mut m);
-        assert!(shown[1].ends_with("#42✓"), "{shown:?}");
-        assert_eq!(shown[1].contains("dirty"), shows, "{shown:?}");
-    }
+fn one_mark_says_something_is_only_here_and_panel_0_says_what() {
+    let branches = [
+        ("fix", "", 0, READY, None),
+        ("ahead", "main", 42, READY, PASS),
+        ("done", "main", 43, crate::fixtures::MERGED, None),
+        ("on-a-fork", "main", 44, READY, PASS),
+        ("pushed", "", 0, READY, None),
+    ];
+    let mut m = on_branches("fix", &branches, &[]);
+    with_uncommitted(&mut m, "fix");
+    let marked = |m: &mut Model| {
+        let rows = drawn(m).into_iter().filter(|row| row.contains('↑'));
+        rows.map(|row| row.split("── ").last().expect("a name").to_string())
+            .collect::<Vec<_>>()
+    };
+    let files = m.facts(&name("auth-refresh-2")).expect("set").dirty();
+    assert_eq!(marked(&mut m).len(), 1);
+    let said = |m: &mut Model, branch| page_of(m, branch, (140, 40)).join("\n");
+    let uncommitted = format!("\n ↑ {files} uncommitted files\n");
+    assert!(said(&mut m, "fix").contains(&uncommitted));
+
+    let root = crate::fixtures::root(&m);
+    let refs = agent_core::testing::edited_refs(m.repo_refs(&root).expect("set"), |b| {
+        let two = NonZeroUsize::new(2).expect("two");
+        b.unpushed = [
+            ("fix", Unpushed::Never),
+            ("ahead", Unpushed::Commits(two)),
+            ("on-a-fork", Unpushed::Never),
+            ("done", Unpushed::Commits(two)),
+        ]
+        .map(|(branch, unpushed)| (branch_name(branch), unpushed))
+        .into();
+    });
+    crate::fixtures::set_refs(&mut m, &root, refs);
+    m.settle();
+    let rows = marked(&mut m);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows[1].starts_with("ahead ") && rows[1].ends_with("↑  #42✓"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[0].starts_with("fix ") && rows[0].ends_with(" ↑"),
+        "{rows:?}"
+    );
+    let both = format!("\n ↑ never pushed, {files} uncommitted files\n");
+    assert!(said(&mut m, "fix").contains(&both));
+    assert!(said(&mut m, "ahead").contains("\n ↑ 2 unpushed\n"));
+    assert!(!said(&mut m, "pushed").contains('↑'));
 }
 
 #[test]
@@ -3023,15 +3053,6 @@ fn a_name_keeps_some_of_its_row_however_deep_the_splits_go() {
     let rows = drawn_at(&mut m, (80, 24));
     let row = rows.iter().find(|row| row.starts_with('▌')).expect("a row");
     assert!(row.contains("step-"), "{rows:?}");
-}
-
-#[test]
-fn no_pull_request_is_only_said_once_the_forge_was_asked() {
-    let branches = [("fix", "", 0, READY, None)];
-    let mut m = on_branches("fix", &branches, &[]);
-    assert!(drawn(&mut m)[1].ends_with("no PR"));
-    m.pulls.set_enabled(false);
-    assert_eq!(drawn(&mut m)[1], "▌* └── fix");
 }
 
 #[test]

@@ -21,6 +21,7 @@ use std::path::Path;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::log;
+use super::only_here::OnlyHere;
 use super::sidebar::{
     BRANCH_TAB, activity_message, branch_mark, command_rows, edit_letter, fits_beside,
     missing_mark, others_on, second_tab, status_line, subagent_rows,
@@ -545,6 +546,7 @@ fn stacked_says(header: &BranchHeader<'_>, branch: &OwnedBranch) -> Vec<String> 
         Pull::None => said.push("no pull request".to_string()),
         Pull::Unknown | Pull::Ended(_) => {}
     }
+    said.extend(header.only_here.map(OnlyHere::words));
     said.retain(|said| !said.is_empty());
     said
 }
@@ -800,6 +802,7 @@ struct BranchHeader<'a> {
     pull: Pull<'a>,
     lost: Option<&'a Lost>,
     unsaid: Option<&'a Unbased>,
+    only_here: Option<OnlyHere>,
 }
 
 /// What [0] says above the commits of `branch`, or of a commit when that is
@@ -829,6 +832,9 @@ fn branch_header<'a>(
         pull,
         lost: owned.and_then(|b| b.standing.lost()),
         unsaid: owned.and_then(|b| b.standing.unsaid()),
+        only_here: found
+            .zip(owned)
+            .and_then(|((_, entry), b)| OnlyHere::of(m, root, entry, b)),
     }
 }
 
@@ -1105,6 +1111,7 @@ fn header_rows(
         })),
         Pull::Unknown | Pull::Ended(_) => {}
     }
+    said.extend(header.only_here.map(OnlyHere::row));
     if let Pull::Open(pr, _) | Pull::Ended(pr) = header.pull {
         let state = pr_state_span(pr.state);
         let prefix = format!("#{}  ", pr.pr.number);
@@ -1978,6 +1985,7 @@ mod tests {
             pull: Pull::Open(pr, Some(load)),
             lost: None,
             unsaid: None,
+            only_here: None,
         };
         let log = BranchLog {
             base: None,

@@ -1,5 +1,5 @@
 use agent_core::ops::{DeletedBranches, ListedBranches};
-use agent_core::ports::Backing;
+use agent_core::ports::{Backing, Unpushed};
 use agent_core::testing::World;
 
 use super::*;
@@ -11,7 +11,7 @@ use crate::worker::{BranchesListed, Gone, Outcome};
 const FOUND: [(&str, Backing); 3] = [
     ("a", Backing::RemoteGone),
     ("b", Backing::Merged),
-    ("c", Backing::NeverPushed),
+    ("c", Backing::Unpushed(Unpushed::Never)),
 ];
 
 fn listed(world: &World) -> ListedBranches {

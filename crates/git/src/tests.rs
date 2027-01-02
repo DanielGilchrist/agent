@@ -2692,13 +2692,17 @@ fn every_branch_says_what_has_its_commits_and_only_ones_gone_from_origin_or_merg
             ("gone", Backing::RemoteGone, Selected::Yes),
             ("merged", Backing::Merged, Selected::Yes),
             ("merged-2", Backing::Merged, Selected::Yes),
-            ("ahead", Backing::Unpushed(two), Selected::No),
-            ("child", Backing::NeverPushed, Selected::No),
-            ("never", Backing::NeverPushed, Selected::No),
+            (
+                "ahead",
+                Backing::Unpushed(Unpushed::Commits(two)),
+                Selected::No
+            ),
+            ("child", Backing::Unpushed(Unpushed::Never), Selected::No),
+            ("never", Backing::Unpushed(Unpushed::Never), Selected::No),
             ("new", Backing::New, Selected::No),
             ("new-2", Backing::New, Selected::No),
             ("new-3", Backing::New, Selected::No),
-            ("on-gone", Backing::NeverPushed, Selected::No),
+            ("on-gone", Backing::Unpushed(Unpushed::Never), Selected::No),
             ("pushed", Backing::Pushed, Selected::No),
         ]
     );
@@ -2738,13 +2742,53 @@ fn branches_are_listed_and_kept_when_origin_cant_be_pruned() {
     assert_eq!(f.listed().warning, None);
     assert_eq!(branches_in(&f.work), here);
 
+    let usual = "+refs/heads/*:refs/remotes/origin/*";
+    run_git(&f.work, &["config", "remote.origin.fetch", usual]);
     run_git(&f.work, &["remote", "remove", "origin"]);
     let listed = f.listed();
     assert_eq!(listed.warning, None);
-    let never = Some((Backing::NeverPushed, Selected::No));
+    let never = Some((Backing::Unpushed(Unpushed::Never), Selected::No));
     assert_eq!(was(&listed, "gone"), never);
     assert_eq!(was(&listed, "merged").map(|w| w.0), Some(Backing::Merged));
     assert_eq!(was(&listed, "main"), None);
+}
+
+#[test]
+fn a_repos_refs_say_which_branches_have_commits_only_this_machine_has() {
+    let f = BranchRepo::new();
+    let repo = RepoRoot::new(f.work.clone()).expect("absolute");
+    let unpushed = || {
+        let refs = Git.refs(&repo).expect("reads");
+        let all = refs.branches().unpushed.iter();
+        all.map(|(b, n)| (b.to_string(), *n)).collect::<Vec<_>>()
+    };
+    let commits = |n| Unpushed::Commits(NonZeroUsize::new(n).expect("some"));
+    let never = |b: &str| (b.to_string(), Unpushed::Never);
+    let ahead = ("ahead".to_string(), commits(2));
+    assert_eq!(
+        unpushed(),
+        [ahead, never("child"), never("never"), never("on-gone")]
+    );
+    let refs = Git.refs(&repo).expect("reads");
+    let used = refs.branches().in_worktrees.iter();
+    let used: Vec<_> = used.map(BranchName::as_str).collect();
+    assert_eq!(used, ["main", "there"]);
+
+    run_git(&f.work, &["push", "-q", "origin", "child", "never"]);
+    run_git(&f.work, &["switch", "-q", "never"]);
+    run_git(&f.work, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    run_git(&f.work, &["switch", "-q", "main"]);
+    let without_u = unpushed();
+    assert_eq!(
+        without_u[1..],
+        [("never".to_string(), commits(1)), never("on-gone")]
+    );
+    let listed = f.listed();
+    let child = rows(&listed).into_iter().find(|r| r.0 == "child");
+    assert_eq!(child, Some(("child", Backing::Pushed, Selected::No)));
+
+    run_git(&f.work, &["remote", "remove", "origin"]);
+    assert_eq!(unpushed(), []);
 }
 
 #[test]

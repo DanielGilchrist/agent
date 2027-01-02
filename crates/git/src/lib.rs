@@ -15,12 +15,12 @@ use agent_core::model::{self, Head, Worktree};
 use agent_core::names::{self, BranchName, NameError, PullRequest, WebLink};
 use agent_core::paths::{AgentWorktree, RepoRoot, Searchable, resolved};
 use agent_core::ports::{
-    Added, Backing, Base, BranchAge, BranchLog, BranchPullRequest, BranchState, Change, ChangeKind,
-    CheckState, Checkout, Checks, ChecksRollup, Compared, DiffBase, Edit, Fetch, FileDiff,
-    FileState, Forge, HeadSince, Heard, Lines, ListError, LocalBranch, Maturity, Partial,
+    Added, Backing, Base, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change,
+    ChangeKind, CheckState, Checkout, Checks, ChecksRollup, Compared, DiffBase, Edit, Fetch,
+    FileDiff, FileState, Forge, HeadSince, Heard, Lines, ListError, LocalBranch, Maturity, Partial,
     PullCheck, PullChecks, PullRequestHead, PullRequestState, RangeFiles, RemoteBranch, RepoRefs,
     RepoWorktrees, Rest, ReviewDecision, ReviewThread, TrackedState, Trunk, Uncommitted, Unlisted,
-    Vcs, WorktreeFacts, WorktreeStart, reviewed_pull_request,
+    Unpushed, Vcs, WorktreeFacts, WorktreeStart, reviewed_pull_request,
 };
 use agent_core::process::{self, Capped, CommandError};
 use agent_core::revision::{
@@ -35,7 +35,7 @@ mod reflog;
 mod refs;
 
 use nested::NestedGit;
-use refs::AtHead;
+use refs::{AtHead, Remote, Tracked, Used};
 
 /// A diff over this many lines keeps only the first of them.
 const DIFF_LINES: usize = 5000;
@@ -1417,6 +1417,18 @@ impl Git {
         Ok(process::run(&mut cmd)?.is_empty())
     }
 
+    /// The local branches the trunk has all of.
+    fn merged_into(dir: &Path, all: &refs::Repo) -> Result<Vec<LocalBranch>, CommandError> {
+        let into = match &all.trunk {
+            Trunk::OnOrigin(default) => Some(origin_ref(default.name())),
+            Trunk::Assumed => {
+                let mut local = all.local.iter().map(|b| b.branch.name());
+                local.find(|b| all.trunk.is(b)).map(local_ref)
+            }
+        };
+        into.map_or_else(|| Ok(Vec::new()), |into| refs::merged(dir, &into))
+    }
+
     /// Origin's default branch, as seen from `dir` (any of the repo's
     /// worktrees: refs are shared).
     fn default_base(dir: &Path) -> Result<Option<RemoteBranch>, CommandError> {
@@ -1597,7 +1609,35 @@ impl Vcs for Git {
     }
 
     fn refs(&self, repo: &RepoRoot) -> Result<RepoRefs, CommandError> {
-        refs::all(repo.path())
+        let dir = repo.path();
+        let all = refs::all(dir)?;
+        let lacks = |b: &Tracked| matches!(b.remote, Remote::Lacks(_));
+        let merged = if all.local.iter().any(lacks) {
+            Self::merged_into(dir, &all)?
+        } else {
+            Vec::new()
+        };
+        let mut branches = Branches::default();
+        for b in all.local {
+            let name = b.branch.name();
+            if b.used == Used::InWorktree {
+                branches.in_worktrees.insert(name.clone());
+            }
+            match b.remote {
+                Remote::Lacks(Unpushed::Never) if all.on_origin.is_empty() => {}
+                Remote::Lacks(unpushed) if !merged.contains(&b.branch) => {
+                    branches.unpushed.insert(name.clone(), unpushed);
+                }
+                Remote::Lacks(_) | Remote::Gone | Remote::HasAll => {}
+            }
+            branches.local.push(b.branch);
+        }
+        branches.on_origin = all.on_origin;
+        let default = match &all.trunk {
+            Trunk::OnOrigin(default) => Some(default.name()),
+            Trunk::Assumed => None,
+        };
+        Ok(RepoRefs::new(branches, default))
     }
 
     fn local_branch(
@@ -1839,19 +1879,24 @@ impl Vcs for Git {
 
     fn deletable(&self, repo: &RepoRoot) -> Result<Vec<(LocalBranch, Backing)>, CommandError> {
         let dir = repo.path();
-        let trunk = self.trunk(repo)?;
-        let into = match &trunk {
-            Trunk::OnOrigin(default) => Some(origin_ref(default.name())),
-            Trunk::Assumed => {
-                let mut local = refs::local(dir)?.into_iter().map(|(b, _)| b);
-                local
-                    .find(|b| trunk.is(b.name()))
-                    .map(|b| local_ref(b.name()))
-            }
-        };
-        let merged = into.map(|into| refs::merged(dir, &into)).transpose()?;
-        let mut branches = refs::backed(dir, &merged.unwrap_or_default())?;
-        branches.retain(|(branch, _)| !trunk.is(branch.name()));
+        let all = refs::all(dir)?;
+        let merged = Self::merged_into(dir, &all)?;
+        let free = all
+            .local
+            .into_iter()
+            .filter(|b| b.used == Used::Nowhere && !all.trunk.is(b.branch.name()));
+        let mut branches: Vec<(LocalBranch, Backing)> = free
+            .map(|Tracked { branch, remote, .. }| {
+                let backing = match (remote, merged.contains(&branch)) {
+                    (Remote::Gone, _) => Backing::RemoteGone,
+                    (Remote::Lacks(Unpushed::Never), true) => Backing::New,
+                    (Remote::Lacks(Unpushed::Commits(_)) | Remote::HasAll, true) => Backing::Merged,
+                    (Remote::Lacks(unpushed), false) => Backing::Unpushed(unpushed),
+                    (Remote::HasAll, false) => Backing::Pushed,
+                };
+                (branch, backing)
+            })
+            .collect();
         let new = branches.iter().filter(|(_, b)| *b == Backing::New);
         let new: Vec<String> = new.map(|(b, _)| local_ref(b.name())).collect();
         let logs = Self::reflogs(dir, &new)?;

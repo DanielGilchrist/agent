@@ -47,7 +47,7 @@ impl BranchChoices {
 
     pub fn at_stake(&self) -> Stake {
         let only_here = |row: &Row| match row.backing {
-            Backing::NeverPushed | Backing::Unpushed(_) => true,
+            Backing::Unpushed(_) => true,
             Backing::RemoteGone | Backing::Merged | Backing::New | Backing::Pushed => false,
         };
         if self.chosen().any(only_here) {
@@ -102,16 +102,14 @@ pub fn list_branches(svc: Services<'_>, repo: RepoRoot) -> Result<ListedBranches
             backing,
             selected: match backing {
                 Backing::RemoteGone | Backing::Merged => Selected::Yes,
-                Backing::New | Backing::NeverPushed | Backing::Unpushed(_) | Backing::Pushed => {
-                    Selected::No
-                }
+                Backing::New | Backing::Unpushed(_) | Backing::Pushed => Selected::No,
             },
         })
         .collect();
     branches.sort_by_key(|row| match row.backing {
         Backing::RemoteGone => 0,
         Backing::Merged => 1,
-        Backing::New | Backing::NeverPushed | Backing::Unpushed(_) | Backing::Pushed => 2,
+        Backing::New | Backing::Unpushed(_) | Backing::Pushed => 2,
     });
     let choices = (!branches.is_empty()).then_some(BranchChoices { repo, branches });
     Ok(ListedBranches { choices, warning })

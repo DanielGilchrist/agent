@@ -25,9 +25,9 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path_from};
 use agent_core::ports::{
-    ActivityDetail, BranchPullRequest, CallKind, Change, Checkout as CheckedOut, ChecksRollup,
-    ClientId, DiffBase, FileState, HarnessId, Observation, Place, Progress, PullChecks, RepoRefs,
-    Trunk, Uncommitted, WorktreeFacts,
+    ActivityDetail, BranchPullRequest, Branches, CallKind, Change, Checkout as CheckedOut,
+    ChecksRollup, ClientId, DiffBase, FileState, HarnessId, LocalBranch, Observation, Place,
+    Progress, PullChecks, RepoRefs, Trunk, Uncommitted, WorktreeFacts,
 };
 use agent_core::predecessor::Predecessor;
 use agent_core::revision::{BaseRef, BranchBase, BranchRange, Commit, CommitSha, DiffRange};
@@ -3192,12 +3192,32 @@ impl Model {
         let root = repo.key().root()?;
         let compared = || self.facts(entry.name())?.compared.branch();
         let head = entry.head().and_then(agent_core::model::Head::branch);
-        let tracked = self.tracked(entry.name());
+        let refs = self.repo_refs.get(root)?.refs()?;
+        let created = match entry.checkout() {
+            Some(agent_core::model::Checkout::Main(_)) => {
+                let Branches {
+                    local,
+                    in_worktrees,
+                    ..
+                } = refs.branches();
+                let names = local.iter().map(LocalBranch::name);
+                names
+                    .filter(|b| !in_worktrees.contains(*b))
+                    .cloned()
+                    .collect()
+            }
+            Some(
+                agent_core::model::Checkout::Agent(_) | agent_core::model::Checkout::External(_),
+            )
+            | None => self
+                .tracked(entry.name())
+                .map_or_else(Vec::new, |t| t.created_branches.clone()),
+        };
         Some(BranchesFrom {
             snapshots: self.snapshots,
             head: head.or_else(compared).cloned(),
-            created: tracked.map_or_else(Vec::new, |t| t.created_branches.clone()),
-            refs: self.repo_refs.get(root)?.refs()?.clone(),
+            created,
+            refs: refs.clone(),
             pulls: self.pulls.all_for_repo(root),
         })
     }

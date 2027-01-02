@@ -382,6 +382,7 @@ class Demo:
             file.write_text(f"pub fn {file.stem}() {{}}\n" * (number % 7 + 3))
             self.git(tree, "add", ".")
             self.git(tree, "commit", "-q", "-m", title)
+            self.git(tree, "push", "-q", "-u", "origin", branch)
             head = self.git(tree, "rev-parse", "HEAD").strip()
             url = f"https://github.com/demo/weather/pull/{number}"
             runs = [
@@ -406,6 +407,7 @@ class Demo:
                 },
             }
         self.git(tree, "checkout", "-q", "forecast-cache")
+        self.git(tree, "commit", "-q", "--allow-empty", "-m", "Say when a forecast was cached")
         self.git(tree, "branch", "-D", "api-types")
         (self.dir / "pulls.json").write_text(json.dumps(pulls))
         gh = self.bin.parent / "gh"

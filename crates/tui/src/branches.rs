@@ -973,7 +973,8 @@ impl<'a> Stacks<'a> {
 
 impl BranchTree {
     /// - `head`: the checkout's current `HEAD` branch (always included when present)
-    /// - `created`: branches created in this worktree (from reflogs)
+    /// - `created`: branches created in this worktree (from reflogs), or for a
+    ///   main checkout every local one no worktree has checked out
     /// - `refs`: the repo's branches (for PR `baseRefName` chaining) and its trunk
     /// - `other_heads`: branches checked out in other worktrees of the same repo
     /// - `repo_pulls`: all known PRs for this repo

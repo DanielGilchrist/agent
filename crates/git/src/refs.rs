@@ -1,17 +1,19 @@
 //! A repo's refs as `git for-each-ref` lists them, which leaves out one that
 //! points at one that is gone.
 
+use std::num::NonZeroUsize;
 use std::path::Path;
 
-use agent_core::ports::{Backing, Branches, LocalBranch, RemoteBranch, RepoRefs};
+use agent_core::ports::{LocalBranch, RemoteBranch, Trunk, Unpushed};
 use agent_core::process::{self, CommandError};
 use agent_core::revision::CommitSha;
 
 use super::{Command, git, parse_error, parsed};
 
-const FORMAT: &str = "--format=%(objectname)%09%(refname)%09%(symref)%09%(HEAD)";
-/// The name is last, since only that is never empty.
-const BACKED: &str = "--format=%(objectname)%09%(if)%(worktreepath)%(then)*%(end)%09%(upstream)%09%(upstream:track,nobracket)%09%(refname:lstrip=2)";
+const FORMAT: &str = "%(objectname)%09%(refname)%09%(symref)%09%(HEAD)";
+/// What comes before the fields of [`FORMAT`] in [`all`].
+const TRACKING: &str =
+    "%(if)%(worktreepath)%(then)*%(end)%09%(upstream)%09%(upstream:track,nobracket)%09";
 pub const REMOTES: &str = "refs/remotes/";
 const ORIGIN_HEAD: &str = "refs/remotes/origin/HEAD";
 /// Where origin's default branch can be found.
@@ -67,7 +69,8 @@ impl Ref {
 
 fn list_refs(dir: &Path, patterns: &[&str]) -> Result<Vec<Ref>, CommandError> {
     let mut cmd = git(dir);
-    cmd.args(["for-each-ref", FORMAT]).args(patterns);
+    cmd.args(["for-each-ref", &format!("--format={FORMAT}")])
+        .args(patterns);
     let out = process::run(&mut cmd)?;
     out.lines().map(|line| Ref::parse(&cmd, line)).collect()
 }
@@ -90,64 +93,108 @@ pub fn merged(dir: &Path, into: &str) -> Result<Vec<LocalBranch>, CommandError> 
     Ok(merged.into_iter().map(|(branch, _)| branch).collect())
 }
 
-/// A merged branch that was never pushed comes back as [`Backing::New`], which
-/// the caller checks against its log.
-pub fn backed(
-    dir: &Path,
-    merged: &[LocalBranch],
-) -> Result<Vec<(LocalBranch, Backing)>, CommandError> {
-    let mut cmd = git(dir);
-    cmd.args(["for-each-ref", BACKED, "refs/heads"]);
-    let out = process::run(&mut cmd)?;
-    let mut backed = Vec::new();
-    for line in out.lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [tip, head, upstream, track, name] = fields[..] else {
-            return Err(parse_error(&cmd, format!("unreadable ref {line:?}")));
-        };
-        let (Ok(name), "") = (name.parse(), head) else {
-            continue;
-        };
-        let branch = LocalBranch::found(name, parsed(&cmd, tip)?);
-        let ahead = track
-            .strip_prefix("ahead ")
-            .and_then(|n| n.split(',').next());
-        // One made from another remote branch can track that, which says
-        // nothing about where its own commits are.
-        let own = upstream
-            .strip_prefix(REMOTES)
-            .and_then(|on| on.split_once('/'))
-            .is_some_and(|(_, on)| on == branch.name().as_str());
-        let backing = match (own, track, ahead) {
-            (true, "gone", _) => Backing::RemoteGone,
-            (true, ..) if merged.contains(&branch) => Backing::Merged,
-            (false, ..) if merged.contains(&branch) => Backing::New,
-            (false, ..) => Backing::NeverPushed,
-            (true, _, Some(ahead)) => Backing::Unpushed(parsed(&cmd, ahead)?),
-            (true, _, None) => Backing::Pushed,
-        };
-        backed.push((branch, backing));
-    }
-    Ok(backed)
-}
-
 /// Origin's default branch.
 pub fn default(dir: &Path) -> Result<Option<RemoteBranch>, CommandError> {
     Ok(default_of(&list_refs(dir, &DEFAULTS)?).cloned())
 }
 
-pub fn all(dir: &Path) -> Result<RepoRefs, CommandError> {
-    let refs = list_refs(dir, &["refs/heads", "refs/remotes/origin"])?;
-    let local = refs.iter().filter_map(|r| match r {
-        Ref::Local(branch, _) => Some(branch.clone()),
-        _ => None,
+pub struct Repo {
+    pub trunk: Trunk,
+    pub on_origin: Vec<RemoteBranch>,
+    pub local: Vec<Tracked>,
+}
+
+pub struct Tracked {
+    pub branch: LocalBranch,
+    pub remote: Remote,
+    pub used: Used,
+}
+
+/// What a remote has of a branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remote {
+    /// It was there and was deleted.
+    Gone,
+    HasAll,
+    Lacks(Unpushed),
+}
+
+/// Whether any worktree has a branch checked out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Used {
+    InWorktree,
+    Nowhere,
+}
+
+pub fn all(dir: &Path) -> Result<Repo, CommandError> {
+    let mut cmd = git(dir);
+    cmd.args(["for-each-ref", &format!("--format={TRACKING}{FORMAT}")])
+        .args(["refs/heads", "refs/remotes/origin"]);
+    let out = process::run(&mut cmd)?;
+    let (mut refs, mut tracking) = (Vec::new(), Vec::new());
+    for line in out.lines() {
+        let fields: Vec<&str> = line.splitn(4, '\t').collect();
+        let [used, upstream, track, rest] = fields[..] else {
+            return Err(parse_error(&cmd, format!("unreadable ref {line:?}")));
+        };
+        let read = Ref::parse(&cmd, rest)?;
+        if let Ref::Local(branch, _) = &read {
+            let used = match used {
+                "*" => Used::InWorktree,
+                _ => Used::Nowhere,
+            };
+            tracking.push((branch.clone(), used, upstream, track));
+        }
+        refs.push(read);
+    }
+    let local = tracking.into_iter().map(|(branch, used, upstream, track)| {
+        let same = on_origin(&refs).find(|on| on.name() == branch.name());
+        Ok(Tracked {
+            remote: remote(dir, &branch, upstream, track, same)?,
+            branch,
+            used,
+        })
     });
-    let branches = Branches {
-        local: local.collect(),
+    Ok(Repo {
+        local: local.collect::<Result<_, CommandError>>()?,
+        trunk: default_of(&refs).cloned().into(),
         on_origin: on_origin(&refs).cloned().collect(),
+    })
+}
+
+/// A branch pushed without `-u` tracks nothing, so it is compared with the one
+/// of its name on origin.
+fn remote(
+    dir: &Path,
+    branch: &LocalBranch,
+    upstream: &str,
+    track: &str,
+    namesake: Option<&RemoteBranch>,
+) -> Result<Remote, CommandError> {
+    // One made from another remote branch can track that, which says nothing
+    // about where its own commits are.
+    let tracks_its_own = upstream
+        .strip_prefix(REMOTES)
+        .and_then(|on| on.split_once('/'))
+        .is_some_and(|(_, on)| on == branch.name().as_str());
+    let mut cmd = git(dir);
+    let ahead = match (tracks_its_own, namesake) {
+        (true, _) if track == "gone" => return Ok(Remote::Gone),
+        (true, _) => {
+            let ahead = track.strip_prefix("ahead ");
+            let ahead = ahead.and_then(|n| n.split(',').next());
+            parsed(&cmd, ahead.unwrap_or("0"))?
+        }
+        (false, None) => return Ok(Remote::Lacks(Unpushed::Never)),
+        (false, Some(on)) if on.tip() == branch.tip() => 0,
+        (false, Some(on)) => {
+            let only_here = format!("{}..{}", on.tip(), branch.tip());
+            cmd.args(["rev-list", "--count", &only_here]);
+            let out = process::run(&mut cmd)?;
+            parsed(&cmd, out.trim())?
+        }
     };
-    let default = default_of(&refs).map(RemoteBranch::name);
-    Ok(RepoRefs::new(branches, default))
+    Ok(NonZeroUsize::new(ahead).map_or(Remote::HasAll, |n| Remote::Lacks(Unpushed::Commits(n))))
 }
 
 /// `refs` must have all of [`DEFAULTS`] there are.

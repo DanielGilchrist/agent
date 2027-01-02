@@ -1260,7 +1260,7 @@ pub const BINDINGS: &[Binding] = &[
         Ctxs::of(&[Ctx::Changes]),
         RankBy(|s| (s.lists_changes() && s.changes_at.drill().is_none()).then_some(4)),
         By(|s| (s.lists_changes() && s.changes_at.drill().is_none()).then_some(s.next_changes_tab)),
-        "Cycle [3]'s tabs: Files (uncommitted working-tree files), Branches (owned branches as they were started from each other, with PR status) and Commits (commits on the selected branch).",
+        "Cycle [3]'s tabs: Files (uncommitted working-tree files), Branches (as they were started from each other, with PR status and ↑ for anything only this machine has) and Commits (commits on the selected branch).",
     ),
     Binding::new(
         &["[", "]"],

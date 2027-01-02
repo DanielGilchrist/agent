@@ -4,8 +4,8 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    Card, CardRoom, Heading, dim, error, folders, go_ahead, hints, removal_card, rows_taken,
-    warning,
+    Card, CardRoom, Heading, dim, error, folders, go_ahead, hints, only_here, removal_card,
+    rows_taken, warning,
 };
 use crate::model::{BranchesAsk, Model};
 
@@ -66,8 +66,7 @@ fn state(backing: Backing) -> Span<'static> {
         Backing::RemoteGone => Span::styled("remote gone", dim()),
         Backing::Merged => Span::styled("merged", dim()),
         Backing::New => Span::styled("new", dim()),
-        Backing::NeverPushed => Span::styled("never pushed", warning()),
-        Backing::Unpushed(n) => Span::styled(format!("{n} unpushed"), warning()),
+        Backing::Unpushed(unpushed) => Span::styled(only_here::unpushed(unpushed), warning()),
         Backing::Pushed => Span::styled("pushed", dim()),
     }
 }

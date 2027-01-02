@@ -500,9 +500,15 @@ pub enum Backing {
     Merged,
     /// Nothing was done on it since it was created.
     New,
-    NeverPushed,
-    Unpushed(NonZeroUsize),
+    Unpushed(Unpushed),
     Pushed,
+}
+
+/// Commits of a branch that only this machine has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unpushed {
+    Never,
+    Commits(NonZeroUsize),
 }
 
 /// A repo's branches and which is its trunk, read together.
@@ -538,6 +544,11 @@ impl RepoRefs {
 pub struct Branches {
     pub local: Vec<LocalBranch>,
     pub on_origin: Vec<RemoteBranch>,
+    /// The local ones with commits that neither a remote nor the trunk has. In
+    /// a repo with nothing on origin, none is [`Unpushed::Never`].
+    pub unpushed: BTreeMap<BranchName, Unpushed>,
+    /// The local ones checked out in any worktree.
+    pub in_worktrees: BTreeSet<BranchName>,
 }
 
 /// A branch a [`Vcs`] found on origin, and the commit it was at when last
