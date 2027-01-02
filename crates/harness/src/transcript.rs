@@ -12,26 +12,15 @@ use agent_core::ports::{
 };
 use serde_json::Value;
 
-use crate::shared::utc_time;
+use crate::shared::{EXCERPT, INPUT, LOG_ENTRIES, OUTPUT, SAID, SUMMARY, TARGET, utc_time};
 
-/// How much of what a subagent said a log entry keeps.
-const SAID: usize = 1200;
-/// Log entries kept per subagent, the newest.
-pub(crate) const LOG_ENTRIES: usize = 400;
-/// How much of a call's input and result are kept for expanding it.
-const INPUT: usize = 1000;
-const OUTPUT: usize = 2000;
 /// How much of a report is kept.
 const REPORT: usize = 8000;
-/// Lines shown under a call that failed or was flagged.
-const EXCERPT: usize = 3;
-const SUMMARY: usize = 160;
 /// How much of a question or an option's description is kept, and how many
 /// questions and options a call is read for.
 const ASKED: usize = 1000;
 const QUESTIONS: usize = 4;
 const OPTIONS: usize = 8;
-const TARGET: usize = 240;
 
 #[derive(Debug, Default)]
 pub(crate) struct Parsed {

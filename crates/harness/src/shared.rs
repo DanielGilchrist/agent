@@ -143,7 +143,6 @@ pub(crate) fn lost_note(session: &SessionName, at: &TranscriptRef) -> String {
     )
 }
 
-/// The first of `keys` that holds text, or nothing when that text is blank.
 pub(crate) fn text_arg(
     args: Option<&Map<String, Value>>,
     keys: &[&str],
@@ -151,8 +150,8 @@ pub(crate) fn text_arg(
 ) -> Option<String> {
     let args = args?;
     keys.iter()
-        .find_map(|key| args.get(*key).and_then(Value::as_str))
-        .filter(|text| !text.trim().is_empty())
+        .filter_map(|key| args.get(*key).and_then(Value::as_str))
+        .find(|text| !text.trim().is_empty())
         .map(|text| clip(text, max))
 }
 
@@ -163,8 +162,11 @@ fn questions_of(args: Option<&Map<String, Value>>) -> &[Value] {
 }
 
 pub(crate) fn first_question(args: Option<&Map<String, Value>>) -> Option<String> {
-    let text = questions_of(args).first()?.get("question")?.as_str()?;
-    (!text.trim().is_empty()).then(|| clip(text, SUMMARY))
+    text_arg(
+        questions_of(args).first()?.as_object(),
+        &["question", "prompt"],
+        SUMMARY,
+    )
 }
 
 pub(crate) fn parse_questions(args: Option<&Map<String, Value>>) -> Vec<Question> {

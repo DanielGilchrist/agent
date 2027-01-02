@@ -4,58 +4,35 @@ use std::time::{Duration, SystemTime};
 
 use agent_core::activity::ToolId;
 use agent_core::ports::{
-    ActivityDetail, ActivityMark, Call, CallKind, CallState, ConversationHistory, Log, Target,
-    TranscriptSpeaker,
+    ActivityDetail, ActivityMark, Call, CallState, ConversationHistory, Log, TranscriptSpeaker,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::log::{self, LogBuilder, spoken};
-use crate::shared::{INPUT, SafeId, TARGET, clip, parse_questions, sqlite_query_json, text_arg};
+use crate::shared::{INPUT, SafeId, clip, parse_questions, sqlite_query_json};
+use crate::tool::{Does, Tool};
 use crate::transcript_ref;
 
 pub(super) fn epoch_ms_to_system_time(ms: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_millis(ms)
 }
 
-pub(super) fn tool_target_text(name: &str, args: Option<&Value>) -> Option<String> {
-    match tool_target(name, args) {
-        Target::Command(s)
-        | Target::Path { path: s, .. }
-        | Target::Query(s)
-        | Target::Pattern(s)
-        | Target::Url(s)
-        | Target::Task(s)
-        | Target::Other(s) => Some(s),
-        Target::Search { pattern, .. } => Some(pattern),
-        Target::Todos { .. } | Target::None => None,
-    }
+pub(super) fn tool_of(name: &str) -> Tool<'_> {
+    let (does, target): (_, &[_]) = match name {
+        "shell" | "bash" => (Does::Run, &["command"]),
+        "read" => (Does::Read, &["path", "filePath"]),
+        "edit" | "write" | "patch" => (Does::Edit, &["path", "filePath"]),
+        "grep" | "glob" | "websearch" => (Does::Search, &["pattern", "query"]),
+        "webfetch" => (Does::Fetch, &["url"]),
+        "subagent" | "task" => (Does::Delegate, &["description", "prompt"]),
+        "question" => (Does::Ask, ANY_TARGET),
+        _ => (Does::Other, ANY_TARGET),
+    };
+    Tool::new(name, does, target)
 }
 
-fn tool_target(name: &str, args: Option<&Value>) -> Target {
-    let text = |keys: &[&str]| text_arg(args.and_then(Value::as_object), keys, TARGET);
-    match name {
-        "shell" | "bash" => text(&["command"]).map_or(Target::None, Target::Command),
-        "read" | "edit" | "write" | "patch" => text(&["path", "filePath"])
-            .map_or(Target::None, |path| Target::Path { path, range: None }),
-        "grep" | "glob" | "websearch" => {
-            text(&["pattern", "query"]).map_or(Target::None, Target::Query)
-        }
-        "subagent" | "task" => text(&["description", "prompt"]).map_or(Target::None, Target::Task),
-        _ => text(&["command", "path", "pattern", "query", "url", "description"])
-            .map_or(Target::None, Target::Other),
-    }
-}
-
-fn tool_kind(name: &str) -> CallKind {
-    match name {
-        "read" | "grep" | "glob" | "websearch" | "webfetch" => CallKind::Explore,
-        "edit" | "write" | "patch" => CallKind::Edit,
-        "subagent" | "task" => CallKind::Delegate { spawned: None },
-        "question" => CallKind::Ask,
-        _ => CallKind::Other,
-    }
-}
+const ANY_TARGET: &[&str] = &["command", "path", "pattern", "query", "url", "description"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -355,11 +332,12 @@ fn call_of(part: &PartRow, data: &Value, started: SystemTime) -> Option<Call> {
         ),
         ToolStatus::Running => (CallState::Running, String::new()),
     };
+    let tool = tool_of(name);
     Some(Call {
         id: ToolId::new(id),
-        tool: name.to_owned(),
-        kind: tool_kind(name),
-        target: tool_target(name, args),
+        tool: tool.name(),
+        kind: tool.kind(),
+        target: tool.target(args.and_then(Value::as_object)),
         state,
         started: Some(started),
         input,

@@ -29,6 +29,7 @@ mod output;
 mod settings;
 mod shared;
 mod stopping;
+mod tool;
 mod transcript;
 
 pub use background::is_background;

@@ -1631,7 +1631,7 @@ fn a_subagent_transcript_reads_as_a_prompt_and_a_log() {
 
 #[test]
 fn the_log_keeps_only_the_newest_entries() {
-    let text: String = (0..transcript::LOG_ENTRIES + 5)
+    let text: String = (0..crate::shared::LOG_ENTRIES + 5)
         .map(|i| {
             format!(
                 r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"t{i}"}}]}}}}"#
@@ -1639,7 +1639,7 @@ fn the_log_keeps_only_the_newest_entries() {
         })
         .collect();
     let parsed = transcript::parse(&text);
-    assert_eq!(parsed.log.len(), transcript::LOG_ENTRIES);
+    assert_eq!(parsed.log.len(), crate::shared::LOG_ENTRIES);
     assert!(parsed.dropped);
     assert!(matches!(&parsed.log[0], LogEntry::Said { text, .. } if text == "t5"));
 }

@@ -19,15 +19,18 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::LONG;
 use crate::output::{Refusal, tail_regular};
 use crate::settings::{Word, expand_dirs};
 use crate::shared::{
-    SafeId, bracketed_paste, clip, db_read_to, failure, first_question, hook_command, lost_note,
+    SafeId, bracketed_paste, db_read_to, failure, first_question, hook_command, lost_note,
     reported, sqlite_query_json, sqlite_query_text, write_scratch_file,
 };
-use crate::{LONG, SNIPPET};
+use crate::tool::Does;
 
 mod transcript;
+
+use transcript::tool_of;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 const HOOK_DIR_NAME: &str = ".agy-hooks";
@@ -333,18 +336,6 @@ struct RawToolCall {
     args: Option<Map<String, Value>>,
 }
 
-fn tool_target(args: Option<&Map<String, Value>>) -> Option<String> {
-    let args = args?;
-    for key in transcript::FALLBACK_TARGET_KEYS {
-        if let Some(value) = args.get(*key).and_then(Value::as_str)
-            && !value.trim().is_empty()
-        {
-            return Some(clip(value, SNIPPET));
-        }
-    }
-    None
-}
-
 fn agy_event(payload: &str) -> Option<Reported> {
     let event: RawEvent = serde_json::from_str(payload).ok()?;
     let transcript = event
@@ -384,8 +375,9 @@ fn agy_event(payload: &str) -> Option<Reported> {
         "PreToolUse" => {
             let call = event.tool_call?;
             let id = ToolId::new(call.id.filter(|id| !id.is_empty())?);
-            let tool = call.name?;
-            let common = if tool == "ask_question" {
+            let name = call.name?;
+            let tool = tool_of(&name);
+            let common = if tool.does() == Does::Ask {
                 Common::Asked {
                     question: first_question(call.args.as_ref())
                         .unwrap_or_else(|| "has a question".into()),
@@ -394,8 +386,8 @@ fn agy_event(payload: &str) -> Option<Reported> {
             } else {
                 Common::ToolStarted {
                     id,
-                    target: tool_target(call.args.as_ref()),
-                    tool,
+                    target: tool.live_target(call.args.as_ref()),
+                    tool: tool.name(),
                 }
             };
             reported(subagent, common)
