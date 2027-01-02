@@ -348,6 +348,7 @@ fn marked_agents_that_werent_removed_are_counted_and_named_in_the_status_bar() {
         let result = if agent == name("gamma") {
             Ok(Gone {
                 background: agent_core::ops::BackgroundFate::NoneFound,
+                branches: None,
                 warnings: Vec::new(),
             })
         } else {

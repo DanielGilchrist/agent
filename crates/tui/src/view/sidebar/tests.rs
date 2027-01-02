@@ -9,6 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 mod changes;
 mod colours;
 mod confirm;
+mod deleting;
 mod diff;
 mod document;
 mod footer;

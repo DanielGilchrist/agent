@@ -1855,6 +1855,11 @@ pub fn spawn_sweep(svc: Services<'_>, removed: &[AgentWorktree]) -> Result<()> {
 mod background;
 pub use background::{BackgroundFate, Kill, kill};
 mod continuing;
+mod deleting;
+pub use deleting::{
+    BranchChoices, DeletedBranches, ListedBranches, Row, Selected, Stake, delete_selected,
+    list_branches,
+};
 mod launch;
 pub use launch::{Delivery, Launch, Reached, StartFailed};
 mod moving;

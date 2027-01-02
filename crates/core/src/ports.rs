@@ -493,6 +493,18 @@ impl LocalBranch {
     }
 }
 
+/// Where a local branch's commits also are. The first that fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backing {
+    RemoteGone,
+    Merged,
+    /// Nothing was done on it since it was created.
+    New,
+    NeverPushed,
+    Unpushed(NonZeroUsize),
+    Pushed,
+}
+
 /// A repo's branches and which is its trunk, read together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoRefs {
@@ -643,6 +655,12 @@ pub trait Vcs: Send + Sync {
     /// remote ref (work on a detached HEAD).
     fn unreachable_commits(&self, checkout: &model::Checkout) -> Result<usize, CommandError>;
     fn delete_branch(&self, repo: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError>;
+    /// Drops the tracking refs of branches origin no longer has. Does nothing
+    /// without an origin.
+    fn prune(&self, repo: &RepoRoot) -> Result<(), CommandError>;
+    /// The local branches by name, but for the trunk and those checked out in
+    /// any worktree.
+    fn deletable(&self, repo: &RepoRoot) -> Result<Vec<(LocalBranch, Backing)>, CommandError>;
     /// What deleting the directory `repo` is in would lose of it. Commits and
     /// stashes kept in a git directory outside that one aren't lost. Commits
     /// only a remote on this machine has are, since that can go too.

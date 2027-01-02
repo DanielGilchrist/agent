@@ -774,6 +774,20 @@ pub fn planned_removal(
         .expect("not own")
 }
 
+pub fn branches_in<'a>(
+    world: &agent_core::testing::World,
+    branches: impl IntoIterator<Item = (&'a str, agent_core::ports::Backing)>,
+) -> agent_core::ops::BranchChoices {
+    let found = branches.into_iter();
+    let found =
+        found.map(|(name, backing)| (agent_core::testing::local_branch(name, "a1"), backing));
+    *world.vcs.deletable.lock().expect("lock") = found.collect();
+    agent_core::ops::list_branches(world.svc(), world.vcs.root.clone())
+        .expect("lists")
+        .choices
+        .expect("there are some")
+}
+
 /// The agent with no repo `agent` as something goes on from it.
 pub fn before(agent: &str) -> agent_core::predecessor::Predecessor {
     let layout = Layout::new("/w".into()).expect("absolute");

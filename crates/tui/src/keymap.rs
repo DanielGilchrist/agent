@@ -138,6 +138,7 @@ pub struct Situation {
     pub branch_target: BranchTarget,
     /// What `S` has [0] go to.
     pub other_shows: Option<Shows>,
+    pub in_repo: Avail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -572,6 +573,7 @@ impl Situation {
             marked: m.marks().map(|marks| marks.count()),
             branch_target: Self::branch_target(m),
             other_shows: m.other_shows().ok(),
+            in_repo: Avail::of(m.selected().and_then(|(repo, _)| repo.key().root())),
         }
     }
 
@@ -1029,6 +1031,16 @@ pub const BINDINGS: &[Binding] = &[
         "In [3] Branches: switch [0] and ⏎ between the branch and its whole stack, up to where it splits.",
     ),
     Binding::new(
+        &["X"],
+        Ctxs::of(&[Ctx::Changes]),
+        at(8),
+        By(|s| {
+            let in_repo = s.in_repo.then_some("delete branches");
+            in_repo.filter(|_| s.lists_branches())
+        }),
+        "In [3] Branches: delete branches. It lists the repo's local ones, with those that are merged or whose remote is gone selected. Space selects and a selects all or none.",
+    ),
+    Binding::new(
         &["o"],
         Ctxs::of(&[Ctx::Changes, Ctx::Main]),
         RankBy(|s| s.open_url_label().map(|_| 6)),
@@ -1463,7 +1475,7 @@ pub const BINDINGS: &[Binding] = &[
             verb: "remove",
             single: |s| s.can(|a| a.remove).then_some("remove"),
         },
-        "Remove the worktree and the branches the agent created, or the folder of an agent with no repo, with its session, any background session known to be its own and its scratch directory unless they may belong to another agent. It lists each branch and anything that would be lost and asks first.",
+        "Remove the worktree and the branches the agent created, or the folder of an agent with no repo, with its session, any background session known to be its own and its scratch directory unless they may belong to another agent. It lists each branch and anything that would be lost and asks first. In a repo's main checkout it also lists the local branches, and deletes the ones you select.",
     ),
     Binding::new(
         &["M"],
@@ -1728,6 +1740,7 @@ mod tests {
                 within: None,
             },
             other_shows: None,
+            in_repo: Avail::Offered,
         }
     }
 

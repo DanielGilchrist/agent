@@ -1,6 +1,7 @@
 //! Agents marked in [1], which `s`, `r`, `d` and `D` act on together while
 //! any are marked, and what those bulk actions hold while they run.
 
+use agent_core::contents::plural;
 use agent_core::names::SessionName;
 use agent_core::ops::{RemovalPlan, RestartApproval};
 pub use agent_core::several::Several;
@@ -200,7 +201,13 @@ impl Removals {
             })
         };
         if !self.removed.is_empty() {
-            let names = self.removed.iter().map(|(_, called, _)| called.to_string());
+            let names = self
+                .removed
+                .iter()
+                .map(|(_, called, gone)| match gone.branches {
+                    Some(n) => format!("{called} and {}", plural(n, "branch", "branches")),
+                    None => called.to_string(),
+                });
             let staying = self.removed.iter().filter_map(|(_, called, gone)| {
                 let stays = m.sentence(&gone.background.staying()?);
                 Some(match self.removed.len() {

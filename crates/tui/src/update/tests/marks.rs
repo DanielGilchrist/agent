@@ -446,7 +446,7 @@ fn a_removal_lets_go_of_the_agents_terminal_only_when_its_session_goes() {
         crate::fixtures::connect(&mut m, "auth-refresh-2", crate::model::Mode::Nav);
         m.overlay = Overlay::Confirm(Confirm::Remove(crate::model::Proposal::from(plan)));
         let effects = update(&mut m, key(KeyCode::Char('y')));
-        assert!(matches!(effects.as_slice(), [Effect::Job(Job::Remove(_))]));
+        assert!(matches!(effects.as_slice(), [Effect::Job(Job::Remove(..))]));
         assert_eq!(m.pane.session().is_some(), stays);
     }
 }
@@ -487,7 +487,7 @@ fn capital_d_with_marks_confirms_once_and_removes_every_planned_one() {
     let removed: Vec<String> = effects
         .iter()
         .filter_map(|e| match e {
-            Effect::Job(Job::Remove(approved)) => Some(approved.name().to_string()),
+            Effect::Job(Job::Remove(approved, _)) => Some(approved.name().to_string()),
             _ => None,
         })
         .collect();
@@ -495,6 +495,7 @@ fn capital_d_with_marks_confirms_once_and_removes_every_planned_one() {
     for agent in &removed {
         let gone = crate::worker::Gone {
             background: agent_core::ops::BackgroundFate::NoneFound,
+            branches: None,
             warnings: Vec::new(),
         };
         let result = Ok(gone);
@@ -534,13 +535,14 @@ fn confirm_removals(m: &mut Model, world: &World, agents: &[&str]) {
 /// other as the worker does.
 fn discard(m: &mut Model, world: &World) {
     for effect in update(m, key(KeyCode::Char('Y'))) {
-        let Effect::Job(Job::Remove(approved)) = effect else {
+        let Effect::Job(Job::Remove(approved, _)) = effect else {
             panic!("only removals");
         };
         let name = approved.name();
         let result = agent_core::ops::remove(world.svc(), approved)
             .map(|_| crate::worker::Gone {
                 background: agent_core::ops::BackgroundFate::NoneFound,
+                branches: None,
                 warnings: Vec::new(),
             })
             .map_err(|e| crate::cause::Cause::of(&e));
@@ -696,6 +698,7 @@ fn what_a_removal_leaves_says_which_agent_it_is_about_when_several_were_removed(
             };
             let result = Ok(crate::worker::Gone {
                 background,
+                branches: None,
                 warnings,
             });
             let name = name(agent);

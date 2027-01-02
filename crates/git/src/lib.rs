@@ -15,7 +15,7 @@ use agent_core::model::{self, Head, Worktree};
 use agent_core::names::{self, BranchName, NameError, PullRequest, WebLink};
 use agent_core::paths::{AgentWorktree, RepoRoot, Searchable, resolved};
 use agent_core::ports::{
-    Added, Base, BranchAge, BranchLog, BranchPullRequest, BranchState, Change, ChangeKind,
+    Added, Backing, Base, BranchAge, BranchLog, BranchPullRequest, BranchState, Change, ChangeKind,
     CheckState, Checkout, Checks, ChecksRollup, Compared, DiffBase, Edit, Fetch, FileDiff,
     FileState, Forge, HeadSince, Heard, Lines, ListError, LocalBranch, Maturity, Partial,
     PullCheck, PullChecks, PullRequestHead, PullRequestState, RangeFiles, RemoteBranch, RepoRefs,
@@ -53,6 +53,8 @@ const DIFF_TIMEOUT: Duration = Duration::from_secs(20);
 /// How many branches' logs one command is asked for, whose arguments the
 /// system limits.
 const REFLOGS_AT_ONCE: usize = 500;
+
+const PRUNE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A checkout of a large repo can take minutes.
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -1814,6 +1816,52 @@ impl Vcs for Git {
 
     fn delete_branch(&self, repo: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError> {
         process::run(git(repo.path()).args(["branch", "-D", branch.name().as_str()])).map(drop)
+    }
+
+    fn prune(&self, repo: &RepoRoot) -> Result<(), CommandError> {
+        let mut config = git(repo.path());
+        config.args(["config", "--get-all", "remote.origin.fetch"]);
+        let refspecs = process::output(&mut config)?.stdout;
+        let refspecs = String::from_utf8_lossy(&refspecs);
+        let mut into = refspecs.lines().filter_map(|r| Some(r.split_once(':')?.1));
+        // Into any other ref, as in a mirror, it would delete local branches.
+        if refspecs.is_empty() || !into.all(|r| r.starts_with(refs::REMOTES)) {
+            return Ok(());
+        }
+        let mut cmd = git(repo.path());
+        cmd.args(["remote", "prune", "origin"]);
+        let out = process::output_within(&mut cmd, PRUNE_TIMEOUT)?;
+        if !out.status.success() {
+            return Err(process::failed(&cmd, &out));
+        }
+        Ok(())
+    }
+
+    fn deletable(&self, repo: &RepoRoot) -> Result<Vec<(LocalBranch, Backing)>, CommandError> {
+        let dir = repo.path();
+        let trunk = self.trunk(repo)?;
+        let into = match &trunk {
+            Trunk::OnOrigin(default) => Some(origin_ref(default.name())),
+            Trunk::Assumed => {
+                let mut local = refs::local(dir)?.into_iter().map(|(b, _)| b);
+                local
+                    .find(|b| trunk.is(b.name()))
+                    .map(|b| local_ref(b.name()))
+            }
+        };
+        let merged = into.map(|into| refs::merged(dir, &into)).transpose()?;
+        let mut branches = refs::backed(dir, &merged.unwrap_or_default())?;
+        branches.retain(|(branch, _)| !trunk.is(branch.name()));
+        let new = branches.iter().filter(|(_, b)| *b == Backing::New);
+        let new: Vec<String> = new.map(|(b, _)| local_ref(b.name())).collect();
+        let logs = Self::reflogs(dir, &new)?;
+        for (branch, backing) in &mut branches {
+            let log = logs.get(&local_ref(branch.name()));
+            if *backing == Backing::New && !log.is_some_and(|log| reflog::only_created(log)) {
+                *backing = Backing::Merged;
+            }
+        }
+        Ok(branches)
     }
 
     fn created_branches(&self, worktree: &AgentWorktree) -> Result<Vec<LocalBranch>, CommandError> {
