@@ -189,9 +189,10 @@ fn set_foreground(group: Pid) -> nix::Result<()> {
 mod tests {
     use super::*;
     use crate::PATIENCE;
+    use crate::hosted::start;
 
     use nix::sys::signal::kill;
-    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use portable_pty::{PtySize, native_pty_system};
 
     const PROBE: &str = "AGENT_HANDOFF_PROBE";
     const SIGNALLED: i32 = 100;
@@ -223,10 +224,12 @@ mod tests {
         let pty = native_pty_system()
             .openpty(PtySize::default())
             .expect("a pty");
-        let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
-        command.args(["--exact", "handoff::tests::probe", "--nocapture"]);
-        command.env(PROBE, script);
-        let mut probe = pty.slave.spawn_command(command).expect("the probe");
+        let this_test = std::env::current_exe().unwrap();
+        let mut probe = start(&*pty.slave, this_test.as_os_str(), |command| {
+            command.args(["--exact", "handoff::tests::probe", "--nocapture"]);
+            command.env(PROBE, script);
+        })
+        .expect("the probe");
         drop(pty.slave);
         let mut output = pty.master.try_clone_reader().expect("the pty's reader");
         std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));

@@ -1,9 +1,10 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use agent_core::activity::Pid;
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
 
 use crate::TermSize;
 
@@ -28,6 +29,21 @@ pub(crate) fn pty_size(size: TermSize) -> PtySize {
 
 pub(crate) fn to_io(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
+}
+
+/// Held while `portable-pty` builds and starts a command. Both can look the
+/// user up with `getpwuid`, which corrupts musl's heap when two threads call it.
+static STARTING: Mutex<()> = Mutex::new(());
+
+pub(crate) fn start(
+    slave: &dyn SlavePty,
+    program: &OsStr,
+    prepare: impl FnOnce(&mut CommandBuilder),
+) -> io::Result<Box<dyn Child + Send + Sync>> {
+    let _one_at_a_time = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut command = CommandBuilder::new(program);
+    prepare(&mut command);
+    slave.spawn_command(command).map_err(to_io)
 }
 
 pub struct HostedPty(Box<dyn MasterPty + Send>);
@@ -77,14 +93,14 @@ pub struct Hosted {
 
 pub fn spawn_hosted(command: &HostedCommand, size: TermSize) -> io::Result<Hosted> {
     let pair = native_pty_system().openpty(pty_size(size)).map_err(to_io)?;
-    let mut builder = CommandBuilder::new(&command.program);
-    builder.args(&command.args);
-    builder.cwd(&command.cwd);
-    builder.env_clear();
-    for (key, value) in &command.environment {
-        builder.env(key, value);
-    }
-    let child = pair.slave.spawn_command(builder).map_err(to_io)?;
+    let child = start(&*pair.slave, &command.program, |builder| {
+        builder.args(&command.args);
+        builder.cwd(&command.cwd);
+        builder.env_clear();
+        for (key, value) in &command.environment {
+            builder.env(key, value);
+        }
+    })?;
     drop(pair.slave);
     let pid = child
         .process_id()
@@ -98,4 +114,36 @@ pub fn spawn_hosted(command: &HostedCommand, size: TermSize) -> io::Result<Hoste
         writer,
         child: HostedChild { child, pid },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU16;
+    use std::thread;
+
+    /// With no `SHELL` or `HOME` each start looks the user up, and a program
+    /// that doesn't exist ends it there.
+    #[test]
+    fn programs_can_be_started_from_several_threads_at_once() {
+        let command = HostedCommand {
+            program: "/no/such/program".into(),
+            args: Vec::new(),
+            cwd: "/".into(),
+            environment: Vec::new(),
+        };
+        let size = TermSize {
+            rows: NonZeroU16::MIN,
+            cols: NonZeroU16::MIN,
+        };
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        assert!(spawn_hosted(&command, size).is_err());
+                    }
+                });
+            }
+        });
+    }
 }
