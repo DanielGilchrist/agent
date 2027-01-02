@@ -9,6 +9,7 @@ use agent_core::transcript::{
 };
 
 use super::*;
+use crate::harnesses::{Icon, Registered};
 use crate::log::fixtures::{activity_at, before, call_at, done, said_at, story};
 
 fn at(m: &mut Model, agent: &str, size: (u16, u16)) -> SessionName {
@@ -919,10 +920,15 @@ fn mixed_harnesses_render_left_aligned_short_tags_or_icons() {
             .expect("refreshes")
             .snapshot;
     let mut m = crate::fixtures::model("/r");
-    m.harness_tags
-        .insert(claude.clone(), HarnessTag::new(*b"cld"));
-    m.harness_tags
-        .insert(opencode.clone(), HarnessTag::new(*b"opc"));
+    let registered = |icon| {
+        [(&claude, *b"cld"), (&opencode, *b"opc")].map(|(id, tag)| Registered {
+            id: id.clone(),
+            label: id.to_string(),
+            tag: HarnessTag::new(tag),
+            icon,
+        })
+    };
+    m.harnesses.register(registered(Icon::Missing));
     crate::update::update(
         &mut m,
         crate::worker::Msg::Snapshot(Ok((snapshot, Vec::new()))),
@@ -943,8 +949,7 @@ fn mixed_harnesses_render_left_aligned_short_tags_or_icons() {
         "short tags sit on the left side when wide, got col {cld_col}:\n{alpha_line}"
     );
 
-    m.harness_icons.insert(claude);
-    m.harness_icons.insert(opencode);
+    m.harnesses.register(registered(Icon::Shown));
     let view = laid(&mut m, (160, 30));
     let rows = texts(&view.list.lines);
     let alpha_line = rows.iter().find(|l| l.contains("alpha")).expect("alpha");
@@ -2841,7 +2846,7 @@ fn o_opens_the_stacks_page_only_while_it_shows_and_the_forge_has_one() {
 fn the_checks_of_every_branch_in_the_stack_are_read_for_its_page() {
     let mut m = on_branches("forecast-cache", &SPLIT, &[]);
     press(&mut m, KeyCode::Char('S'));
-    m.pull_checks.clear();
+    m.pull_checks = crate::pull_checks::PullChecksReads::default();
     let mut asked = Vec::new();
     for _ in 0..3 {
         let rested = m.clock.after(crate::document::REST);

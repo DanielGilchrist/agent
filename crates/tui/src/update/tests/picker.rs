@@ -197,7 +197,7 @@ fn a_box_with_another_text_stays_when_the_folder_was_added() {
 #[test]
 fn no_repo_is_known_to_be_missing_until_the_catalogue_was_read() {
     let mut m = fleet(0);
-    m.catalogued = None;
+    m.catalogue = crate::catalogue::Catalogue::default();
     assert!(!m.no_repo_known());
     let (searched, warnings) = (Vec::new(), Vec::new());
     update(&mut m, Msg::Catalogue { searched, warnings });

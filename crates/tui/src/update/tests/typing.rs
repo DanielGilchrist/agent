@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::fixtures::fleet_doing;
+use crate::harnesses::Registered;
 use crate::model::{HarnessPicker, SwitchStep};
 use agent_core::names::HarnessId;
 
@@ -45,10 +46,10 @@ fn press_ctrl(m: &mut Model, c: char) {
 fn opened(at: In) -> Model {
     let mut m = fleet_doing(8, &[("stats", Some("pull stats"))]);
     let id = |id: &str| id.parse::<HarnessId>().expect("an id");
-    m.harness = id("claude");
-    m.harnesses = ["claude", "agy", "grok"]
-        .map(|harness| (id(harness), harness.into()))
-        .into();
+    m.harnesses.set_default(id("claude"));
+    m.harnesses.register(
+        ["claude", "agy", "grok"].map(|harness| Registered::named(id(harness), harness.into())),
+    );
     m.set_cursor(Cursor::Entry(name("stats")));
     let keys: &[KeyCode] = match at {
         In::Switcher => &[KeyCode::Char(' ')],

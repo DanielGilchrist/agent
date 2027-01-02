@@ -726,7 +726,7 @@ fn pane_title(m: &Model, width: usize) -> (Vec<Span<'static>>, Vec<Span<'static>
         && let Some(id) = entry.and_then(Entry::harness)
     {
         title.push(Span::styled(
-            format!(" · {}", m.harness_label_of(id)),
+            format!(" · {}", m.harnesses.label_of(id)),
             dim(),
         ));
     }
@@ -918,7 +918,7 @@ fn draw_terminal(frame: &mut Frame<'_>, m: &Model, area: Rect) {
             Reach::Other {
                 enter: Enter::Start(_),
                 ..
-            } => action("⏎", format!("start {} here", m.harness_label())),
+            } => action("⏎", format!("start {} here", m.harnesses.default_label())),
             Reach::Other {
                 enter: Enter::Refused(why),
                 ..
@@ -1421,7 +1421,7 @@ fn draw_switcher(
     let snapshot = m.snapshot()?;
     let query = &switcher.query;
     let width = usize::from(centred(frame, 60, 5).width).saturating_sub(QUERY_ROW_INSET);
-    let show_icons = m.harness_mix() == crate::model::HarnessMix::Mixed && m.uses_harness_icons();
+    let show_icons = m.harness_mix() == crate::model::HarnessMix::Mixed && m.harnesses.uses_icons();
     let rows = switcher::rows(m, switcher);
     let verb = query.pick(&rows).and_then(|row| row.verb(m));
     let chosen = verb.map(|verb| (query.index(rows.len()), verb));
@@ -1438,7 +1438,7 @@ fn draw_switcher(
                     .then(|| {
                         entry
                             .harness()
-                            .filter(|id| m.has_icon(id))
+                            .filter(|id| m.harnesses.has_icon(id))
                             .map(|id| (id.clone(), icon_tone(&status)))
                     })
                     .flatten();
@@ -1821,12 +1821,7 @@ fn draw_new(frame: &mut Frame<'_>, m: &Model, form: &NewAgent) {
     let fit = usize::from(frame.area().height.saturating_sub(MARGIN_ROWS + 2));
     let mut lines = Vec::new();
 
-    let active_harness = form
-        .harness
-        .chosen()
-        .or_else(|| m.active_default_harness())
-        .unwrap_or(&m.harness);
-    let harness_label = m.harness_label_of(active_harness);
+    let harness_label = m.harnesses.label_of(m.harnesses.of_form(form));
     let task_rows = TASK_ROWS.min(usize::from(frame.area().height.saturating_sub(14)).max(1));
     lines.extend(task_lines(
         form,
@@ -1897,8 +1892,8 @@ fn harness_section_lines(
     inner: usize,
     room: usize,
 ) -> Vec<Line<'static>> {
-    if !m.has_harness_picker() {
-        return if matches!(m.detected_harnesses, crate::model::DetectedHarnesses::None) {
+    if !m.harnesses.has_picker() {
+        return if m.harnesses.active_default().is_none() {
             vec![
                 Line::raw(""),
                 Line::from(vec![
@@ -1912,8 +1907,10 @@ fn harness_section_lines(
     }
     let mut lines = vec![Line::raw(""), harness_line(m, form, fields, inner)];
     if fields.focus == Some(Field::Harness) {
-        let rows = m.harness_rows(&form.harness);
-        let can_default = rows.highlighted().is_some_and(|id| id != &m.harness);
+        let rows = m.harnesses.rows(&form.harness);
+        let can_default = rows
+            .highlighted()
+            .is_some_and(|id| id != m.harnesses.default_id());
         let reserve = usize::from(can_default);
         let most = folders::MOST_ROWS.min(room.saturating_sub(lines.len() + reserve));
         let listed = folders::choices(
@@ -1922,7 +1919,7 @@ fn harness_section_lines(
             inner.saturating_sub(8),
             most,
             |(id, label)| {
-                let detail = (id == &m.harness).then(|| "default".to_owned());
+                let detail = (id == m.harnesses.default_id()).then(|| "default".to_owned());
                 (format!("{label} ({id})"), detail)
             },
         );
@@ -1948,6 +1945,7 @@ fn sets_default(m: &Model, columns: usize) -> Line<'static> {
 fn harness_line(m: &Model, form: &NewAgent, fields: &Fields, inner: usize) -> Line<'static> {
     let mut left = vec![fields.label(Field::Harness, "harness")];
     let typing = fields.focus == Some(Field::Harness);
+    let label = m.harnesses.label_of(m.harnesses.of_form(form));
     let right = if typing {
         vec![Span::styled("type to filter", dim())]
     } else {
@@ -1956,18 +1954,16 @@ fn harness_line(m: &Model, form: &NewAgent, fields: &Fields, inner: usize) -> Li
     if typing {
         left.push(Span::raw(form.harness.text().to_owned()));
         left.push(fields.cursor(Field::Harness));
-        if form.harness.text().is_empty()
-            && let Some(id) = form.harness.chosen().or_else(|| m.active_default_harness())
-        {
-            left.push(Span::styled(format!(" {}", m.harness_label_of(id)), dim()));
+        if form.harness.text().is_empty() {
+            left.push(Span::styled(format!(" {label}"), dim()));
         }
-    } else if let Some(id) = form.harness.chosen().or_else(|| m.active_default_harness()) {
-        left.push(Span::raw(m.harness_label_of(id).to_owned()));
-        if m.default_harness_status() == crate::model::DefaultHarness::Missing
+    } else {
+        left.push(Span::raw(label.to_owned()));
+        if m.harnesses.default_status() == crate::harnesses::DefaultHarness::Missing
             && form.harness.chosen().is_none()
         {
             left.push(Span::styled(
-                format!("  ({} not installed)", m.harness_label()),
+                format!("  ({} not installed)", m.harnesses.default_label()),
                 warning(),
             ));
         }
@@ -2050,7 +2046,7 @@ fn draw_choose_model(
     let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
     let area = centred(frame, width, height);
     clear_around(frame, area);
-    let title = format!("Switch to {}", m.harness_label_of(target));
+    let title = format!("Switch to {}", m.harnesses.label_of(target));
     let mut keys = vec![("⏎", "switch")];
     if can_toggle_mode {
         keys.push(("Tab", "mode"));
@@ -2080,7 +2076,7 @@ fn draw_harness_picker(
             ..
         } => return draw_choose_model(frame, m, target, model.as_str(), picker),
     };
-    let rows = m.harness_rows(field);
+    let rows = m.harnesses.rows(field);
     let width = 52.min(frame.area().width.saturating_sub(4));
     let inner = usize::from(width).saturating_sub(4);
     let max_rows = usize::from(frame.area().height.saturating_sub(7)).clamp(1, folders::MOST_ROWS);
@@ -2089,15 +2085,17 @@ fn draw_harness_picker(
         Span::raw(field.text().to_owned()),
         Span::styled("█", dim()),
     ])];
-    let has_icons = m.uses_harness_icons();
+    let has_icons = m.harnesses.uses_icons();
     let listed = folders::choices(&rows.rows, rows.at, inner, max_rows, |(id, label)| {
         let detail = match picker {
-            HarnessPicker::NewNoRepo(_) => (id == &m.harness).then(|| "default".to_owned()),
+            HarnessPicker::NewNoRepo(_) => {
+                (id == m.harnesses.default_id()).then(|| "default".to_owned())
+            }
             HarnessPicker::SwitchAgent { current, .. } => {
                 if current.as_ref() == Some(id) {
                     Some("current".to_owned())
                 } else {
-                    (id == &m.harness).then(|| "default".to_owned())
+                    (id == m.harnesses.default_id()).then(|| "default".to_owned())
                 }
             }
         };
@@ -2117,7 +2115,9 @@ fn draw_harness_picker(
     if let Some(line) = context_line {
         lines.push(line);
     }
-    let can_default = rows.highlighted().is_some_and(|id| id != &m.harness);
+    let can_default = rows
+        .highlighted()
+        .is_some_and(|id| id != m.harnesses.default_id());
     if can_default {
         lines.push(sets_default(m, inner));
     }
@@ -2149,7 +2149,7 @@ fn draw_harness_picker(
             if row >= inside.bottom() {
                 break;
             }
-            if m.has_icon(id) {
+            if m.harnesses.has_icon(id) {
                 icons.push(crate::icons::IconPlacement {
                     col: inside.x + 1,
                     row,
@@ -2223,7 +2223,10 @@ fn name_line(
                     NameSource::Made => "already made".to_string(),
                     NameSource::Branch => "from the branch".to_string(),
                     NameSource::Model => {
-                        format!("named by {}", m.harness_label_of(m.form_harness(form)))
+                        format!(
+                            "named by {}",
+                            m.harnesses.label_of(m.harnesses.of_form(form))
+                        )
                     }
                 };
                 source.push(Span::styled(from, dim()));
@@ -2242,7 +2245,7 @@ fn name_line(
                 format!(
                     "{} asking {}",
                     spinner(m.clock.wall()),
-                    m.harness_label_of(m.form_harness(form))
+                    m.harnesses.label_of(m.harnesses.of_form(form))
                 ),
                 dim(),
             )];
@@ -2590,9 +2593,9 @@ fn repo_line(
 }
 
 fn harness_form_keys<'a>(m: &Model, form: &'a NewAgent, derived: &Derived) -> Vec<Hint<'a>> {
-    let rows = m.harness_rows(&form.harness);
+    let rows = m.harnesses.rows(&form.harness);
     let can_complete = !form.harness.text().is_empty() && rows.at.is_some();
-    let no_harness = matches!(m.detected_harnesses, crate::model::DetectedHarnesses::None);
+    let no_harness = m.harnesses.active_default().is_none();
     let enter = match &derived.submission {
         _ if no_harness => None,
         Submission::Ready(launch) => Some(launch.verb()),
@@ -2607,7 +2610,10 @@ fn harness_form_keys<'a>(m: &Model, form: &'a NewAgent, derived: &Derived) -> Ve
         ranked("Tab", "next", 4)
     });
     keys.extend(folders::choose(rows.rows.len(), rows.at).map(|(k, d)| ranked(k, d, 8)));
-    if rows.highlighted().is_some_and(|id| id != &m.harness) {
+    if rows
+        .highlighted()
+        .is_some_and(|id| id != m.harnesses.default_id())
+    {
         keys.push(ranked("⌃D", "default", 6));
     }
     keys.push(ranked(
@@ -2647,7 +2653,7 @@ fn form_keys<'a>(m: &Model, form: &'a NewAgent, derived: &Derived, room: usize) 
     let mut hints: Vec<Hint<'_>> = if form.focus == Field::Harness {
         harness_form_keys(m, form, derived)
     } else {
-        let no_harness = matches!(m.detected_harnesses, crate::model::DetectedHarnesses::None);
+        let no_harness = m.harnesses.active_default().is_none();
         let enter = match &derived.submission {
             _ if no_harness => None,
             Submission::Ready(launch) => Some(launch.verb()),
@@ -2990,7 +2996,7 @@ fn restart_card(m: &Model, ask: &RestartAsk, now: SystemTime) -> Card {
 }
 
 fn switch_card(m: &Model, ask: &SwitchAsk, now: SystemTime) -> Card {
-    let harness = m.harness_label_of(ask.switch().harness());
+    let harness = m.harnesses.label_of(ask.switch().harness());
     let interruption = Interruption {
         key: match ask {
             SwitchAsk::Stops(..) => "y",
@@ -4022,16 +4028,16 @@ fn draw_errand(frame: &mut Frame<'_>, m: &Model) {
         (says("Starting one-off…"), hints(&[("Esc", "close")]))
     } else {
         let start = (!text.is_blank()).then_some(("⏎", "start"));
-        let switch = m.has_harness_picker().then_some(("Tab", "harness"));
+        let switch = m.harnesses.has_picker().then_some(("Tab", "harness"));
         let rest = [("alt-⏎", "newline"), ("⌃E", "edit"), ("Esc", "close")];
         let keys: Vec<_> = start.into_iter().chain(switch).chain(rest).collect();
-        let title = if m.has_harness_picker()
-            && let Some(id) = m.errand_harness()
+        let title = if m.harnesses.has_picker()
+            && let Some(id) = m.harnesses.of_errand(&m.errand)
         {
             std::borrow::Cow::Owned(format!(
                 "{} · {}",
                 says("New one-off"),
-                m.harness_label_of(id)
+                m.harnesses.label_of(id)
             ))
         } else {
             says("New one-off")

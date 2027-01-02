@@ -1,5 +1,6 @@
 use super::*;
 use crate::fixtures::{fleet, in_nvim, switch_approval};
+use crate::harnesses::Registered;
 use crate::model::{AgentStatus, Planning, StatusKind, SwitchAsk};
 use agent_core::activity::Busy;
 use agent_core::names::HarnessId;
@@ -13,8 +14,11 @@ fn choosing_a_model() -> Model {
     let mut m = fleet(10);
     let claude: HarnessId = "claude".parse().expect("id");
     let agy: HarnessId = "agy".parse().expect("id");
-    m.harness = claude.clone();
-    m.harnesses = vec![(claude, "Claude".into()), (agy, "agy".into())];
+    m.harnesses.set_default(claude.clone());
+    m.harnesses.register(vec![
+        Registered::named(claude, "Claude".into()),
+        Registered::named(agy, "agy".into()),
+    ]);
     m.set_cursor(Cursor::Entry(name(AGENT)));
     m.activities
         .get_or_insert_default()

@@ -1,7 +1,10 @@
+mod bell;
 mod branches;
+mod catalogue;
 mod cause;
 mod document;
 mod folders;
+mod harnesses;
 mod hint;
 mod icons;
 mod in_flight;
@@ -15,6 +18,7 @@ mod output;
 mod palette;
 mod picker;
 pub mod probe;
+mod pull_checks;
 mod pulls;
 mod review;
 mod switcher;
@@ -65,6 +69,7 @@ use keyspec::{Keyboard, Sendable};
 use ratatui::DefaultTerminal;
 use ratatui::layout::Rect;
 
+use harnesses::{Icon, Registered};
 use model::{Connection, Mode, Model, Moment, Pane, StatusKind, TerminalFocus, Ticket, Watch};
 use palette::{Colours, Palette};
 use update::{Background, Document, Effect, Open};
@@ -871,29 +876,16 @@ fn init_model(
     graphics: icons::Graphics,
     keys: Keyboard,
 ) -> Result<()> {
-    m.harnesses = rt
-        .backend
-        .harnesses
-        .all()
-        .into_iter()
-        .map(|h| (h.id().clone(), h.label().to_owned()))
-        .collect();
-    m.harness_tags = rt
-        .backend
-        .harnesses
-        .all()
-        .into_iter()
-        .map(|h| (h.id().clone(), h.tag()))
-        .collect();
-    if graphics.supported() {
-        m.harness_icons = rt
-            .backend
-            .harnesses
-            .all()
-            .into_iter()
-            .filter_map(|h| h.icon().map(|_| h.id().clone()))
-            .collect();
-    }
+    let all = rt.backend.harnesses.all().into_iter();
+    m.harnesses.register(all.map(|harness| Registered {
+        id: harness.id().clone(),
+        label: harness.label().to_owned(),
+        tag: harness.tag(),
+        icon: match harness.icon() {
+            Some(_) if graphics.supported() => Icon::Shown,
+            Some(_) | None => Icon::Missing,
+        },
+    }));
     m.follow = rt
         .backend
         .store
@@ -960,7 +952,7 @@ fn event_loop(
     );
     init_model(&rt, &mut m, options.config, palette, graphics, keys)?;
     let detect_ticket = m.ticket();
-    m.harnesses_ticket = Some(detect_ticket);
+    m.harnesses.detecting(detect_ticket);
     rt.apply(
         &mut m,
         terminal,

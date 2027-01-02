@@ -118,7 +118,7 @@ impl MoveBox {
 
     fn matches(&self, m: &Model) -> Vec<To> {
         let typed = self.text.as_str().trim();
-        let repos = |query| repo_matches(m.snapshot(), m.catalogue(), query).into_iter();
+        let repos = |query| repo_matches(m.snapshot(), m.catalogue.searched(), query).into_iter();
         let to = self.destination(m).ok();
         let there = repos("").find(|repo| Some(repo.path()) == to.as_deref());
         let new = to.filter(|_| !typed.ends_with('/')).map(To::NewRepo);

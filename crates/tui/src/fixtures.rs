@@ -682,7 +682,7 @@ pub fn fleet_with(
     let mut m = model("/elsewhere");
     m.view = crate::model::View::Focus;
     update(&mut m, Msg::Snapshot(Ok((snapshot, Vec::new()))));
-    m.catalogued = Some(Vec::new());
+    m.catalogue.replace(Vec::new(), Vec::new());
     m.config_path = "/config/config.toml".into();
     m.activities = Some(activities);
     for (name, facts) in facts_of {
@@ -729,7 +729,8 @@ pub fn exited_one_off(agent: &str, about: OneOff) -> Model {
 }
 
 pub fn catalogued(m: &mut Model, repos: impl IntoIterator<Item = RepoRoot>) {
-    m.catalogued = Some(vec![searched("/found", repos)]);
+    m.catalogue
+        .replace(vec![searched("/found", repos)], Vec::new());
 }
 
 pub fn searched(dir: &str, repos: impl IntoIterator<Item = RepoRoot>) -> Searched {
@@ -1283,9 +1284,9 @@ pub fn read_checks(
     found: agent_core::pulls::PullChecks,
 ) {
     let (_, listed) = m.pulls.find(pr).expect("listed");
-    let ask = crate::model::ListedAs::of(listed);
+    let ask = crate::pull_checks::ListedAs::of(listed);
     let at = m.clock.mono();
-    let load = crate::model::ChecksLoad::Read { at, ask, found };
+    let load = crate::pull_checks::ChecksLoad::Read { at, ask, found };
     m.pull_checks.insert(pr.clone(), load);
 }
 

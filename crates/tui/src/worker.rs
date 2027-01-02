@@ -42,11 +42,11 @@ use crate::cause::Cause;
 use crate::document::{DiffOf, Doc, Key, assemble};
 use crate::folders::{self, FolderRead, NoFolders};
 use crate::model::{
-    CheckoutNaming, Company, Finish, Found, Inspected, Launchable, ListedAs, Look, Need,
-    PromptEdit, RepoChoice, Stacking, Ticket, Tips, starting,
+    CheckoutNaming, Company, Finish, Found, Inspected, Launchable, Look, Need, PromptEdit,
+    RepoChoice, Stacking, Ticket, Tips, starting,
 };
+use crate::pull_checks::{self, ListedAs};
 use crate::switcher::PullAsk;
-use crate::update::CHECKS_AT_ONCE;
 
 /// How much of a failed action's stderr is read for its last line.
 const STDERR_TAIL: u64 = 64 * 1024;
@@ -1341,7 +1341,7 @@ fn spawn_pull_checks_readers(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<
     spawn_readers(
         backend,
         msgs,
-        CHECKS_AT_ONCE,
+        pull_checks::AT_ONCE,
         |backend, pr, (repo, listed)| {
             let result = backend
                 .forge
@@ -2691,7 +2691,7 @@ mod tests {
         assert!(host.created.lock().expect("lock").is_empty());
 
         let mut m = crate::fixtures::fleet(0);
-        m.harness = making(&backend).harness;
+        m.harnesses.set_default(making(&backend).harness);
         crate::update::update(&mut m, listed);
         m.set_cursor(crate::model::Cursor::Entry(at.name()));
         assert_eq!(m.called(&at.name()).to_string(), "pull stats");

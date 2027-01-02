@@ -465,7 +465,7 @@ fn the_agent_this_runs_in_is_refused_only_on_the_row_of_a_new_repo() {
     for size in SIZES {
         let listed = {
             let m = crate::fixtures::fleet(8);
-            let repos = crate::model::repo_matches(m.snapshot(), m.catalogue(), "");
+            let repos = crate::model::repo_matches(m.snapshot(), m.catalogue.searched(), "");
             repos[0].path().display().to_string()
         };
         let shown = |typed: &str| {

@@ -26,7 +26,7 @@ use agent_core::ops::{
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::Listing;
-use agent_core::pulls::{CheckState, Heard, PullChecks, Unlisted};
+use agent_core::pulls::{Heard, PullChecks, Unlisted};
 use agent_core::revision::{Commit, DiffRange};
 use agent_core::sessions::{ClientId, Observation};
 use agent_core::several::Several;
@@ -38,6 +38,7 @@ use crossterm::event::{
 };
 use ratatui::layout::Position;
 
+use crate::bell::Ring;
 use crate::branches::{BranchRow, Unbased, Work};
 use crate::cause::Cause;
 use crate::document::{DiffKey, Doc, Documents, FolderKey, Hover, Key};
@@ -47,16 +48,16 @@ use crate::keymap::{CursorKey, Situation};
 use crate::log::{EntryKey, Nav};
 use crate::model::{
     ActivityRow, Answer, Areas, Arrival, Blocked, ChangesAt, ChangesDrill, ChangesList, ChangesTab,
-    CheckHealth, Checked, ChecksLoad, CommentDraft, Company, Confirm, Cursor, DirCheck, Direction,
-    Drawn, Edge, Enter, Entering, Errand, Field, FirstField, FirstLine, Focus, Fold, Follow,
-    FormKind, HarnessPicker, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing,
-    Launchable, Listed, ListedAs, LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState,
-    Need, NewAgent, Overlay, Pane, Panel, Peek, Phase, Planning, PromptEdit, Reach, Recipient,
-    RefsLoad, RefsNews, Reply, ReplyTo, RepoInput, RepoRows, Screen, Stacking, StatusKind,
-    Submission, SwitchStep, TerminalFocus, Ticket, Tips, Unreachable, View, WARNING_TTL, Watch,
-    WatchView, WorkRoom, Written, elsewhere_banner, fuzzy_match, match_rank, repo_matches,
-    unlisted,
+    CheckHealth, Checked, CommentDraft, Company, Confirm, Cursor, DirCheck, Direction, Drawn, Edge,
+    Enter, Entering, Errand, Field, FirstField, FirstLine, Focus, Fold, Follow, FormKind,
+    HarnessPicker, HeadLookup, HelpState, INFO_TTL, Inspected, Inspection, Landing, Launchable,
+    Listed, LogKey, Look, Mention, Missing, Mode, Model, Moment, NamingState, Need, NewAgent,
+    Overlay, Pane, Panel, Peek, Phase, Planning, PromptEdit, Reach, Receipt, Recipient, RefsLoad,
+    RefsNews, Reply, ReplyTo, RepoInput, RepoRows, Screen, Stacking, StatusKind, Submission,
+    SwitchStep, TerminalFocus, Ticket, Tips, Unreachable, View, WARNING_TTL, Watch, WatchView,
+    WorkRoom, Written, elsewhere_banner, fuzzy_match, match_rank, repo_matches, unlisted,
 };
+use crate::pull_checks::ListedAs;
 pub(crate) use marks::{Untypeable, untypeable};
 
 use crate::picker::{Adding, At, Is, RepoPicker, count_of};
@@ -84,8 +85,6 @@ mod switching;
 /// How long the pane shows a finished agent, terminal focused, before it
 /// counts as seen.
 const SEEN_AFTER: Duration = Duration::from_secs(3);
-/// At most one bell this often.
-const BELL_EVERY: Duration = Duration::from_secs(10);
 /// An activity this long rings when it finishes. Shorter ones you were probably
 /// watching.
 const LONG_TURN: Duration = Duration::from_secs(30);
@@ -324,7 +323,11 @@ fn choose_first_match(m: &mut Model) {
             picks(m, picker).iter().find_map(Pick::repo).cloned()
         }
         Overlay::New(form) if m.derive(form).repo_input == RepoInput::Search(None) => {
-            let matches = repo_matches(m.snapshot(), m.catalogue(), form.repo.text().trim());
+            let matches = repo_matches(
+                m.snapshot(),
+                m.catalogue.searched(),
+                form.repo.text().trim(),
+            );
             matches.into_iter().next()
         }
         _ => None,
@@ -915,7 +918,7 @@ fn on_snapshot(m: &mut Model, snapshot: Snapshot, warnings: Vec<String>) {
             .collect();
         m.pulls.retain(&roots);
         m.repo_refs.retain(|r, _| roots.contains(r));
-        m.pull_checks.retain(|pr, _| {
+        m.pull_checks.retain(|pr| {
             m.pulls
                 .find(pr)
                 .is_some_and(|(_, found)| found.state.is_open())
@@ -932,11 +935,10 @@ fn on_snapshot(m: &mut Model, snapshot: Snapshot, warnings: Vec<String>) {
 }
 
 fn on_catalogue(m: &mut Model, searched: Vec<Searched>, warnings: Vec<String>) -> Vec<Effect> {
-    m.catalogued = Some(searched);
-    if !warnings.is_empty() && warnings != m.catalogue_warnings {
-        m.error(first_warning(&warnings, ""));
+    let news = m.catalogue.replace(searched, warnings);
+    if let Some(line) = news.map(|warnings| first_warning(warnings, "")) {
+        m.error(line);
     }
-    m.catalogue_warnings = warnings;
     Vec::new()
 }
 
@@ -1032,12 +1034,10 @@ fn ask_for_name(m: &mut Model) -> Option<Effect> {
     let prompt = text.parse::<agent_core::names::Prompt>().ok()?;
     form.naming.state = NamingState::Asking;
     let edit = form.naming.edit;
-    let chosen = form.harness.chosen().cloned();
+    let harness = m.harnesses.of_form(form).clone();
     Some(Effect::SuggestName {
         prompt,
-        harness: chosen
-            .or_else(|| m.active_default_harness().cloned())
-            .unwrap_or_else(|| m.harness.clone()),
+        harness,
         edit,
     })
 }
@@ -1222,7 +1222,7 @@ fn tick_effects(m: &mut Model) -> Vec<Effect> {
     effects.extend(request_pull_checks(m));
     effects.extend(request_range_changes(m));
     effects.extend(request_branch_log(m));
-    effects.extend(bell(m));
+    effects.extend(m.bell.take_due(m.clock.mono()).map(|Ring| Effect::Bell));
     effects.extend(recheck_elsewhere_when_due(m));
     effects.extend(look(m, SEEN_AFTER).map(Effect::Job));
     effects.extend(preview(m));
@@ -1295,7 +1295,7 @@ fn start_at(
     m.info(format!("{doing} {}", m.called(name).ongoing()));
     vec![Effect::Job(Job::Start {
         at,
-        harness: m.harness.clone(),
+        harness: m.harnesses.default_id().clone(),
         ticket,
     })]
 }
@@ -1903,8 +1903,7 @@ fn report(m: &mut Model, outcome: Outcome) {
 /// and move the cursor off an agent that's gone.
 fn on_activities(m: &mut Model, activities: HashMap<SessionName, Activity>) -> Vec<Effect> {
     if newly_waiting(m, &activities) {
-        let allowed = m.last_bell.map_or(m.clock.mono(), |at| at + BELL_EVERY);
-        m.bell_due = Some(m.bell_due.map_or(allowed, |due| due.min(allowed)));
+        m.bell.queue(m.clock.mono());
     }
     note_baselines(m, &activities);
     m.activities = Some(activities);
@@ -2257,14 +2256,6 @@ fn inspect(m: &mut Model) -> Vec<Effect> {
 pub fn terminal_returned(m: &mut Model) {
     m.suspect_unreported_changes();
     m.schedule_preview();
-}
-
-/// Rings the queued bell once the rate limit allows.
-fn bell(m: &mut Model) -> Option<Effect> {
-    m.bell_due.filter(|due| m.clock.mono() >= *due)?;
-    m.bell_due = None;
-    m.last_bell = Some(m.clock.mono());
-    Some(Effect::Bell)
 }
 
 /// Whether an agent newly needs the user: asking, failed, or finished a
@@ -4306,7 +4297,12 @@ impl Pick {
     fn of(m: &Model, root: &RepoRoot) -> Self {
         let key = RepoKey::Root(root.clone());
         let listed = m.snapshot().is_some_and(|s| s.repo(&key).is_some());
-        let known = || m.catalogue().iter().any(|from| from.repos().contains(root));
+        let known = || {
+            m.catalogue
+                .searched()
+                .iter()
+                .any(|from| from.repos().contains(root))
+        };
         let pick = match listed {
             true => Self::Listed,
             false if known() => Self::Known,
@@ -4392,16 +4388,20 @@ fn picks_by_folder(m: &Model) -> Vec<PickGroup> {
         let picks = Several::of(new.map(|repo| Pick::of(m, repo)))?;
         Some(PickGroup { from, picks })
     };
-    let folders = m.catalogue().iter().filter_map(|searched| match searched {
-        Searched::Folder(folder) => {
-            let from = PickedFrom::Folder {
-                dir: folder.dir().into(),
-                real: folder.real().into(),
-            };
-            group(Some(from), folder.repos())
-        }
-        Searched::Repo(_) => None,
-    });
+    let folders = m
+        .catalogue
+        .searched()
+        .iter()
+        .filter_map(|searched| match searched {
+            Searched::Folder(folder) => {
+                let from = PickedFrom::Folder {
+                    dir: folder.dir().into(),
+                    real: folder.real().into(),
+                };
+                group(Some(from), folder.repos())
+            }
+            Searched::Repo(_) => None,
+        });
     let mut groups: Vec<_> = folders.collect();
     let rest = (!groups.is_empty()).then_some(PickedFrom::Elsewhere);
     groups.extend(group(rest, &m.known_repos()));
@@ -4427,7 +4427,7 @@ fn picks_named(m: &Model, query: &str) -> Vec<Pick> {
         })
         .unwrap_or_default();
     listed.sort_by_key(|(rank, _)| *rank);
-    let mut found: Vec<(u8, Pick)> = unlisted(m.snapshot(), m.catalogue())
+    let mut found: Vec<(u8, Pick)> = unlisted(m.snapshot(), m.catalogue.searched())
         .filter(|root| fuzzy_match(query, &root.name()).is_some())
         .map(|root| {
             (
@@ -4531,12 +4531,10 @@ fn on_harnesses_detected(
     ticket: Ticket,
     installed: Vec<agent_core::names::HarnessId>,
 ) -> Vec<Effect> {
-    if m.harnesses_ticket != Some(ticket) {
+    if m.harnesses.detected(ticket, installed) == Receipt::Stale {
         return Vec::new();
     }
-    m.harnesses_ticket = None;
-    m.detected_harnesses = crate::model::DetectedHarnesses::from_installed(installed);
-    if !m.has_harness_picker() {
+    if !m.harnesses.has_picker() {
         match &mut m.overlay {
             Overlay::New(form) if form.focus == Field::Harness => form.focus = Field::Task,
             Overlay::HarnessPicker(picker) => m.overlay = behind(picker),
@@ -4557,15 +4555,14 @@ fn on_default_harness_set(
         Cause,
     >,
 ) -> Vec<Effect> {
-    if m.default_harness_ticket != Some(ticket) {
+    let id = result.as_ref().ok().map(|(id, _)| id.clone());
+    if m.harnesses.saved(ticket, id) == Receipt::Stale {
         return Vec::new();
     }
-    m.default_harness_ticket = None;
     match result {
         Ok((id, saved)) => {
-            let label = m.harness_label_of(&id).to_owned();
+            let label = m.harnesses.label_of(&id).to_owned();
             let where_ = crate::view::display_path(&m.config_path, m.home.as_deref());
-            m.set_harness(id);
             match saved {
                 agent_core::config::SavedHarness::Changed => {
                     m.info(format!("default harness set to {label} in {where_}"));
@@ -4616,7 +4613,7 @@ fn toggle_switch_mode(picker: &mut HarnessPicker) {
 }
 
 fn open_switch_harness(m: &mut Model) -> Vec<Effect> {
-    if m.marks().is_some() || !m.has_harness_picker() {
+    if m.marks().is_some() || !m.harnesses.has_picker() {
         return Vec::new();
     }
     let Some((_, Some(entry))) = m.selected() else {
@@ -4710,7 +4707,7 @@ fn confirm_harness(m: &mut Model, mut picker: HarnessPicker, id: HarnessId) {
             m.overlay = Overlay::Talk(Recipient::NoRepo);
         }
         HarnessPicker::SwitchAgent { at, current, .. } if current.as_ref() == Some(&id) => {
-            let label = m.harness_label_of(&id);
+            let label = m.harnesses.label_of(&id);
             m.info(format!("{} already uses {label}", m.called(&at.name())));
         }
         HarnessPicker::SwitchAgent { step, .. } => {
@@ -4725,11 +4722,11 @@ fn confirm_harness(m: &mut Model, mut picker: HarnessPicker, id: HarnessId) {
 
 /// Nothing when `id` is the default already.
 fn set_default_harness(m: &mut Model, id: Option<HarnessId>) -> Vec<Effect> {
-    let Some(id) = id.filter(|id| *id != m.harness) else {
+    let Some(id) = id.filter(|id| id != m.harnesses.default_id()) else {
         return Vec::new();
     };
     let ticket = m.ticket();
-    m.default_harness_ticket = Some(ticket);
+    m.harnesses.saving(ticket);
     vec![Effect::Job(Job::SetDefaultHarness {
         id,
         home: m.home.clone(),
@@ -4754,7 +4751,7 @@ fn on_harness_picker_key(m: &mut Model, mut picker: HarnessPicker, key: &KeyEven
         }
         KeyCode::Esc => *field = Choice::default(),
         KeyCode::Tab => toggle_switch_mode(&mut picker),
-        KeyCode::Enter => match m.highlighted_harness(field) {
+        KeyCode::Enter => match m.harnesses.highlighted(field) {
             Some(id) => {
                 confirm_harness(m, picker, id);
                 return effects;
@@ -4762,12 +4759,12 @@ fn on_harness_picker_key(m: &mut Model, mut picker: HarnessPicker, key: &KeyEven
             None => m.info("no harness matches"),
         },
         _ if ctrl(key, 'd') => {
-            let id = m.highlighted_harness(field);
+            let id = m.harnesses.highlighted(field);
             effects = set_default_harness(m, id);
         }
         _ => match choosing(key) {
             Some(by) => {
-                let rows = m.harness_rows(field);
+                let rows = m.harnesses.rows(field);
                 if let Some(to) = stepped(rows.at, by, rows.rows.len()) {
                     *field = Choice::of(rows.rows[to].0.clone());
                 }
@@ -4862,7 +4859,7 @@ fn on_talk_key(m: &mut Model, to: Recipient, key: &KeyEvent) -> Vec<Effect> {
                 Recipient::NoRepo => no_repo::start(m),
             };
         }
-        (KeyCode::Tab, Recipient::NoRepo) if m.has_harness_picker() => {
+        (KeyCode::Tab, Recipient::NoRepo) if m.harnesses.has_picker() => {
             let set = m.errand.harness().cloned();
             let field = set.map_or_else(Choice::default, Choice::of);
             m.overlay = Overlay::HarnessPicker(HarnessPicker::NewNoRepo(field));
@@ -5091,14 +5088,6 @@ fn on_link_opened(m: &mut Model, link: &WebLink, result: Result<(), Cause>) {
     }
 }
 
-/// A thread is resolved or a check run again without the listing changing.
-const PULL_CHECKS_TTL: Duration = Duration::from_mins(2);
-const PULL_CHECKS_PENDING_TTL: Duration = Duration::from_secs(30);
-const PULL_CHECKS_ERROR_TTL: Duration = Duration::from_secs(15);
-/// Pull requests whose checks are asked for at a time. The rest aren't until
-/// one is answered, so what the cursor left never waits before what it is on.
-pub const CHECKS_AT_ONCE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
-
 fn on_pull_checks(
     m: &mut Model,
     pr: &PullRequest,
@@ -5107,10 +5096,8 @@ fn on_pull_checks(
 ) {
     let at = m.clock.mono();
     let result = result.map_err(|why| why.first_line(m));
-    let asked = m.pull_checks.get(pr);
-    if matches!(asked, Some(ChecksLoad::Asking { ask, .. }) if *ask == listed) {
+    if m.pull_checks.answer(pr, listed, at, result) == Receipt::Awaited {
         m.docs.invalidate_layout();
-        ChecksLoad::answer(&mut m.pull_checks, pr.clone(), listed, at, result);
     }
 }
 
@@ -5206,11 +5193,6 @@ fn hovered_pulls(m: &Model) -> Option<(RepoRoot, Vec<(PullRequest, ListedAs)>)> 
     m.pulls.unlisted(&repo).is_none().then_some((repo, open))
 }
 
-fn has_pending(pc: &PullChecks) -> bool {
-    let mut checks = pc.checks.read().iter();
-    checks.any(|c| c.state == CheckState::Pending)
-}
-
 /// Asks for the checks and threads of the pull requests on screen that are
 /// due, once the cursor has rested there.
 fn request_pull_checks(m: &mut Model) -> Vec<Effect> {
@@ -5218,40 +5200,20 @@ fn request_pull_checks(m: &mut Model) -> Vec<Effect> {
     if !m.hover().is_some_and(|hover| m.docs.rested_on(&hover, now)) {
         return Vec::new();
     }
-    let Some((repo, mut pulls)) = hovered_pulls(m) else {
+    let Some((repo, pulls)) = hovered_pulls(m) else {
         return Vec::new();
     };
-    pulls.retain(|(pr, listed)| needs_checks(m, pr, listed));
-    pulls.sort_by_key(|(pr, _)| m.pull_checks.get(pr).and_then(ChecksLoad::at));
-    let asking = |load: &&ChecksLoad| matches!(load, ChecksLoad::Asking { .. });
-    let asking = m.pull_checks.values().filter(asking).count();
-    let asks = pulls.into_iter();
-    asks.take(CHECKS_AT_ONCE.get().saturating_sub(asking))
-        .map(|(pr, listed)| ask_pull_checks(m, repo.clone(), pr, listed))
+    let due = m.pull_checks.due(pulls, now);
+    if !due.is_empty() {
+        m.docs.invalidate_layout();
+    }
+    due.into_iter()
+        .map(|(pr, listed)| Effect::ReadPullChecks {
+            repo: repo.clone(),
+            pr,
+            listed,
+        })
         .collect()
-}
-
-fn needs_checks(m: &Model, pr: &PullRequest, listed: &ListedAs) -> bool {
-    let Some(load) = m.pull_checks.get(pr) else {
-        return true;
-    };
-    let (at, lasts) = match load {
-        ChecksLoad::Asking { .. } => return false,
-        ChecksLoad::Failed { at, .. } => (at, PULL_CHECKS_ERROR_TTL),
-        ChecksLoad::Read { at, found, .. } if found.threads.failure().is_some() => {
-            (at, PULL_CHECKS_ERROR_TTL)
-        }
-        ChecksLoad::Read { at, found, .. } if has_pending(found) => (at, PULL_CHECKS_PENDING_TTL),
-        ChecksLoad::Read { at, .. } => (at, PULL_CHECKS_TTL),
-    };
-    load.ask() != listed || m.clock.mono().saturating_duration_since(*at) >= lasts
-}
-
-fn ask_pull_checks(m: &mut Model, repo: RepoRoot, pr: PullRequest, listed: ListedAs) -> Effect {
-    let load = ChecksLoad::asking(m.pull_checks.remove(&pr), listed.clone());
-    m.pull_checks.insert(pr.clone(), load);
-    m.docs.invalidate_layout();
-    Effect::ReadPullChecks { repo, pr, listed }
 }
 
 /// Asks for the pull requests of each repo's branches, for every repo answered
@@ -5314,15 +5276,8 @@ fn with_bases<'a>(
 
 fn on_pull_requests(m: &mut Model, repo: &RepoRoot, heard: Heard) -> Vec<Effect> {
     let on_screen = hovered_pulls(m).map_or_else(Vec::new, |(_, pulls)| pulls);
-    for pull in &heard.found {
-        let load = m.pull_checks.get(&pull.pr);
-        let running = matches!(load, Some(ChecksLoad::Read { found, .. }) if has_pending(found));
-        // The rollup can be the same once they finish, and only what is on
-        // screen is read again.
-        if running && !on_screen.iter().any(|(pr, _)| *pr == pull.pr) {
-            m.pull_checks.remove(&pull.pr);
-        }
-    }
+    m.pull_checks
+        .listed(heard.found.iter().map(|pull| &pull.pr), &on_screen);
     if let Some(failed) = m.pulls.answered(repo.clone(), m.clock.mono(), heard)
         && !matches!(
             failed.kind,
@@ -5507,16 +5462,16 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
         return Vec::new();
     }
     if let Some(by) = choosing(key).filter(|_| form.focus == Field::Harness) {
-        let rows = m.harness_rows(&form.harness);
+        let rows = m.harnesses.rows(&form.harness);
         if let Some(to) = stepped(rows.at, by, rows.rows.len()) {
             let id = rows.rows[to].0.clone();
             edit_form(m, |form| form.harness = Choice::of(id));
         }
         return Vec::new();
     }
-    let harness_fields = m.harness_fields();
+    let harness_fields = m.harnesses.fields();
     if form.focus == Field::Harness && ctrl(key, 'd') {
-        let id = m.highlighted_harness(&form.harness);
+        let id = m.harnesses.highlighted(&form.harness);
         return set_default_harness(m, id);
     }
     if form.focus == Field::Harness && key.code == KeyCode::Esc && !form.harness.text().is_empty() {
@@ -5524,7 +5479,7 @@ fn on_new_key(m: &mut Model, key: &KeyEvent) -> Vec<Effect> {
         return Vec::new();
     }
     let tab_complete = (form.focus == Field::Harness && !form.harness.text().is_empty())
-        .then(|| m.highlighted_harness(&form.harness))
+        .then(|| m.harnesses.highlighted(&form.harness))
         .flatten();
     match key.code {
         KeyCode::Esc => m.overlay = Overlay::None,
@@ -5556,7 +5511,11 @@ fn in_name(c: char) -> char {
     if c.is_whitespace() { '-' } else { c }
 }
 
-fn edit_new_key(form: &mut NewAgent, key: &KeyEvent, harness_fields: crate::model::HarnessFields) {
+fn edit_new_key(
+    form: &mut NewAgent,
+    key: &KeyEvent,
+    harness_fields: crate::harnesses::HarnessFields,
+) {
     match key.code {
         _ if adds_line(key)
             && form.focus == Field::Task
@@ -5596,11 +5555,11 @@ fn submit(m: &mut Model) -> Vec<Effect> {
     };
     let derived = m.derive(form);
     if form.enter_goes_on(&derived.submission) {
-        let harness_fields = m.harness_fields();
+        let harness_fields = m.harnesses.fields();
         edit_form(m, |form| form.focus = form.focus.next_for(harness_fields));
         return Vec::new();
     }
-    if matches!(m.detected_harnesses, crate::model::DetectedHarnesses::None) {
+    if m.harnesses.active_default().is_none() {
         if let Overlay::New(form) = &mut m.overlay {
             form.error = Some(Cause::message(
                 "no installed harness found on PATH".to_owned(),
@@ -5611,9 +5570,9 @@ fn submit(m: &mut Model) -> Vec<Effect> {
     let chosen_harness = if let Some(id) = form.harness.chosen() {
         Some(id.clone())
     } else if !form.harness.text().is_empty() {
-        m.highlighted_harness(&form.harness)
+        m.harnesses.highlighted(&form.harness)
     } else {
-        m.active_default_harness().cloned()
+        m.harnesses.active_default().cloned()
     };
     let Some(chosen_harness) = chosen_harness else {
         if let Overlay::New(form) = &mut m.overlay {

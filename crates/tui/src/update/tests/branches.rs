@@ -1,4 +1,7 @@
+use agent_core::pulls::CheckState;
+
 use super::*;
+use crate::pull_checks::{self, ChecksLoad};
 
 #[test]
 fn a_failed_read_keeps_the_branches_that_were_known() {
@@ -208,10 +211,10 @@ fn checks_with_a_page_that_failed_are_asked_for_again_and_capped_ones_arent() {
             threads,
         };
         crate::fixtures::read_checks(&mut m, &pr, checks);
-        let early = m.clock.after(PULL_CHECKS_ERROR_TTL / 2);
+        let early = m.clock.after(pull_checks::ERROR_TTL / 2);
         m.clock = early;
         assert!(request_pull_checks(&mut m).is_empty(), "{rest:?}");
-        m.clock = m.clock.after(PULL_CHECKS_ERROR_TTL);
+        m.clock = m.clock.after(pull_checks::ERROR_TTL);
         assert_eq!(!request_pull_checks(&mut m).is_empty(), again, "{rest:?}");
     }
 }
@@ -247,18 +250,18 @@ fn checks_that_finished_are_asked_for_again_only_while_they_are_on_screen() {
     let zero = Duration::ZERO;
     let asked = checks_asked(&mut m, crate::document::REST).remove(0);
     answer_checks(&mut m, asked, Ok(checks_of(CheckState::Passing)));
-    let early = PULL_CHECKS_TTL.saturating_sub(Duration::from_millis(1));
+    let early = pull_checks::TTL.saturating_sub(Duration::from_millis(1));
     assert_eq!(checks_asked(&mut m, early), []);
 
     update(&mut m, key(KeyCode::Char('1')));
-    assert_eq!(checks_asked(&mut m, PULL_CHECKS_TTL), [], "not on screen");
+    assert_eq!(checks_asked(&mut m, pull_checks::TTL), [], "not on screen");
     update(&mut m, key(KeyCode::Char('3')));
     assert_eq!(checks_asked(&mut m, zero), [], "only just there");
     let again = checks_asked(&mut m, crate::document::REST);
     assert!(matches!(&again[..], [(asked, _)] if *asked == pr));
     let last = m.pull_checks.get(&pr).and_then(ChecksLoad::read);
     assert_eq!(last, Some(&checks_of(CheckState::Passing)), "shown still");
-    assert_eq!(checks_asked(&mut m, PULL_CHECKS_TTL), [], "asked once");
+    assert_eq!(checks_asked(&mut m, pull_checks::TTL), [], "asked once");
 }
 
 #[test]
@@ -314,11 +317,11 @@ fn checks_never_read_are_asked_for_before_those_due_again() {
     let mut asked = checks_asked(&mut m, Duration::ZERO);
     asked.extend(checks_asked(&mut m, crate::document::REST));
     for next in [[3, 4], [1, 2], [3, 4]] {
-        m.clock = m.clock.after(PULL_CHECKS_ERROR_TTL);
+        m.clock = m.clock.after(pull_checks::ERROR_TTL);
         for ask in asked.split_off(0) {
             answer_checks(&mut m, ask, failed());
         }
-        asked = checks_asked(&mut m, PULL_CHECKS_ERROR_TTL);
+        asked = checks_asked(&mut m, pull_checks::ERROR_TTL);
         assert_eq!(numbers(&asked), next);
     }
 }
@@ -426,11 +429,11 @@ fn checks_of_an_older_head_never_count_while_or_after_they_are_read_again() {
     assert!(matches!(load(&m), Some(ChecksLoad::Failed { .. })));
     assert_eq!(says(&m), [Reason::Failing(None)], "after it failed");
 
-    let again = checks_asked(&mut m, PULL_CHECKS_ERROR_TTL).remove(0);
+    let again = checks_asked(&mut m, pull_checks::ERROR_TTL).remove(0);
     answer_checks(&mut m, again, Ok(checks_of(CheckState::Failing)));
     let count = NonZeroUsize::new(1);
     assert_eq!(says(&m), [Reason::Failing(count)]);
-    assert_eq!(checks_asked(&mut m, PULL_CHECKS_TTL).len(), 1);
+    assert_eq!(checks_asked(&mut m, pull_checks::TTL).len(), 1);
     assert_eq!(says(&m), [Reason::Failing(count)], "of the same head");
 }
 
@@ -463,7 +466,7 @@ fn checks_that_were_read_stay_when_reading_them_again_fails() {
     let (mut m, _, pr) = on_child();
     let failed = || Err(Cause::message("gh timed out".into()));
     for result in [Ok(checks_of(CheckState::Failing)), failed(), failed()] {
-        let asked = checks_asked(&mut m, PULL_CHECKS_TTL).remove(0);
+        let asked = checks_asked(&mut m, pull_checks::TTL).remove(0);
         answer_checks(&mut m, asked, result);
         let read = m.pull_checks.get(&pr).and_then(ChecksLoad::read);
         assert_eq!(read, Some(&checks_of(CheckState::Failing)));
@@ -520,7 +523,7 @@ fn checks_asked_for_again_stay_shown_and_the_cursor_stays_on_its_check() {
         let mut asks = effects.iter();
         asks.any(|e| matches!(e, Effect::ReadPullChecks { .. }))
     };
-    let was_asked = checks_asked(&mut m, PULL_CHECKS_PENDING_TTL).remove(0);
+    let was_asked = checks_asked(&mut m, pull_checks::PENDING_TTL).remove(0);
     assert!(on_check(&mut m), "stale");
 
     let relisted = |pr: &mut BranchPullRequest| pr.checks = Some(ChecksRollup::Passing);

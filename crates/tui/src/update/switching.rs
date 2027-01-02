@@ -55,7 +55,7 @@ pub(super) fn on_planned(
             m.info(format!(
                 "{} already uses {}{unset}",
                 m.called(&already.name()),
-                m.harness_label_of(already.harness())
+                m.harnesses.label_of(already.harness())
             ));
             return Vec::new();
         }
@@ -88,7 +88,7 @@ pub(super) fn on_key(m: &mut Model, ask: Box<SwitchAsk>, key: KeyCode) -> Vec<Ef
 
 fn begin(m: &mut Model, go: Switch) -> Vec<Effect> {
     let name = go.name();
-    let label = m.harness_label_of(go.harness()).to_owned();
+    let label = m.harnesses.label_of(go.harness()).to_owned();
     let ticket = m.ticket();
     start_reached(m, &name, Starting::Asked(ticket));
     await_client(m, &name, ticket, Landing::Preview);

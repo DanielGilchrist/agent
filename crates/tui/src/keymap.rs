@@ -723,7 +723,7 @@ impl Situation {
             moves,
             switch_harness: Avail::from(
                 entry.startable().is_ok()
-                    && m.has_harness_picker()
+                    && m.harnesses.has_picker()
                     && !moves_here
                     && matches!(reach, Reach::Other { .. }),
             ),
