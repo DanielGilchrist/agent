@@ -3,7 +3,7 @@
 
 use agent_core::activity::{AgentId, TaskId};
 use agent_core::brand::{Symbol, symbol};
-use agent_core::contents::grouped;
+use agent_core::contents::{grouped, plural};
 use agent_core::model::{Head, RepoKey};
 use agent_core::names::{BranchName, CarriageReturn, SessionName, clean};
 use agent_core::ports::{
@@ -27,8 +27,8 @@ use super::sidebar::{
     missing_mark, others_on, second_tab, status_line, subagent_rows,
 };
 use super::{
-    accent, age, ago, bold, dim, error, fit, justify, line_width, repo_heading, spinner, success,
-    truncate_end, truncate_start, warning, with_others_open, wrap,
+    accent, age, ago, bold, dim, error, fit, justify, line_width, names_fitting, repo_heading,
+    spinner, success, truncate_end, truncate_start, warning, with_others_open, wrap,
 };
 use crate::branches::{Link, Lost, MissingBranch, OwnedBranch, Rung, Unbased};
 use crate::cause::Cause;
@@ -355,35 +355,6 @@ fn mark_lines(
     }
 }
 
-/// `names` as far as `room` columns allow, the rest counted: `a, b +2`.
-fn names_in(names: &[String], room: usize) -> String {
-    let mut shown = String::new();
-    for (at, name) in names.iter().enumerate() {
-        let left = names.len() - at - 1;
-        let more = if left > 0 {
-            format!(" +{left}").len()
-        } else {
-            0
-        };
-        let sep = if shown.is_empty() { 0 } else { 2 };
-        if shown.len() + sep + name.len() + more > room {
-            break;
-        }
-        if sep > 0 {
-            shown.push_str(", ");
-        }
-        shown.push_str(name);
-    }
-    if shown.is_empty() {
-        return names.len().to_string();
-    }
-    let left = names.len() - shown.split(", ").count();
-    if left > 0 {
-        let _ = write!(shown, " +{left}");
-    }
-    shown
-}
-
 /// The hovered file's diff, or the last read of the same file while the new
 /// one loads, under the file's name, counts and who else changed it. Another
 /// file's diff is never shown under this one's title.
@@ -413,7 +384,8 @@ fn diff_body(m: &Model, hover: &DiffKey, columns: usize, budget: usize) -> Body 
     if !others.is_empty() && left >= 8 {
         title.push(Span::raw("  "));
         title.push(Span::styled("∩ ", warning()));
-        title.push(Span::styled(names_in(&others, left), dim()));
+        let shown = names_fitting(&others, ", ", left).unwrap_or_else(|| others.len().to_string());
+        title.push(Span::styled(shown, dim()));
     }
     Body::doc(title, rows.unwrap_or_default())
 }
@@ -571,7 +543,7 @@ fn combined_rows(branches: usize, files: &[Change], columns: usize) -> Vec<Line<
         row.extend(count);
         rows.push(Line::from(row));
     }
-    let count = log::plural(files.len(), "file", "files");
+    let count = plural(files.len(), "file", "files");
     rows.push(Line::styled(format!(" {count}"), dim()));
     rows
 }
@@ -634,7 +606,7 @@ fn folder_body(m: &Model, hover: &FolderKey, columns: usize, budget: usize) -> B
     let path = format!("{}/", hover.path.display());
     let mut title = titled(
         truncate_start(&path, budget.saturating_sub(24).max(12)),
-        format!(" {}", log::plural(total.files, "file", "files")),
+        format!(" {}", plural(total.files, "file", "files")),
     );
     let counts = count_spans(total.count());
     title.extend((!counts.is_empty()).then(|| Span::raw(" ")));
@@ -744,7 +716,7 @@ fn section_rows(
         rows.push(Line::styled(
             format!(
                 "+{}, open one to see its diff",
-                log::plural(docs.more_files, "more file", "more files")
+                plural(docs.more_files, "more file", "more files")
             ),
             dim(),
         ));
@@ -1075,8 +1047,7 @@ fn reason_words(reason: Reason) -> String {
         Reason::Failing(count) => checks(count, "failing"),
         Reason::ChangesRequested => "changes requested".to_string(),
         Reason::ThreadsOpen(count) => {
-            let s = if count.get() == 1 { "" } else { "s" };
-            format!("{count} thread{s} open")
+            format!("{} open", plural(count, "thread", "threads"))
         }
         Reason::Running(count) => checks(count, "running"),
         Reason::Passing(count) => checks(count, "passing"),
@@ -1288,7 +1259,7 @@ fn repo_body(m: &Model, key: &RepoKey, columns: usize) -> Option<Body> {
         if let Some(facts) = m.facts(entry.name()) {
             let d = facts.diff();
             if d.files > 0 {
-                let files = log::plural(d.files, "file", "files");
+                let files = plural(d.files, "file", "files");
                 line.push(Span::styled(
                     format!("  {files} +{} −{}", d.added, d.removed),
                     dim(),
@@ -1518,7 +1489,7 @@ fn command_head(
         Span::styled(truncate_end(&named, budget.saturating_sub(4)), bold()),
     ];
     let kind = " · command";
-    if line_width(&title) + kind.chars().count() <= budget {
+    if line_width(&title) + kind.width() <= budget {
         title.push(Span::styled(kind, dim()));
     }
     let mut rows: Vec<Line<'static>> = wrapped_lines(item.command.as_str(), columns)
@@ -1646,7 +1617,7 @@ fn log_body(m: &Model, name: &SessionName, id: &AgentId, columns: usize, budget:
         Some(s) => {
             title.push(Span::styled(s.title().to_string(), bold()));
             let kind = format!(" · {}", s.kind);
-            if s.label().is_some() && line_width(&title) + kind.chars().count() <= budget {
+            if s.label().is_some() && line_width(&title) + kind.width() <= budget {
                 title.push(Span::styled(kind, dim()));
             }
         }
@@ -1880,14 +1851,6 @@ mod tests {
         };
         assert!(text(&rows[0]).ends_with('…') && text(&rows[0]).chars().count() <= 30);
         assert_eq!(rows.len(), 3, "the header is one row and the code wraps");
-    }
-
-    #[test]
-    fn names_are_listed_as_far_as_they_fit_and_the_rest_counted() {
-        let names: Vec<String> = ["alpha", "beta", "gamma"].map(String::from).to_vec();
-        assert_eq!(names_in(&names, 40), "alpha, beta, gamma");
-        assert_eq!(names_in(&names, 12), "alpha +2");
-        assert_eq!(names_in(&names, 3), "3", "nothing fits, so only the count");
     }
 
     #[test]

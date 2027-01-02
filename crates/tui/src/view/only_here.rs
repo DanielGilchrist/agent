@@ -8,10 +8,10 @@ use agent_core::paths::RepoRoot;
 use agent_core::ports::{Unpushed, WorktreeFacts};
 use ratatui::text::{Line, Span};
 
-use super::log::plural;
 use super::warning;
 use crate::branches::{OwnedBranch, Work};
 use crate::model::Model;
+use agent_core::contents::plural;
 
 const MARK: &str = "↑";
 
@@ -50,7 +50,7 @@ impl OnlyHere {
     pub fn words(self) -> String {
         let uncommitted = self
             .uncommitted
-            .map(|n| plural(n.get(), "uncommitted file", "uncommitted files"));
+            .map(|n| plural(n, "uncommitted file", "uncommitted files"));
         let said: Vec<_> = self
             .unpushed
             .map(unpushed)

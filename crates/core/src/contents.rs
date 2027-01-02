@@ -24,8 +24,9 @@ pub mod own_repo;
 /// Once this many files were found no other folder is read.
 const COUNTED: usize = 50_000;
 
-pub fn plural(n: NonZeroUsize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n.get() == 1 { one } else { many })
+pub fn plural(n: impl Into<usize>, one: &str, many: &str) -> String {
+    let n = n.into();
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// `50000` as `50,000`.
@@ -44,8 +45,8 @@ pub fn grouped(n: usize) -> String {
 /// In decimal units, as Finder counts them.
 fn sized(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1000 {
-        return format!("{bytes} {}", if bytes == 1 { "byte" } else { "bytes" });
+    if let Ok(few @ ..1000) = usize::try_from(bytes) {
+        return plural(few, "byte", "bytes");
     }
     let tenths_of = |divisor: u128| (u128::from(bytes) * 10 + divisor / 2) / divisor;
     let mut divisor = 1000;

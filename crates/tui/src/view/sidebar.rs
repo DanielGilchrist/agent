@@ -25,7 +25,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
-use super::log::plural;
 use super::only_here::OnlyHere;
 use super::page::{base_name, count_spans, read_against};
 use super::{
@@ -46,6 +45,7 @@ use crate::model::{
 use crate::pulls::{self, Reason};
 use crate::track::RangeRead;
 use crate::tree::{Counts, Node, TreeRow};
+use agent_core::contents::plural;
 
 /// Relative weights of `[1] Agents`, `[2] Activity`, `[3] Files · Branches · Commits`
 /// when sharing the remaining sidebar height among unfocused panels.
@@ -216,26 +216,15 @@ impl<'a> Gist<'a> {
             (Self::Busy(underway), _) => (underway.says().to_string(), Shown::Whole),
             (Self::Thinking, _) => ("thinking".to_string(), Shown::Whole),
             (Self::Delegating { subagents, quiet }, Form::Long) => {
-                let noun = if subagents.get() == 1 {
-                    "subagent"
-                } else {
-                    "subagents"
-                };
-                (format!("↳{subagents} {noun} · quiet {quiet}"), Shown::Whole)
+                let counted = plural(*subagents, "subagent", "subagents");
+                (format!("↳{counted} · quiet {quiet}"), Shown::Whole)
             }
             (Self::Delegating { subagents, quiet }, Form::Short) => {
                 (format!("↳{subagents} · quiet {quiet}"), Shown::Whole)
             }
             (Self::Lost { subagents, quiet }, Form::Long) => {
-                let noun = if subagents.get() == 1 {
-                    "subagent"
-                } else {
-                    "subagents"
-                };
-                (
-                    format!("↳{subagents} {noun} lost · quiet {quiet}"),
-                    Shown::Whole,
-                )
+                let counted = plural(*subagents, "subagent", "subagents");
+                (format!("↳{counted} lost · quiet {quiet}"), Shown::Whole)
             }
             (Self::Lost { subagents, quiet }, Form::Short) => {
                 (format!("↳{subagents} lost · quiet {quiet}"), Shown::Whole)

@@ -42,7 +42,7 @@ use crate::cause::Cause;
 use crate::document::{DiffKey, Doc, Documents, FolderKey, Hover, Key};
 use crate::folders::{FieldPress, FolderRead, NoFolders, choosing, stepped};
 use crate::in_flight::Underway;
-use crate::keymap::Situation;
+use crate::keymap::{CursorKey, Situation};
 use crate::log::{EntryKey, Nav};
 use crate::model::{
     ActivityRow, Answer, Areas, Arrival, Blocked, ChangesAt, ChangesDrill, ChangesList, ChangesTab,
@@ -1004,7 +1004,10 @@ fn on_closed_elsewhere(
             m.record_company(name, Company::Alone);
             if n > 0 {
                 let called = m.called(name);
-                m.info(format!("closed {n} other window(s) on {called}"));
+                m.info(format!(
+                    "closed {} on {called}",
+                    agent_core::contents::plural(n, "other window", "other windows")
+                ));
             }
         }
         Err(e) => m.failed(&e),
@@ -2676,8 +2679,8 @@ fn add_comment(
     m.diff_view.anchor = None;
     let n = m.draft(to).len();
     m.info(format!(
-        "{n} comment{} drafted for {} · s sends them",
-        if n == 1 { "" } else { "s" },
+        "{} drafted for {} · s sends them",
+        agent_core::contents::plural(n, "comment", "comments"),
         m.called(to)
     ));
 }
@@ -2724,6 +2727,13 @@ fn scroll_page(m: &mut Model, code: KeyCode) {
     m.follow_page();
 }
 
+fn put_line_cursor(m: &mut Model, to: Option<usize>) {
+    if let Some(to) = to {
+        m.diff_view.cursor = to;
+        m.reveal_line();
+    }
+}
+
 /// Keys for [0] while it reads the branch: a cursor over its commits and
 /// uncommitted files, `⏎` into one's diff and `e` on a file.
 fn branch_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
@@ -2745,12 +2755,12 @@ fn branch_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
         return None;
     }
     let at = m.diff_view.cursor;
-    let mut effects = Vec::new();
-    let to = match code {
-        KeyCode::Char('j') | KeyCode::Down => crate::review::step(lines, at, 1),
-        KeyCode::Char('k') | KeyCode::Up => crate::review::step(lines, at, -1),
-        KeyCode::Char('g') | KeyCode::Home => crate::review::first(lines),
-        KeyCode::Char('G') | KeyCode::End => crate::review::last(lines),
+    if let Some(key) = CursorKey::of(code) {
+        let to = crate::review::moved(lines, at, key);
+        put_line_cursor(m, to);
+        return Some(Vec::new());
+    }
+    match code {
         KeyCode::Enter => {
             let line = lines.get(at)?;
             m.opened = Some(match &line.kind {
@@ -2768,10 +2778,10 @@ fn branch_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
                 | crate::review::LineKind::Header
                 | crate::review::LineKind::Added
                 | crate::review::LineKind::Removed
-                | crate::review::LineKind::Context => return Some(effects),
+                | crate::review::LineKind::Context => return Some(Vec::new()),
             });
             m.diff_view.owner = None;
-            return Some(effects);
+            Some(Vec::new())
         }
         KeyCode::Char('y') => {
             let line = lines.get(at)?;
@@ -2788,7 +2798,7 @@ fn branch_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
                 | crate::review::LineKind::Removed
                 | crate::review::LineKind::Context => line.path.to_string_lossy().into_owned(),
             };
-            return Some(copy(m, text));
+            Some(copy(m, text))
         }
         KeyCode::Char('e') => {
             let line = lines.get(at)?;
@@ -2796,23 +2806,17 @@ fn branch_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
                 return None;
             }
             let root = selected_root(m)?;
-            effects.push(Effect::Edit(Open::File {
+            Some(vec![Effect::Edit(Open::File {
                 root,
                 file: line.path.clone(),
-            }));
-            return Some(effects);
+            })])
         }
         KeyCode::PageDown | KeyCode::PageUp => {
             scroll_page(m, code);
-            return Some(effects);
+            Some(Vec::new())
         }
-        _ => return None,
-    };
-    if let Some(to) = to {
-        m.diff_view.cursor = to;
-        m.reveal_line();
+        _ => None,
     }
-    Some(effects)
 }
 
 /// `e` on a diff line: the checkout's file at that line. A commit's lines
@@ -2867,11 +2871,12 @@ fn diff_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
         return None;
     }
     let at = m.diff_view.cursor;
+    if let Some(key) = CursorKey::of(code) {
+        let to = crate::review::moved(lines, at, key);
+        put_line_cursor(m, to);
+        return Some(Vec::new());
+    }
     let to = match code {
-        KeyCode::Char('j') | KeyCode::Down => crate::review::step(lines, at, 1),
-        KeyCode::Char('k') | KeyCode::Up => crate::review::step(lines, at, -1),
-        KeyCode::Char('g') | KeyCode::Home => crate::review::first(lines),
-        KeyCode::Char('G') | KeyCode::End => crate::review::last(lines),
         KeyCode::Char(']') => crate::review::hunk(lines, at, Direction::Forward),
         KeyCode::Char('[') => crate::review::hunk(lines, at, Direction::Back),
         KeyCode::PageDown | KeyCode::PageUp => {
@@ -2915,10 +2920,7 @@ fn diff_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
         KeyCode::Char('e') => return edit_line(m),
         _ => return None,
     };
-    if let Some(to) = to {
-        m.diff_view.cursor = to;
-        m.reveal_line();
-    }
+    put_line_cursor(m, to);
     Some(Vec::new())
 }
 
@@ -3041,47 +3043,54 @@ fn key_step(
     let down = |to: usize| Motion::Down {
         follow: contents.running && to >= last,
     };
-    let (to, motion) = match code {
-        KeyCode::Char('j') | KeyCode::Down => {
+    let moved = CursorKey::of(code).map(|key| match key {
+        CursorKey::Down => {
             let to = (at + 1).min(last);
             (to, down(to))
         }
-        KeyCode::Char('k') | KeyCode::Up => (at.saturating_sub(1), Motion::Up),
-        KeyCode::Char('g') | KeyCode::Home => (0, Motion::Start),
-        KeyCode::Char('G') | KeyCode::End => (last, Motion::End),
-        KeyCode::Char(']') => match Direction::Forward.next_start(&contents.phases(), at) {
-            Some(to) => (to, down(to)),
-            None => return Some(Step::Stayed),
-        },
-        KeyCode::Char('[') => match Direction::Back.next_start(&contents.phases(), at) {
-            Some(to) => (to, Motion::Up),
-            None => return Some(Step::Stayed),
-        },
-        KeyCode::PageDown | KeyCode::PageUp => return Some(Step::Page),
-        KeyCode::Enter => {
-            let entry_key = entries[at].1.clone();
-            nav.cursor = Some(entry_key.clone());
-            if let Some(jump) = contents.jump() {
-                return Some(Step::Follow(jump.clone()));
+        CursorKey::Up => (at.saturating_sub(1), Motion::Up),
+        CursorKey::First => (0, Motion::Start),
+        CursorKey::Last => (last, Motion::End),
+    });
+    let (to, motion) = match moved {
+        Some(moved) => moved,
+        None => match code {
+            KeyCode::Char(']') => match Direction::Forward.next_start(&contents.phases(), at) {
+                Some(to) => (to, down(to)),
+                None => return Some(Step::Stayed),
+            },
+            KeyCode::Char('[') => match Direction::Back.next_start(&contents.phases(), at) {
+                Some(to) => (to, Motion::Up),
+                None => return Some(Step::Stayed),
+            },
+            KeyCode::PageDown | KeyCode::PageUp => return Some(Step::Page),
+            KeyCode::Enter => {
+                let entry_key = entries[at].1.clone();
+                nav.cursor = Some(entry_key.clone());
+                if let Some(jump) = contents.jump() {
+                    return Some(Step::Follow(jump.clone()));
+                }
+                nav.toggle(entry_key);
+                return Some(Step::Folded);
             }
-            nav.toggle(entry_key);
-            return Some(Step::Folded);
-        }
-        KeyCode::Char('=') => {
-            nav.all = true;
-            return Some(Step::Folded);
-        }
-        KeyCode::Char('-') => {
-            nav.all = false;
-            nav.open.clear();
-            return Some(Step::Folded);
-        }
-        KeyCode::Char('y') => {
-            nav.cursor = Some(entries[at].1.clone());
-            return Some(Step::Copy(crate::log::entry_text(&entries[at].0)));
-        }
-        KeyCode::Char('e') => return Some(Step::Edit(edit_log(&contents.source, editing?, at))),
-        _ => return None,
+            KeyCode::Char('=') => {
+                nav.all = true;
+                return Some(Step::Folded);
+            }
+            KeyCode::Char('-') => {
+                nav.all = false;
+                nav.open.clear();
+                return Some(Step::Folded);
+            }
+            KeyCode::Char('y') => {
+                nav.cursor = Some(entries[at].1.clone());
+                return Some(Step::Copy(crate::log::entry_text(&entries[at].0)));
+            }
+            KeyCode::Char('e') => {
+                return Some(Step::Edit(edit_log(&contents.source, editing?, at)));
+            }
+            _ => return None,
+        },
     };
     let to_key = entries[to].1.clone();
     nav.cursor = Some(to_key.clone());
@@ -3158,16 +3167,21 @@ fn on_document_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
     {
         return Some(effects);
     }
+    if let Some(key) = CursorKey::of(code) {
+        match key {
+            CursorKey::Down => m.docs.scroll_by(1),
+            CursorKey::Up => m.docs.scroll_by(-1),
+            CursorKey::First => m.docs.scroll_to_start(),
+            CursorKey::Last => m.docs.scroll_to_end(),
+        }
+        return Some(Vec::new());
+    }
     match code {
         KeyCode::Esc | KeyCode::Backspace => m.panel.leave_document(),
         KeyCode::Char('1' | '2' | '3') => {
             m.panel.leave_document();
             return focus_key(m, code);
         }
-        KeyCode::Char('j') | KeyCode::Down => m.docs.scroll_by(1),
-        KeyCode::Char('k') | KeyCode::Up => m.docs.scroll_by(-1),
-        KeyCode::Char('g') | KeyCode::Home => m.docs.scroll_to_start(),
-        KeyCode::Char('G') | KeyCode::End => m.docs.scroll_to_end(),
         KeyCode::PageDown => m.docs.scroll_by(m.doc_half_page() * 2),
         KeyCode::PageUp => m.docs.scroll_by(-m.doc_half_page() * 2),
         KeyCode::Enter => {}
@@ -3676,6 +3690,15 @@ fn scroll_key(m: &mut Model, key: &KeyEvent) -> Option<Vec<Effect>> {
             return Some(effects);
         }
     }
+    if let Some(key) = CursorKey::of(key.code) {
+        match key {
+            CursorKey::Down => m.move_in_panel(1),
+            CursorKey::Up => m.move_in_panel(-1),
+            CursorKey::First => m.panel_to_edge(Edge::First),
+            CursorKey::Last => m.panel_to_edge(Edge::Last),
+        }
+        return Some(Vec::new());
+    }
     match key.code {
         KeyCode::Char('d') if ctrl(key, 'd') => half_page(m, Direction::Forward),
         KeyCode::Char('u') if ctrl(key, 'u') => half_page(m, Direction::Back),
@@ -3683,10 +3706,6 @@ fn scroll_key(m: &mut Model, key: &KeyEvent) -> Option<Vec<Effect>> {
         KeyCode::Char('K') if m.hover().is_some() => m.docs.scroll_by(-SCROLL),
         KeyCode::PageDown => m.page_in_panel(m.half_page() * 2),
         KeyCode::PageUp => m.page_in_panel(-m.half_page() * 2),
-        KeyCode::Char('j') | KeyCode::Down => m.move_in_panel(1),
-        KeyCode::Char('k') | KeyCode::Up => m.move_in_panel(-1),
-        KeyCode::Char('g') | KeyCode::Home => m.panel_to_edge(Edge::First),
-        KeyCode::Char('G') | KeyCode::End => m.panel_to_edge(Edge::Last),
         _ => return None,
     }
     Some(Vec::new())

@@ -250,6 +250,20 @@ fn request_kills(m: &mut Model, marks: &Marks) {
     confirm(m, "kill", go, left, Confirm::MarkedKills);
 }
 
+fn gather<T>(
+    m: &mut Model,
+    verb: &str,
+    asked: Vec<(Ticket, SessionName)>,
+    left: Vec<Skipped>,
+    of: impl FnOnce(Gather<T>) -> Gathering,
+) {
+    if asked.is_empty() {
+        m.error(crate::marks::nothing_to_do(m, verb, &left));
+    } else {
+        m.overlay = Overlay::Gathering(Box::new(of(Gather::new(asked, left))));
+    }
+}
+
 pub(super) fn request_removals(m: &mut Model, marks: &Marks) -> Vec<Effect> {
     let mut asked = Vec::new();
     let mut left = Vec::new();
@@ -279,11 +293,7 @@ pub(super) fn request_removals(m: &mut Model, marks: &Marks) -> Vec<Effect> {
             Reach::Busy(underway) => left.push(skipped(name, underway.refuses())),
         }
     }
-    if asked.is_empty() {
-        m.error(crate::marks::nothing_to_do(m, "remove", &left));
-        return Vec::new();
-    }
-    m.overlay = Overlay::Gathering(Box::new(Gathering::Removals(Gather::new(asked, left))));
+    gather(m, "remove", asked, left, Gathering::Removals);
     effects
 }
 
@@ -312,11 +322,7 @@ fn request_restarts(m: &mut Model, marks: &Marks) -> Vec<Effect> {
             Reach::Busy(underway) => left.push(skipped(name, underway.refuses_restart())),
         }
     }
-    if asked.is_empty() {
-        m.error(crate::marks::nothing_to_do(m, "restart", &left));
-        return Vec::new();
-    }
-    m.overlay = Overlay::Gathering(Box::new(Gathering::Restarts(Gather::new(asked, left))));
+    gather(m, "restart", asked, left, Gathering::Restarts);
     effects
 }
 

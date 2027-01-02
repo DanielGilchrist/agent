@@ -10,6 +10,7 @@ use std::sync::Arc;
 use agent_core::brand::{self, says};
 use agent_core::command;
 use agent_core::config::{self, Config};
+use agent_core::contents::plural;
 use agent_core::editor::{Editor, EditorError, Target};
 use agent_core::model::{Called, Entry, ListedSession, Presence, Removable, Snapshot};
 use agent_core::names::{AgentName, BranchName, Checkout, InvalidPrompt, Prompt, SessionName};
@@ -1358,7 +1359,10 @@ fn rm_all(svc: Services<'_>, consent: Consent) -> Result<()> {
     }
     let failed = remove_listed(svc, listed);
     if failed > 0 {
-        bail!("{failed} {}", says("agent(s) not removed"));
+        bail!(
+            "{} not removed",
+            plural(failed, &says("agent"), &says("agents"))
+        );
     }
     folders.map(drop)
 }

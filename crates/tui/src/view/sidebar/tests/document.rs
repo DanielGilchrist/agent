@@ -164,6 +164,12 @@ fn a_file_under_changes_cursor_replaces_the_terminal_with_its_diff_and_the_pty_k
         "the title yields names to the agent's glyph, name and time\n{}",
         rows[0]
     );
+    let cut = screen(&render(&mut m, (92, 30)));
+    assert!(
+        cut[0].contains("∩ 3 "),
+        "only the count is left when no name fits\n{}",
+        cut[0]
+    );
     let wide = screen(&render(&mut m, (200, 30)));
     assert!(
         wide[0].contains("∩ auth-refresh-2, payroll-fix-3, rate-limit-1")

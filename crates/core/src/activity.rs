@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::contents::plural;
 use crate::names::GivenTitle;
 use crate::ports::UsersWords;
 
@@ -526,10 +527,7 @@ pub struct Background {
 
 /// `1 background command`, `2 background commands`.
 pub fn counted_commands(count: usize) -> String {
-    match count {
-        1 => "1 background command".to_string(),
-        count => format!("{count} background commands"),
-    }
+    plural(count, "background command", "background commands")
 }
 
 /// A background command's command line, with something visible in it.

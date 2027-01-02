@@ -1,4 +1,5 @@
 use agent_core::brand::says;
+use agent_core::contents::plural;
 use std::io::{IsTerminal, Write};
 
 use agent_core::command;
@@ -310,7 +311,10 @@ pub fn all(svc: Services<'_>, policy: Policy, console: &mut Console<'_>) -> Resu
         }
     }
     if failed > 0 {
-        bail!("{failed} {}", says("agent(s) not restarted"));
+        bail!(
+            "{} not restarted",
+            plural(failed, &says("agent"), &says("agents"))
+        );
     }
     Ok(())
 }
@@ -544,7 +548,7 @@ mod tests {
         let r = all_of(&w, Policy::Ask, Terminal::Absent, false);
         assert_eq!(
             r.result.expect_err("one failed").to_string(),
-            "1 agent(s) not restarted"
+            "1 agent not restarted"
         );
         assert!(r.err.contains("ghost"), "{}", r.err);
         assert_eq!(r.handed, [session("me")], "own is still handed over");
