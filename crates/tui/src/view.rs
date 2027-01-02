@@ -18,7 +18,8 @@ use agent_core::ops::{
     BackgroundFate, BranchChoices, Deletes, DoomedBranch, RemovalPlan, counted_losses,
 };
 use agent_core::paths::RepoRoot;
-use agent_core::ports::{BranchPullRequest, PullRequestState, SurvivorState};
+use agent_core::ports::SurvivorState;
+use agent_core::pulls::{BranchPullRequest, PullRequestState};
 use agent_core::several::Several;
 use agent_core::tenancy::{SCRATCH_MAY_BE_IN_USE, ScratchFate, SessionFate};
 use ratatui::backend::Backend;
@@ -799,8 +800,8 @@ const WORK_SEPARATOR: &str = " · ";
 /// ` #N`, then `merged` or `closed` DIM unless the pull request is open.
 fn pull_spans(p: &BranchPullRequest, number: Style) -> Vec<Span<'static>> {
     let state = match p.state {
-        PullRequestState::Open(agent_core::ports::Maturity::Ready) => None,
-        PullRequestState::Open(agent_core::ports::Maturity::Draft) => Some(" draft"),
+        PullRequestState::Open(agent_core::pulls::Maturity::Ready) => None,
+        PullRequestState::Open(agent_core::pulls::Maturity::Draft) => Some(" draft"),
         PullRequestState::Merged(_) => Some(" merged"),
         PullRequestState::Closed(_) => Some(" closed"),
     };
@@ -2022,7 +2023,7 @@ fn handoff_context_line(picker: &HarnessPicker) -> (Option<Line<'static>>, bool)
 fn draw_choose_model(
     frame: &mut Frame<'_>,
     m: &Model,
-    target: &agent_core::ports::HarnessId,
+    target: &agent_core::names::HarnessId,
     model_text: &str,
     whole: &HarnessPicker,
 ) {
@@ -4690,8 +4691,8 @@ mod tests {
     use super::*;
 
     fn removal_with_branches(world: &agent_core::testing::World, agent: &str) -> Proposal {
+        use agent_core::branches::BranchState;
         use agent_core::model::Head;
-        use agent_core::ports::BranchState;
 
         let at = world.agent(agent, agent_core::testing::Doing::Idle);
         let path = at.cwd().to_path_buf();
@@ -4917,7 +4918,8 @@ mod tests {
         world: &agent_core::testing::World,
         state: SurvivorState,
     ) -> Proposal {
-        use agent_core::ports::{SessionStatus, Store};
+        use agent_core::ports::Store;
+        use agent_core::sessions::SessionStatus;
 
         let root = world.vcs.root.path();
         let cwd = Some(root.to_path_buf());
@@ -4999,7 +5001,7 @@ mod tests {
         );
 
         let harness = world.harness().id().clone();
-        let older = agent_core::ports::AgentRecord::new(harness, None).launched_unrecorded();
+        let older = agent_core::record::AgentRecord::new(harness, None).launched_unrecorded();
         records().insert("api".parse().expect("parses"), older);
         let body = Proposal::from(crate::fixtures::planned_removal(&world, "api"));
         assert_eq!(
@@ -5013,7 +5015,7 @@ mod tests {
     }
 
     fn removal_of_a_lone_session(world: &agent_core::testing::World, name: &str) -> Proposal {
-        use agent_core::ports::SessionStatus;
+        use agent_core::sessions::SessionStatus;
 
         world.add_session(name, SessionStatus::Live { cwd: None });
         Proposal::from(crate::fixtures::planned_removal(world, name))

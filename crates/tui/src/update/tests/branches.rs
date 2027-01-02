@@ -171,7 +171,7 @@ fn the_refs_of_a_repo_with_a_session_on_its_trunk_are_read_again() {
 
 #[test]
 fn checks_with_a_page_that_failed_are_asked_for_again_and_capped_ones_arent() {
-    use agent_core::ports::{Checks, Partial, Rest};
+    use agent_core::pulls::{Checks, Partial, Rest};
 
     let why = || "timed out".to_string();
     for (rest, again) in [
@@ -278,7 +278,7 @@ fn checks_of_a_branch_the_cursor_passed_are_never_asked_for() {
 /// The whole stack `s1` to `s4` shown, which the cursor just got to, and
 /// `alone` beside it.
 fn on_stack_of_four() -> Model {
-    use agent_core::ports::{Maturity, PullRequestState};
+    use agent_core::pulls::{Maturity, PullRequestState};
 
     let (mut m, root, _) = on_child();
     let names = ["s1", "s2", "s3", "s4", "alone"];
@@ -341,11 +341,11 @@ fn checks_on_screen_are_asked_for_some_at_a_time_and_before_what_the_cursor_left
 
 fn checks_of(state: CheckState) -> PullChecks {
     PullChecks {
-        checks: agent_core::ports::Checks::Listed {
+        checks: agent_core::pulls::Checks::Listed {
             read: vec![crate::fixtures::check("unit-tests", state, None, None)],
             left_out: 0,
         },
-        threads: agent_core::ports::Partial::default(),
+        threads: agent_core::pulls::Partial::default(),
     }
 }
 
@@ -367,7 +367,7 @@ fn answer_pulls(m: &mut Model, root: &RepoRoot, pulls: Vec<BranchPullRequest>) -
 #[test]
 fn checks_off_screen_count_until_it_is_listed_as_something_else_or_they_were_running() {
     use crate::pulls::{Reason, reasons};
-    use agent_core::ports::ChecksRollup;
+    use agent_core::pulls::ChecksRollup;
 
     let same: fn(&mut BranchPullRequest) = |_| {};
     for (what, state, change, count) in [
@@ -403,7 +403,7 @@ fn checks_off_screen_count_until_it_is_listed_as_something_else_or_they_were_run
 #[test]
 fn checks_of_an_older_head_never_count_while_or_after_they_are_read_again() {
     use crate::pulls::{Reason, reasons};
-    use agent_core::ports::ChecksRollup;
+    use agent_core::pulls::ChecksRollup;
 
     let (mut m, root, pr) = on_child();
     let before = checks_asked(&mut m, crate::document::REST).remove(0);
@@ -473,7 +473,7 @@ fn checks_that_were_read_stay_when_reading_them_again_fails() {
 #[test]
 fn only_an_open_pull_request_is_asked_for_its_checks() {
     use crate::branches::BranchSpot;
-    use agent_core::ports::{HeadSince, Maturity, PullRequestState};
+    use agent_core::pulls::{HeadSince, Maturity, PullRequestState};
     for (state, asked) in [
         (PullRequestState::Open(Maturity::Draft), true),
         (PullRequestState::Merged(HeadSince::Unmoved), false),
@@ -496,7 +496,7 @@ fn only_an_open_pull_request_is_asked_for_its_checks() {
 
 #[test]
 fn checks_asked_for_again_stay_shown_and_the_cursor_stays_on_its_check() {
-    use agent_core::ports::ChecksRollup;
+    use agent_core::pulls::ChecksRollup;
 
     let (mut m, root, pr) = on_child();
     let rested = m.clock.after(crate::document::REST);
@@ -578,7 +578,7 @@ fn checks_out(m: &mut Model, branch: &str) {
 /// The pull request of `top` is onto `base`, and whether that of `mid`
 /// was `closed` and its branch deleted.
 fn pulls_are(m: &mut Model, repo: &RepoRoot, base: &str, closed: bool) {
-    use agent_core::ports::{HeadSince, Maturity, PullRequestState};
+    use agent_core::pulls::{HeadSince, Maturity, PullRequestState};
     let open = PullRequestState::Open(Maturity::Ready);
     let mid = if closed {
         PullRequestState::Closed(HeadSince::Gone)
@@ -616,11 +616,11 @@ fn facts_read(
     branch: &str,
     base: BranchBase,
 ) -> String {
-    let compared = agent_core::ports::Compared::Branch {
+    let compared = agent_core::changes::Compared::Branch {
         branch: branch.parse().expect("valid"),
         base,
     };
-    let facts = agent_core::ports::WorktreeFacts::unchanged(compared);
+    let facts = agent_core::changes::WorktreeFacts::unchanged(compared);
     update(
         m,
         Msg::Inspected {
@@ -756,7 +756,7 @@ fn unfetched_parent_fixture() -> (Model, RepoRoot) {
     let agent = name("obs-layout-4");
     let root = crate::fixtures::root(&m);
     let child: BranchName = "feature-child".parse().expect("valid");
-    let open = agent_core::ports::PullRequestState::Open(agent_core::ports::Maturity::Ready);
+    let open = agent_core::pulls::PullRequestState::Open(agent_core::pulls::Maturity::Ready);
     let pull = make_test_pr(42, child.as_str(), "elsewhere", open);
     answer_pulls(&mut m, &root, vec![pull]);
     m.track(&agent).created_branches = vec![child.clone()];
@@ -951,7 +951,7 @@ fn only_o_opens_a_pull_request_and_enter_drills_into_the_branch() {
 
 #[test]
 fn commit_drill_previews_commit_file_diff_and_refuses_missing_file_on_e() {
-    use agent_core::ports::{Change, Lines, TrackedState};
+    use agent_core::changes::{Change, Lines, TrackedState};
     let mut m = stacked_branch_fixture();
     let agent = name("obs-layout-4");
     m.show_tab(ChangesTab::Commits);
@@ -971,7 +971,7 @@ fn commit_drill_previews_commit_file_diff_and_refuses_missing_file_on_e() {
                 added: 3,
                 removed: 0,
             },
-            TrackedState::Unstaged(agent_core::ports::Edit::Deleted),
+            TrackedState::Unstaged(agent_core::changes::Edit::Deleted),
         )],
     );
     update(&mut m, key(KeyCode::Enter));
@@ -1000,7 +1000,7 @@ fn commit_drill_previews_commit_file_diff_and_refuses_missing_file_on_e() {
 
 #[test]
 fn the_branches_open_pull_requests_are_onto_are_asked_about_down_to_the_trunk() {
-    use agent_core::ports::{Maturity, PullRequestState};
+    use agent_core::pulls::{Maturity, PullRequestState};
 
     let mut m = stacked_branch_fixture();
     let root = crate::fixtures::root(&m);
@@ -1070,9 +1070,9 @@ fn make_test_pr(
     number: u64,
     branch: &str,
     base: &str,
-    state: agent_core::ports::PullRequestState,
-) -> agent_core::ports::BranchPullRequest {
-    agent_core::ports::BranchPullRequest {
+    state: agent_core::pulls::PullRequestState,
+) -> agent_core::pulls::BranchPullRequest {
+    agent_core::pulls::BranchPullRequest {
         state,
         ..crate::fixtures::stacked_pr(number, branch, base)
     }
@@ -1080,7 +1080,7 @@ fn make_test_pr(
 
 fn branch_inspector_with_checks_and_threads() -> (Model, SessionName) {
     use agent_core::names::BranchName;
-    use agent_core::ports::{CheckState, Checks, Maturity, Partial, PullChecks, PullRequestState};
+    use agent_core::pulls::{CheckState, Checks, Maturity, Partial, PullChecks, PullRequestState};
 
     let mut m = stacked_branch_fixture();
     let agent = name("obs-layout-4");

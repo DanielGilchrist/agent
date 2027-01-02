@@ -3,16 +3,17 @@ use crate::track::{LOG_REFRESH, LOG_SLOW_REFRESH, PROBE_EVERY, TreeSource};
 use crate::model::{Found, Unsent};
 
 use agent_core::activity::Hold;
+use agent_core::branches::RepoWorktrees;
 use agent_core::discover::{Observation, assemble};
 use agent_core::paths::{Layout, RepoRoot};
-use agent_core::ports::{BranchPullRequest, Identity, RepoWorktrees, SessionInfo, SessionStatus};
+use agent_core::pulls::BranchPullRequest;
 use agent_core::revision::{BranchBase, BranchRange, Commit};
+use agent_core::sessions::{Identity, SessionInfo, SessionStatus};
 use agent_core::testing::{commit, edited_refs, local_branch, remote_branch, sha};
 use crossterm::event::KeyEvent;
 
 use super::*;
-use crate::fixtures::tick;
-use crate::fixtures::{asking, name, reported, wt};
+use crate::fixtures::{asking, name, reported, tick, wt};
 use crate::model::{Blocked, CheckoutNaming, Launchable, NameCheck, PrBranch, Row, Visibility};
 
 mod actions;
@@ -35,8 +36,8 @@ mod tabs;
 mod tracking;
 mod tree;
 
-fn own_head(branch: &str) -> agent_core::ports::PullRequestHead {
-    agent_core::ports::PullRequestHead {
+fn own_head(branch: &str) -> agent_core::pulls::PullRequestHead {
+    agent_core::pulls::PullRequestHead {
         branch: branch.parse().expect("parses"),
         cross_repository: false,
     }
@@ -205,17 +206,17 @@ fn with_activity(m: &mut Model) {
 }
 
 fn with_changes(m: &mut Model, files: usize) {
-    let changed: Vec<agent_core::ports::Change> = (0..files)
+    let changed: Vec<agent_core::changes::Change> = (0..files)
         .map(|i| {
-            agent_core::ports::Change::untracked(
+            agent_core::changes::Change::untracked(
                 format!("src/f{i}.rs"),
-                agent_core::ports::Added::Unread,
+                agent_core::changes::Added::Unread,
             )
         })
         .collect();
     m.set_test_facts(
         &name("fix"),
-        Ok(agent_core::ports::WorktreeFacts {
+        Ok(agent_core::changes::WorktreeFacts {
             pending: changed.clone(),
             changed,
             ..crate::fixtures::unchanged()
@@ -229,16 +230,16 @@ fn tree_labels(m: &Model) -> Vec<String> {
 }
 
 fn with_scopes(m: &mut Model) {
-    use agent_core::ports::{Change, Edit, Lines, TrackedState};
+    use agent_core::changes::{Change, Edit, Lines, TrackedState};
     let change = |path: &str, added, state| {
         Change::tracked(path, Lines::Counted { added, removed: 0 }, state)
     };
     let edited = TrackedState::Unstaged(Edit::Modified);
     m.set_test_facts(
         &name("fix"),
-        Ok(agent_core::ports::WorktreeFacts {
+        Ok(agent_core::changes::WorktreeFacts {
             ahead: 3,
-            compared: agent_core::ports::Compared::Branch {
+            compared: agent_core::changes::Compared::Branch {
                 branch: "fix".parse().expect("parses"),
                 base: crate::fixtures::origin_main(),
             },
@@ -367,7 +368,7 @@ fn beside_hidden_checkouts() -> Model {
     ])
 }
 
-fn web_and_api(sessions: Vec<agent_core::ports::SessionInfo>) -> Model {
+fn web_and_api(sessions: Vec<agent_core::sessions::SessionInfo>) -> Model {
     let observation = Observation {
         sessions: agent_core::testing::standing(sessions),
         repos: [("/src/web", "/w/web/demo"), ("/src/api", "/w/api/fix")]
@@ -425,7 +426,7 @@ fn edits(effects: &[Effect]) -> usize {
 }
 
 fn stacked_branch_fixture() -> Model {
-    use agent_core::ports::{Change, Lines, TrackedState};
+    use agent_core::changes::{Change, Lines, TrackedState};
 
     let mut m = crate::fixtures::fleet(10);
     let agent = name("obs-layout-4");
@@ -560,9 +561,9 @@ fn at_work() -> Model {
     m
 }
 
-fn story() -> Vec<agent_core::ports::LogEntry> {
+fn story() -> Vec<agent_core::transcript::LogEntry> {
     use crate::log::fixtures::{bash, said};
-    use agent_core::ports::{CallState, Summary};
+    use agent_core::transcript::{CallState, Summary};
     let ok = || CallState::Done {
         summary: Summary::NoOutput,
         took: None,
@@ -578,7 +579,7 @@ fn story() -> Vec<agent_core::ports::LogEntry> {
 }
 
 /// [0] focused on `activity`, the working agent's current one.
-fn reading(m: &mut Model, activity: agent_core::ports::ActivityDetail) -> SessionName {
+fn reading(m: &mut Model, activity: agent_core::transcript::ActivityDetail) -> SessionName {
     let who = name("payroll-fix-3");
     m.set_activity(&who, Ok(Some(activity)));
     update(m, key(KeyCode::Char('2')));

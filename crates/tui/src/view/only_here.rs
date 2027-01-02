@@ -3,9 +3,10 @@
 
 use std::num::NonZeroUsize;
 
+use agent_core::branches::Unpushed;
+use agent_core::changes::WorktreeFacts;
 use agent_core::model::Entry;
 use agent_core::paths::RepoRoot;
-use agent_core::ports::{Unpushed, WorktreeFacts};
 use ratatui::text::{Line, Span};
 
 use super::warning;

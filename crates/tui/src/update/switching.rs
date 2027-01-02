@@ -1,6 +1,6 @@
 use agent_core::model::Startable;
 use agent_core::ops::{Switch, SwitchApproval, SwitchTo};
-use agent_core::ports::SessionInfo;
+use agent_core::sessions::SessionInfo;
 use crossterm::event::KeyCode;
 
 use super::{Effect, Job, await_client, start_reached, waiting_on};

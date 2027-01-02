@@ -6,7 +6,8 @@ use crate::discover::Warning;
 use crate::model::HostedWorktree;
 use crate::names::{NameError, NameLimit, SessionName, same_ignoring_case};
 use crate::paths::{Layout, RepoRoot};
-use crate::ports::{OtherCase, SessionInfo, SessionStatus, StoreError};
+use crate::ports::{OtherCase, StoreError};
+use crate::sessions::{SessionInfo, SessionStatus};
 use crate::tenancy::{SessionListing, Site, Sites};
 
 /// Every name something goes by, or has kept something under.

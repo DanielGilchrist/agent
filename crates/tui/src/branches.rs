@@ -3,10 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 
+use agent_core::branches::{LocalBranch, RemoteBranch, RepoRefs, Trunk};
 use agent_core::names::BranchName;
-use agent_core::ports::{
-    BranchPullRequest, HeadSince, LocalBranch, PullRequestState, RemoteBranch, RepoRefs, Trunk,
-};
+use agent_core::pulls::{BranchPullRequest, HeadSince, PullRequestState};
 use agent_core::revision::{BranchBase, BranchRange};
 
 use crate::log::Quote;
@@ -1260,7 +1259,7 @@ fn expand_pr_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::ports::Maturity;
+    use agent_core::pulls::Maturity;
     use agent_core::testing::{edited_refs, local_branch, remote_branch};
 
     fn br(name: &str) -> BranchName {

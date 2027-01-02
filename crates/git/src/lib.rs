@@ -9,20 +9,26 @@ use std::str::FromStr;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use agent_core::branches::{
+    Backing, Base, BranchAge, BranchState, Branches, Checkout, LocalBranch, RemoteBranch, RepoRefs,
+    RepoWorktrees, Trunk, Unpushed, WorktreeStart,
+};
+use agent_core::changes::{
+    Added, BranchLog, Change, ChangeKind, Compared, DiffBase, Edit, FileDiff, FileState, Lines,
+    RangeFiles, TrackedState, Uncommitted, WorktreeFacts,
+};
 use agent_core::contents::own_repo::Stage;
 use agent_core::contents::{NestedRepo, Unsaved, Work};
 use agent_core::model::{self, Head, Worktree};
 use agent_core::names::{self, BranchName, NameError, PullRequest, WebLink};
 use agent_core::paths::{AgentWorktree, RepoRoot, Searchable, resolved};
-use agent_core::ports::{
-    Added, Backing, Base, BranchAge, BranchLog, BranchPullRequest, BranchState, Branches, Change,
-    ChangeKind, CheckState, Checkout, Checks, ChecksRollup, Compared, DiffBase, Edit, Fetch,
-    FileDiff, FileState, Forge, HeadSince, Heard, Lines, ListError, LocalBranch, Maturity, Partial,
-    PullCheck, PullChecks, PullRequestHead, PullRequestState, RangeFiles, RemoteBranch, RepoRefs,
-    RepoWorktrees, Rest, ReviewDecision, ReviewThread, TrackedState, Trunk, Uncommitted, Unlisted,
-    Unpushed, Vcs, WorktreeFacts, WorktreeStart, reviewed_pull_request,
-};
+use agent_core::ports::{Diffs, Forge, NestedRepos, Refs, Worktrees};
 use agent_core::process::{self, Capped, CommandError};
+use agent_core::pulls::{
+    BranchPullRequest, CheckState, Checks, ChecksRollup, Fetch, HeadSince, Heard, ListError,
+    Maturity, Partial, PullCheck, PullChecks, PullRequestHead, PullRequestState, Rest,
+    ReviewDecision, ReviewThread, Unlisted, reviewed_pull_request,
+};
 use agent_core::revision::{
     BaseRef, BranchBase, BranchRange, Commit, CommitSha, DiffRange, ReadRange,
 };
@@ -59,7 +65,7 @@ const PRUNE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A checkout of a large repo can take minutes.
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// [`Vcs`] backed by the `git` CLI.
+/// [`Vcs`](agent_core::ports::Vcs) backed by the `git` CLI.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Git;
 
@@ -1509,7 +1515,7 @@ impl Git {
     }
 }
 
-impl Vcs for Git {
+impl Worktrees for Git {
     fn repo_of(&self, dir: Searchable<'_>) -> Result<Option<RepoRoot>, CommandError> {
         let dir = dir.path();
         if !dir.is_dir() {
@@ -1608,6 +1614,52 @@ impl Vcs for Git {
         process::run(git(repo.path()).args(["worktree", "prune"])).map(drop)
     }
 
+    fn dirty_files(&self, checkout: &model::Checkout) -> Result<usize, CommandError> {
+        Ok(Self::status(checkout.path())?.len())
+    }
+
+    fn unreachable_commits(&self, checkout: &model::Checkout) -> Result<usize, CommandError> {
+        Self::count(
+            checkout.path(),
+            &["HEAD", "--not", "--branches", "--remotes"],
+        )
+    }
+
+    fn created_branches(&self, worktree: &AgentWorktree) -> Result<Vec<LocalBranch>, CommandError> {
+        let worktree = worktree.path();
+        let branches = refs::local(worktree)?;
+        let mut at_head = branches.iter().filter(|(_, at)| *at == AtHead::CheckedOut);
+        let current = at_head.next().map(|(branch, _)| branch.name());
+        // Read after the refs: a branch made in between is then only missing.
+        // The other way round it takes the place of the one the worktree was
+        // made on, when nothing in the log names that.
+        let arrivals = reflog::arrivals(&Self::head_log(worktree)?, current);
+        let candidates = reflog::candidates(&arrivals);
+        let mut found: Vec<LocalBranch> = branches.into_iter().map(|(b, _)| b).collect();
+        found.retain(|branch| candidates.contains(branch.name()));
+        let names: Vec<String> = found.iter().map(|b| local_ref(b.name())).collect();
+        let logs = Self::reflogs(worktree, &names)?;
+        found.retain(|branch| {
+            let log = logs.get(&local_ref(branch.name()));
+            log.is_some_and(|log| reflog::created_by(&arrivals, branch.name(), log))
+        });
+        Ok(found)
+    }
+
+    fn branch_age(
+        &self,
+        worktree: &AgentWorktree,
+        branch: &BranchName,
+    ) -> Result<BranchAge, CommandError> {
+        let worktree = worktree.path();
+        Ok(reflog::age(
+            &Self::head_log(worktree)?,
+            &Self::branch_log(worktree, branch)?,
+        ))
+    }
+}
+
+impl Refs for Git {
     fn refs(&self, repo: &RepoRoot) -> Result<RepoRefs, CommandError> {
         let dir = repo.path();
         let all = refs::all(dir)?;
@@ -1705,17 +1757,67 @@ impl Vcs for Git {
         }
     }
 
-    fn dirty_files(&self, checkout: &model::Checkout) -> Result<usize, CommandError> {
-        Ok(Self::status(checkout.path())?.len())
+    fn delete_branch(&self, repo: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError> {
+        process::run(git(repo.path()).args(["branch", "-D", branch.name().as_str()])).map(drop)
     }
 
-    fn unreachable_commits(&self, checkout: &model::Checkout) -> Result<usize, CommandError> {
-        Self::count(
-            checkout.path(),
-            &["HEAD", "--not", "--branches", "--remotes"],
-        )
+    fn prune(&self, repo: &RepoRoot) -> Result<(), CommandError> {
+        let mut config = git(repo.path());
+        config.args(["config", "--get-all", "remote.origin.fetch"]);
+        let refspecs = process::output(&mut config)?.stdout;
+        let refspecs = String::from_utf8_lossy(&refspecs);
+        let mut into = refspecs.lines().filter_map(|r| Some(r.split_once(':')?.1));
+        // Into any other ref, as in a mirror, it would delete local branches.
+        if refspecs.is_empty() || !into.all(|r| r.starts_with(refs::REMOTES)) {
+            return Ok(());
+        }
+        let mut cmd = git(repo.path());
+        cmd.args(["remote", "prune", "origin"]);
+        let out = process::output_within(&mut cmd, PRUNE_TIMEOUT)?;
+        if !out.status.success() {
+            return Err(process::failed(&cmd, &out));
+        }
+        Ok(())
     }
 
+    fn deletable(&self, repo: &RepoRoot) -> Result<Vec<(LocalBranch, Backing)>, CommandError> {
+        let dir = repo.path();
+        let all = refs::all(dir)?;
+        let merged = Self::merged_into(dir, &all)?;
+        let free = all
+            .local
+            .into_iter()
+            .filter(|b| b.used == Used::Nowhere && !all.trunk.is(b.branch.name()));
+        let mut branches: Vec<(LocalBranch, Backing)> = free
+            .map(|Tracked { branch, remote, .. }| {
+                let backing = match (remote, merged.contains(&branch)) {
+                    (Remote::Gone, _) => Backing::RemoteGone,
+                    (Remote::Lacks(Unpushed::Never), true) => Backing::New,
+                    (Remote::Lacks(Unpushed::Commits(_)) | Remote::HasAll, true) => Backing::Merged,
+                    (Remote::Lacks(unpushed), false) => Backing::Unpushed(unpushed),
+                    (Remote::HasAll, false) => Backing::Pushed,
+                };
+                (branch, backing)
+            })
+            .collect();
+        let new = branches.iter().filter(|(_, b)| *b == Backing::New);
+        let new: Vec<String> = new.map(|(b, _)| local_ref(b.name())).collect();
+        let logs = Self::reflogs(dir, &new)?;
+        for (branch, backing) in &mut branches {
+            let log = logs.get(&local_ref(branch.name()));
+            if *backing == Backing::New && !log.is_some_and(|log| reflog::only_created(log)) {
+                *backing = Backing::Merged;
+            }
+        }
+        Ok(branches)
+    }
+
+    fn trunk(&self, repo: &RepoRoot) -> Result<Trunk, CommandError> {
+        Self::default_base(repo.path()).map(Trunk::from)
+    }
+}
+
+impl NestedRepos for Git {
     fn unsaved(&self, repo: &NestedRepo) -> Result<Option<Unsaved>, CommandError> {
         let git = NestedGit::open(repo)?;
         let uncommitted_files = git.uncommitted()?.len();
@@ -1762,7 +1864,9 @@ impl Vcs for Git {
     fn init(&self, at: &Stage) -> Result<(), CommandError> {
         process::run(git(at.path()).args(["init", "-q"])).map(drop)
     }
+}
 
+impl Diffs for Git {
     fn facts(
         &self,
         checkout: &model::Checkout,
@@ -1852,98 +1956,6 @@ impl Vcs for Git {
             }
         };
         run_capped_diff(&mut cmd, untracked, binary)
-    }
-
-    fn delete_branch(&self, repo: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError> {
-        process::run(git(repo.path()).args(["branch", "-D", branch.name().as_str()])).map(drop)
-    }
-
-    fn prune(&self, repo: &RepoRoot) -> Result<(), CommandError> {
-        let mut config = git(repo.path());
-        config.args(["config", "--get-all", "remote.origin.fetch"]);
-        let refspecs = process::output(&mut config)?.stdout;
-        let refspecs = String::from_utf8_lossy(&refspecs);
-        let mut into = refspecs.lines().filter_map(|r| Some(r.split_once(':')?.1));
-        // Into any other ref, as in a mirror, it would delete local branches.
-        if refspecs.is_empty() || !into.all(|r| r.starts_with(refs::REMOTES)) {
-            return Ok(());
-        }
-        let mut cmd = git(repo.path());
-        cmd.args(["remote", "prune", "origin"]);
-        let out = process::output_within(&mut cmd, PRUNE_TIMEOUT)?;
-        if !out.status.success() {
-            return Err(process::failed(&cmd, &out));
-        }
-        Ok(())
-    }
-
-    fn deletable(&self, repo: &RepoRoot) -> Result<Vec<(LocalBranch, Backing)>, CommandError> {
-        let dir = repo.path();
-        let all = refs::all(dir)?;
-        let merged = Self::merged_into(dir, &all)?;
-        let free = all
-            .local
-            .into_iter()
-            .filter(|b| b.used == Used::Nowhere && !all.trunk.is(b.branch.name()));
-        let mut branches: Vec<(LocalBranch, Backing)> = free
-            .map(|Tracked { branch, remote, .. }| {
-                let backing = match (remote, merged.contains(&branch)) {
-                    (Remote::Gone, _) => Backing::RemoteGone,
-                    (Remote::Lacks(Unpushed::Never), true) => Backing::New,
-                    (Remote::Lacks(Unpushed::Commits(_)) | Remote::HasAll, true) => Backing::Merged,
-                    (Remote::Lacks(unpushed), false) => Backing::Unpushed(unpushed),
-                    (Remote::HasAll, false) => Backing::Pushed,
-                };
-                (branch, backing)
-            })
-            .collect();
-        let new = branches.iter().filter(|(_, b)| *b == Backing::New);
-        let new: Vec<String> = new.map(|(b, _)| local_ref(b.name())).collect();
-        let logs = Self::reflogs(dir, &new)?;
-        for (branch, backing) in &mut branches {
-            let log = logs.get(&local_ref(branch.name()));
-            if *backing == Backing::New && !log.is_some_and(|log| reflog::only_created(log)) {
-                *backing = Backing::Merged;
-            }
-        }
-        Ok(branches)
-    }
-
-    fn created_branches(&self, worktree: &AgentWorktree) -> Result<Vec<LocalBranch>, CommandError> {
-        let worktree = worktree.path();
-        let branches = refs::local(worktree)?;
-        let mut at_head = branches.iter().filter(|(_, at)| *at == AtHead::CheckedOut);
-        let current = at_head.next().map(|(branch, _)| branch.name());
-        // Read after the refs: a branch made in between is then only missing.
-        // The other way round it takes the place of the one the worktree was
-        // made on, when nothing in the log names that.
-        let arrivals = reflog::arrivals(&Self::head_log(worktree)?, current);
-        let candidates = reflog::candidates(&arrivals);
-        let mut found: Vec<LocalBranch> = branches.into_iter().map(|(b, _)| b).collect();
-        found.retain(|branch| candidates.contains(branch.name()));
-        let names: Vec<String> = found.iter().map(|b| local_ref(b.name())).collect();
-        let logs = Self::reflogs(worktree, &names)?;
-        found.retain(|branch| {
-            let log = logs.get(&local_ref(branch.name()));
-            log.is_some_and(|log| reflog::created_by(&arrivals, branch.name(), log))
-        });
-        Ok(found)
-    }
-
-    fn branch_age(
-        &self,
-        worktree: &AgentWorktree,
-        branch: &BranchName,
-    ) -> Result<BranchAge, CommandError> {
-        let worktree = worktree.path();
-        Ok(reflog::age(
-            &Self::head_log(worktree)?,
-            &Self::branch_log(worktree, branch)?,
-        ))
-    }
-
-    fn trunk(&self, repo: &RepoRoot) -> Result<Trunk, CommandError> {
-        Self::default_base(repo.path()).map(Trunk::from)
     }
 
     fn range_changes(

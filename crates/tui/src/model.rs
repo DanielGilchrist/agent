@@ -10,28 +10,28 @@ use agent_core::activity::{
     Activity, AgentId, BackgroundCommands, CommandLine, Hold, Origin as Asker,
     Running as RunningCommand, State, Subagent, TaskId, ToolId,
 };
+use agent_core::branches::{Branches, Checkout as CheckedOut, LocalBranch, RepoRefs, Trunk};
+use agent_core::changes::{Change, DiffBase, FileState, Uncommitted, WorktreeFacts};
 use agent_core::discover::{Searched, by_name};
 use agent_core::model::{
     Called, Entry, EntryKind, EntryState, Group, Removable, Repo, RepoKey, Revival, Running,
     Snapshot, Startable, Unremovable, Unstartable,
 };
 use agent_core::names::{
-    AgentName, BranchName, Checkout, NameError, NameLimit, Prompt, PullRequest, SessionName, Title,
-    WebLink,
+    AgentName, BranchName, Checkout, HarnessId, NameError, NameLimit, Prompt, PullRequest,
+    SessionName, Title, WebLink,
 };
 use agent_core::ops::{
     Approved, BranchChoices, End, Fleet, Hazardous, Kill, RemovalPlan, Restart, RestartApproval,
     RestartPlan, Stake, Stops, Switch, WouldSwitch,
 };
 use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path_from};
-use agent_core::ports::{
-    ActivityDetail, BranchPullRequest, Branches, CallKind, Change, Checkout as CheckedOut,
-    ChecksRollup, ClientId, DiffBase, FileState, HarnessId, LocalBranch, Observation, Place,
-    Progress, PullChecks, RepoRefs, Trunk, Uncommitted, WorktreeFacts,
-};
 use agent_core::predecessor::Predecessor;
+use agent_core::pulls::{BranchPullRequest, ChecksRollup, PullChecks};
 use agent_core::revision::{BaseRef, BranchBase, BranchRange, Commit, CommitSha, DiffRange};
 use agent_core::sentence::Sentence;
+use agent_core::sessions::{ClientId, Observation, Place};
+use agent_core::transcript::{ActivityDetail, CallKind, Progress};
 use agent_term::{Emulator, ShownCommand, ShownName, TermSize, Terminal, truncate_end};
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
@@ -2273,7 +2273,7 @@ pub enum HarnessPicker {
     SwitchAgent {
         at: Box<Startable>,
         /// The session it had when the picker opened.
-        shown: Option<Box<agent_core::ports::SessionInfo>>,
+        shown: Option<Box<agent_core::sessions::SessionInfo>>,
         current: Option<HarnessId>,
         estimate: HandoffEstimate,
         mode: agent_core::handoff::SwitchMode,
@@ -2697,7 +2697,7 @@ pub enum Asking {
     /// A call that puts questions to the user.
     Choice {
         call: ToolId,
-        questions: Vec<agent_core::ports::Question>,
+        questions: Vec<agent_core::transcript::Question>,
     },
     /// Leave to run `call`.
     Permission { call: ToolId },
@@ -3372,7 +3372,7 @@ impl Model {
         }
     }
 
-    pub fn selected_branch_pr(&self) -> Option<&agent_core::ports::BranchPullRequest> {
+    pub fn selected_branch_pr(&self) -> Option<&agent_core::pulls::BranchPullRequest> {
         let (repo, _) = self.selected().and_then(|(r, e)| Some((r, e?)))?;
         let root = repo.key().root()?;
         let row = self.selected_branch_row()?;
@@ -4243,7 +4243,10 @@ impl Model {
                 Some(Contents {
                     entries: crate::log::entries(detail),
                     source: Source::Subagent(detail),
-                    running: !matches!(detail.outcome, agent_core::ports::Outcome::Finished { .. }),
+                    running: !matches!(
+                        detail.outcome,
+                        agent_core::transcript::Outcome::Finished { .. }
+                    ),
                 })
             }
             LogKey::Activity(name) => {
@@ -4390,7 +4393,7 @@ impl Model {
             .log
             .iter()
             .find_map(|e| match e {
-                agent_core::ports::LogEntry::Called(c) if c.id == *call => Some(c),
+                agent_core::transcript::LogEntry::Called(c) if c.id == *call => Some(c),
                 _ => None,
             })
             .filter(|c| c.kind != CallKind::Ask)
@@ -4402,7 +4405,7 @@ impl Model {
     /// the activity's log.
     pub fn closing(&self, name: &SessionName) -> Option<&str> {
         let reported = || match &self.activity_detail(name)?.log.outcome {
-            agent_core::ports::Outcome::Finished { report } => report.as_deref(),
+            agent_core::transcript::Outcome::Finished { report } => report.as_deref(),
             _ => None,
         };
         match &self.activity(name)?.state {
@@ -6959,7 +6962,7 @@ pub enum HeadLookup {
     },
     Found {
         pr: PullRequest,
-        head: agent_core::ports::PullRequestHead,
+        head: agent_core::pulls::PullRequestHead,
     },
     Failed {
         pr: PullRequest,
@@ -6980,7 +6983,7 @@ impl HeadLookup {
     pub fn answered(
         &mut self,
         ticket: Ticket,
-        result: Result<agent_core::ports::PullRequestHead, Cause>,
+        result: Result<agent_core::pulls::PullRequestHead, Cause>,
     ) {
         let Self::Asking { pr, ticket: asked } = self else {
             return;
@@ -7593,7 +7596,7 @@ impl Model {
     pub fn set_log(
         &mut self,
         key: SubagentKey,
-        log: Result<Option<agent_core::ports::Log>, Cause>,
+        log: Result<Option<agent_core::transcript::Log>, Cause>,
     ) {
         self.track(&key.0)
             .subagents

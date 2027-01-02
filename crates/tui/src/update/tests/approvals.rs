@@ -1,7 +1,7 @@
 use super::*;
 use crate::fixtures::{ask_to_run, found_call};
 use crate::model::{AgentStatus, Doing};
-use agent_core::ports::CallSeen;
+use agent_core::transcript::CallSeen;
 
 const WORKER: &str = "auth-refresh-2";
 
@@ -75,6 +75,6 @@ fn the_file_a_start_before_the_question_was_found_in_travels_with_the_next_read(
     });
     assert_eq!(
         seen,
-        Some(agent_core::ports::TranscriptStamp::new(10, None))
+        Some(agent_core::transcript::TranscriptStamp::new(10, None))
     );
 }

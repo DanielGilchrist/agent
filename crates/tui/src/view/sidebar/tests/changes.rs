@@ -1,7 +1,7 @@
 use super::*;
 
-fn detached(sha: &str) -> agent_core::ports::Checkout {
-    agent_core::ports::Checkout::Detached(sha.into())
+fn detached(sha: &str) -> agent_core::branches::Checkout {
+    agent_core::branches::Checkout::Detached(sha.into())
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn changes_title_shows_all_three_tabs_while_they_fit_and_only_the_active_one_bel
 
 #[test]
 fn each_tab_totals_its_own_files() {
-    use agent_core::ports::{Change, Lines, TrackedState};
+    use agent_core::changes::{Change, Lines, TrackedState};
     let change = |path: &str, added, removed| {
         Change::tracked(
             path,
@@ -117,7 +117,7 @@ fn each_tab_totals_its_own_files() {
 
 #[test]
 fn untracked_files_add_their_lines_to_each_tabs_totals_and_rows() {
-    use agent_core::ports::{Added, Change, Lines, TrackedState};
+    use agent_core::changes::{Added, Change, Lines, TrackedState};
     let new_file = Change::untracked("new.rs", Added::Counted(9));
     let empty_file = Change::untracked("empty.rs", Added::Counted(0));
     let edited = Change::tracked(
@@ -166,7 +166,7 @@ fn untracked_files_add_their_lines_to_each_tabs_totals_and_rows() {
 }
 
 fn untracked_facts() -> WorktreeFacts {
-    use agent_core::ports::{Added, Change};
+    use agent_core::changes::{Added, Change};
     WorktreeFacts {
         changed: vec![
             Change::untracked(
@@ -593,7 +593,7 @@ fn a_folder_in_main_lists_the_files_under_it_with_counts() {
 #[test]
 fn a_folder_lists_its_files_then_a_section_per_file_and_says_how_many_were_left_out() {
     use crate::document::{Doc, FolderDocs, FolderFile};
-    use agent_core::ports::FileDiff;
+    use agent_core::changes::FileDiff;
     let mut m = tree_fleet();
     m.enter_changes();
     m.settle();
@@ -616,7 +616,7 @@ fn a_folder_lists_its_files_then_a_section_per_file_and_says_how_many_were_left_
     };
     assert_eq!(
         *base,
-        agent_core::ports::DiffBase::Head,
+        agent_core::changes::DiffBase::Head,
         "the Uncommitted tab reads against HEAD"
     );
     let files = folder

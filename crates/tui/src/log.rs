@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use agent_core::ports::{
+use agent_core::transcript::{
     ActivityDetail, Call, CallKind, CallState, Log, LogEntry, Outcome, Target, ends_with_report,
 };
 
@@ -756,7 +756,7 @@ fn entry_markdown(entry: &Entry<'_>) -> String {
 }
 
 fn touched_note(file: &TouchedFile) -> String {
-    use agent_core::ports::{Added, Count};
+    use agent_core::changes::{Added, Count};
     let change = match &file.now {
         Now::Changed(change) => change,
         Now::Clean => return " (no difference now)".into(),
@@ -924,7 +924,7 @@ pub fn target_text(target: &Target) -> String {
 pub(crate) mod fixtures {
     use super::*;
     use agent_core::activity::ToolId;
-    use agent_core::ports::{ActivityDetail, Excerpt, Outcome, Summary};
+    use agent_core::transcript::{ActivityDetail, Excerpt, Outcome, Summary};
 
     pub fn call(tool: &str, target: Target, state: CallState) -> Call {
         Call {
@@ -1022,14 +1022,14 @@ pub(crate) mod fixtures {
         }
     }
 
-    pub fn activity_of(log: Vec<LogEntry>) -> agent_core::ports::ActivityDetail {
-        agent_core::ports::ActivityDetail {
+    pub fn activity_of(log: Vec<LogEntry>) -> agent_core::transcript::ActivityDetail {
+        agent_core::transcript::ActivityDetail {
             log: Log {
                 prompt: Some("Fix the statusline.".into()),
                 ..detail(log)
             },
-            mark: Some(agent_core::ports::ActivityMark::new("p1")),
-            progress: agent_core::ports::Progress::Running { asked: None },
+            mark: Some(agent_core::transcript::ActivityMark::new("p1")),
+            progress: agent_core::transcript::Progress::Running { asked: None },
         }
     }
 
@@ -1175,7 +1175,7 @@ pub(crate) mod fixtures {
     ) -> ActivityDetail {
         log.extend(tail);
         ActivityDetail {
-            log: agent_core::ports::Log {
+            log: agent_core::transcript::Log {
                 prompt: Some(
                     "Are you able to run manual QA/UX/quality tests?\nOr have the adversarial agent do so."
                         .into(),
@@ -1206,7 +1206,7 @@ pub(crate) mod fixtures {
 mod tests {
     #[test]
     fn a_touched_new_file_says_new_with_its_lines_or_binary() {
-        use agent_core::ports::{Added, Change};
+        use agent_core::changes::{Added, Change};
         let note = |added| {
             touched_note(&TouchedFile {
                 path: "f".into(),
@@ -1221,7 +1221,7 @@ mod tests {
 
     use super::fixtures::*;
     use super::*;
-    use agent_core::ports::{Outcome, Summary};
+    use agent_core::transcript::{Outcome, Summary};
 
     #[test]
     fn three_explore_calls_fold_and_two_do_not() {

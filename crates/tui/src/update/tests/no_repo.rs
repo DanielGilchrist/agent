@@ -494,8 +494,8 @@ fn it_leaves_another_box_open_and_the_pane_alone_when_it_is_made() {
 #[test]
 fn picking_a_harness_for_a_one_off_does_not_overwrite_the_configured_default() {
     let mut m = fleet(8);
-    let claude: agent_core::ports::HarnessId = "claude".parse().expect("id");
-    let agy: agent_core::ports::HarnessId = "agy".parse().expect("id");
+    let claude: agent_core::names::HarnessId = "claude".parse().expect("id");
+    let agy: agent_core::names::HarnessId = "agy".parse().expect("id");
     m.harness = claude.clone();
     m.harnesses = vec![
         (claude.clone(), "Claude".into()),
@@ -514,8 +514,8 @@ fn picking_a_harness_for_a_one_off_does_not_overwrite_the_configured_default() {
 #[test]
 fn detecting_one_harness_closes_the_harness_picker_and_clears_the_ticket() {
     let mut m = fleet(8);
-    let claude: agent_core::ports::HarnessId = "claude".parse().expect("id");
-    let agy: agent_core::ports::HarnessId = "agy".parse().expect("id");
+    let claude: agent_core::names::HarnessId = "claude".parse().expect("id");
+    let agy: agent_core::names::HarnessId = "agy".parse().expect("id");
     m.harness = claude.clone();
     m.harnesses = vec![(claude.clone(), "Claude".into()), (agy, "agy".into())];
     let ticket = m.ticket();
@@ -537,8 +537,8 @@ fn detecting_one_harness_closes_the_harness_picker_and_clears_the_ticket() {
 #[test]
 fn switch_harness_key_opens_picker_for_main_checkout_and_emits_switch_repo_job() {
     let mut m = fleet(8);
-    let claude: agent_core::ports::HarnessId = "claude".parse().expect("id");
-    let agy: agent_core::ports::HarnessId = "agy".parse().expect("id");
+    let claude: agent_core::names::HarnessId = "claude".parse().expect("id");
+    let agy: agent_core::names::HarnessId = "agy".parse().expect("id");
     m.harness = claude.clone();
     m.harnesses = vec![
         (claude.clone(), "Claude".into()),
@@ -590,8 +590,8 @@ fn switch_harness_key_opens_picker_for_main_checkout_and_emits_switch_repo_job()
 #[test]
 fn switch_harness_model_step_toggles_mode_and_passes_model_override() {
     let mut m = fleet(8);
-    let claude: agent_core::ports::HarnessId = "claude".parse().expect("id");
-    let agy: agent_core::ports::HarnessId = "agy".parse().expect("id");
+    let claude: agent_core::names::HarnessId = "claude".parse().expect("id");
+    let agy: agent_core::names::HarnessId = "agy".parse().expect("id");
     m.harness = claude.clone();
     m.harnesses = vec![(claude, "Claude".into()), (agy.clone(), "agy".into())];
     for _ in 0..20 {

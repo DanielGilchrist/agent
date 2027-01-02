@@ -7,21 +7,22 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
+use crate::branches::RepoWorktrees;
 use crate::conversation;
 use crate::model::{
     Checkout, Entry, EntryKind, Head, HostedRepo, Hosting, OneOff, Repo, RepoKey, Snapshot,
     Worktree,
 };
-use crate::names::{GivenTitle, NameError, NameLimit, SessionName, Title};
+use crate::names::{GivenTitle, HarnessId, NameError, NameLimit, SessionName, Title};
 use crate::ops::Services;
 use crate::paths::{
     AgentWorktree, Layout, OwnFolder, RepoRoot, Unlink, WorktreeState, is_hidden, normalise,
     resolved,
 };
-use crate::ports::{
-    AgentRecord, HarnessId, HostError, RepoWorktrees, SessionHost, SessionInfo, Store, Vcs,
-};
+use crate::ports::{HostError, SessionHost, Store, Worktrees};
 use crate::process::{CommandError, parallel_map};
+use crate::record::AgentRecord;
+use crate::sessions::SessionInfo;
 use crate::tenancy::{self, Occupant, SessionListing, Site, Stray, Tenancy};
 
 /// Something discovery skipped, without failing as a whole.
@@ -266,7 +267,7 @@ enum Candidate {
 /// `listed` are repos the user keeps in the list whether or not anything
 /// runs in them. One that isn't a repo any more is a warning, not an error.
 pub fn observe(
-    vcs: &dyn Vcs,
+    vcs: &dyn Worktrees,
     host: &dyn SessionHost,
     store: &dyn Store,
     layout: &Layout,
@@ -325,7 +326,7 @@ struct ObservedRepos {
 }
 
 fn observe_repos(
-    vcs: &dyn Vcs,
+    vcs: &dyn Worktrees,
     host: &dyn SessionHost,
     layout: &Layout,
     listed: &[RepoRoot],
@@ -359,7 +360,7 @@ pub(crate) fn own_folders(layout: &Layout) -> Result<Vec<OwnFolder>, Warning> {
 /// The repo `dir` is in. What an agent with no repo made in its folder is
 /// none, even when `dir` only links to it.
 pub(crate) fn repo_of(
-    vcs: &dyn Vcs,
+    vcs: &dyn Worktrees,
     layout: &Layout,
     dir: &Path,
 ) -> Result<Option<RepoRoot>, CommandError> {
@@ -372,7 +373,7 @@ pub(crate) fn repo_of(
 
 /// The repo of every session, agent worktree and `listed` repo.
 pub(crate) fn roots(
-    vcs: &dyn Vcs,
+    vcs: &dyn Worktrees,
     sessions: &SessionListing,
     layout: &Layout,
     listed: &[RepoRoot],
@@ -1112,7 +1113,7 @@ fn pin_present(grouped: &mut [(RepoKey, Vec<Entry>)], pins: &[SessionName]) {
 mod tests {
     use super::*;
     use crate::model::{EntryState, Presence};
-    use crate::ports::{Identity, SessionStatus};
+    use crate::sessions::{Identity, SessionStatus};
     use crate::tenancy::Now;
     use crate::testing::NAME_LIMIT;
     use std::time::{Duration, SystemTime};

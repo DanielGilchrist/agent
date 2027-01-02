@@ -1,5 +1,5 @@
+use agent_core::branches::{Backing, Unpushed};
 use agent_core::ops::{DeletedBranches, ListedBranches};
-use agent_core::ports::{Backing, Unpushed};
 use agent_core::testing::World;
 
 use super::*;
@@ -49,7 +49,7 @@ fn answer(
 
 fn in_main(world: &World) -> Model {
     let cwd = Some(world.vcs.root.path().to_path_buf());
-    world.add_session("api", agent_core::ports::SessionStatus::Live { cwd });
+    world.add_session("api", agent_core::sessions::SessionStatus::Live { cwd });
     let mut m = main_checkout_on_a_feature_branch();
     m.set_cursor(Cursor::Entry(name("api")));
     m

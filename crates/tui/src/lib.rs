@@ -39,10 +39,11 @@ use std::time::{Duration, SystemTime};
 
 use agent_core::config::{Config, GraphicsMode, Sources};
 use agent_core::editor::{Editor, EditorError, Target};
-use agent_core::names::{CarriageReturn, SessionName, clean};
+use agent_core::names::{CarriageReturn, HarnessId, SessionName, clean};
 use agent_core::ops::Backend;
-use agent_core::ports::{ClientId, HarnessId, Observation, Store};
+use agent_core::ports::Store;
 use agent_core::process::LaunchSpec;
+use agent_core::sessions::{ClientId, Observation};
 use agent_core::theme::TerminalColours;
 use agent_term::{
     ClipboardWrite, Emulator, EmulatorFactory, Ended, Liveness, Selections, TermSize, Terminal,

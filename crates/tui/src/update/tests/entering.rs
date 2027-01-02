@@ -53,7 +53,7 @@ fn starts(m: &mut Model, agent: &str, ticket: Ticket, how: Result<Reached, Start
 }
 
 pub(super) fn no_program() -> StartFailed {
-    use agent_core::ports::{Began, Reason};
+    use agent_core::sessions::{Began, Reason};
     let world = agent_core::testing::World::new();
     let why = Began::Failed(Reason::said("no such program"));
     world.host.listens().send(why).expect("is listened to");

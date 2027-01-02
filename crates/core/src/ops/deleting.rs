@@ -3,8 +3,8 @@
 use std::num::NonZeroUsize;
 
 use super::{Result, Services};
+use crate::branches::{Backing, LocalBranch};
 use crate::paths::RepoRoot;
-use crate::ports::{Backing, LocalBranch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selected {

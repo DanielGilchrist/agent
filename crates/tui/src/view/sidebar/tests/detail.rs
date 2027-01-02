@@ -1,9 +1,11 @@
 use std::time::Duration;
 
 use agent_core::activity::{About, Common, Reported, State, Tool, ToolId};
-use agent_core::ports::{
-    ActivityDetail, Asked, CallState, ChecksRollup, Choice, LogEntry, Outcome, Progress, Question,
-    Summary, Target, Unpushed,
+use agent_core::branches::Unpushed;
+use agent_core::pulls::ChecksRollup;
+use agent_core::transcript::{
+    ActivityDetail, Asked, CallState, Choice, LogEntry, Outcome, Progress, Question, Summary,
+    Target,
 };
 
 use super::*;
@@ -543,7 +545,7 @@ fn a_finished_activity_leads_with_its_closing_message_and_folds_all_its_phases()
 }
 
 fn touching(m: &mut Model, agent: &str, state: Progress) -> SessionName {
-    use agent_core::ports::{Change, Lines, TrackedState};
+    use agent_core::changes::{Change, Lines, TrackedState};
     let who = at(m, agent, (140, 40));
     let detail = ActivityDetail {
         progress: state,
@@ -553,7 +555,7 @@ fn touching(m: &mut Model, agent: &str, state: Progress) -> SessionName {
     let pending = vec![
         Change::untracked(
             "nvim/lua/helpcentre/status.lua",
-            agent_core::ports::Added::Unread,
+            agent_core::changes::Added::Unread,
         ),
         Change::tracked(
             "nvim/plugin/lsp.lua",
@@ -891,7 +893,9 @@ fn the_cursor_of_a_log_following_its_end_starts_on_the_last_entry_showing_and_mo
 
 #[test]
 fn mixed_harnesses_render_left_aligned_short_tags_or_icons() {
-    use agent_core::ports::{AgentRecord, HarnessId, HarnessTag};
+    use agent_core::names::HarnessId;
+    use agent_core::ports::HarnessTag;
+    use agent_core::record::AgentRecord;
     use agent_core::testing::{Doing, World};
 
     let world = World::new();
@@ -966,8 +970,8 @@ fn badge_pr(
     base: &str,
     state: PullRequestState,
     checks: Option<ChecksRollup>,
-) -> agent_core::ports::BranchPullRequest {
-    agent_core::ports::BranchPullRequest {
+) -> agent_core::pulls::BranchPullRequest {
+    agent_core::pulls::BranchPullRequest {
         state,
         checks,
         ..crate::fixtures::stacked_pr(num, branch, base)
@@ -1001,7 +1005,7 @@ fn branches_say_whether_they_are_being_read_or_why_they_cant_be() {
 
 #[test]
 fn a_branch_pushed_to_since_it_was_merged_isnt_drawn_as_finished() {
-    use agent_core::ports::HeadSince;
+    use agent_core::pulls::HeadSince;
 
     for (since, mark, struck) in [
         (HeadSince::Moved, " #101 ", false),
@@ -1032,7 +1036,7 @@ fn stacked_branch_model() -> Model {
 
 /// The pull request of the branch the others are stacked on is `base`.
 fn stacked_branch_model_on(base: PullRequestState) -> Model {
-    use agent_core::ports::Maturity;
+    use agent_core::pulls::Maturity;
 
     let mut m = fleet(4);
     m.pulls.set_enabled(true);
@@ -1097,7 +1101,7 @@ type Listed<'a> = (
 
 const READY: PullRequestState = PullRequestState::Open(Maturity::Ready);
 const DRAFT: PullRequestState = PullRequestState::Open(Maturity::Draft);
-const CLOSED: PullRequestState = PullRequestState::Closed(agent_core::ports::HeadSince::Unmoved);
+const CLOSED: PullRequestState = PullRequestState::Closed(agent_core::pulls::HeadSince::Unmoved);
 const PASS: Option<ChecksRollup> = Some(ChecksRollup::Passing);
 const FAIL: Option<ChecksRollup> = Some(ChecksRollup::Failing);
 const PEND: Option<ChecksRollup> = Some(ChecksRollup::Pending);
@@ -1250,7 +1254,7 @@ fn branches_are_drawn_as_they_were_started_from_each_other() {
 
 #[test]
 fn a_branch_that_lost_the_one_under_it_says_how_before_its_mark() {
-    use agent_core::ports::HeadSince;
+    use agent_core::pulls::HeadSince;
 
     let merged = PullRequestState::Merged;
     for (state, missing, expected) in [
@@ -1543,7 +1547,7 @@ fn a_parent_that_isnt_here_has_a_row_of_its_own_that_is_never_drilled() {
             "low was merged and deleted",
         ),
         (
-            PullRequestState::Closed(agent_core::ports::HeadSince::Gone),
+            PullRequestState::Closed(agent_core::pulls::HeadSince::Gone),
             "#41 closed",
             "on deleted",
             "low was closed and deleted",
@@ -1679,8 +1683,8 @@ fn enter_offers_files_only_on_a_branch_that_has_some() {
     assert_eq!(enter(&m).as_deref(), Some("files"), "a commit has some");
 }
 
-const GONE: PullRequestState = PullRequestState::Closed(agent_core::ports::HeadSince::Gone);
-const KEPT: PullRequestState = PullRequestState::Merged(agent_core::ports::HeadSince::Unmoved);
+const GONE: PullRequestState = PullRequestState::Closed(agent_core::pulls::HeadSince::Gone);
+const KEPT: PullRequestState = PullRequestState::Merged(agent_core::pulls::HeadSince::Unmoved);
 
 /// [0] with the cursor of [3] on `branch`: its title, then its rows
 /// down to the commits, once they are read.
@@ -1690,7 +1694,7 @@ fn page_of(m: &mut Model, branch: &str, size: (u16, u16)) -> Vec<String> {
     if let Some((key, _)) = m.hovered_document() {
         let now = m.clock.mono();
         let _ = m.docs.due(now + crate::document::REST);
-        let log = agent_core::ports::BranchLog::default();
+        let log = agent_core::changes::BranchLog::default();
         m.docs
             .loaded(&key, Ok(crate::document::Doc::Branch(log)), now);
     }
@@ -1924,7 +1928,7 @@ fn a_page_names_the_base_git_used_when_it_isnt_the_one_asked_for() {
     m.settle();
     let (key, _) = m.hovered_document().expect("its page");
     assert!(m.docs.request(&key));
-    let log = agent_core::ports::BranchLog {
+    let log = agent_core::changes::BranchLog {
         base: Some(crate::fixtures::origin_main()),
         ..Default::default()
     };
@@ -2056,7 +2060,7 @@ fn title(m: &mut Model) -> String {
     page_as_it_is(m, (160, 48)).remove(0)
 }
 
-fn pulls_change(m: &mut Model, change: impl Fn(&mut agent_core::ports::BranchPullRequest)) {
+fn pulls_change(m: &mut Model, change: impl Fn(&mut agent_core::pulls::BranchPullRequest)) {
     let root = crate::fixtures::root(m);
     let mut pulls = m.pulls.all_for_repo(&root).to_vec();
     pulls.iter_mut().for_each(change);
@@ -2248,7 +2252,7 @@ fn a_branch_that_leaves_the_stack_leaves_its_page_and_two_make_a_stack() {
     press(&mut m, KeyCode::Char('S'));
     assert!(title(&mut m).contains("3 branches"));
     let onto_main = |number| {
-        move |pr: &mut agent_core::ports::BranchPullRequest| {
+        move |pr: &mut agent_core::pulls::BranchPullRequest| {
             if pr.pr.number == number {
                 pr.base = Some(branch_name("main"));
             }
@@ -2289,7 +2293,7 @@ fn enter_opens_the_files_of_the_whole_stack_and_esc_comes_back_to_it() {
     }
 }
 
-type FilesRead = Result<Vec<agent_core::ports::Change>, crate::cause::Cause>;
+type FilesRead = Result<Vec<agent_core::changes::Change>, crate::cause::Cause>;
 
 /// The reads of a range's files in `effects`, as what answers them.
 fn range_asks(effects: Vec<Effect>) -> Vec<impl Fn(FilesRead) -> crate::worker::Msg> {
@@ -2450,7 +2454,7 @@ fn a_total_says_as_much_as_there_is_room_for() {
 }
 
 /// `files` as what `asked` had, though its head was moved onto main.
-fn read_from_main(m: &mut Model, asked: DiffRange, files: Vec<agent_core::ports::Change>) {
+fn read_from_main(m: &mut Model, asked: DiffRange, files: Vec<agent_core::changes::Change>) {
     let DiffRange::Branch(range) = &asked else {
         panic!("a branch");
     };
@@ -2462,7 +2466,7 @@ fn read_from_main(m: &mut Model, asked: DiffRange, files: Vec<agent_core::ports:
     crate::fixtures::read_range_as(m, &name("auth-refresh-2"), asked, files);
 }
 
-fn drill(m: &mut Model, whole: bool, files: Vec<agent_core::ports::Change>) {
+fn drill(m: &mut Model, whole: bool, files: Vec<agent_core::changes::Change>) {
     if whole {
         press(m, KeyCode::Char('S'));
     }
@@ -2480,13 +2484,13 @@ fn drill(m: &mut Model, whole: bool, files: Vec<agent_core::ports::Change>) {
 #[test]
 fn every_list_of_files_totals_them_on_its_bottom_border() {
     let big = |path| {
-        agent_core::ports::Change::tracked(
+        agent_core::changes::Change::tracked(
             path,
             Lines::Counted {
                 added: 10_000,
                 removed: 10_000,
             },
-            agent_core::ports::TrackedState::Committed,
+            agent_core::changes::TrackedState::Committed,
         )
     };
     let one = crate::fixtures::modified("src/key.rs");
@@ -2754,7 +2758,7 @@ fn on_a_drilled_folder(whole: bool) -> Model {
 #[test]
 fn a_folder_of_a_range_shows_its_files_and_then_their_diffs() {
     use crate::document::{Doc, Key, LOADING_AFTER, REST, assemble};
-    use agent_core::ports::FileDiff;
+    use agent_core::changes::FileDiff;
 
     for whole in [false, true] {
         let mut m = on_a_drilled_folder(whole);

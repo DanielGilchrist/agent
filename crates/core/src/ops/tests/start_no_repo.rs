@@ -3,7 +3,8 @@
 use super::taken::{KEPT, SITES, Take};
 use super::*;
 use crate::activity::{Current, Join, Talk};
-use crate::ports::{Began, Reason, Replaced};
+use crate::ports::Replaced;
+use crate::sessions::{Began, Reason};
 
 const TASK: &str = "pull stats\nand rank them";
 const NAME: &str = "pull-stats-rank-them";

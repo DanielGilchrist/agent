@@ -10,10 +10,12 @@ use super::{
 use crate::conversation::OwnConversation;
 use crate::handoff::{self, SwitchMode};
 use crate::model::{Presence, Startable};
-use crate::names::{ModelName, Prompt, SessionName};
+use crate::names::{HarnessId, ModelName, Prompt, SessionName};
 use crate::paths::RepoRoot;
-use crate::ports::{AgentRecord, ConversationHistory, Harness, HarnessId, Launches};
+use crate::ports::Harness;
+use crate::record::{AgentRecord, Launches};
 use crate::tenancy::{OwnRecord, ShownSessions};
+use crate::transcript::ConversationHistory;
 
 /// What an agent is switched to.
 #[derive(Debug, Clone, PartialEq, Eq)]

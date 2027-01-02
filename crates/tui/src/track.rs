@@ -8,13 +8,13 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_core::activity::{AgentId, Standing, Subagent, TaskId, TranscriptRef};
+use agent_core::branches::{Checkout, RepoRefs};
+use agent_core::changes::{RangeFiles, WorktreeFacts};
 use agent_core::model::Presence;
 use agent_core::names::{BranchName, GivenTitle};
-use agent_core::ports::{
-    ActivityDetail, BranchPullRequest, Checkout, Log, RangeFiles, ReadTo, RepoRefs,
-    TranscriptStamp, WorktreeFacts,
-};
+use agent_core::pulls::BranchPullRequest;
 use agent_core::revision::{Commit, DiffRange};
+use agent_core::transcript::{ActivityDetail, Log, ReadTo, TranscriptStamp};
 
 use crate::branches::{BranchFolds, BranchSpot, BranchTree, Request, Shows};
 use crate::cause::Cause;

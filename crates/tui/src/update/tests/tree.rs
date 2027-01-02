@@ -1,22 +1,22 @@
 use super::*;
 
 fn with_paths(m: &mut Model, paths: &[&str]) {
-    let changed: Vec<agent_core::ports::Change> = paths
+    let changed: Vec<agent_core::changes::Change> = paths
         .iter()
         .map(|p| {
-            agent_core::ports::Change::tracked(
+            agent_core::changes::Change::tracked(
                 *p,
-                agent_core::ports::Lines::Counted {
+                agent_core::changes::Lines::Counted {
                     added: 2,
                     removed: 1,
                 },
-                agent_core::ports::TrackedState::Committed,
+                agent_core::changes::TrackedState::Committed,
             )
         })
         .collect();
     m.set_test_facts(
         &name("fix"),
-        Ok(agent_core::ports::WorktreeFacts {
+        Ok(agent_core::changes::WorktreeFacts {
             pending: changed.clone(),
             changed,
             ..crate::fixtures::unchanged()
@@ -110,7 +110,7 @@ fn switching_back_to_files_tab_resets_cursor_to_first_row() {
 
 #[test]
 fn the_diff_under_the_cursor_is_read_against_the_tab_it_is_in() {
-    use agent_core::ports::DiffBase;
+    use agent_core::changes::DiffBase;
     let mut m = model(&[]);
     m.changes_view = ChangesView::Flat;
     with_scopes(&mut m);
@@ -279,16 +279,16 @@ fn the_changes_cursor_stays_on_its_file_when_rows_appear_above_it() {
     let on = |m: &Model| m.file_under_cursor().map(|(_, f)| f);
     assert_eq!(on(&m), Some("c.rs".into()));
     let refreshed = |m: &mut Model, paths: &[&str]| {
-        let changed: Vec<agent_core::ports::Change> = paths
+        let changed: Vec<agent_core::changes::Change> = paths
             .iter()
-            .map(|p| agent_core::ports::Change::untracked(*p, agent_core::ports::Added::Unread))
+            .map(|p| agent_core::changes::Change::untracked(*p, agent_core::changes::Added::Unread))
             .collect();
         update(
             m,
             Msg::Inspected {
                 name: name("fix"),
                 stacking: Stacking::default(),
-                read: Ok(Inspected::of(agent_core::ports::WorktreeFacts {
+                read: Ok(Inspected::of(agent_core::changes::WorktreeFacts {
                     pending: changed.clone(),
                     changed,
                     ..crate::fixtures::unchanged()

@@ -2,9 +2,9 @@ use std::time::Duration;
 
 use super::Error;
 use crate::names::SessionName;
-use crate::ports::{Began, Reason, Word};
 use crate::process::LaunchSpec;
 use crate::sentence::Sentence;
+use crate::sessions::{Began, Reason, Word};
 
 /// How long a session's program has to hand over to the harness. Working out
 /// how to resume can mean stopping a background session first, which takes

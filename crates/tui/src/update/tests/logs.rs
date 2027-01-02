@@ -2,7 +2,7 @@ use super::*;
 
 fn with_log(m: &mut Model, finished: bool) -> (SessionName, AgentId) {
     use crate::log::fixtures::{bash, detail, said};
-    use agent_core::ports::{CallState, Summary};
+    use agent_core::transcript::{CallState, Summary};
     let (name, id) = m.subagent_selected().expect("a subagent is selected");
     let ok = || CallState::Done {
         summary: Summary::NoOutput,
@@ -15,7 +15,7 @@ fn with_log(m: &mut Model, finished: bool) -> (SessionName, AgentId) {
         bash("pwd", ok()),
     ]);
     if finished {
-        d.outcome = agent_core::ports::Outcome::Finished { report: None };
+        d.outcome = agent_core::transcript::Outcome::Finished { report: None };
     }
     m.set_log((name.clone(), id.clone()), Ok(Some(d)));
     (name, id)
@@ -242,7 +242,7 @@ fn an_answer_replaces_the_activity_and_a_new_activity_starts_the_cursor_over() {
     let who = name("payroll-fix-3");
     let detail = |mark: &str| {
         let mut detail = crate::log::fixtures::activity_of(vec![crate::log::fixtures::said("one")]);
-        detail.mark = Some(agent_core::ports::ActivityMark::new(mark));
+        detail.mark = Some(agent_core::transcript::ActivityMark::new(mark));
         detail
     };
     update(
@@ -408,7 +408,7 @@ fn brackets_on_a_running_log_start_from_its_end_when_the_cursor_was_never_moved(
 #[test]
 fn jumping_to_a_phase_that_is_the_last_entry_of_a_running_log_scrolls_to_its_end() {
     use crate::log::fixtures::{activity_of, bash, said};
-    use agent_core::ports::{CallState, Summary};
+    use agent_core::transcript::{CallState, Summary};
     let mut m = at_work();
     let who = name("payroll-fix-3");
     let ok = CallState::Done {

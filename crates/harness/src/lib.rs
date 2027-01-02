@@ -2,7 +2,8 @@ use std::path::Path;
 
 use agent_core::activity::TranscriptRef;
 use agent_core::config::HarnessTables;
-use agent_core::ports::{Harness, HarnessId, Harnesses};
+use agent_core::names::HarnessId;
+use agent_core::ports::{Harness, Harnesses};
 
 use crate::agy::{Agy, AgySettings, AgySettingsError, agy_id};
 #[cfg(test)]

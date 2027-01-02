@@ -9,7 +9,7 @@ use super::{NestedRepo, reading, there};
 use crate::command;
 use crate::ops::{Error, MoveError};
 use crate::paths::OwnFolder;
-use crate::ports::Vcs;
+use crate::ports::NestedRepos;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OwnRepo {
@@ -45,7 +45,7 @@ impl fmt::Display for OwnRepo {
 
 impl OwnRepo {
     /// Refuses a repo that wouldn't work once it is moved. Changes nothing.
-    pub fn of(vcs: &dyn Vcs, folder: &OwnFolder) -> Result<Self, Error> {
+    pub fn of(vcs: &dyn NestedRepos, folder: &OwnFolder) -> Result<Self, Error> {
         let root = folder.path();
         if git_dir(root)?.is_some() {
             let repo = NestedRepo {
@@ -64,7 +64,7 @@ impl OwnRepo {
 
     /// Refused when the folder isn't as it was seen. A repo that is new is
     /// there whole or not at all, wherever this is cut short.
-    pub(crate) fn make(self, vcs: &dyn Vcs, folder: &OwnFolder) -> Result<(), Error> {
+    pub(crate) fn make(self, vcs: &dyn NestedRepos, folder: &OwnFolder) -> Result<(), Error> {
         let now = Self::of(vcs, folder)?;
         if now != self {
             return Err(Error::Changed(folder.name().session()));
@@ -100,7 +100,7 @@ impl Unmade {
 
     /// A killed `git init` can leave a `.git` that git takes for no repo, and
     /// a lock that stops the next one.
-    fn make(self, vcs: &dyn Vcs, folder: &OwnFolder) -> Result<(), Error> {
+    fn make(self, vcs: &dyn NestedRepos, folder: &OwnFolder) -> Result<(), Error> {
         self.clear()?;
         std::fs::create_dir(&self.0).map_err(making(&self.0))?;
         let stage = Stage(self.0);
@@ -156,7 +156,7 @@ fn entries(dir: &Path) -> Result<Option<Vec<DirEntry>>, Error> {
 }
 
 /// Refuses a repo that breaks when its directory is renamed.
-fn check_movable(vcs: &dyn Vcs, repo: &NestedRepo) -> Result<(), Error> {
+fn check_movable(vcs: &dyn NestedRepos, repo: &NestedRepo) -> Result<(), Error> {
     if !git_dir(repo.path())?.is_some_and(|found| found.is_dir()) {
         return Err(MoveError::RepoElsewhere.into());
     }

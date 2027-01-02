@@ -6,9 +6,10 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use agent_core::activity::TranscriptRef;
-use agent_core::ports::{
+use agent_core::record::UsersWords;
+use agent_core::transcript::{
     ActivityDetail, ActivityMark, Asked, ConversationHistory, Log, Outcome, Progress,
-    TranscriptSpeaker, TranscriptTurn, UsersWords, ends_with_report,
+    TranscriptSpeaker, TranscriptTurn, ends_with_report,
 };
 use serde_json::Value;
 
@@ -275,7 +276,8 @@ mod tests {
     use super::*;
     use crate::fixtures::{answer, ended, said, typed, use_of, user, write};
     use agent_core::activity::{Event, Input, MainEvent, ToolId};
-    use agent_core::ports::{AgentRecord, CallState, LogEntry};
+    use agent_core::record::AgentRecord;
+    use agent_core::transcript::{CallState, LogEntry};
 
     /// An earlier activity, then every kind of user record that isn't a prompt,
     /// then the real one.

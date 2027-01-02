@@ -229,7 +229,7 @@ fn a_subagent_is_read_again_soon_after_its_agent_reports_but_not_every_tick() {
     }
     assert_eq!(reads(tick(&mut m)).len(), 1, "after it");
 
-    let detail = agent_core::ports::Log {
+    let detail = agent_core::transcript::Log {
         prompt: Some("do it".into()),
         ..crate::log::fixtures::detail(Vec::new())
     };

@@ -1,12 +1,10 @@
 use super::*;
 use crate::cause::Cause;
-use crate::fixtures::sighted;
-use crate::fixtures::{elsewhere_on, watch};
+use crate::fixtures::{elsewhere_on, sighted, watch};
 use crate::model::{
     Checked, Landing, Need, Peek, Seat, WatchView, Windows, elsewhere_banner, elsewhere_note,
 };
-use agent_core::ports::Observation;
-use agent_core::ports::Place;
+use agent_core::sessions::{Observation, Place};
 use std::num::NonZeroU16;
 
 const SHARED: &str = "obs-layout-4";
@@ -1106,7 +1104,7 @@ fn a_failed_look_leaves_the_cards_as_they_were() {
 #[test]
 fn the_banner_names_the_place_the_other_window_is_in() {
     let banner = |place: Place| elsewhere_banner(windows_of(&one(place)));
-    let terminal = |app: &str| Place::Terminal(agent_core::ports::TerminalApp::new(app));
+    let terminal = |app: &str| Place::Terminal(agent_core::sessions::TerminalApp::new(app));
     assert_eq!(banner(Place::Nvim), "⇄ in nvim · ⏎ move here");
     assert_eq!(banner(Place::Ssh), "⇄ over SSH · ⏎ move here");
     assert_eq!(banner(Place::Tmux), "⇄ in tmux · ⏎ move here");

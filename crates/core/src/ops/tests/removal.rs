@@ -1,7 +1,8 @@
 use super::*;
 use crate::ops::background::kill_within;
 use crate::ops::removal::remove_within;
-use crate::ports::{Identity, LaunchId, SurvivorState};
+use crate::ports::SurvivorState;
+use crate::sessions::{Identity, LaunchId};
 use crate::tenancy::{Keeper, ScratchFate, SessionFate};
 use crate::testing::{Lurking, Step, Stopping};
 

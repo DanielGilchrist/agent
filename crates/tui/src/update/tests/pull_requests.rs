@@ -1,6 +1,6 @@
 use super::*;
 use crate::fixtures::open_pull_request;
-use agent_core::ports::{BranchPullRequest, Heard};
+use agent_core::pulls::{BranchPullRequest, Heard};
 
 const AUTH_PR: &str = "https://github.com/acme/api/pull/69181";
 

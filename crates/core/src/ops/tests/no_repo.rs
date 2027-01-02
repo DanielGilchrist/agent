@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::{Entry, EntryKind, EntryState, Hosted, RepoKey, Revival};
 use crate::paths::AgentDir;
+use crate::ports::Worktrees;
 use crate::tenancy::{Keeper, SessionFate};
 use std::os::unix::fs::PermissionsExt;
 
@@ -241,7 +242,7 @@ fn worktree_of_web(w: &World) -> AgentWorktree {
         .add_worktree(
             &web,
             &worktree,
-            &WorktreeStart::DefaultBase(crate::ports::Base::Head),
+            &WorktreeStart::DefaultBase(crate::branches::Base::Head),
         )
         .expect("adds");
     let mut others = w.vcs.other_repos.lock().expect("lock");
@@ -753,7 +754,7 @@ fn the_task_outlives_every_rewrite_of_the_record() {
     create_fails(&w, false);
     start_fix(&w, &at, Some("second")).expect("starts");
     let sent = pending_text(&kept("a start")).expect("a prompt");
-    assert_eq!(crate::ports::UsersWords::from(&*sent), "second".into());
+    assert_eq!(crate::record::UsersWords::from(&*sent), "second".into());
     assert!(
         sent.starts_with("You are in a folder of your own"),
         "{sent}"
@@ -761,7 +762,7 @@ fn the_task_outlives_every_rewrite_of_the_record() {
     exec_fix(&w);
     assert!(matches!(kept("a launch").launches(), Launches::Into(_)));
     let mut record = stored(&w);
-    record.acknowledge(crate::ports::Seen::at(std::time::SystemTime::now()));
+    record.acknowledge(crate::record::Seen::at(std::time::SystemTime::now()));
     assert_eq!(record.pending(), None);
     assert_eq!(record.task().map(Prompt::as_str), Some(task));
 }

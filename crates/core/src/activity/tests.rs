@@ -1,5 +1,5 @@
 use super::*;
-use crate::ports::{CallSeen, CallsSeen, Probe};
+use crate::transcript::{CallSeen, CallsSeen, Probe};
 
 fn at(secs: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
@@ -918,8 +918,8 @@ fn asking_to_run_t1() -> Activity {
     )
 }
 
-fn stamp() -> crate::ports::TranscriptStamp {
-    crate::ports::TranscriptStamp::new(1, None)
+fn stamp() -> crate::transcript::TranscriptStamp {
+    crate::transcript::TranscriptStamp::new(1, None)
 }
 
 fn showing(calls: &[(&str, CallSeen)]) -> Probe {

@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 
-use agent_core::ports::{HarnessIcon, HarnessId};
+use agent_core::names::HarnessId;
+use agent_core::ports::HarnessIcon;
 pub use agent_term::Graphics;
 use ratatui::buffer::Buffer;
 use ratatui::style::Color;

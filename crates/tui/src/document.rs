@@ -7,10 +7,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_core::activity::{AgentId, TaskId};
+use agent_core::branches::Checkout;
+use agent_core::changes::{BranchLog, Change, Compared, DiffBase, FileDiff};
 use agent_core::model::RepoKey;
 use agent_core::names::{BranchName, SessionName};
 use agent_core::paths::RepoRoot;
-use agent_core::ports::{BranchLog, Change, Checkout, Compared, DiffBase, FileDiff};
 use agent_core::revision::{BranchRange, Commit, CommitSha, DiffRange, ReadRange};
 use ratatui::text::Line;
 
@@ -746,7 +747,8 @@ impl Documents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::ports::{Checkout, Lines, TrackedState};
+    use agent_core::branches::Checkout;
+    use agent_core::changes::{Lines, TrackedState};
 
     fn fork() -> DiffBase {
         DiffBase::Fork(crate::fixtures::origin_main())

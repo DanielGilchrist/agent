@@ -30,7 +30,7 @@ pub(crate) struct Inheritance(Prompt);
 
 impl Inheritance {
     /// Goes before the user's words when an inheritance follows them.
-    /// [`UsersWords`](crate::ports::UsersWords) looks for `Task`, takes anything
+    /// [`UsersWords`](crate::record::UsersWords) looks for `Task`, takes anything
     /// between that and the colon to mean one follows, and cuts the words at
     /// [`HEADING`](Self::HEADING), so those can't change in stored prompts.
     pub(crate) const LABEL: &str = "Task, continuing from another agent:";

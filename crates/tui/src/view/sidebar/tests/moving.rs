@@ -404,7 +404,7 @@ fn a_move_says_that_a_repo_is_made_and_what_it_stops_at_every_size() {
                     &stats_world(&[], &[]),
                     "stats",
                     "ideas",
-                    |cwd| agent_core::ports::SessionStatus::Exited { cwd },
+                    |cwd| agent_core::sessions::SessionStatus::Exited { cwd },
                 );
                 move_box(m, "stats", "ideas", Stage::Planned(plan))
             });
@@ -447,7 +447,7 @@ fn a_move_of_an_agent_with_no_known_conversation_says_its_task_is_sent_again() {
                 &world,
                 "stats",
                 "ideas",
-                |cwd| agent_core::ports::SessionStatus::Exited { cwd },
+                |cwd| agent_core::sessions::SessionStatus::Exited { cwd },
                 record,
             );
             move_box(m, "stats", "ideas", Stage::Planned(plan))

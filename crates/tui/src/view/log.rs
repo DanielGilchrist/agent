@@ -7,9 +7,8 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use agent_core::activity::ToolId;
-use agent_core::activity::{Liveness, STALE_AFTER, Subagent};
-use agent_core::ports::{
+use agent_core::activity::{Liveness, STALE_AFTER, Subagent, ToolId};
+use agent_core::transcript::{
     ActivityDetail, Call, CallState, Excerpt, Log, LogEntry, Outcome, Progress, Summary, Target,
 };
 use ratatui::style::Modifier;
@@ -1002,7 +1001,7 @@ pub(super) fn render(
         && !detail
             .log
             .iter()
-            .any(|e| matches!(e, agent_core::ports::LogEntry::Called(c) if matches!(c.state, CallState::Running)));
+            .any(|e| matches!(e, agent_core::transcript::LogEntry::Called(c) if matches!(c.state, CallState::Running)));
     let stale = if let Some(s) = subagent {
         matches!(s.liveness, Liveness::Lost { .. })
     } else {
@@ -1620,7 +1619,7 @@ struct Columns {
 }
 
 impl Columns {
-    fn of(question: &agent_core::ports::Question, rows: &Rows<'_, '_>) -> Self {
+    fn of(question: &agent_core::transcript::Question, rows: &Rows<'_, '_>) -> Self {
         let lead = 4;
         let label = question
             .options
@@ -1642,7 +1641,7 @@ impl Columns {
 /// The question's text, then its options as numbered rows, then the
 /// `Other` the harness always adds.
 fn choice_rows(
-    question: &agent_core::ports::Question,
+    question: &agent_core::transcript::Question,
     rows: &Rows<'_, '_>,
     out: &mut Vec<Line<'static>>,
 ) {
@@ -1829,9 +1828,8 @@ mod tests {
     #[test]
     fn a_lost_subagents_status_row_counts_its_quiet_from_when_it_was_last_heard() {
         use super::{Context, Listing, render};
-        use agent_core::activity::TranscriptRef;
-        use agent_core::activity::{Launch, STALE_AFTER, Subagent, Waiting};
-        use agent_core::ports::{Log, Outcome};
+        use agent_core::activity::{Launch, STALE_AFTER, Subagent, TranscriptRef, Waiting};
+        use agent_core::transcript::{Log, Outcome};
         use std::time::{Duration, SystemTime};
         let began = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
         let now = began + STALE_AFTER + Duration::from_secs(60);

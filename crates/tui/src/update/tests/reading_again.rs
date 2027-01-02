@@ -1,7 +1,7 @@
 use super::*;
 use crate::document::Doc;
 use crate::fixtures::{log, modified, point_at_branch, read_commits};
-use agent_core::ports::{Change, Compared, WorktreeFacts};
+use agent_core::changes::{Change, Compared, WorktreeFacts};
 
 const WHO: &str = "obs-layout-4";
 

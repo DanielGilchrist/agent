@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use agent_core::model::{Called, Entry, EntryKind, Repo};
 use agent_core::names::{BranchName, Checkout, PullRequest, SessionName, Title};
 use agent_core::paths::RepoRoot;
-use agent_core::ports::{BranchPullRequest, Heard, ListError, Unlisted};
+use agent_core::pulls::{BranchPullRequest, Heard, ListError, Unlisted};
 
 use crate::model::{Enter, HeadLookup, Model, Query, fuzzy_match};
 

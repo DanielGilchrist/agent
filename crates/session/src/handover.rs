@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_core::command;
-use agent_core::ports::{Began, Handover, Reason};
+use agent_core::ports::Handover;
+use agent_core::sessions::{Began, Reason};
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use tempfile::NamedTempFile;

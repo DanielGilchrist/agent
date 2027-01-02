@@ -1,6 +1,8 @@
 pub mod actions;
 pub mod activity;
+pub mod branches;
 pub mod brand;
+pub mod changes;
 pub mod command;
 pub mod complete;
 pub mod config;
@@ -18,14 +20,18 @@ pub mod paths;
 pub mod ports;
 pub mod predecessor;
 pub mod process;
+pub mod pulls;
+pub mod record;
 pub mod revision;
 pub mod sentence;
+pub mod sessions;
 pub mod several;
 pub mod size;
 pub mod tenancy;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod theme;
+pub mod transcript;
 pub mod visible;
 
 #[cfg(test)]

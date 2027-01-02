@@ -96,7 +96,7 @@ fn e_on_a_subagent_row_opens_its_transcript_and_on_the_activity_row_the_checkout
 
     m.set_log(
         key_of,
-        Ok(Some(agent_core::ports::Log {
+        Ok(Some(agent_core::transcript::Log {
             transcript: TranscriptRef::new("/p/s/subagents/agent-a1.jsonl"),
             ..crate::log::fixtures::detail(Vec::new())
         })),

@@ -14,13 +14,13 @@ use agent_core::complete::bounded;
 use agent_core::config::{Detach, Osc52};
 use agent_core::model::{ListedSession, Running};
 use agent_core::names::{HostName, NameLimit, SessionName};
-use agent_core::ports::{
-    Attachment, ClientControl, ClientId, Extent, HostError, Identity, Liveness, Observation,
-    PaneCommand, Rendering, Reserved, SessionHost, SessionInfo, SessionStatus, Sighting, WhenDown,
-    Window, WindowHandle, Word,
-};
+use agent_core::ports::{ClientControl, HostError, Reserved, SessionHost};
 use agent_core::process::{LaunchSpec, parallel_map};
 use agent_core::sentence::Sentence;
+use agent_core::sessions::{
+    Attachment, ClientId, Extent, Identity, Liveness, Observation, PaneCommand, Rendering,
+    SessionInfo, SessionStatus, Sighting, WhenDown, Window, WindowHandle, Word,
+};
 use agent_core::tenancy::DeletableSession;
 use agent_host::{ClientInfo, ClientRef, Purpose, Scrollback, Style};
 use agent_places::Processes;

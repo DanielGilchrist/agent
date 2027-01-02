@@ -13,30 +13,42 @@ use crate::activity::{
     Activity, Current, Event, InConversation, Input, Launched, MainEvent, Move, Reported, Standing,
     Talk, TaskId, ToolId, TranscriptRef,
 };
+use crate::branches::{
+    Backing, Base, BranchAge, BranchState, Branches, Checkout, LocalBranch, RemoteBranch, RepoRefs,
+    RepoWorktrees, Trunk, WorktreeStart,
+};
+use crate::changes::{BranchLog, Change, Compared, DiffBase, FileDiff, RangeFiles, WorktreeFacts};
 use crate::contents::own_repo::Stage;
 use crate::contents::{NestedRepo, Unsaved, Work};
 use crate::conversation::OwnConversation;
 use crate::model::{
     self, Group, Head, HostedWorktree, ListedSession, Running, Startable, Worktree,
 };
-use crate::names::{BranchName, GivenTitle, HostName, NameLimit, Prompt, PullRequest, SessionName};
+use crate::names::{
+    BranchName, GivenTitle, HarnessId, HostName, NameLimit, Prompt, PullRequest, SessionName,
+};
 use crate::ops::{Backend, Services};
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Searchable};
 use crate::ports::{
-    AgentRecord, Attachment, Backing, Base, Began, BranchAge, BranchLog, BranchPullRequest,
-    BranchState, Branches, CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput,
-    Compared, ConfigFile, DiffBase, Extent, Fetch, FileDiff, Forge, Handover, Harness,
-    HarnessError, HarnessId, Harnesses, Heard, Hint, HostError, Identity, LaunchCtx, LaunchId,
-    Launching, ListError, Listing, Liveness, LocalBranch, Lookup, Maker, Observation, OtherCase,
-    PaneCommand, PendingPrompt, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo,
-    RemoteBranch, Rendering, ReplaceError, Replaced, RepoRefs, RepoWorktrees, Reserved, Seen,
-    SessionHost, SessionInfo, SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState,
-    TitleRead, TranscriptStamp, Trunk, Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts,
-    WorktreeStart,
+    ClientControl, ConfigFile, Diffs, Forge, Handover, Harness, HarnessError, Harnesses, Hint,
+    HostError, LaunchCtx, Launching, Listing, Lookup, Maker, NestedRepos, OtherCase, Refs,
+    ReplaceError, Replaced, Reserved, SessionHost, Stop, Store, StoreError, Survivor,
+    SurvivorState, Unlisting, Worktrees,
 };
 use crate::process::{CommandError, LaunchSpec};
+use crate::pulls::{
+    BranchPullRequest, Fetch, Heard, ListError, PullChecks, PullRequestHead, Unlisted,
+};
+use crate::record::{AgentRecord, PendingPrompt, Seen};
 use crate::revision::{BranchBase, BranchRange, Commit, CommitSha, DiffRange, ReadRange};
+use crate::sessions::{
+    Attachment, Began, Extent, Identity, LaunchId, Liveness, Observation, PaneCommand, Rendering,
+    SessionInfo, SessionStatus, WhenDown, Word,
+};
 use crate::tenancy::{Deletable, DeletableSession, Now, OwnName, SessionListing};
+use crate::transcript::{
+    CallSeen, CallsSeen, CommandOutput, Probe, ReadTo, TitleRead, TranscriptStamp,
+};
 
 /// What the fakes did to the world, in order, so a test can assert that one
 /// port was used before another.
@@ -196,7 +208,7 @@ pub struct FakeVcs {
     pub dirty: Mutex<HashMap<PathBuf, usize>>,
     /// What a nested repo would lose, `None` when git can't read it.
     pub nested: Mutex<HashMap<PathBuf, Option<Work>>>,
-    /// The repos [`Vcs::unsaved`] was asked about.
+    /// The repos [`NestedRepos::unsaved`] was asked about.
     pub asked_unsaved: Mutex<Vec<NestedRepo>>,
     /// A worktree this has a harness process stopped in has a file that
     /// process left uncommitted.
@@ -290,7 +302,7 @@ impl FakeVcs {
     }
 }
 
-impl Vcs for FakeVcs {
+impl Worktrees for FakeVcs {
     fn repo_of(&self, dir: Searchable<'_>) -> Result<Option<RepoRoot>, CommandError> {
         let dir = dir.path();
         self.asked_of.lock().expect("lock").push(dir.into());
@@ -347,6 +359,11 @@ impl Vcs for FakeVcs {
             .unwrap_or(Head::Detached))
     }
 
+    fn base(&self, _: &RepoRoot) -> Result<Option<Base>, CommandError> {
+        let unborn = *self.unborn.lock().expect("lock");
+        Ok((!unborn).then_some(Base::Head))
+    }
+
     fn add_worktree(
         &self,
         _: &RepoRoot,
@@ -380,10 +397,76 @@ impl Vcs for FakeVcs {
         Ok(())
     }
 
-    fn trunk(&self, _: &RepoRoot) -> Result<Trunk, CommandError> {
-        Ok(self.trunk.lock().expect("lock").clone().into())
+    fn dirty_files(&self, checkout: &model::Checkout) -> Result<usize, CommandError> {
+        let worktree = checkout.path();
+        let left = |journal: &Journal| {
+            journal
+                .steps()
+                .contains(&Step::Stop(worktree.to_path_buf()))
+        };
+        if self
+            .dirtied_by_stop
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .is_some_and(left)
+        {
+            return Ok(1);
+        }
+        Ok(self
+            .dirty
+            .lock()
+            .expect("succeeds")
+            .get(worktree)
+            .copied()
+            .unwrap_or(0))
     }
 
+    fn unreachable_commits(&self, checkout: &model::Checkout) -> Result<usize, CommandError> {
+        Ok(self
+            .detached_commits
+            .lock()
+            .expect("succeeds")
+            .get(checkout.path())
+            .copied()
+            .unwrap_or(0))
+    }
+
+    fn created_branches(&self, worktree: &AgentWorktree) -> Result<Vec<LocalBranch>, CommandError> {
+        let deleted = self.deleted.lock().expect("lock");
+        Ok(self
+            .created
+            .lock()
+            .expect("lock")
+            .get(worktree.path())
+            .into_iter()
+            .flatten()
+            .filter(|b| !deleted.contains(b))
+            .cloned()
+            .map(|branch| LocalBranch::found(branch, sha("1")))
+            .collect())
+    }
+
+    fn branch_age(
+        &self,
+        worktree: &AgentWorktree,
+        branch: &BranchName,
+    ) -> Result<BranchAge, CommandError> {
+        let older = self
+            .older
+            .lock()
+            .expect("lock")
+            .get(worktree.path())
+            .is_some_and(|older| older.contains(branch));
+        Ok(if older {
+            BranchAge::PredatesWorktree
+        } else {
+            BranchAge::Unproven
+        })
+    }
+}
+
+impl Refs for FakeVcs {
     fn refs(&self, _: &RepoRoot) -> Result<RepoRefs, CommandError> {
         let branches = self.branch_names.lock().expect("lock").clone();
         let default = self.trunk.lock().expect("lock");
@@ -437,41 +520,28 @@ impl Vcs for FakeVcs {
             .unwrap_or(BranchState::Safe))
     }
 
-    fn dirty_files(&self, checkout: &model::Checkout) -> Result<usize, CommandError> {
-        let worktree = checkout.path();
-        let left = |journal: &Journal| {
-            journal
-                .steps()
-                .contains(&Step::Stop(worktree.to_path_buf()))
-        };
-        if self
-            .dirtied_by_stop
+    fn delete_branch(&self, _: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError> {
+        self.deleted
             .lock()
             .expect("lock")
-            .as_ref()
-            .is_some_and(left)
-        {
-            return Ok(1);
-        }
-        Ok(self
-            .dirty
-            .lock()
-            .expect("succeeds")
-            .get(worktree)
-            .copied()
-            .unwrap_or(0))
+            .push(branch.name().clone());
+        Ok(())
     }
 
-    fn unreachable_commits(&self, checkout: &model::Checkout) -> Result<usize, CommandError> {
-        Ok(self
-            .detached_commits
-            .lock()
-            .expect("succeeds")
-            .get(checkout.path())
-            .copied()
-            .unwrap_or(0))
+    fn prune(&self, _: &RepoRoot) -> Result<(), CommandError> {
+        Ok(())
     }
 
+    fn deletable(&self, _: &RepoRoot) -> Result<Vec<(LocalBranch, Backing)>, CommandError> {
+        Ok(self.deletable.lock().expect("lock").clone())
+    }
+
+    fn trunk(&self, _: &RepoRoot) -> Result<Trunk, CommandError> {
+        Ok(self.trunk.lock().expect("lock").clone().into())
+    }
+}
+
+impl NestedRepos for FakeVcs {
     fn unsaved(&self, repo: &NestedRepo) -> Result<Option<Unsaved>, CommandError> {
         self.asked_unsaved.lock().expect("lock").push(repo.clone());
         match self.nested.lock().expect("lock").get(repo.path()) {
@@ -494,6 +564,19 @@ impl Vcs for FakeVcs {
         }
     }
 
+    fn init(&self, at: &Stage) -> Result<(), CommandError> {
+        self.journal
+            .change()
+            .map_err(|source| CommandError::Spawn {
+                command: "git init".into(),
+                source,
+            })?;
+        std::fs::create_dir(at.path().join(".git")).expect("creates");
+        Ok(())
+    }
+}
+
+impl Diffs for FakeVcs {
     fn facts(
         &self,
         _: &model::Checkout,
@@ -514,6 +597,18 @@ impl Vcs for FakeVcs {
         _: &CommitSha,
     ) -> Result<Vec<(Change, FileDiff)>, CommandError> {
         Ok(Vec::new())
+    }
+
+    fn file_diff(
+        &self,
+        _: &model::Checkout,
+        _: &Change,
+        _: &DiffBase,
+    ) -> Result<FileDiff, CommandError> {
+        Ok(FileDiff::Text {
+            lines: Vec::new(),
+            more: 0,
+        })
     }
 
     fn range_changes(&self, _: &RepoRoot, range: &DiffRange) -> Result<RangeFiles, CommandError> {
@@ -537,83 +632,6 @@ impl Vcs for FakeVcs {
 
     fn range_log(&self, _: &RepoRoot, _: &BranchRange) -> Result<BranchLog, CommandError> {
         Ok(BranchLog::default())
-    }
-
-    fn file_diff(
-        &self,
-        _: &model::Checkout,
-        _: &Change,
-        _: &DiffBase,
-    ) -> Result<FileDiff, CommandError> {
-        Ok(FileDiff::Text {
-            lines: Vec::new(),
-            more: 0,
-        })
-    }
-
-    fn prune(&self, _: &RepoRoot) -> Result<(), CommandError> {
-        Ok(())
-    }
-
-    fn deletable(&self, _: &RepoRoot) -> Result<Vec<(LocalBranch, Backing)>, CommandError> {
-        Ok(self.deletable.lock().expect("lock").clone())
-    }
-
-    fn delete_branch(&self, _: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError> {
-        self.deleted
-            .lock()
-            .expect("lock")
-            .push(branch.name().clone());
-        Ok(())
-    }
-
-    fn created_branches(&self, worktree: &AgentWorktree) -> Result<Vec<LocalBranch>, CommandError> {
-        let deleted = self.deleted.lock().expect("lock");
-        Ok(self
-            .created
-            .lock()
-            .expect("lock")
-            .get(worktree.path())
-            .into_iter()
-            .flatten()
-            .filter(|b| !deleted.contains(b))
-            .cloned()
-            .map(|branch| LocalBranch::found(branch, sha("1")))
-            .collect())
-    }
-
-    fn init(&self, at: &Stage) -> Result<(), CommandError> {
-        self.journal
-            .change()
-            .map_err(|source| CommandError::Spawn {
-                command: "git init".into(),
-                source,
-            })?;
-        std::fs::create_dir(at.path().join(".git")).expect("creates");
-        Ok(())
-    }
-
-    fn base(&self, _: &RepoRoot) -> Result<Option<Base>, CommandError> {
-        let unborn = *self.unborn.lock().expect("lock");
-        Ok((!unborn).then_some(Base::Head))
-    }
-
-    fn branch_age(
-        &self,
-        worktree: &AgentWorktree,
-        branch: &BranchName,
-    ) -> Result<BranchAge, CommandError> {
-        let older = self
-            .older
-            .lock()
-            .expect("lock")
-            .get(worktree.path())
-            .is_some_and(|older| older.contains(branch));
-        Ok(if older {
-            BranchAge::PredatesWorktree
-        } else {
-            BranchAge::Unproven
-        })
     }
 }
 
@@ -1587,7 +1605,7 @@ pub struct FakeHarness {
     pub probe: Mutex<Probe>,
     /// What the agent's conversation has once it was launched, or the one it
     /// would find when its own isn't known.
-    pub conversation: Mutex<Option<crate::ports::ConversationHistory>>,
+    pub conversation: Mutex<Option<crate::transcript::ConversationHistory>>,
     /// Reading the conversation fails.
     pub conversation_fails: AtomicBool,
     /// What someone else does while the conversation is next read.
@@ -1793,7 +1811,7 @@ impl Harness for FakeHarness {
         &self,
         _workdir: &Path,
         own: &OwnConversation,
-    ) -> Result<Option<crate::ports::ConversationHistory>, HarnessError> {
+    ) -> Result<Option<crate::transcript::ConversationHistory>, HarnessError> {
         if let Some(does) = self.while_read.lock().expect("lock").take() {
             does();
         }

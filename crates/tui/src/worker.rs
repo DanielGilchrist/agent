@@ -11,24 +11,31 @@ use std::time::Duration;
 use agent_core::actions::CommandLine;
 
 use agent_core::activity::{Activity, AgentId, Hold, Standing, TaskId, TranscriptRef};
+use agent_core::branches::RepoRefs;
+use agent_core::changes::{FileDiff, RangeFiles};
 use agent_core::complete::{SOURCE_BUDGET, bounded};
 use agent_core::config::{SavedEntry, Sources, add_source};
 use agent_core::discover::{self, Catalogue, RepoFolder, Searched, SourceKind};
 use agent_core::model::{Checkout, Group, Removable, Snapshot, Startable};
-use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName, WebLink};
+use agent_core::names::{
+    AgentName, BranchName, HarnessId, Prompt, PullRequest, SessionName, WebLink,
+};
 use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, BranchChoices, DeletedBranches, Fleet, Kill, Launch,
     ListedBranches, MovePlan, Reached, RemovalPlan, Removed, Restart, RestartApproval, Services,
     StartFailed, Switch, SwitchApproval, SwitchTo,
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
-use agent_core::ports::{
-    ActivityDetail, ClientId, CommandOutput, Extent, FileDiff, HarnessId, Heard, Hint, HostError,
-    Log, Observation, Place, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo, Rendering,
-    RepoRefs, SessionInfo, Sighting, StoreError, TitleRead, TranscriptStamp, Vcs,
-};
+use agent_core::ports::{Hint, HostError, StoreError, Worktrees};
 use agent_core::process::LaunchSpec;
+use agent_core::pulls::{Heard, PullChecks, PullRequestHead};
 use agent_core::revision::DiffRange;
+use agent_core::sessions::{
+    ClientId, Extent, Observation, Place, Rendering, SessionInfo, Sighting,
+};
+use agent_core::transcript::{
+    ActivityDetail, CommandOutput, Log, Probe, ReadTo, TitleRead, TranscriptStamp,
+};
 use crossterm::event::{KeyEvent, MouseEvent};
 
 use crate::cause::Cause;
@@ -970,7 +977,7 @@ fn spawn_inspectors(backend: &Arc<Backend>, msgs: &Sender<Msg>) -> Arc<Inspector
 /// one per agent and file at a time.
 type DocumentReader = Queue<crate::document::Slot, (Checkout, Key, Vec<(PathBuf, FileDiff)>)>;
 
-fn created_in(vcs: &dyn Vcs, checkout: &Checkout) -> Result<Vec<BranchName>, Cause> {
+fn created_in(vcs: &dyn Worktrees, checkout: &Checkout) -> Result<Vec<BranchName>, Cause> {
     match checkout {
         Checkout::Agent(worktree) => vcs
             .created_branches(worktree)
@@ -2449,41 +2456,41 @@ mod tests {
         }
         fn sessions(
             &self,
-        ) -> Result<Vec<agent_core::ports::SessionInfo>, agent_core::ports::HostError> {
+        ) -> Result<Vec<agent_core::sessions::SessionInfo>, agent_core::ports::HostError> {
             self.0.sessions()
         }
         fn liveness(
             &self,
             within: std::time::Duration,
-        ) -> Result<Vec<(SessionName, agent_core::ports::Liveness)>, agent_core::ports::HostError>
+        ) -> Result<Vec<(SessionName, agent_core::sessions::Liveness)>, agent_core::ports::HostError>
         {
             self.0.liveness(within)
         }
         fn attach(
             &self,
             name: &SessionName,
-            how: agent_core::ports::Attachment,
-            when_down: agent_core::ports::WhenDown,
+            how: agent_core::sessions::Attachment,
+            when_down: agent_core::sessions::WhenDown,
         ) -> agent_core::process::LaunchSpec {
             self.0.attach(name, how, when_down)
         }
         fn observe(
             &self,
             name: &SessionName,
-        ) -> Result<agent_core::ports::Observation, agent_core::ports::HostError> {
+        ) -> Result<agent_core::sessions::Observation, agent_core::ports::HostError> {
             self.0.observe(name)
         }
         fn create(
             &self,
             name: &agent_core::names::HostName,
-            pane: &agent_core::ports::PaneCommand,
-        ) -> Result<agent_core::ports::Word, agent_core::ports::HostError> {
+            pane: &agent_core::sessions::PaneCommand,
+        ) -> Result<agent_core::sessions::Word, agent_core::ports::HostError> {
             self.0.create(name, pane)
         }
         fn start_detached(
             &self,
             name: &SessionName,
-        ) -> Result<agent_core::ports::Word, agent_core::ports::HostError> {
+        ) -> Result<agent_core::sessions::Word, agent_core::ports::HostError> {
             self.0.start_detached(name)
         }
         fn kill(
@@ -2509,8 +2516,8 @@ mod tests {
         fn screen(
             &self,
             name: &SessionName,
-            extent: agent_core::ports::Extent,
-            rendering: agent_core::ports::Rendering,
+            extent: agent_core::sessions::Extent,
+            rendering: agent_core::sessions::Rendering,
         ) -> Result<String, agent_core::ports::HostError> {
             self.0.screen(name, extent, rendering)
         }
@@ -2544,7 +2551,7 @@ mod tests {
             layout: agent_core::paths::Layout::new(dir.join("w")).expect("absolute"),
             exe: "/bin/agent".into(),
             own: None,
-            attachment: agent_core::ports::Attachment::Window,
+            attachment: agent_core::sessions::Attachment::Window,
         };
         (Arc::new(backend), repo)
     }
@@ -2640,8 +2647,8 @@ mod tests {
         assert!(matches!(shown, Ok(Msg::Launched { result: Ok(_), .. })));
         assert!(replies.try_recv().is_err(), "the program is still starting");
         program
-            .send(agent_core::ports::Began::Failed(
-                agent_core::ports::Reason::said("no such program"),
+            .send(agent_core::sessions::Began::Failed(
+                agent_core::sessions::Reason::said("no such program"),
             ))
             .expect("is waited for");
         assert!(worker.join().expect("runs"), "nothing else is answered");
@@ -2700,7 +2707,7 @@ mod tests {
         assert!(
             record
                 .pending()
-                .is_some_and(agent_core::ports::PendingPrompt::has_a_task)
+                .is_some_and(agent_core::record::PendingPrompt::has_a_task)
         );
         assert_eq!(record.task().map(Prompt::as_str), Some("pull stats"));
     }
@@ -3083,7 +3090,7 @@ mod tests {
     /// A move of `stats`, which is running, to `ideas`, and what carries it out.
     fn moving() -> (Arc<Backend>, Move, tempfile::TempDir) {
         let world = agent_core::testing::World::new();
-        let live = |cwd| agent_core::ports::SessionStatus::Live { cwd };
+        let live = |cwd| agent_core::sessions::SessionStatus::Live { cwd };
         let plan = crate::fixtures::planned_move(&world, "stats", "ideas", live);
         let ticket = crate::fixtures::fleet(1).ticket();
         let (backend, dir) = world.into_backend();
@@ -3198,11 +3205,11 @@ mod tests {
 
     #[test]
     fn a_look_gives_each_session_its_places_sorted_or_why_it_could_not_be_asked() {
-        let window = |client, session: &str, place| agent_core::ports::Window {
+        let window = |client, session: &str, place| agent_core::sessions::Window {
             client: ClientId::new(client),
             session: session.parse().expect("a name"),
             place,
-            handle: agent_core::ports::WindowHandle::new(client),
+            handle: agent_core::sessions::WindowHandle::new(client),
         };
         let sighting = |session: &str, windows| Sighting {
             session: session.parse().expect("a name"),

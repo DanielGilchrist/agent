@@ -2,7 +2,7 @@
 
 use std::num::NonZeroUsize;
 
-use agent_core::ports::{BranchPullRequest, CheckState, Checks, ChecksRollup, ReviewDecision};
+use agent_core::pulls::{BranchPullRequest, CheckState, Checks, ChecksRollup, ReviewDecision};
 
 use crate::model::{ChecksLoad, ListedAs};
 

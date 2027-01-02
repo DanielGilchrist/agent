@@ -11,12 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use agent_core::activity::{Activity, Liveness, Subagent, Talk, TaskId};
+use agent_core::changes::{Compared, DiffStat, Edit, FileState, WorktreeFacts};
 use agent_core::model::{Called, Entry, EntryKind, Head, Repo, RepoKey, Snapshot};
 use agent_core::names::{BranchName, SessionName};
 use agent_core::paths::RepoRoot;
-use agent_core::ports::{
-    Compared, DiffStat, Edit, FileState, Maturity, PullRequestState, WorktreeFacts,
-};
+use agent_core::pulls::{Maturity, PullRequestState};
 use agent_core::revision::Commit;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -1307,7 +1306,7 @@ enum PrStatus {
 }
 
 impl PrStatus {
-    fn of(m: &Model, pr: &agent_core::ports::BranchPullRequest) -> Self {
+    fn of(m: &Model, pr: &agent_core::pulls::BranchPullRequest) -> Self {
         match pr.state {
             PullRequestState::Merged(_) => match branches::Work::of(Some(pr)) {
                 branches::Work::Finished => Self::Merged,
@@ -1488,7 +1487,7 @@ enum RowHarness {
 /// An inline harness icon to place on a row's first line.
 struct RowIcon {
     col_offset: u16,
-    harness: agent_core::ports::HarnessId,
+    harness: agent_core::names::HarnessId,
     tone: crate::icons::IconTone,
 }
 

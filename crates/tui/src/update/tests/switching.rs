@@ -2,8 +2,8 @@ use super::*;
 use crate::fixtures::{fleet, in_nvim, switch_approval};
 use crate::model::{AgentStatus, Planning, StatusKind, SwitchAsk};
 use agent_core::activity::Busy;
+use agent_core::names::HarnessId;
 use agent_core::ops::{Interrupts, Stops};
-use agent_core::ports::HarnessId;
 use agent_core::testing::{Doing, World};
 
 const AGENT: &str = "auth-refresh-2";

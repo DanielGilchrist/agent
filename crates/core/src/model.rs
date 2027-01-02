@@ -3,9 +3,11 @@ use std::cmp::{Ordering, Reverse};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::names::{BranchName, GivenTitle, HostName, NameError, NameLimit, SessionName, Title};
+use crate::names::{
+    BranchName, GivenTitle, HarnessId, HostName, NameError, NameLimit, SessionName, Title,
+};
 use crate::paths::{AgentDir, AgentWorktree, OwnFolder, RepoRoot};
-use crate::ports::{HarnessId, Identity, SessionInfo};
+use crate::sessions::{Identity, SessionInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Head {

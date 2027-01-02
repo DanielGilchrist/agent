@@ -2,7 +2,9 @@ use super::{Delivery, Error, Result, Services, Settled, drop_seen, is_live, mark
 use crate::conversation::OwnConversation;
 use crate::model::Startable;
 use crate::names::{Prompt, SessionName};
-use crate::ports::{AgentRecord, Harness, HostError, PaneCommand, Replaced, StoreError, Word};
+use crate::ports::{Harness, HostError, Replaced, StoreError};
+use crate::record::AgentRecord;
+use crate::sessions::{PaneCommand, Word};
 use crate::tenancy::OwnRecord;
 
 /// An agent whose record is stored for the session [`create`](Self::create)

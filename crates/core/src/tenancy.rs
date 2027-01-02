@@ -14,11 +14,10 @@ use crate::model::{
 use crate::names::{SessionName, same_ignoring_case};
 use crate::ops::{self, Home, Landed};
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, WorktreeState, resolved};
-use crate::ports::{
-    AgentRecord, HostError, Launches, Moving, Replaced, Reserved, SessionHost, SessionInfo,
-    SessionStatus, Store, StoreError,
-};
+use crate::ports::{HostError, Replaced, Reserved, SessionHost, Store, StoreError};
 use crate::process::parallel_map;
+use crate::record::{AgentRecord, Launches, Moving};
+use crate::sessions::{SessionInfo, SessionStatus};
 
 /// What is at the directory a session was launched in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

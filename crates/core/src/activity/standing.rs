@@ -7,8 +7,8 @@ use super::{
     Activity, Answer, Common, Event, InterruptSignal, MainEvent, Origin, State, ToolId,
     TranscriptRef,
 };
-use crate::ports::{CallSeen, Probe};
 use crate::several::Several;
+use crate::transcript::{CallSeen, Probe};
 
 /// How many reports an activity had taken when a proof was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

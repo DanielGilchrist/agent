@@ -8,9 +8,10 @@ use std::sync::Mutex;
 use agent_core::config::Osc52;
 use agent_core::model::Running;
 use agent_core::names::SessionName;
-use agent_core::ports::{
-    ClientControl, ClientId, HostError, Identity, Liveness, PaneCommand, Place, SessionHost,
-    SessionInfo, SessionStatus, WhenDown, Window, WindowHandle, Word,
+use agent_core::ports::{ClientControl, HostError, SessionHost};
+use agent_core::sessions::{
+    ClientId, Identity, Liveness, PaneCommand, Place, SessionInfo, SessionStatus, WhenDown, Window,
+    WindowHandle, Word,
 };
 use agent_core::tenancy::DeletableSession;
 use agent_host::{HostFrame, Role, Take};
@@ -152,8 +153,8 @@ impl Fixture {
             self.native
                 .screen(
                     session,
-                    agent_core::ports::Extent::Visible,
-                    agent_core::ports::Rendering::Styled,
+                    agent_core::sessions::Extent::Visible,
+                    agent_core::sessions::Rendering::Styled,
                 )
                 .is_ok_and(|screen| screen.contains(text))
         })
@@ -290,8 +291,8 @@ fn a_killed_session_lists_exited_and_resurrects_from_its_record() {
         f.native
             .screen(
                 &again,
-                agent_core::ports::Extent::Visible,
-                agent_core::ports::Rendering::Styled
+                agent_core::sessions::Extent::Visible,
+                agent_core::sessions::Rendering::Styled
             )
             .is_err()
     );
@@ -337,7 +338,7 @@ fn attaching_starts_a_session_that_is_not_running_only_when_asked_to() {
         f.native
             .attach(
                 &name("any"),
-                agent_core::ports::Attachment::Window,
+                agent_core::sessions::Attachment::Window,
                 when_down,
             )
             .argv()
@@ -361,13 +362,13 @@ fn a_window_attaches_with_the_detach_key_and_a_preview_without_one() {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
     };
-    let window = argv(agent_core::ports::Attachment::Window);
+    let window = argv(agent_core::sessions::Attachment::Window);
     assert!(
         window.join(" ").contains("--detach-key ctrl-\\"),
         "{window:?}"
     );
     assert!(!window.contains(&"--as".to_owned()), "{window:?}");
-    let preview = argv(agent_core::ports::Attachment::Preview);
+    let preview = argv(agent_core::sessions::Attachment::Preview);
     assert!(
         preview.join(" ").contains("--as preview --detach-key none"),
         "{preview:?}"
@@ -542,7 +543,7 @@ fn the_attach_command_starts_an_exited_session_from_its_record() {
     assert_eq!(f.liveness(&revive), Some(Liveness::Exited));
     let spec = f.native.attach(
         &revive,
-        agent_core::ports::Attachment::Preview,
+        agent_core::sessions::Attachment::Preview,
         WhenDown::Start,
     );
     let mut argv = spec.argv();

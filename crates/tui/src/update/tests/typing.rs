@@ -3,7 +3,7 @@
 use super::*;
 use crate::fixtures::fleet_doing;
 use crate::model::{HarnessPicker, SwitchStep};
-use agent_core::ports::HarnessId;
+use agent_core::names::HarnessId;
 
 const ESCAPED: &str = "a\x1b[31mb\x1b]0;title\x07\x01\tc\r\nd";
 

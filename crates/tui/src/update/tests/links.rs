@@ -5,13 +5,13 @@ use crate::fixtures::{facts, modified};
 use crate::log::fixtures::{activity_of, bash, delegate, done, edit, said};
 use crate::model::{ActivitySpot, Opened};
 use crate::touched::Baseline;
-use agent_core::ports::{CallState, LogEntry, Progress};
+use agent_core::transcript::{CallState, LogEntry, Progress};
 
 const WHO: &str = "obs-layout-4";
 const ROOT: &str = "/w/helpcentre0/obs-layout-4";
 
 fn ok() -> CallState {
-    done(agent_core::ports::Summary::NoOutput)
+    done(agent_core::transcript::Summary::NoOutput)
 }
 
 fn who() -> SessionName {
@@ -151,7 +151,7 @@ fn escape_from_a_committed_file_leaves_the_cursor_on_the_branch_it_was_on() {
 fn escape_from_a_committed_file_goes_back_to_the_whole_stack_3_was_on() {
     let mut m = stacked_branch_fixture();
     let mut on_other = facts(Vec::new(), vec![modified("src/a.rs")]);
-    on_other.compared = agent_core::ports::Compared::Branch {
+    on_other.compared = agent_core::changes::Compared::Branch {
         branch: "other".parse().expect("valid"),
         base: crate::fixtures::origin_main(),
     };
@@ -325,7 +325,7 @@ fn asked_at(
     m: &mut Model,
     agent: &SessionName,
     events: u64,
-    pending: Vec<agent_core::ports::Change>,
+    pending: Vec<agent_core::changes::Change>,
 ) {
     let read = Inspected {
         asked_events: Some(events),
@@ -381,8 +381,8 @@ fn a_new_base_keeps_the_files_that_were_touched_and_adds_none_of_its_own() {
     let (mut m, agent) = begun();
     let mut read = |parent: &str, pending: &[&str], changed: &[&str]| {
         let listed = |paths: &[&str]| paths.iter().copied().map(modified).collect();
-        let facts = agent_core::ports::WorktreeFacts {
-            compared: agent_core::ports::Compared::Branch {
+        let facts = agent_core::changes::WorktreeFacts {
+            compared: agent_core::changes::Compared::Branch {
                 branch: "top".parse().expect("parses"),
                 base: (&local_branch(parent, "a1")).into(),
             },
@@ -404,10 +404,10 @@ fn a_new_base_keeps_the_files_that_were_touched_and_adds_none_of_its_own() {
 }
 
 fn on_top_of(
-    compared: agent_core::ports::Compared,
+    compared: agent_core::changes::Compared,
     changed: &[&str],
-) -> agent_core::ports::WorktreeFacts {
-    agent_core::ports::WorktreeFacts {
+) -> agent_core::changes::WorktreeFacts {
+    agent_core::changes::WorktreeFacts {
         compared,
         ..facts(
             vec![modified("old.rs")],
@@ -416,8 +416,8 @@ fn on_top_of(
     }
 }
 
-fn stacked_on(parent: &str) -> agent_core::ports::Compared {
-    agent_core::ports::Compared::Branch {
+fn stacked_on(parent: &str) -> agent_core::changes::Compared {
+    agent_core::changes::Compared::Branch {
         branch: "top".parse().expect("parses"),
         base: (&local_branch(parent, "a1")).into(),
     }
@@ -426,12 +426,12 @@ fn stacked_on(parent: &str) -> agent_core::ports::Compared {
 #[test]
 fn a_paused_rebase_touches_nothing_while_it_lasts_or_once_it_is_done() {
     let (mut m, agent) = begun();
-    let detached = agent_core::ports::Compared::Detached {
+    let detached = agent_core::changes::Compared::Detached {
         sha: "a1".into(),
         base: crate::fixtures::origin_main(),
     };
     let paused = on_top_of(detached, &["mid.rs", "top.rs"]);
-    let on_trunk = agent_core::ports::Compared::Branch {
+    let on_trunk = agent_core::changes::Compared::Branch {
         branch: "top".parse().expect("parses"),
         base: crate::fixtures::origin_main(),
     };
@@ -450,7 +450,7 @@ fn a_paused_rebase_touches_nothing_while_it_lasts_or_once_it_is_done() {
 
 #[test]
 fn a_new_base_after_a_failed_read_or_a_paused_rebase_keeps_what_was_touched() {
-    let detached = agent_core::ports::Compared::Detached {
+    let detached = agent_core::changes::Compared::Detached {
         sha: "a1".into(),
         base: crate::fixtures::origin_main(),
     };
@@ -478,9 +478,9 @@ fn what_is_committed_to_a_branch_made_since_a_detached_start_was_touched() {
     let (mut m, agent) = begun();
     let base = crate::fixtures::origin_main();
     let sha = "a1".into();
-    let began = on_top_of(agent_core::ports::Compared::Detached { sha, base }, &[]);
+    let began = on_top_of(agent_core::changes::Compared::Detached { sha, base }, &[]);
     m.track(&agent).baseline = Baseline::of(Some(&began));
-    let compared = agent_core::ports::Compared::Branch {
+    let compared = agent_core::changes::Compared::Branch {
         branch: "top".parse().expect("parses"),
         base: crate::fixtures::origin_main(),
     };

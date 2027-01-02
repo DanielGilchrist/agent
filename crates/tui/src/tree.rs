@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use agent_core::ports::{Added, Change, Count, FileState};
+use agent_core::changes::{Added, Change, Count, FileState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChangesView {
@@ -244,7 +244,7 @@ pub fn folders(changes: &[Change]) -> HashSet<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::ports::{Lines, TrackedState};
+    use agent_core::changes::{Lines, TrackedState};
 
     fn change(path: &str, added: usize, removed: usize) -> Change {
         Change::tracked(

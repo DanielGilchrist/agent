@@ -4,8 +4,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use agent_core::branches::BranchAge;
 use agent_core::names::BranchName;
-use agent_core::ports::BranchAge;
 
 /// What `git reflog show` prints per entry: the selector, which is the whole
 /// name of the ref and the time (`HEAD@{1700000000}` under `--date=unix`), the

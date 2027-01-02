@@ -80,7 +80,7 @@ fn a_crowded_removal_cuts_the_names_in_the_folder_and_never_what_is_lost_or_the_
         let world = stats_world(&files, &repos);
         world.existing_worktree("stats");
         let cwd = Some(world.own_folder("stats").path().to_path_buf());
-        world.add_session("stats", agent_core::ports::SessionStatus::Exited { cwd });
+        world.add_session("stats", agent_core::sessions::SessionStatus::Exited { cwd });
         let (screen, _) = removal_screen(&world, size);
         assert_says(
             &screen,
@@ -159,7 +159,7 @@ fn marked_agents_with_no_repo_count_what_goes_with_each_folder_at_every_size() {
 
 #[test]
 fn a_marked_agent_whose_branches_dont_fit_is_named_with_counts_at_every_size() {
-    use agent_core::ports::BranchState;
+    use agent_core::branches::BranchState;
     let ahead = std::num::NonZeroUsize::new(2).expect("some");
     let listed_at = |branches, others| match (branches, others) {
         (20, 0) => [true, true, false],
@@ -212,7 +212,9 @@ fn a_marked_agent_whose_branches_dont_fit_is_named_with_counts_at_every_size() {
 /// Twenty agents, the last six with a worktree and the rest with no repo,
 /// where the first and the last have a background session to stop.
 fn crowd(world: &agent_core::testing::World) -> Vec<(String, String)> {
-    use agent_core::ports::{BranchState, SessionStatus, SurvivorState};
+    use agent_core::branches::BranchState;
+    use agent_core::ports::SurvivorState;
+    use agent_core::sessions::SessionStatus;
     let branch = |name: &str| name.parse().expect("a branch name");
     let ahead = std::num::NonZeroUsize::new(2).expect("some");
     world

@@ -9,12 +9,11 @@ use agent_core::activity::{
     TaskId, ToolId, TranscriptRef,
 };
 use agent_core::conversation::OwnConversation;
-use agent_core::names::{GivenTitle, Prompt};
-use agent_core::ports::{
-    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessIcon, HarnessId, LaunchCtx,
-    Launching, Log, Maker, PendingPrompt, ReadTo, Seen, TitleRead, UsersWords,
-};
+use agent_core::names::{GivenTitle, HarnessId, Prompt};
+use agent_core::ports::{Harness, HarnessError, HarnessIcon, LaunchCtx, Launching, Maker};
 use agent_core::process::{LaunchSpec, quiet};
+use agent_core::record::{PendingPrompt, Seen, UsersWords};
+use agent_core::transcript::{ActivityDetail, CommandOutput, Log, ReadTo, TitleRead};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -585,7 +584,7 @@ impl Harness for Agy {
         &self,
         _workdir: &Path,
         own: &OwnConversation,
-    ) -> Result<Option<agent_core::ports::ConversationHistory>, HarnessError> {
+    ) -> Result<Option<agent_core::transcript::ConversationHistory>, HarnessError> {
         let OwnConversation::Last { current, .. } = own else {
             return Ok(None);
         };
@@ -674,8 +673,7 @@ impl Harness for Agy {
 mod tests {
     use super::*;
     use crate::fixtures::create_db;
-    use agent_core::activity::Current;
-    use agent_core::activity::Event;
+    use agent_core::activity::{Current, Event};
     use agent_core::names::SessionName;
 
     fn parse_settings(text: &str) -> Result<AgySettings, AgySettingsError> {
@@ -895,20 +893,20 @@ mod tests {
         assert_eq!(detail.log.model.as_deref(), Some("gemini-helium-high"));
         assert!(matches!(
             detail.progress,
-            agent_core::ports::Progress::Finished { .. }
+            agent_core::transcript::Progress::Finished { .. }
         ));
         assert_eq!(detail.log.log.len(), 3);
         assert!(matches!(
             &detail.log.log[0],
-            agent_core::ports::LogEntry::Called(call)
-                if matches!(call.kind, agent_core::ports::CallKind::Explore)
-                && matches!(call.state, agent_core::ports::CallState::Done { .. })
+            agent_core::transcript::LogEntry::Called(call)
+                if matches!(call.kind, agent_core::transcript::CallKind::Explore)
+                && matches!(call.state, agent_core::transcript::CallState::Done { .. })
         ));
         assert!(matches!(
             &detail.log.log[1],
-            agent_core::ports::LogEntry::Called(call)
-                if matches!(call.kind, agent_core::ports::CallKind::Edit)
-                && matches!(call.state, agent_core::ports::CallState::Failed { .. })
+            agent_core::transcript::LogEntry::Called(call)
+                if matches!(call.kind, agent_core::transcript::CallKind::Edit)
+                && matches!(call.state, agent_core::transcript::CallState::Failed { .. })
         ));
 
         let sub_log = agy
@@ -1066,12 +1064,12 @@ mod tests {
         let detail = transcript::read_activity(&path)
             .expect("reads")
             .expect("some");
-        let calls: Vec<&agent_core::ports::Call> = detail
+        let calls: Vec<&agent_core::transcript::Call> = detail
             .log
             .log
             .iter()
             .filter_map(|entry| match entry {
-                agent_core::ports::LogEntry::Called(call) => Some(call.as_ref()),
+                agent_core::transcript::LogEntry::Called(call) => Some(call.as_ref()),
                 _ => None,
             })
             .collect();
@@ -1079,12 +1077,12 @@ mod tests {
         assert_eq!(calls[0].output, "first output");
         assert!(matches!(
             calls[0].state,
-            agent_core::ports::CallState::Done { .. }
+            agent_core::transcript::CallState::Done { .. }
         ));
         assert_eq!(calls[1].output, "second output");
         assert!(matches!(
             calls[1].state,
-            agent_core::ports::CallState::Done { .. }
+            agent_core::transcript::CallState::Done { .. }
         ));
     }
 
@@ -1179,13 +1177,13 @@ mod tests {
                 .expect("some")
                 .outcome
         };
-        let finished = agent_core::ports::Outcome::Finished {
+        let finished = agent_core::transcript::Outcome::Finished {
             report: Some("done".into()),
         };
         assert_eq!(outcome(&[prompt, answer]), finished);
         assert_eq!(
             outcome(&[prompt, answer, prompt]),
-            agent_core::ports::Outcome::Running
+            agent_core::transcript::Outcome::Running
         );
         assert_eq!(outcome(&[prompt, answer, prompt, answer]), finished);
     }
@@ -1227,7 +1225,7 @@ mod tests {
             .expect("some");
         assert_eq!(
             log.outcome,
-            agent_core::ports::Outcome::Finished {
+            agent_core::transcript::Outcome::Finished {
                 report: Some("done".into())
             }
         );
@@ -1235,7 +1233,7 @@ mod tests {
             .log
             .iter()
             .filter_map(|entry| match entry {
-                agent_core::ports::LogEntry::Called(call) => Some(call.output.as_str()),
+                agent_core::transcript::LogEntry::Called(call) => Some(call.output.as_str()),
                 _ => None,
             })
             .collect();
