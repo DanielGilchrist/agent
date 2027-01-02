@@ -379,9 +379,12 @@ It needs Python, Chrome and the JetBrains Mono font. It runs in a temporary fold
 
 ### Releasing
 1. Change `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock` follows, and commit both to `main`
-2. Run `./release.sh`, which needs `gh` and `jq`
+2. Push `main`, then tag the commit and release the tag, which needs `gh` and `jq`:
+   ```sh
+   git tag v1.2.3 && ./release.sh v1.2.3
+   ```
 
-Once CI has passed, it builds your machine's binary and pushes the tag `v<version>`. GitHub builds the other platforms and publishes. Pushing the tag yourself builds them all on GitHub. `main` is also published as a nightly each day it has changed.
+The tag can be on any commit of `main`. Once CI has passed on it, this builds your machine's binary and pushes the tag. GitHub builds the other platforms and publishes. Pushing the tag yourself builds them all on GitHub. `main` is also published as a nightly each day it has changed.
 
 ## Contributing
 
