@@ -4,13 +4,14 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::contents::plural;
 use crate::visible::{has_visible, is_hidden};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NameError {
     #[error("name is empty")]
     Empty,
-    #[error("'{name}' is {} over the session host's limit of {limit}", bytes(*.over))]
+    #[error("'{name}' is {} over the session host's limit of {limit}", plural(*.over, "byte", "bytes"))]
     TooLong {
         name: String,
         over: NonZeroUsize,
@@ -26,13 +27,6 @@ pub enum NameError {
     InvalidBranch(String),
     #[error("not a pull request link: github.com/<owner>/<repo>/pull/<number>")]
     InvalidPullRequest,
-}
-
-fn bytes(count: NonZeroUsize) -> String {
-    match count.get() {
-        1 => "1 byte".to_string(),
-        n => format!("{n} bytes"),
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

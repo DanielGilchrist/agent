@@ -5,6 +5,7 @@ use agent_core::names::{BranchName, CarriageReturn, WebLink, clean};
 use agent_core::ports::FileState;
 use agent_core::revision::{CommitSha, DiffRange};
 
+use crate::keymap::CursorKey;
 use crate::model::Direction;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -171,6 +172,15 @@ impl DiffView {
             Some(anchor) => (anchor.min(self.cursor), anchor.max(self.cursor)),
             None => (self.cursor, self.cursor),
         }
+    }
+}
+
+pub fn moved(lines: &[LineInfo], at: usize, key: CursorKey) -> Option<usize> {
+    match key {
+        CursorKey::Down => step(lines, at, 1),
+        CursorKey::Up => step(lines, at, -1),
+        CursorKey::First => first(lines),
+        CursorKey::Last => last(lines),
     }
 }
 

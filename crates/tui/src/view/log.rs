@@ -2,6 +2,7 @@
 //! said and its calls, or for a finished one its report first.
 
 use agent_core::brand::{Symbol, symbol};
+use agent_core::contents::plural;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -13,12 +14,13 @@ use agent_core::ports::{
 };
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use super::page::count_spans;
 use super::sidebar::file_marker;
 use super::{
-    COMMAND_GLYPH, SPINNER, accent, ago, bold, dim, error, fit, justify, line_width, success,
-    truncate_end, truncate_start, warning, with_others_open, wrap,
+    COMMAND_GLYPH, SPINNER, accent, ago, bold, dim, error, fit, justify, line_width, names_fitting,
+    success, truncate_end, truncate_start, warning, with_others_open, wrap,
 };
 use crate::log::{
     Entry, EntryKey, EntryRows, Nav, Phase, activity_entries, agent_count, call_count, delegates,
@@ -117,10 +119,6 @@ fn diff_spans(added: usize, removed: usize) -> Vec<Span<'static>> {
         spans.push(Span::styled(format!("{gap}−{removed}"), error()));
     }
     spans
-}
-
-pub(super) fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 fn lines_text(n: usize) -> String {
@@ -582,9 +580,9 @@ impl Rows<'_, '_> {
             6
         };
         let head = format!("{:<name$} {} {noun}  ", tool, calls.len());
-        let used = 3 + 2 + head.chars().count() + total.chars().count() + 2;
+        let used = 3 + 2 + head.width() + total.width() + 2;
         let room = self.ctx.columns.saturating_sub(used);
-        let shown = names_fit(&names, room);
+        let shown = names_fitting(&names, " · ", room).unwrap_or_default();
         self.push(justify(
             vec![
                 gutter(),
@@ -598,33 +596,6 @@ impl Rows<'_, '_> {
             self.ctx.columns,
         ));
     }
-}
-
-/// `a · b · c +1`, as many as fit in `room`.
-fn names_fit(names: &[String], room: usize) -> String {
-    let mut out = String::new();
-    for (at, name) in names.iter().enumerate() {
-        let left = names.len() - at - 1;
-        let more = if left > 0 {
-            format!(" +{left}").len()
-        } else {
-            0
-        };
-        let sep = if out.is_empty() { 0 } else { 3 };
-        if out.chars().count() + sep + name.chars().count() + more > room {
-            let hidden = names.len() - at;
-            if !out.is_empty() {
-                out.push_str(" +");
-                out.push_str(&hidden.to_string());
-            }
-            return out;
-        }
-        if sep > 0 {
-            out.push_str(" · ");
-        }
-        out.push_str(name);
-    }
-    out
 }
 
 /// What the status row quotes about a subagent, before it picks a state.

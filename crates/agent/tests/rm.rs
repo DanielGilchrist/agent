@@ -515,7 +515,7 @@ fn rm_all_lists_agents_with_no_repo_and_keeps_those_with_files_unless_forced() {
     let why = text(&refused.stderr);
     let lost = "refusing to remove stats: 1 file (4 bytes) in its folder";
     assert!(why.contains(lost), "{why}");
-    assert!(why.ends_with("2 agent(s) not removed"), "{why}");
+    assert!(why.ends_with("2 agents not removed"), "{why}");
     assert!(!empty.exists());
     assert!(stats.join("a.csv").exists() && worktree.exists());
 
@@ -541,7 +541,7 @@ fn rm_all_refuses_an_agent_that_changed_while_it_asked_even_when_forced() {
         let changed = format!("agent rm: {name}: {name} changed since it was shown");
         assert!(why.contains(&changed), "{why}");
     }
-    assert!(why.ends_with("2 agent(s) not removed"), "{why}");
+    assert!(why.ends_with("2 agents not removed"), "{why}");
     assert!(grew.join("since.csv").exists() && swapped.join("a.csv").exists());
     assert!(!calm.exists());
 }
@@ -590,7 +590,7 @@ fn rm_all_from_inside_an_agent_refuses_that_agent_too_when_it_changed_while_it_a
     std::fs::write(own.join("since.csv"), "four").expect("writes");
     answer.write_all(b"yes\n").expect("answers");
     has_said("agent rm: alpha: alpha changed since it was shown");
-    has_said("1 agent(s) not removed");
+    has_said("1 agent not removed");
     assert!(own.join("since.csv").exists());
 }
 

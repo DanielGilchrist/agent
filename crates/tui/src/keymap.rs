@@ -8,6 +8,7 @@
 //! keys.
 
 use agent_core::brand::says;
+use crossterm::event::KeyCode;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
@@ -23,6 +24,26 @@ use crate::track::Content;
 use crate::tree::{ChangesView, Node};
 use agent_core::config::KeyField;
 use agent_core::model::{Entry, EntryKind};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorKey {
+    Down,
+    Up,
+    First,
+    Last,
+}
+
+impl CursorKey {
+    pub fn of(code: KeyCode) -> Option<Self> {
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => Some(Self::Down),
+            KeyCode::Char('k') | KeyCode::Up => Some(Self::Up),
+            KeyCode::Char('g') | KeyCode::Home => Some(Self::First),
+            KeyCode::Char('G') | KeyCode::End => Some(Self::Last),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityDoc {

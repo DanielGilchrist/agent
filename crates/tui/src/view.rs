@@ -154,6 +154,20 @@ fn truncate_start(text: &str, width: usize) -> String {
     std::iter::once("…").chain(kept.into_iter().rev()).collect()
 }
 
+/// `names` joined by `separator` as far as `room` columns allow, the rest
+/// counted: `a, b +2`. Nothing when not even the first fits.
+fn names_fitting(names: &[String], separator: &str, room: usize) -> Option<String> {
+    (1..=names.len()).rev().find_map(|shown| {
+        let left = names.len() - shown;
+        let mut text = names[..shown].join(separator);
+        if left > 0 {
+            text.push_str(" +");
+            text.push_str(&left.to_string());
+        }
+        (text.width() <= room).then_some(text)
+    })
+}
+
 fn line_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(Span::width).sum()
 }
@@ -560,10 +574,8 @@ fn panel<'a>(
 
 /// What a repo's row and tab say: its name, or how many agents have no repo.
 fn repo_heading(repo: &Repo) -> Cow<'_, str> {
-    repo.name().unwrap_or_else(|| match repo.entries().len() {
-        1 => "1 one-off".into(),
-        n => format!("{n} one-offs").into(),
-    })
+    repo.name()
+        .unwrap_or_else(|| plural(repo.entries().len(), "one-off", "one-offs").into())
 }
 
 /// The selected tab of the panel that has the keys.
@@ -999,10 +1011,7 @@ fn status_counts(m: &Model, focus: &Focus<'_>, nav: &str) -> Vec<Span<'static>> 
     let comments = m.drafted();
     if comments > 0 {
         let lead = [
-            Span::styled(
-                format!("{comments} comment{}", if comments == 1 { "" } else { "s" }),
-                dim(),
-            ),
+            Span::styled(plural(comments, "comment", "comments"), dim()),
             Span::raw("  "),
         ];
         counts.splice(0..0, lead);
@@ -2266,12 +2275,8 @@ fn name_message(
         (_, Some(failure), _) => Some((failure, red)),
         (_, None, NameCheck::TooLong { over, .. }) => Some((
             format!(
-                "{over} {} over the session host's limit",
-                if over.get() == 1 {
-                    "character"
-                } else {
-                    "characters"
-                }
+                "{} over the session host's limit",
+                plural(*over, "character", "characters")
             ),
             red,
         )),
@@ -3182,13 +3187,6 @@ fn restarts_card(m: &Model, ask: &FleetAsk, now: SystemTime, room: usize) -> Car
 /// The most marked agents a bulk confirmation lists one by one.
 const MARKED_LISTED: usize = 8;
 
-fn branch_count(branches: &Several<DoomedBranch>) -> String {
-    match branches.count().get() {
-        1 => "1 branch".to_string(),
-        n => format!("{n} branches"),
-    }
-}
-
 /// One row per branch a removal deletes, with what deleting it loses.
 fn branch_rows(branches: &Several<DoomedBranch>, danger: Style) -> Vec<Line<'static>> {
     branches
@@ -3267,7 +3265,7 @@ fn agent_removal_lines(
         Some(branches) => {
             let mut lines = vec![Line::raw(format!(
                 "Deletes {with_branches} and {}:",
-                branch_count(branches)
+                plural(branches.count(), "branch", "branches")
             ))];
             lines.extend(branch_rows(branches, error().add_modifier(Modifier::BOLD)));
             lines
@@ -3638,7 +3636,10 @@ impl RemovalRows {
                 branches,
             } => {
                 let worktree = match branches {
-                    Some(branches) => format!("worktree and {}", branch_count(branches)),
+                    Some(branches) => format!(
+                        "worktree and {}",
+                        plural(branches.count(), "branch", "branches")
+                    ),
                     None => "worktree".to_string(),
                 };
                 let deletes = match session {
@@ -3778,20 +3779,18 @@ fn marked_restarts_card(m: &Model, bulk: &Bulk<RestartAsk>, now: SystemTime, roo
 }
 
 fn unsent_words(unsent: Unsent) -> String {
-    let plural = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let mut parts = Vec::new();
     if unsent.restarts > 0 {
         parts.push(format!(
-            "{} queued restart{} would not run",
-            unsent.restarts,
-            if unsent.restarts == 1 { "" } else { "s" }
+            "{} would not run",
+            plural(unsent.restarts, "queued restart", "queued restarts")
         ));
     }
     if unsent.comments > 0 {
-        parts.push(plural(unsent.comments, "draft comment"));
+        parts.push(plural(unsent.comments, "draft comment", "draft comments"));
     }
     if unsent.messages > 0 {
-        parts.push(plural(unsent.messages, "unsent message"));
+        parts.push(plural(unsent.messages, "unsent message", "unsent messages"));
     }
     parts.join(" and ")
 }
@@ -4591,6 +4590,21 @@ fn draw_description(frame: &mut Frame<'_>, area: Rect, state: &HelpState, text: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn names_are_listed_as_far_as_their_columns_fit_and_the_rest_counted() {
+        let names = ["alpha", "beta", "gamma"].map(String::from);
+        let fitting = |room| names_fitting(&names, ", ", room);
+        assert_eq!(fitting(40).as_deref(), Some("alpha, beta, gamma"));
+        assert_eq!(fitting(12).as_deref(), Some("alpha +2"));
+        assert_eq!(fitting(3), None);
+        let wide = ["日本語", "é"].map(String::from);
+        assert_eq!(
+            names_fitting(&wide, " · ", 10).as_deref(),
+            Some("日本語 · é")
+        );
+        assert_eq!(names_fitting(&wide, " · ", 9).as_deref(), Some("日本語 +1"));
+    }
+
     #[test]
     fn a_cut_text_fits_its_room_and_never_splits_a_character() {
         let family = "👨‍👩‍👧";
