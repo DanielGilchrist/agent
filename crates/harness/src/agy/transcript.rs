@@ -4,18 +4,30 @@ use std::time::SystemTime;
 
 use agent_core::activity::ToolId;
 use agent_core::ports::{
-    ActivityDetail, ActivityMark, Call, CallKind, CallState, ConversationHistory, Log, Target,
-    TranscriptSpeaker,
+    ActivityDetail, ActivityMark, Call, CallState, ConversationHistory, Log, TranscriptSpeaker,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::log::{self, LogBuilder, spoken};
-use crate::shared::{INPUT, OUTPUT, TARGET, clip, elapsed, parse_questions, text_arg};
+use crate::shared::{INPUT, OUTPUT, clip, elapsed, parse_questions};
+use crate::tool::{Does, Tool};
 use crate::transcript::parse_time;
 use crate::transcript_ref;
 
-pub(super) const FALLBACK_TARGET_KEYS: &[&str] =
-    &["CommandLine", "Path", "Query", "query", "SearchPath", "Url"];
+pub(super) fn tool_of(name: &str) -> Tool<'_> {
+    let (does, target): (_, &[_]) = match name {
+        "run_command" => (Does::Run, &["CommandLine"]),
+        "read_file" => (Does::Read, &["Path"]),
+        "edit_file" | "write_file" => (Does::Edit, &["Path"]),
+        "search_web" => (Does::Search, &["query", "Query"]),
+        "invoke_subagent" => (Does::Delegate, &["Role", "Prompt"]),
+        "ask_question" => (Does::Ask, ANY_TARGET),
+        _ => (Does::Other, ANY_TARGET),
+    };
+    Tool::new(name, does, target)
+}
+
+const ANY_TARGET: &[&str] = &["CommandLine", "Path", "Query", "query", "SearchPath", "Url"];
 
 pub(super) fn strip_user_request(content: &str) -> String {
     if let Some(rest) = content.trim_start().strip_prefix("<USER_REQUEST>")
@@ -24,29 +36,6 @@ pub(super) fn strip_user_request(content: &str) -> String {
         return body.trim().to_owned();
     }
     content.trim().to_owned()
-}
-
-pub(super) fn tool_target(name: &str, args: Option<&Map<String, Value>>) -> Target {
-    let text = |keys: &[&str]| text_arg(args, keys, TARGET);
-    match name {
-        "run_command" => text(&["CommandLine"]).map_or(Target::None, Target::Command),
-        "read_file" | "edit_file" | "write_file" => {
-            text(&["Path"]).map_or(Target::None, |path| Target::Path { path, range: None })
-        }
-        "search_web" => text(&["query"]).map_or(Target::None, Target::Query),
-        "invoke_subagent" => text(&["Role", "Prompt"]).map_or(Target::None, Target::Task),
-        _ => text(FALLBACK_TARGET_KEYS).map_or(Target::None, Target::Other),
-    }
-}
-
-pub(super) fn tool_kind(name: &str) -> CallKind {
-    match name {
-        "read_file" | "search_web" => CallKind::Explore,
-        "edit_file" | "write_file" => CallKind::Edit,
-        "invoke_subagent" => CallKind::Delegate { spawned: None },
-        "ask_question" => CallKind::Ask,
-        _ => CallKind::Other,
-    }
 }
 
 pub(super) fn last_assistant_message(path: &Path) -> Option<String> {
@@ -160,11 +149,12 @@ fn planner_response(log: &mut LogBuilder, record: &Value, at: Option<SystemTime>
         let input = args
             .map(|args| clip(&serde_json::to_string(args).unwrap_or_default(), INPUT))
             .unwrap_or_default();
+        let tool = tool_of(name);
         let call = Call {
             id: ToolId::new(format!("step-{step}-{i}")),
-            tool: name.to_owned(),
-            kind: tool_kind(name),
-            target: tool_target(name, args),
+            tool: tool.name(),
+            kind: tool.kind(),
+            target: tool.target(args),
             state: CallState::Running,
             started: at,
             input,

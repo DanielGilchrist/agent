@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use agent_core::activity::{ToolId, TranscriptRef};
 use agent_core::ports::{
-    ActivityDetail, ActivityMark, Call, CallKind, CallState, ConversationHistory, Log, Target,
+    ActivityDetail, ActivityMark, Call, CallState, ConversationHistory, Log, Target,
     TranscriptSpeaker,
 };
 use serde::Deserialize;
@@ -13,7 +13,8 @@ use serde_json::Value;
 
 use crate::log::{self, LogBuilder, spoken};
 use crate::output::tail_bytes;
-use crate::shared::{INPUT, TARGET, clip, failure, sqlite_query_json, text_arg, utc_time};
+use crate::shared::{INPUT, TARGET, clip, failure, sqlite_query_json, utc_time};
+use crate::tool::{Does, Tool};
 
 #[derive(Deserialize)]
 struct BlobRow {
@@ -384,11 +385,12 @@ fn log_of(records: &[Record], from: usize) -> LogBuilder {
 }
 
 fn open_call(call: &CallBits) -> Call {
+    let tool = tool_of(&call.name);
     Call {
         id: ToolId::new(call.id.clone()),
-        tool: call.name.clone(),
-        kind: kind_of(&call.name),
-        target: target_of(&call.name, &call.input),
+        tool: tool.name(),
+        kind: tool.kind(),
+        target: target_of(&tool, &call.input),
         state: CallState::Running,
         started: None,
         input: clip(&call.input, INPUT),
@@ -415,39 +417,42 @@ fn finish_call(log: &mut LogBuilder, bits: &CallBits, output: &str, failed: bool
     log.called(call, Vec::new);
 }
 
-fn kind_of(name: &str) -> CallKind {
-    match name {
-        "Read" | "read_file" | "Glob" | "list_dir" | "Grep" | "grep" | "WebSearch"
-        | "web_search" => CallKind::Explore,
-        "Write" | "Edit" | "StrReplace" | "write_file" | "search_replace" => CallKind::Edit,
-        "Task" | "Agent" | "spawn_subagent" => CallKind::Delegate { spawned: None },
-        "AskUserQuestion" | "ask_question" | "ask_user_question" => CallKind::Ask,
-        _ => CallKind::Other,
-    }
+/// Grok runs its own agent or Cursor's, which name the same tools apart.
+pub(super) fn tool_of(name: &str) -> Tool<'_> {
+    const FILE: &[&str] = &["path", "file_path", "target_file", "filePath"];
+    let (does, target): (_, &[_]) = match name {
+        "Bash" | "Shell" | "run_terminal_command" => (Does::Run, &["command"]),
+        "Read" | "read_file" => (Does::Read, FILE),
+        "Write" | "write" | "write_file" | "Edit" | "StrReplace" | "search_replace" => {
+            (Does::Edit, FILE)
+        }
+        "Glob" | "list_dir" | "Grep" | "grep" => (
+            Does::Search,
+            &["pattern", "glob_pattern", "query", "target_directory"],
+        ),
+        "WebSearch" | "web_search" => (Does::Search, &["query"]),
+        "Task" | "Agent" | "spawn_subagent" => (Does::Delegate, &["description", "prompt"]),
+        "AskUserQuestion" | "ask_question" | "ask_user_question" => (Does::Ask, ANY_TARGET),
+        _ => (Does::Other, ANY_TARGET),
+    };
+    Tool::new(name, does, target)
 }
 
-fn target_of(name: &str, input: &str) -> Target {
-    let Ok(value) = serde_json::from_str::<Value>(input) else {
-        return if input.trim().is_empty() {
-            Target::None
-        } else {
-            Target::Other(clip(input, TARGET))
-        };
-    };
-    let text = |keys: &[&str]| text_arg(value.as_object(), keys, TARGET);
-    match name {
-        "Bash" | "run_terminal_command" | "Shell" => {
-            text(&["command"]).map_or(Target::None, Target::Command)
-        }
-        "Read" | "read_file" | "Write" | "Edit" | "write_file" => {
-            text(&["path", "file_path", "target_file", "filePath"])
-                .map_or(Target::None, |path| Target::Path { path, range: None })
-        }
-        "Glob" | "list_dir" | "Grep" | "grep" => {
-            text(&["pattern", "glob_pattern", "query"]).map_or(Target::None, Target::Query)
-        }
-        _ => text(&["command", "path", "pattern", "query", "url", "description"])
-            .map_or(Target::None, Target::Other),
+const ANY_TARGET: &[&str] = &[
+    "command",
+    "path",
+    "pattern",
+    "query",
+    "url",
+    "description",
+    "target_file",
+];
+
+fn target_of(tool: &Tool<'_>, input: &str) -> Target {
+    match serde_json::from_str::<Value>(input) {
+        Ok(value) => tool.target(value.as_object()),
+        Err(_) if input.trim().is_empty() => Target::None,
+        Err(_) => Target::Other(clip(input, TARGET)),
     }
 }
 

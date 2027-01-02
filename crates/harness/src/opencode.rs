@@ -25,9 +25,12 @@ use crate::shared::{
     NonEmpty, SafeId, bracketed_paste, clip, db_read_to, failure, finished, first_question,
     permission_question, reported, sqlite_query_json, stopped, write_scratch_file,
 };
+use crate::tool::Does;
 use crate::{LONG, SNIPPET};
 
 mod transcript;
+
+use transcript::tool_of;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 const PLUGIN_DIR_NAME: &str = ".opencode-plugin";
@@ -294,7 +297,7 @@ fn convert_event(event: RawEventKind, subagent: Option<AgentId>) -> Option<Repor
         }
         RawEventKind::ToolBefore { id, tool, input } => reported(
             subagent,
-            tool_before_common(ToolId::new(id), tool.into(), input.as_ref()),
+            tool_before_common(ToolId::new(id), tool.as_str(), input.as_ref()),
         ),
         RawEventKind::ToolAfter { id } => reported(
             subagent,
@@ -402,18 +405,19 @@ fn form_created_event(
     reported(subagent, Common::Asked { question, about })
 }
 
-fn tool_before_common(id: ToolId, tool: String, input: Option<&Value>) -> Common {
-    if tool == "question" {
+fn tool_before_common(id: ToolId, name: &str, input: Option<&Value>) -> Common {
+    let input = input.and_then(Value::as_object);
+    let tool = tool_of(name);
+    if tool.does() == Does::Ask {
         Common::Asked {
-            question: first_question(input.and_then(Value::as_object))
-                .unwrap_or_else(|| "has a question".into()),
+            question: first_question(input).unwrap_or_else(|| "has a question".into()),
             about: About::Tool(id),
         }
     } else {
         Common::ToolStarted {
             id,
-            target: transcript::tool_target_text(&tool, input),
-            tool,
+            target: tool.live_target(input),
+            tool: tool.name(),
         }
     }
 }

@@ -22,13 +22,16 @@ use uuid::Uuid;
 
 use crate::settings::{Word, expand_dirs};
 use crate::shared::{
-    NonEmpty, SafeId, bracketed_paste, clip, db_read_to, failure, finished, hook_command,
+    NonEmpty, SafeId, bracketed_paste, db_read_to, failure, finished, first_question, hook_command,
     lost_note, permission_question, reported, stopped, text_arg, write_scratch_file,
     write_users_file,
 };
+use crate::tool::Does;
 use crate::{LONG, SNIPPET};
 
 mod transcript;
+
+use transcript::tool_of;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 const HOOK_DIR_NAME: &str = ".grok-hooks";
@@ -451,50 +454,6 @@ fn hooks_json(report: &Path, session: &str) -> String {
     json!({ "hooks": hooks }).to_string()
 }
 
-fn tool_target(tool: &str, input: Option<&Value>) -> Option<String> {
-    let input = input?;
-    let keys: &[&str] = match tool {
-        "Bash" | "run_terminal_command" | "Shell" => &["command"],
-        "Read" | "read_file" | "Write" | "write" | "Edit" | "search_replace" => {
-            &["path", "file_path", "target_file", "filePath"]
-        }
-        "Glob" | "list_dir" | "Grep" | "grep" => {
-            &["pattern", "glob_pattern", "query", "target_directory"]
-        }
-        _ => &[
-            "command",
-            "path",
-            "pattern",
-            "query",
-            "url",
-            "description",
-            "target_file",
-        ],
-    };
-    text_arg(input.as_object(), keys, SNIPPET)
-}
-
-fn first_question(input: Option<&Value>) -> Option<String> {
-    let input = input?;
-    if let Some(question) = input.get("question").and_then(Value::as_str) {
-        return Some(clip(question, SNIPPET));
-    }
-    if let Some(prompt) = input.get("prompt").and_then(Value::as_str) {
-        return Some(clip(prompt, SNIPPET));
-    }
-    input
-        .get("questions")
-        .and_then(Value::as_array)
-        .and_then(|questions| questions.first())
-        .and_then(|first| {
-            first
-                .get("question")
-                .or_else(|| first.get("prompt"))
-                .and_then(Value::as_str)
-        })
-        .map(|question| clip(question, SNIPPET))
-}
-
 fn permission_resources(input: Option<&Value>) -> Vec<String> {
     let Some(input) = input else {
         return Vec::new();
@@ -637,21 +596,21 @@ fn convert_event(event: &RawEvent, subagent: Option<AgentId>) -> Option<Reported
 
 fn pre_tool_use(event: &RawEvent, subagent: Option<AgentId>) -> Option<Reported> {
     let id = ToolId::new(event.tool_use_id.clone()?);
-    let tool = event.tool_name.as_ref()?.as_str();
-    let common = if matches!(
-        tool,
-        "AskUserQuestion" | "ask_question" | "ask_user_question"
-    ) {
+    let name = event.tool_name.as_ref()?.as_str();
+    let tool = tool_of(name);
+    let input = event.tool_input.as_ref().and_then(Value::as_object);
+    let common = if tool.does() == Does::Ask {
         Common::Asked {
-            question: first_question(event.tool_input.as_ref())
+            question: text_arg(input, &["question", "prompt"], SNIPPET)
+                .or_else(|| first_question(input))
                 .unwrap_or_else(|| "has a question".into()),
             about: About::Tool(id),
         }
     } else {
         Common::ToolStarted {
             id,
-            target: tool_target(tool, event.tool_input.as_ref()),
-            tool: tool.to_owned(),
+            target: tool.live_target(input),
+            tool: tool.name(),
         }
     };
     Some(reported(subagent, common))
@@ -1120,7 +1079,7 @@ mod tests {
 
     use agent_core::activity::Event;
     use agent_core::names::SessionName;
-    use agent_core::ports::{Outcome, Progress, Startup};
+    use agent_core::ports::{LogEntry, Outcome, Progress, Startup};
 
     fn parse_settings(text: &str) -> Result<GrokSettings, GrokSettingsError> {
         GrokSettings::parse(text.parse().expect("toml"), Path::new("/h"))
@@ -1744,6 +1703,38 @@ mod tests {
     fn finished_with(report: &str) -> Outcome {
         Outcome::Finished {
             report: Some(report.into()),
+        }
+    }
+
+    #[test]
+    fn a_file_grok_edits_is_named_the_same_while_it_runs_and_in_its_transcript() {
+        for tool in [
+            "Write",
+            "write",
+            "write_file",
+            "Edit",
+            "StrReplace",
+            "search_replace",
+        ] {
+            let record = format!(
+                r#"{{"role":"assistant","content":[{{"type":"tool-call","toolCallId":"t1","toolName":"{tool}","args":{{"file_path":"src/main.rs"}}}}]}}"#
+            );
+            let (_, log) = read_lines(&[PROMPT, &record]);
+            let touched = log.log.iter().find_map(|entry| match entry {
+                LogEntry::Called(call) => call.touched(),
+                _ => None,
+            });
+            assert_eq!(touched, Some("src/main.rs"), "{tool}");
+
+            let hook = format!(
+                r#"{{"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"{tool}","tool_use_id":"t1","tool_input":{{"file_path":"src/main.rs"}}}}"#
+            );
+            let (_, live) = grok_event(&hook, &[]).expect("reported");
+            let Event::Main(MainEvent::Common(Common::ToolStarted { target, .. })) = live.event
+            else {
+                panic!("{tool}: {live:?}");
+            };
+            assert_eq!(target.as_deref(), Some("src/main.rs"), "{tool}");
         }
     }
 
