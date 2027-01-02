@@ -67,12 +67,28 @@ pub enum CommandError {
     Parse { command: String, detail: String },
 }
 
+/// `text` with what comes before the host taken out of its URLs, where a
+/// remote can have a password or token.
+fn without_credentials(text: &str) -> String {
+    let mut parts = text.split("://");
+    let mut kept = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let host_ends = part
+            .find(|c: char| c.is_whitespace() || "/?#".contains(c))
+            .unwrap_or(part.len());
+        let host = part[..host_ends].rfind('@').map_or(0, |at| at + 1);
+        kept.push_str("://");
+        kept.push_str(&part[host..]);
+    }
+    kept
+}
+
 pub fn describe(cmd: &Command) -> String {
-    std::iter::once(cmd.get_program())
+    let words: Vec<_> = std::iter::once(cmd.get_program())
         .chain(cmd.get_args())
         .map(OsStr::to_string_lossy)
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    without_credentials(&words.join(" "))
 }
 
 /// A command whose output is parsed: C locale so messages are stable, and
@@ -278,7 +294,7 @@ pub fn failed(cmd: &Command, out: &Output) -> CommandError {
     CommandError::Failed {
         command: describe(cmd),
         status: out.status.to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        stderr: without_credentials(String::from_utf8_lossy(&out.stderr).trim()),
     }
 }
 
@@ -429,6 +445,52 @@ impl LaunchSpec {
 mod tests {
     use super::*;
     use crate::PATIENCE;
+
+    #[test]
+    fn an_error_never_has_the_credentials_of_a_url() {
+        let script = "echo \"fatal: unable to access 'https://x:s3cret@host/r/'\" >&2; exit 1";
+        let mut cmd = quiet("sh");
+        cmd.args([
+            "-c",
+            script,
+            "https://s3cret@host/r.git",
+            "ssh://git:s3cret@host:22/r",
+        ]);
+        let said = run(&mut cmd).expect_err("fails").to_string();
+        assert!(!said.contains("s3cret"), "{said}");
+        assert!(
+            said.contains("https://host/r.git ssh://host:22/r failed"),
+            "{said}"
+        );
+        assert!(
+            said.ends_with("unable to access 'https://host/r/'"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_quote_in_a_password_hides_none_of_it() {
+        for password in ["s3'cret", "s3\"cret", "s3@cret"] {
+            let text = format!("can't access 'https://u:{password}@host/r/' twice");
+            assert_eq!(
+                without_credentials(&text),
+                "can't access 'https://host/r/' twice"
+            );
+        }
+    }
+
+    #[test]
+    fn text_with_no_credentials_stays_as_it_is() {
+        for text in [
+            "git@host:a/b",
+            "https://host/a@b",
+            "see https://host and a@b",
+            "a://",
+            "",
+        ] {
+            assert_eq!(without_credentials(text), text);
+        }
+    }
 
     #[test]
     fn a_program_can_run_when_it_is_an_executable_file_on_the_path_or_where_it_says() {

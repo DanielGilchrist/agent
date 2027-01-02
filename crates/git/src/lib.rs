@@ -340,11 +340,7 @@ fn read_branch_pull_requests(
 }
 
 fn gh_graphql_failed(out: &Output) -> CommandError {
-    CommandError::Failed {
-        command: "gh api graphql".into(),
-        status: out.status.to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-    }
+    process::failed(Command::new("gh").args(["api", "graphql"]), out)
 }
 
 /// Why `gh` didn't list anything. Its exit code doesn't say, since it is 1 for
