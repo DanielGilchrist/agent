@@ -27,6 +27,8 @@ remap=(
 )
 CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; echo "${remap[*]}")"
 export CARGO_ENCODED_RUSTFLAGS
+ZIG="$(./zig.sh)"
+export ZIG
 cargo build --release --locked --package agent --target "$target"
 built="${CARGO_TARGET_DIR:-target}/$target/release/agent"
 

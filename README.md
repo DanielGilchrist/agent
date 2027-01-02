@@ -56,6 +56,8 @@ Install Rust with [`rustup`](https://rustup.rs/), which picks up the right versi
 ```
 It installs to `~/.local/bin/agent`, or pass `--as intern` to call it `intern`, for example.
 
+The first build downloads [Zig](https://ziglang.org/) 0.17 into `target/` if it isn't on your `PATH`, and [Ghostty's terminal](https://github.com/ghostty-org/ghostty), which it compiles.
+
 To update, run `git pull` and the same command again. `agent update` only replaces a source build if you pass `--stable` or `--nightly`.
 
 ### Uninstalling
@@ -362,6 +364,7 @@ source <(agent completions zsh)
 ## Development
 ```sh
 ./install.sh --as agent-dev
+export ZIG="$(./zig.sh)"
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

@@ -158,7 +158,7 @@ fn spawn(
     agent_term::Terminal::spawn(
         spec,
         size,
-        Box::new(agent_term::Vt100::new(size)) as Box<dyn agent_term::Emulator>,
+        Box::new(agent_term::Ghostty::new(size)) as Box<dyn agent_term::Emulator>,
     )
     .expect("a pty")
 }

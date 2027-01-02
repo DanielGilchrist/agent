@@ -38,7 +38,7 @@ use crate::environment::ChildEnvironment;
 use crate::paths::{HostFiles, Runtime, SocketPath, SocketPathTooLong};
 use crate::peer::PeerPolicy;
 use crate::record::{HostCommand, HostLock, HostRecord, LockError, Presence, RecordError};
-use crate::screen::{ScrollbackCap, Vt100Screen};
+use crate::screen::{GhosttyScreen, ScreenError, ScrollbackCap};
 
 use self::core::{Core, CoreParts};
 use self::leftovers::Sweeper;
@@ -192,6 +192,8 @@ pub enum HostError {
     Spawn { program: String, source: io::Error },
     #[error("starting a thread: {0}")]
     Thread(io::Error),
+    #[error("making the screen: {0}")]
+    Screen(ScreenError),
 }
 
 impl HostError {
@@ -299,6 +301,7 @@ fn run(config: HostConfig, ready: &mut Option<File>) -> Result<ExitStatus, HostE
         max_connections,
         ready: _,
     } = config;
+    let screen = GhosttyScreen::new(size, scrollback).map_err(HostError::Screen)?;
     let files_for_record = files.clone();
     let socket = runtime.socket(&name)?;
     files.create_dir().map_err(HostError::Files)?;
@@ -352,7 +355,7 @@ fn run(config: HostConfig, ready: &mut Option<File>) -> Result<ExitStatus, HostE
     }
 
     let status = Core::new(
-        Box::new(Vt100Screen::new(size, scrollback)),
+        Box::new(screen),
         program,
         CoreParts {
             inbox: messages,

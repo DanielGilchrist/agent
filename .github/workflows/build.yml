@@ -28,6 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install && rustup target add "$TARGET"
+      - run: zig="$(./zig.sh)" && echo "ZIG=$zig" >> "$GITHUB_ENV"
       - name: Test on macOS when built on a runner
         if: runner.os == 'macOS'
         run: |

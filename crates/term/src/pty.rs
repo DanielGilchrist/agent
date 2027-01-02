@@ -366,14 +366,14 @@ mod tests {
     use agent_core::process::LaunchSpec;
 
     use super::{TAIL_KEPT, Terminal, keep_tail, last_line, wait_until};
-    use crate::{PATIENCE, TermSize, Vt100, area_size};
+    use crate::{Ghostty, PATIENCE, TermSize, area_size};
 
-    fn printing(script: &str) -> Terminal<Vt100> {
+    fn printing(script: &str) -> Terminal<Ghostty> {
         let size: TermSize = area_size(ratatui::layout::Rect::new(0, 0, 80, 24)).expect("a size");
         Terminal::spawn(
             &LaunchSpec::new("sh").arg("-c").arg(script),
             size,
-            Vt100::new(size),
+            Ghostty::new(size),
         )
         .expect("spawned")
     }

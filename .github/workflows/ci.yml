@@ -17,6 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
+      - run: zig="$(./zig.sh)" && echo "ZIG=$zig" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Install the shells the completion tests run
@@ -33,6 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
+      - run: zig="$(./zig.sh)" && echo "ZIG=$zig" >> "$GITHUB_ENV"
       - name: The last stable release works on state this build writes
         run: |
           if ! gh release view >/dev/null 2>&1; then

@@ -3,13 +3,10 @@
 //! an app started detached isn't left waiting on a query nobody answers.
 //!
 //! The identity it claims is a VT220 that draws in colour: `CSI ? 62 ; 22 c`.
-//! That is as much as `vt100`, the emulator behind the host, does. It
-//! doesn't claim sixel (4), selective erase (6), rectangular editing (28),
+//! It doesn't claim sixel (4), selective erase (6), rectangular editing (28),
 //! 132 columns (1), a printer (2) or any graphics protocol, and `TERM` is the
-//! `xterm-256color` the program was started with. A program that wants
-//! more finds out from these replies that it isn't there.
-
-use std::collections::BTreeSet;
+//! `xterm-256color` the program was started with. A program that wants more
+//! finds out from these replies that it isn't there.
 
 use agent_core::size::TermSize;
 use agent_host::Colours;
@@ -40,7 +37,7 @@ pub struct Facts<'a> {
     pub size: TermSize,
     pub keyboard_flags: u32,
     /// The private modes that differ from a terminal's defaults.
-    pub modes: &'a BTreeSet<Mode>,
+    pub modes: &'a [Mode],
     /// The owner's, which a host with no owner or an owner that didn't say
     /// doesn't answer for.
     pub colours: Option<Colours>,
@@ -63,7 +60,7 @@ impl ModeState {
     }
 }
 
-fn mode_state(query: ModeQuery, modes: &BTreeSet<Mode>) -> ModeState {
+fn mode_state(query: ModeQuery, modes: &[Mode]) -> ModeState {
     let ModeQuery::Private(number) = query else {
         return ModeState::Unknown;
     };

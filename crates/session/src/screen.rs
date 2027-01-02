@@ -2,38 +2,21 @@ use std::num::{NonZeroU16, NonZeroU64};
 
 use agent_core::size::TermSize;
 use agent_host::{Colours, Scrollback, Style};
-use agent_term::VtParser;
+use libghostty_vt::error::Error;
+use libghostty_vt::fmt::{Extras, Format, Formatter};
+use libghostty_vt::grid_ref::GridRef;
+use libghostty_vt::point::{Coordinate, Point};
+use libghostty_vt::screen::{CellWide, Screen as Showing};
+use libghostty_vt::selection::Selection;
+use libghostty_vt::snapshot::Decoder;
+use libghostty_vt::{Terminal, TerminalView, effect, mode};
 
 use crate::answer::{Facts, ReportedCursor, reply};
 use crate::egress::{Asked, Mode};
-use crate::ledger::{CursorSave, Event, Ledger, Switch};
+use crate::ledger::{ALTERNATE_SCREEN_MODES, Ledger};
 
-/// What `vt100` spends on a cell, which turns a scrollback cap in bytes into
-/// rows of a given width.
-const CELL_BYTES: u64 = 32;
-
-/// Modes `vt100` serialises itself, or that need more than being set again:
-/// the alternate screen and synchronized output are handled by the replay,
-/// and origin mode would move the cursor the replay has already placed.
-const SERIALISED_BY_THE_SCREEN: [Mode; 14] = [
-    Mode::ApplicationCursor,
-    Mode::Origin,
-    Mode::MouseX10,
-    Mode::CursorVisible,
-    Mode::AlternateScreenLegacy,
-    Mode::MouseNormal,
-    Mode::MouseDrag,
-    Mode::MouseAny,
-    Mode::MouseUtf8,
-    Mode::MouseSgr,
-    Mode::MouseUrxvt,
-    Mode::AlternateScreen,
-    Mode::BracketedPaste,
-    Mode::SynchronizedOutput,
-];
-
-/// How much scrollback a host keeps, in bytes of cells, so the cost doesn't
-/// depend on the width of the owner's terminal.
+/// How much scrollback a host keeps, in bytes, so the cost doesn't depend
+/// on the width of the owner's terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScrollbackCap(NonZeroU64);
 
@@ -44,16 +27,19 @@ impl ScrollbackCap {
         Self(bytes)
     }
 
-    /// The rows that fit at `cols` columns. The width is the one the screen
-    /// had when it was made, so a terminal that later widens costs more.
-    fn rows(self, cols: NonZeroU16) -> usize {
-        let rows = self.0.get() / (u64::from(cols.get()) * CELL_BYTES);
-        usize::try_from(rows).unwrap_or(usize::MAX)
+    fn get(self) -> usize {
+        usize::try_from(self.0.get()).unwrap_or(usize::MAX)
     }
 }
 
+type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct ScreenError(#[from] Error);
+
 /// The host's own terminal screen, fed everything the program prints. A
-/// different emulator replaces [`Vt100Screen`] behind it, so everything
+/// different emulator replaces [`GhosttyScreen`] behind it, so everything
 /// the host needs from an emulator is here: what to send a client that
 /// attaches, and what a snapshot prints.
 pub(crate) trait Screen {
@@ -63,313 +49,382 @@ pub(crate) trait Screen {
     /// program. `asked` says how many bytes of `cleaned` came before each
     /// query, in order, so a reply reads the screen as it was at that point
     /// and not at the end of the chunk. `colours` are the owner's, for the
-    /// queries about them.
-    fn feed(&mut self, cleaned: &[u8], asked: &[Asked], colours: Option<Colours>) -> Vec<u8>;
-    fn resize(&mut self, size: TermSize);
+    /// queries about them. All of `cleaned` is taken even when a query
+    /// couldn't be answered, and then none of the replies are given.
+    fn feed(
+        &mut self,
+        cleaned: &[u8],
+        asked: &[Asked],
+        colours: Option<Colours>,
+    ) -> Result<Vec<u8>, ScreenError>;
+    fn resize(&mut self, size: TermSize) -> Result<(), ScreenError>;
     /// Whether the program is between the start and end of a synchronized
     /// update, so a replay now would show half a frame.
-    fn synchronized(&self) -> bool;
+    fn synchronized(&self) -> Result<bool, ScreenError>;
     /// Bytes that rebuild this screen on a terminal that has never seen it.
-    fn replay(&mut self) -> Vec<u8>;
+    fn replay(&self) -> Result<Vec<u8>, ScreenError>;
     /// Styled text rows for people: the screen, or its scrollback too.
-    fn dump(&mut self, scrollback: Scrollback, style: Style) -> Vec<u8>;
+    fn dump(&self, scrollback: Scrollback, style: Style) -> Result<Vec<u8>, ScreenError>;
 }
 
-type Position = (u16, u16);
+const PEN: Extras = Extras::STYLE
+    .union(Extras::HYPERLINK)
+    .union(Extras::CHARSETS);
 
-#[derive(Debug, Default, Clone, Copy)]
-struct SavedCursors {
-    csi: Option<Position>,
-    dec: Option<Position>,
+const PLAIN_PEN: &[u8] = b"\x1b[0m\x0f\x1b(B\x1b]8;;\x1b\\";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cursor {
+    Shown,
+    Saved,
 }
 
-impl SavedCursors {
-    fn set(&mut self, kind: CursorSave, at: Position) {
-        match kind {
-            CursorSave::Csi => self.csi = Some(at),
-            CursorSave::Dec => self.dec = Some(at),
-        }
+/// What the terminal answered, which only [`GhosttyScreen::reported_cursor`]
+/// asks for. Queries never reach it, since the egress parser takes them out.
+#[derive(Default)]
+struct Answers(Vec<u8>);
+
+impl effect::OnPtyWrite for Answers {
+    fn on_pty_write(&mut self, _terminal: &TerminalView<'_>, data: &[u8]) {
+        self.0.extend_from_slice(data);
     }
 }
 
-/// `vt100` plus a [`Ledger`] for what `vt100` doesn't serialise, and the
-/// main screen as it was when the program switched to the alternate one,
-/// since `vt100` can't give the screen it isn't showing.
-pub(crate) struct Vt100Screen {
-    parser: VtParser,
+/// Levels of kitty keyboard flags Ghostty keeps for each screen.
+const KITTY_LEVELS: usize = 8;
+
+/// The level of `modifyOtherKeys` that Ghostty tracks.
+const MODIFY_OTHER_KEYS: u16 = 2;
+
+/// Ghostty's terminal, plus a [`Ledger`] for what it can't be asked: the order
+/// modes were set in, and the levels of `modifyOtherKeys` it doesn't track.
+pub(crate) struct GhosttyScreen {
+    terminal: Terminal<'static>,
     ledger: Ledger,
-    saved: SavedCursors,
-    main: Option<Vec<u8>>,
-    regions: [Option<Region>; 2],
-    size: TermSize,
 }
 
-/// A scroll region as `DECSTBM` states it: rows from 1, both included.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Region {
-    top: u16,
-    bottom: u16,
-}
-
-/// The screen `vt100` is showing, which it alone knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Grid {
-    Main,
-    Alternate,
-}
-
-impl Grid {
-    fn index(self) -> usize {
-        match self {
-            Self::Main => 0,
-            Self::Alternate => 1,
-        }
-    }
-}
-
-fn cursor_to((row, col): Position) -> Vec<u8> {
-    format!("\x1b[{};{}H", row + 1, col + 1).into_bytes()
-}
-
-impl Vt100Screen {
-    pub fn new(size: TermSize, scrollback: ScrollbackCap) -> Self {
-        Self {
-            parser: VtParser::new(size.rows.get(), size.cols.get(), scrollback.rows(size.cols)),
+impl GhosttyScreen {
+    pub fn new(size: TermSize, scrollback: ScrollbackCap) -> Result<Self, ScreenError> {
+        let mut terminal = Terminal::new(size.cols.get(), size.rows.get())?;
+        terminal.set_scrollback_max_bytes(Some(scrollback.get()))?;
+        terminal
+            .register_effects(Answers::default())?
+            .with_on_pty_write()?;
+        Ok(Self {
+            terminal,
             ledger: Ledger::new(),
-            saved: SavedCursors::default(),
-            main: None,
-            regions: [None; 2],
-            size,
-        }
+        })
     }
 
-    fn grid(&self) -> Grid {
-        if self.parser.screen().alternate_screen() {
-            Grid::Alternate
-        } else {
-            Grid::Main
-        }
-    }
-
-    fn set_region(&mut self, top: u16, bottom: u16) {
-        let rows = self.size.rows.get();
-        let bottom = if bottom == 0 { rows } else { bottom.min(rows) };
-        let top = top.max(1);
-        if top >= bottom {
-            return;
-        }
-        let grid = self.grid().index();
-        self.regions[grid] = (top > 1 || bottom < rows).then_some(Region { top, bottom });
-    }
-
-    /// What the visible screen needs on a fresh terminal: its cells and
-    /// input modes, the scroll region, saved cursors, then the cursor and
-    /// the drawing attributes last, since the others move or reset them.
-    fn visible_state(&self, grid: Grid) -> Vec<u8> {
-        let region = self.regions[grid.index()];
-        let screen = self.parser.screen();
-        let mut out = screen.state_formatted();
-        if let Some(Region { top, bottom }) = region {
-            out.extend(format!("\x1b[{top};{bottom}r").bytes());
-        }
-        if let Some(at) = self.saved.csi {
-            out.extend(cursor_to(at));
-            out.extend(b"\x1b[s");
-        }
-        if let Some(at) = self.saved.dec {
-            out.extend(cursor_to(at));
-            out.extend(b"\x1b7");
-        }
-        out.extend(cursor_to(screen.cursor_position()));
-        out.extend(screen.attributes_formatted());
-        out
-    }
-
-    /// The cursor as a terminal reports it: from 1, and from the top margin
-    /// while origin mode is set.
-    fn reported_cursor(&self) -> ReportedCursor {
-        let (row, col) = self.parser.screen().cursor_position();
-        let origin = self.ledger.modes().contains(&Mode::Origin);
-        let top = match self.regions[self.grid().index()] {
-            Some(region) if origin => region.top,
-            Some(_) | None => 1,
-        };
-        ReportedCursor {
-            row: row.saturating_add(2).saturating_sub(top).max(1),
-            col: col.saturating_add(1),
-        }
-    }
-
-    fn answer(&self, asked: Asked, colours: Option<Colours>) -> Option<Vec<u8>> {
+    fn answer(&mut self, asked: Asked, colours: Option<Colours>) -> Result<Option<Vec<u8>>> {
         let facts = Facts {
-            cursor: self.reported_cursor(),
-            size: self.size,
-            keyboard_flags: self.ledger.kitty_stack().last().copied().unwrap_or(0),
-            modes: self.ledger.modes(),
+            cursor: reported_cursor(&mut self.terminal)?,
+            size: self.size()?,
+            keyboard_flags: self.terminal.kitty_keyboard_flags()?.bits().into(),
+            modes: &self.modes()?,
             colours,
         };
-        reply(asked.query, &facts)
+        Ok(reply(asked.query, &facts))
     }
 
-    /// What `event`, which ended at `bytes[at]`, asks of the screen, with
-    /// `bytes[from..at]` not yet given to `vt100`.
-    fn act_on(&mut self, event: Event, bytes: &[u8], from: usize, at: usize) {
-        self.parser.process(&bytes[from..at]);
-        match event {
-            Event::Switched(Switch::Enter) => {
-                if self.grid() == Grid::Main {
-                    self.main = Some(self.visible_state(Grid::Main));
-                }
+    fn take(&mut self, bytes: &[u8]) {
+        self.ledger.feed(bytes);
+        self.terminal.vt_write(bytes);
+    }
+
+    /// The main screen as it will be once the program leaves the alternate
+    /// one.
+    fn main_screen(&self) -> Result<Vec<u8>> {
+        let mut main = copy_of(&self.terminal)?;
+        main.vt_write(b"\x1b[?1049l\x1b7");
+        let mut out = start_of(&main)?;
+        out.extend(contents(&main, Extras::NONE, Trim::Nothing)?);
+        out.extend(cursor(&main, Cursor::Saved)?);
+        out.extend(kitty_stack(&main)?);
+        Ok(out)
+    }
+
+    fn size(&self) -> Result<TermSize> {
+        let non_zero = |cells| NonZeroU16::new(cells).ok_or(Error::InvalidValue);
+        Ok(TermSize {
+            rows: non_zero(self.terminal.rows()?)?,
+            cols: non_zero(self.terminal.cols()?)?,
+        })
+    }
+
+    /// The private modes that are not as a terminal starts.
+    fn modes(&self) -> Result<Vec<Mode>> {
+        let mut modes = Vec::new();
+        for mode in Mode::ALL {
+            if is_set(&self.terminal, mode)? != mode.starts_on() {
+                modes.push(mode);
             }
-            Event::Switched(Switch::Leave) | Event::RestoredCsi => {}
-            Event::Region { top, bottom } => self.set_region(top, bottom),
-            Event::Saved(kind) => self.saved.set(kind, self.parser.screen().cursor_position()),
-            Event::Reset => {
-                self.regions = [None; 2];
-                self.saved = SavedCursors::default();
-            }
         }
-        self.parser.process(&bytes[at..=at]);
-        if let (Event::RestoredCsi, Some(saved)) = (event, self.saved.csi) {
-            self.parser.process(&cursor_to(saved));
-        }
+        Ok(modes)
     }
 
-    fn rows(&self, style: Style) -> Vec<Vec<u8>> {
-        let (_, cols) = self.parser.screen().size();
-        match style {
-            Style::Styled => self
-                .parser
-                .screen()
-                .rows_formatted(0, cols)
-                .map(|mut row| {
-                    row.extend(b"\x1b[0m");
-                    row
-                })
-                .collect(),
-            Style::Plain => self
-                .parser
-                .screen()
-                .rows(0, cols)
-                .map(String::into_bytes)
-                .collect(),
-        }
+    /// What sets `extras`, without the contents.
+    fn setting(&self, extras: Extras) -> Result<Vec<u8>> {
+        let mut copy = copy_of(&self.terminal)?;
+        copy.vt_write(b"\x1b[0m\x1b[2J\x1b[3J");
+        contents(&copy, extras, Trim::Blanks)
     }
 
-    fn scrollback_rows(&mut self, style: Style) -> Vec<Vec<u8>> {
-        let (rows, _) = self.parser.screen().size();
-        let rows = usize::from(rows);
-        let mut lines = Vec::new();
-        self.parser.screen_mut().set_scrollback(usize::MAX);
-        let mut left = self.parser.screen().scrollback();
-        while left > 0 {
-            self.parser.screen_mut().set_scrollback(left);
-            let taken = left.min(rows);
-            lines.extend(self.rows(style).into_iter().take(taken));
-            left -= taken;
+    /// A level Ghostty doesn't track is sent even after a soft reset, which the
+    /// ledger doesn't forget for.
+    fn modify_other_keys(&self) -> Result<Vec<u8>> {
+        match self.ledger.modify_other_keys() {
+            None => Ok(Vec::new()),
+            Some(MODIFY_OTHER_KEYS) => self.setting(Extras::KEYBOARD),
+            Some(level) => Ok(format!("\x1b[>4;{level}m").into_bytes()),
         }
-        self.parser.screen_mut().set_scrollback(0);
-        lines
     }
 }
 
-impl Screen for Vt100Screen {
-    fn feed(&mut self, cleaned: &[u8], asked: &[Asked], colours: Option<Colours>) -> Vec<u8> {
-        let mut replies = Vec::new();
-        let mut questions = asked.iter().peekable();
+/// What puts a cursor in place. The saved one goes before the scroll region,
+/// which it can be outside of. It is read from a copy with nothing else on it,
+/// emptied with a plain pen, since erasing paints with the pen.
+fn cursor(terminal: &Terminal<'_>, which: Cursor) -> Result<Vec<u8>> {
+    let mut copy = copy_of(terminal)?;
+    if which == Cursor::Shown {
+        copy.vt_write(b"\x1b7");
+    }
+    copy.vt_write(b"\x1b[0m\x1b[2J\x1b[3J\x1b8");
+    let mut out = PLAIN_PEN.to_vec();
+    out.extend(if is_set(&copy, Mode::Origin)? {
+        b"\x1b[?6h"
+    } else {
+        b"\x1b[?6l"
+    });
+    let col = copy.cursor_x()? + 1;
+    let row = match which {
+        Cursor::Shown => reported_cursor(&mut copy)?.row,
+        Cursor::Saved => copy.cursor_y()? + 1,
+    };
+    if copy.is_cursor_pending_wrap()? {
+        let (cell, width) = last_cell(terminal, copy.cursor_y()?)?;
+        out.extend(format!("\x1b[{row};{}H", col + 1 - width).bytes());
+        out.extend(cell);
+        // Stays on the last column and no longer waits. The formatter
+        // would use up the saved cursor to make it wait.
+        copy.vt_write(b"\x1b[C");
+    } else {
+        out.extend(format!("\x1b[{row};{col}H").bytes());
+    }
+    out.extend(contents(&copy, PEN, Trim::Blanks)?);
+    Ok(out)
+}
+
+/// What is in the last column of a row and how wide it is. Printing it
+/// there again leaves the cursor waiting to wrap.
+fn last_cell(terminal: &Terminal<'_>, row: u16) -> Result<(Vec<u8>, u16)> {
+    let last = terminal.cols()? - 1;
+    let width = match at(terminal, (last, row))?.cell()?.wide()? {
+        CellWide::SpacerTail => 2,
+        CellWide::Narrow | CellWide::Wide | CellWide::SpacerHead => 1,
+    };
+    let cell = formatter(terminal, Extras::NONE, Trim::Blanks)?
+        .set_selection(Some(cells(terminal, (last + 1 - width, row), (last, row))?))?
+        .format_alloc(None)?
+        .to_vec();
+    Ok((if cell.is_empty() { b" ".to_vec() } else { cell }, width))
+}
+
+/// From one cell to another in reading order, as columns and rows from 0.
+fn cells<'t>(
+    terminal: &'t Terminal<'_>,
+    from: (u16, u16),
+    to: (u16, u16),
+) -> Result<Selection<'t>> {
+    let (from, to) = (at(terminal, from)?, at(terminal, to)?);
+    Ok(Selection::new(terminal, from, to, false))
+}
+
+fn at<'t>(terminal: &'t Terminal<'_>, (x, y): (u16, u16)) -> Result<GridRef<'t>> {
+    terminal.grid_ref(Point::Active(Coordinate { x, y: y.into() }))
+}
+
+/// The cursor as a terminal reports it: from 1, and from the top margin
+/// while origin mode is set.
+fn reported_cursor(terminal: &mut Terminal<'_>) -> Result<ReportedCursor> {
+    terminal.vt_write(b"\x1b[6n");
+    let answers = terminal.effect_handler_mut::<Answers>()?;
+    let report = std::mem::take(&mut answers.0);
+    parse_cursor(&report).ok_or(Error::InvalidValue)
+}
+
+fn parse_cursor(report: &[u8]) -> Option<ReportedCursor> {
+    let (row, col) = std::str::from_utf8(report)
+        .ok()?
+        .strip_prefix("\x1b[")?
+        .strip_suffix('R')?
+        .split_once(';')?;
+    Some(ReportedCursor {
+        row: row.parse().ok()?,
+        col: col.parse().ok()?,
+    })
+}
+
+fn is_set(terminal: &Terminal<'_>, mode: Mode) -> Result<bool> {
+    terminal.mode(mode::Mode::new(mode.number(), mode::Kind::Dec))
+}
+
+/// Pushes the kitty keyboard flags of the screen that is showing, which are
+/// read by popping them off a copy.
+fn kitty_stack(terminal: &Terminal<'_>) -> Result<Vec<u8>> {
+    let mut copy = copy_of(terminal)?;
+    let mut levels = Vec::new();
+    for _ in 0..KITTY_LEVELS {
+        levels.push(copy.kitty_keyboard_flags()?.bits());
+        copy.vt_write(b"\x1b[<u");
+    }
+    Ok(levels
+        .into_iter()
+        .rev()
+        .skip_while(|flags| *flags == 0)
+        .flat_map(|flags| format!("\x1b[>{flags}u").into_bytes())
+        .collect())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trim {
+    Blanks,
+    Nothing,
+}
+
+fn copy_of(terminal: &Terminal<'_>) -> Result<Terminal<'static>> {
+    let snapshot = terminal
+        .encode_snapshot_alloc(None)?
+        .ok_or(Error::Unsupported)?;
+    let mut copy = Decoder::new_buf(&snapshot)?.decode()?;
+    copy.register_effects(Answers::default())?
+        .with_on_pty_write()?;
+    Ok(copy)
+}
+
+/// The text and styles of the screen that is showing and its scrollback,
+/// with lines that wrapped left for the terminal to wrap again.
+fn contents(terminal: &Terminal<'_>, extras: Extras, trim: Trim) -> Result<Vec<u8>> {
+    Ok(formatter(terminal, extras, trim)?
+        .format_alloc(None)?
+        .to_vec())
+}
+
+fn formatter<'t>(
+    terminal: &'t Terminal<'_>,
+    extras: Extras,
+    trim: Trim,
+) -> Result<Formatter<'t, 'static>> {
+    let mut formatter = Formatter::new(terminal)?;
+    formatter
+        .set_format(Format::Vt)?
+        .set_unwrap(true)?
+        .set_trim(trim == Trim::Blanks)?
+        .set_extras(extras)?;
+    Ok(formatter)
+}
+
+/// Without scrollback the contents fill exactly one screen. With it, what
+/// the terminal showed before is pushed into its own scrollback by them.
+fn start_of(terminal: &Terminal<'_>) -> Result<Vec<u8>> {
+    let clear: &[u8] = if terminal.scrollback_rows()? == 0 {
+        b"\x1b[0m\x1b[H\x1b[J"
+    } else {
+        b"\x1b[0m\x1b[J"
+    };
+    Ok(clear.to_vec())
+}
+
+impl Screen for GhosttyScreen {
+    fn feed(
+        &mut self,
+        cleaned: &[u8],
+        asked: &[Asked],
+        colours: Option<Colours>,
+    ) -> Result<Vec<u8>, ScreenError> {
+        let mut replies = Ok(Vec::new());
         let mut from = 0;
-        for at in 0..=cleaned.len() {
-            while let Some(question) = questions.next_if(|question| question.at == at) {
-                if from < at {
-                    self.parser.process(&cleaned[from..at]);
-                    from = at;
-                }
-                replies.extend(self.answer(*question, colours).unwrap_or_default());
-            }
-            let Some(byte) = cleaned.get(at) else {
-                break;
-            };
-            if let Some(event) = self.ledger.step(*byte) {
-                self.act_on(event, cleaned, from, at);
-                from = at + 1;
-            }
+        for question in asked {
+            self.take(&cleaned[from..question.at]);
+            from = question.at;
+            let answer = self.answer(*question, colours);
+            replies = replies.and_then(|mut replies| {
+                replies.extend(answer?.unwrap_or_default());
+                Ok(replies)
+            });
         }
-        self.parser.process(&cleaned[from..]);
+        self.take(&cleaned[from..]);
         replies
     }
 
-    fn resize(&mut self, size: TermSize) {
-        if size == self.size {
-            return;
+    fn resize(&mut self, size: TermSize) -> Result<(), ScreenError> {
+        if size != self.size()? {
+            self.terminal
+                .resize(size.cols.get(), size.rows.get(), 0, 0)?;
         }
-        self.parser
-            .screen_mut()
-            .set_size(size.rows.get(), size.cols.get());
-        self.regions = [None; 2];
-        self.main = None;
-        self.size = size;
+        Ok(())
     }
 
-    fn synchronized(&self) -> bool {
-        self.ledger.synchronized()
+    fn synchronized(&self) -> Result<bool, ScreenError> {
+        Ok(is_set(&self.terminal, Mode::SynchronizedOutput)?)
     }
 
-    fn replay(&mut self) -> Vec<u8> {
-        let grid = self.grid();
-        let mut out = b"\x1b[0m".to_vec();
-        if grid == Grid::Alternate {
-            if let Some(main) = &self.main {
-                out.extend(main);
+    fn replay(&self) -> Result<Vec<u8>, ScreenError> {
+        let mut out = match self.terminal.active_screen()? {
+            Showing::Primary => start_of(&self.terminal)?,
+            Showing::Alternate => {
+                let mut out = self.main_screen()?;
+                out.extend(b"\x1b[?1049h");
+                out.extend(PLAIN_PEN);
+                out.extend(b"\x1b[H");
+                out
             }
-            out.extend(b"\x1b[?1049h");
-        } else {
-            let history = self.scrollback_rows(Style::Styled);
-            if !history.is_empty() {
-                for line in history {
-                    out.extend(line);
-                    out.extend(b"\r\n");
-                }
-                let rows = usize::from(self.parser.screen().size().0);
-                for _ in 1..rows {
-                    out.extend(b"\r\n");
-                }
+        };
+        out.extend(contents(&self.terminal, Extras::NONE, Trim::Nothing)?);
+        out.extend(cursor(&self.terminal, Cursor::Saved)?);
+        out.extend(b"\x1b7");
+        out.extend(self.setting(Extras::SCROLLING_REGION)?);
+        out.extend(cursor(&self.terminal, Cursor::Shown)?);
+        // Resets too, since resetting one mouse mode turns off the others that
+        // are still set.
+        for mode in self.ledger.changed_modes() {
+            if ALTERNATE_SCREEN_MODES.contains(&mode)
+                || matches!(mode, Mode::SynchronizedOutput | Mode::Origin)
+            {
+                continue;
             }
-        }
-        out.extend(self.visible_state(grid));
-        for mode in self
-            .ledger
-            .modes()
-            .iter()
-            .filter(|mode| !SERIALISED_BY_THE_SCREEN.contains(mode))
-        {
-            let direction = if mode.starts_on() { 'l' } else { 'h' };
+            let direction = if is_set(&self.terminal, mode)? {
+                'h'
+            } else {
+                'l'
+            };
             out.extend(format!("\x1b[?{}{direction}", mode.number()).bytes());
         }
-        for flags in self.ledger.kitty_stack() {
-            out.extend(format!("\x1b[>{flags}u").bytes());
-        }
-        if let Some(level) = self.ledger.modify_other_keys() {
-            out.extend(format!("\x1b[>4;{level}m").bytes());
-        }
-        if self.ledger.application_keypad() {
+        out.extend(kitty_stack(&self.terminal)?);
+        out.extend(self.modify_other_keys()?);
+        if self.terminal.mode(mode::Mode::KEYPAD_KEYS)? {
             out.extend(b"\x1b=");
         }
-        if let Some(title) = self.ledger.title() {
-            out.extend(b"\x1b]2;");
-            out.extend(title);
-            out.extend(b"\x1b\\");
+        let title = self.terminal.title()?;
+        if !title.is_empty() {
+            out.extend([b"\x1b]2;", title, b"\x1b\\"].concat());
         }
-        out
+        Ok(out)
     }
 
-    fn dump(&mut self, scrollback: Scrollback, style: Style) -> Vec<u8> {
-        let mut lines = if scrollback == Scrollback::Full {
-            self.scrollback_rows(style)
-        } else {
-            Vec::new()
-        };
-        lines.extend(self.rows(style));
-        lines.join(&b"\r\n"[..])
+    fn dump(&self, scrollback: Scrollback, style: Style) -> Result<Vec<u8>, ScreenError> {
+        let size = self.size()?;
+        let last = (size.cols.get() - 1, size.rows.get() - 1);
+        let screen = cells(&self.terminal, (0, 0), last)?;
+        Ok(Formatter::new(&self.terminal)?
+            .set_format(match style {
+                Style::Styled => Format::Vt,
+                Style::Plain => Format::Plain,
+            })?
+            .set_extras(Extras::NONE)?
+            .set_selection((scrollback == Scrollback::Screen).then_some(screen))?
+            .format_alloc(None)?
+            .to_vec())
     }
 }
 
@@ -378,32 +433,112 @@ mod tests {
     use super::*;
     use crate::testing::size;
 
-    impl Vt100Screen {
+    impl GhosttyScreen {
         fn feed_plain(&mut self, bytes: &[u8]) {
-            self.feed(bytes, &[], None);
+            self.feed(bytes, &[], None).expect("taken");
         }
     }
 
-    fn screen(rows: u16, cols: u16) -> Vt100Screen {
-        Vt100Screen::new(size(rows, cols), ScrollbackCap::DEFAULT)
+    fn screen(rows: u16, cols: u16) -> GhosttyScreen {
+        GhosttyScreen::new(size(rows, cols), ScrollbackCap::DEFAULT).expect("a screen")
     }
 
-    fn differences(left: &vt100::Screen, right: &vt100::Screen) -> Vec<String> {
-        crate::testing::screen_differences(left, right)
+    /// Whether rows a long line wrapped over count as one.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Wrapped {
+        Joined,
+        AsDrawn,
     }
 
-    fn client_of(source: &mut Vt100Screen) -> vt100::Parser {
-        let (rows, cols) = source.parser.screen().size();
-        let mut client = vt100::Parser::new(rows, cols, 0);
-        client.process(&source.replay());
+    /// Everything a terminal shows and was told to do, one line a row, with
+    /// these left out:
+    /// - which of the modes that choose the screen was used, since a program
+    ///   can enter by one and leave by another. The screen itself is in it.
+    /// - ASCII as the character set, which draws what the default one does.
+    /// - tab stops, which aren't replayed. Nothing would undo them on the
+    ///   user's terminal.
+    /// - whether a blank at the end of a row was printed or never was. A
+    ///   cursor waiting to wrap after a blank gets there by printing one.
+    /// - that the last letter of a link is part of the rest of it, when a cursor
+    ///   waits to wrap after it. It is printed again, as a link of its own.
+    ///
+    /// A cursor that was restored to outside the scroll region in origin mode
+    /// is replayed inside it, since no output can put it there. The fuzz leaves
+    /// that mode out for it.
+    ///
+    /// Two more that aren't replayed can't be read here: the cursor's shape,
+    /// which Ghostty's formatter doesn't write, and the kitty
+    /// keyboard flags of an alternate screen that isn't showing.
+    fn state(terminal: &Terminal<'_>, wrapped: Wrapped) -> Vec<String> {
+        let extras = Extras::ALL - Extras::PALETTE - Extras::TABSTOPS;
+        let bytes = formatter(terminal, extras, Trim::Nothing)
+            .and_then(|mut formatter| {
+                formatter.set_unwrap(wrapped == Wrapped::Joined)?;
+                Ok(formatter.format_alloc(None)?.to_vec())
+            })
+            .expect("the contents");
+        let mut shown = String::from_utf8_lossy(&bytes).replace("\x1b(B", "");
+        for mode in ALTERNATE_SCREEN_MODES {
+            shown = shown.replace(&format!("\x1b[?{}h", mode.number()), "");
+        }
+        let screen = terminal.active_screen().expect("a screen");
+        std::iter::once(format!("{screen:?}"))
+            .chain(
+                shown
+                    .split("\r\n")
+                    .map(|row| row.trim_end_matches(' ').escape_debug().to_string()),
+            )
+            .collect()
+    }
+
+    fn differences(left: &Terminal<'_>, right: &Terminal<'_>) -> Vec<String> {
+        compared(left, right, Wrapped::Joined)
+    }
+
+    fn compared(left: &Terminal<'_>, right: &Terminal<'_>, wrapped: Wrapped) -> Vec<String> {
+        let (left, right) = (state(left, wrapped), state(right, wrapped));
+        let mut differences: Vec<String> = left
+            .iter()
+            .zip(&right)
+            .filter(|(left, right)| left != right)
+            .map(|(left, right)| format!("{left} | {right}"))
+            .collect();
+        if left.len() != right.len() {
+            differences.push(format!("{} rows against {}", left.len(), right.len()));
+        }
+        differences
+    }
+
+    fn is_alternate(terminal: &Terminal<'_>) -> bool {
+        terminal.active_screen().expect("a screen") == Showing::Alternate
+    }
+
+    fn text(terminal: &Terminal<'_>) -> String {
+        let plain = Formatter::new(terminal)
+            .and_then(|mut formatter| Ok(formatter.format_alloc(None)?.to_vec()));
+        String::from_utf8(plain.expect("the text")).expect("utf-8")
+    }
+
+    /// The row and column, from 0.
+    fn cursor_at(terminal: &Terminal<'_>) -> (u16, u16) {
+        (
+            terminal.cursor_y().expect("a row"),
+            terminal.cursor_x().expect("a column"),
+        )
+    }
+
+    fn client_of(source: &GhosttyScreen) -> Terminal<'static> {
+        let size = source.size().expect("a size");
+        let mut client = screen(size.rows.get(), size.cols.get()).terminal;
+        client.vt_write(&source.replay().expect("a replay"));
         client
     }
 
     const LEAVE: &[u8] = b"\x1b[?1049l";
 
-    fn feed_both(source: &mut Vt100Screen, client: &mut vt100::Parser, bytes: &[u8]) {
+    fn feed_both(source: &mut GhosttyScreen, client: &mut Terminal<'_>, bytes: &[u8]) {
         source.feed_plain(bytes);
-        client.process(bytes);
+        client.vt_write(bytes);
     }
 
     #[test]
@@ -414,11 +549,8 @@ mod tests {
                 .as_bytes(),
         );
         source.feed_plain(b"\x1b[3;7r\x1b[5;5Hxyz\x1b[?25l");
-        let client = client_of(&mut source);
-        assert_eq!(
-            differences(source.parser.screen(), client.screen()),
-            Vec::<String>::new()
-        );
+        let client = client_of(&source);
+        assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
     }
 
     #[test]
@@ -427,22 +559,24 @@ mod tests {
         let mut source = screen(10, 40);
         source.feed_plain(b"$ ls\r\nfile one\r\nfile two\r\n$ vim\r\n");
         source.feed_plain(b"\x1b[?1049h\x1b[2J\x1b[Hediting\x1b[5;1Hmore");
-        let mut client = client_of(&mut source);
-        assert!(client.screen().alternate_screen());
+        let mut client = client_of(&source);
+        assert!(is_alternate(&client));
         feed_both(&mut source, &mut client, LEAVE);
         feed_both(&mut source, &mut client, b"$ ");
-        assert_eq!(
-            differences(source.parser.screen(), client.screen()),
-            Vec::<String>::new()
-        );
-        assert!(source.parser.screen().contents().contains("file two"));
+        assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
+        assert!(text(&source.terminal).contains("file two"));
     }
 
     #[test]
     fn plain_rows_keep_the_gaps_that_cursor_moves_and_tabs_left() {
         let mut source = screen(2, 30);
         source.feed_plain(b"a\tb  c\x1b[5Cd");
-        let plain = String::from_utf8(source.dump(Scrollback::Screen, Style::Plain)).expect("utf8");
+        let plain = String::from_utf8(
+            source
+                .dump(Scrollback::Screen, Style::Plain)
+                .expect("a dump"),
+        )
+        .expect("utf8");
         assert_eq!(plain.lines().next(), Some("a       b  c     d"));
         assert!(!plain.contains('\x1b'));
     }
@@ -455,7 +589,7 @@ mod tests {
             source.feed_plain(format!("\x1b[{row};1Hrow {row}").as_bytes());
         }
         source.feed_plain(b"\x1b[3;8r\x1b[8;1H");
-        let mut client = client_of(&mut source);
+        let mut client = client_of(&source);
         for line in 0..6 {
             feed_both(
                 &mut source,
@@ -463,10 +597,7 @@ mod tests {
                 format!("\r\nnew {line}").as_bytes(),
             );
         }
-        assert_eq!(
-            differences(source.parser.screen(), client.screen()),
-            Vec::<String>::new()
-        );
+        assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
     }
 
     #[test]
@@ -474,30 +605,27 @@ mod tests {
         let mut source = screen(10, 20);
         source.feed_plain(b"\x1b[4;6H\x1b[s\x1b[9;1Hfooter");
         source.feed_plain(b"\x1b[u");
-        assert_eq!(source.parser.screen().cursor_position(), (3, 5));
+        assert_eq!(cursor_at(&source.terminal), (3, 5));
         let mut client = screen(10, 20);
-        client.feed_plain(&source.replay());
+        client.feed_plain(&source.replay().expect("a replay"));
         for bytes in [&b"\x1b[8;2Hmore\x1b[u!"[..], b"\x1b[2;2Hx\x1b[u?"] {
             source.feed_plain(bytes);
             client.feed_plain(bytes);
         }
         assert_eq!(
-            differences(source.parser.screen(), client.parser.screen()),
+            differences(&source.terminal, &client.terminal),
             Vec::<String>::new()
         );
-        assert_eq!(client.parser.screen().cursor_position(), (3, 6));
+        assert_eq!(cursor_at(&client.terminal), (3, 6));
     }
 
     #[test]
     fn the_replay_carries_a_cursor_saved_with_esc_7() {
         let mut source = screen(10, 20);
         source.feed_plain(b"\x1b[4;6H\x1b7\x1b[9;1Hfooter");
-        let mut client = client_of(&mut source);
+        let mut client = client_of(&source);
         feed_both(&mut source, &mut client, b"\x1b8!");
-        assert_eq!(
-            differences(source.parser.screen(), client.screen()),
-            Vec::<String>::new()
-        );
+        assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
     }
 
     #[test]
@@ -506,20 +634,17 @@ mod tests {
         let mut source = screen(6, 20);
         source.feed_plain(b"main text\x1b[?10");
         source.feed_plain(b"49h\x1b[2Jalt");
-        let mut client = client_of(&mut source);
+        let mut client = client_of(&source);
         feed_both(&mut source, &mut client, LEAVE);
-        assert_eq!(
-            differences(source.parser.screen(), client.screen()),
-            Vec::<String>::new()
-        );
-        assert!(client.screen().contents().contains("main text"));
+        assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
+        assert!(text(&client).contains("main text"));
     }
 
     #[test]
     fn modes_the_screen_does_not_serialise_are_replayed() {
         let mut source = screen(6, 20);
         source.feed_plain(b"\x1b[?1004h\x1b[>1u\x1b[>5u\x1b[>4;2m\x1b]2;a title\x07\x1b=\x1b[?7l");
-        let replay = String::from_utf8(source.replay()).expect("utf-8");
+        let replay = String::from_utf8(source.replay().expect("a replay")).expect("utf-8");
         for wanted in [
             "\x1b[?1004h",
             "\x1b[>1u\x1b[>5u",
@@ -536,38 +661,101 @@ mod tests {
     }
 
     #[test]
+    fn the_replay_sets_mouse_modes_in_the_order_the_program_did_since_the_last_counts() {
+        use vt100::MouseProtocolEncoding::{Sgr, Utf8};
+        for (asked, encoding) in [
+            (&b"\x1b[?1000h\x1b[?1015h\x1b[?1006h"[..], Sgr),
+            (b"\x1b[?1000h\x1b[?1005h\x1b[?1006h", Sgr),
+            (b"\x1b[?1000h\x1b[?1006h\x1b[?1005h", Utf8),
+            (b"\x1b[?1000h\x1b[?1006h\x1b[?1005h\x1b[?1006h", Sgr),
+        ] {
+            let mut source = screen(6, 20);
+            source.feed_plain(asked);
+            let replay = source.replay().expect("a replay");
+            let mut client = vt100::Parser::new(6, 20, 0);
+            client.process(&replay);
+            assert_eq!(client.screen().mouse_protocol_encoding(), encoding);
+        }
+    }
+
+    #[test]
+    fn a_mouse_mode_that_was_reset_is_reset_again_after_the_ones_still_set() {
+        for (bytes, ends) in [
+            (
+                "\x1b[?1000h\x1b[?1002h\x1b[?1002l",
+                "\x1b[?1000h\x1b[?1002l",
+            ),
+            (
+                "\x1b[?1005h\x1b[?1006h\x1b[?1006l",
+                "\x1b[?1005h\x1b[?1006l",
+            ),
+        ] {
+            let mut source = screen(6, 20);
+            source.feed_plain(bytes.as_bytes());
+            let replay = String::from_utf8(source.replay().expect("a replay")).expect("utf-8");
+            assert!(replay.ends_with(ends), "{replay:?}");
+        }
+    }
+
+    #[test]
+    fn a_mode_a_restored_cursor_brought_back_is_reported_as_set() {
+        let mut source = screen(6, 20);
+        source.feed_plain(b"\x1b[?6h\x1b7\x1b[?6l\x1b8");
+        assert_eq!(source.modes().expect("modes"), [Mode::Origin]);
+    }
+
+    #[test]
+    fn the_replay_carries_modify_other_keys_and_forgets_level_two_at_a_soft_reset() {
+        let mut source = screen(6, 20);
+        for (bytes, carried) in [
+            (&b"\x1b[>4;1m"[..], true),
+            (b"\x1b[>4;2m", true),
+            (b"\x1b[!p", false),
+        ] {
+            source.feed_plain(bytes);
+            let replay = String::from_utf8(source.replay().expect("a replay")).expect("utf-8");
+            assert_eq!(replay.contains("\x1b[>4;"), carried, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn a_title_is_replayed_with_its_semicolons() {
+        let mut source = screen(6, 20);
+        source.feed_plain(b"\x1b]0;first\x07\x1b]2;a;b\x1b\\");
+        let replay = String::from_utf8(source.replay().expect("a replay")).expect("utf-8");
+        assert!(replay.contains("\x1b]2;a;b\x1b\\"), "{replay:?}");
+    }
+
+    #[test]
     fn a_program_that_enters_the_alternate_screen_twice_keeps_the_first_main_screen() {
         let mut source = screen(6, 20);
         source.feed_plain(b"shell\x1b[?1049h\x1b[2Jone\x1b[?1049l\x1b[?1049h\x1b[2Jtwo");
-        let mut client = client_of(&mut source);
+        let mut client = client_of(&source);
         feed_both(&mut source, &mut client, LEAVE);
-        assert_eq!(
-            differences(source.parser.screen(), client.screen()),
-            Vec::<String>::new()
-        );
+        assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
     }
 
     #[test]
-    fn a_resize_on_the_alternate_screen_forgets_the_main_screen_it_cannot_redraw() {
+    fn a_main_screen_that_was_resized_behind_the_alternate_one_is_still_replayed() {
         let mut source = screen(6, 20);
         source.feed_plain(b"shell\x1b[?1049h\x1b[2Jalt");
-        source.resize(size(8, 30));
-        let client = client_of(&mut source);
-        assert!(client.screen().alternate_screen());
-        assert_eq!(client.screen().size(), (8, 30));
+        source.resize(size(8, 30)).expect("resized");
+        let mut client = client_of(&source);
+        assert!(is_alternate(&client));
+        assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
+        feed_both(&mut source, &mut client, LEAVE);
+        assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
+        assert!(text(&client).contains("shell"));
     }
 
     #[test]
-    fn a_mode_47_reset_that_vt100_obeys_leaves_the_replay_on_the_main_screen() {
+    fn a_mode_47_reset_leaves_the_replay_on_the_main_screen() {
         let mut source = screen(6, 20);
         source.feed_plain(b"shell\x1b[?1049h\x1b[2Jalt\x1b[?47l");
-        assert!(!source.parser.screen().alternate_screen());
-        let client = client_of(&mut source);
-        assert!(!client.screen().alternate_screen());
-        assert_eq!(
-            differences(source.parser.screen(), client.screen()),
-            Vec::<String>::new()
-        );
+        assert!(!is_alternate(&source.terminal));
+        let client = client_of(&source);
+        assert!(!is_alternate(&client));
+        assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
     }
 
     #[test]
@@ -575,61 +763,94 @@ mod tests {
         for reset in [&b"\x1b[!p"[..], b"\x1bc"] {
             let mut source = screen(10, 20);
             source.feed_plain(b"\x1b[3;8r");
-            assert!(String::from_utf8_lossy(&source.replay()).contains("\x1b[3;8r"));
+            assert!(
+                String::from_utf8_lossy(&source.replay().expect("a replay")).contains("\x1b[3;8r")
+            );
             source.feed_plain(reset);
-            let replay = String::from_utf8_lossy(&source.replay()).into_owned();
+            let replay = String::from_utf8_lossy(&source.replay().expect("a replay")).into_owned();
             assert!(!replay.contains("\x1b[3;8r"), "{reset:?}");
         }
     }
 
     #[test]
-    fn a_region_set_in_the_same_chunk_after_a_screen_switch_belongs_to_the_screen_that_is_showing()
-    {
+    fn a_client_that_attaches_when_a_line_just_filled_the_width_wraps_the_next_character() {
+        for line in [
+            "abcdefgh",
+            "\x1b[32mabcd日本",
+            "abcdefgh\x1b7",
+            "\x1b[2;3r\x1b[?6habcdefgh",
+        ] {
+            let mut source = screen(3, 8);
+            source.feed_plain(line.as_bytes());
+            let mut client = client_of(&source);
+            assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
+            feed_both(&mut source, &mut client, b"next");
+            assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
+            assert!(text(&client).ends_with("\nnext"), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_cursor_waiting_to_wrap_over_an_erased_cell_still_wraps_for_a_client() {
+        let mut source = screen(3, 8);
+        source.feed_plain(b"abcdefgh\x1b[2S");
+        let mut client = client_of(&source);
+        feed_both(&mut source, &mut client, b"next");
+        assert_eq!(cursor_at(&source.terminal), (1, 4));
+        assert_eq!(cursor_at(&client), (1, 4));
+        assert!(text(&client).ends_with("\nnext"));
+    }
+
+    #[test]
+    fn the_replay_carries_origin_mode_with_the_cursor_where_it_was() {
         let mut source = screen(10, 20);
-        source.feed_plain(b"\x1b[?1049h\x1b[3;8r\x1b[?47l\x1b[5;9r");
-        let client = client_of(&mut source);
-        assert!(!client.screen().alternate_screen());
-        assert_eq!(
-            source.regions[Grid::Main.index()],
-            Some(Region { top: 5, bottom: 9 })
-        );
-        assert_eq!(
-            source.regions[Grid::Alternate.index()],
-            Some(Region { top: 3, bottom: 8 })
-        );
+        source.feed_plain(b"\x1b[3;8r\x1b[?6h\x1b[2;4Hx");
+        let mut client = client_of(&source);
+        assert_eq!(cursor_at(&client), (3, 4));
+        feed_both(&mut source, &mut client, b"\x1b[1;1Htop");
+        assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_replay_read_twice_is_the_same_and_leaves_the_screen_alone() {
+        let mut source = screen(6, 20);
+        source.feed_plain(b"one\x1b7\x1b[3;3H\x1b[44mtwo\x1b[?1049h\x1b[?6halt");
+        let before = state(&source.terminal, Wrapped::Joined);
+        let replay = source.replay().expect("a replay");
+        assert_eq!(source.replay().expect("a replay"), replay);
+        assert_eq!(state(&source.terminal, Wrapped::Joined), before);
     }
 
     #[test]
     fn synchronized_output_is_reported_while_a_frame_is_open() {
         let mut source = screen(6, 20);
         source.feed_plain(b"\x1b[?2026hhalf a frame");
-        assert!(source.synchronized());
+        assert!(source.synchronized().expect("a mode"));
         source.feed_plain(b"\x1b[?2026l");
-        assert!(!source.synchronized());
+        assert!(!source.synchronized().expect("a mode"));
     }
 
     #[test]
     fn a_screen_dump_is_the_visible_rows_and_a_full_dump_adds_what_scrolled_off() {
         let mut source = screen(3, 10);
-        for line in 1..=8 {
+        for line in 1..=5 {
             source.feed_plain(format!("line {line}\r\n").as_bytes());
         }
-        let text = |bytes: Vec<u8>| {
-            let mut parser = vt100::Parser::new(40, 10, 0);
-            parser.process(&bytes);
-            parser.screen().contents()
-        };
-        let screen_only = text(source.dump(Scrollback::Screen, Style::Styled));
-        assert!(screen_only.contains("line 8"), "{screen_only}");
-        assert!(!screen_only.contains("line 1\n"), "{screen_only}");
-        let full = text(source.dump(Scrollback::Full, Style::Styled));
-        let lines: Vec<_> = full.lines().filter(|line| !line.is_empty()).collect();
-        assert_eq!(
-            lines,
-            [
-                "line 1", "line 2", "line 3", "line 4", "line 5", "line 6", "line 7", "line 8"
-            ]
-        );
+        for style in [Style::Styled, Style::Plain] {
+            let lines = |scrollback| {
+                let dump = source.dump(scrollback, style).expect("a dump");
+                String::from_utf8(dump)
+                    .expect("utf-8")
+                    .lines()
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(lines(Scrollback::Screen), ["line 4", "line 5"]);
+            assert_eq!(
+                lines(Scrollback::Full),
+                ["line 1", "line 2", "line 3", "line 4", "line 5"]
+            );
+        }
     }
 
     #[test]
@@ -638,27 +859,26 @@ mod tests {
         for line in 1..=8 {
             source.feed_plain(format!("line {line}\r\n").as_bytes());
         }
-        let before = source.replay();
-        source.dump(Scrollback::Full, Style::Styled);
-        assert_eq!(source.replay(), before);
+        let before = source.replay().expect("a replay");
+        source
+            .dump(Scrollback::Full, Style::Styled)
+            .expect("a dump");
+        assert_eq!(source.replay().expect("a replay"), before);
     }
 
     #[test]
     fn scrollback_is_capped_by_bytes_so_a_wider_screen_keeps_fewer_rows() {
-        let cap = ScrollbackCap::bytes(NonZeroU64::new(32 * 20 * 4).expect("non-zero"));
-        let mut source = Vt100Screen::new(size(2, 20), cap);
-        for line in 1..=40 {
-            source.feed_plain(format!("line {line}\r\n").as_bytes());
-        }
-        let mut parser = vt100::Parser::new(80, 20, 0);
-        parser.process(&source.dump(Scrollback::Full, Style::Styled));
-        let kept = parser
-            .screen()
-            .contents()
-            .lines()
-            .filter(|line| !line.is_empty())
-            .count();
-        assert_eq!(kept, 4 + 1, "four rows of scrollback and the current row");
+        let kept = |cols| {
+            let cap = ScrollbackCap::bytes(NonZeroU64::new(1_000_000).expect("non-zero"));
+            let mut source = GhosttyScreen::new(size(2, cols), cap).expect("a screen");
+            for line in 1..=20_000 {
+                source.feed_plain(format!("line {line}\r\n").as_bytes());
+            }
+            source.terminal.scrollback_rows().expect("rows")
+        };
+        let (narrow, wide) = (kept(20), kept(200));
+        assert!(narrow < 20_000, "{narrow}");
+        assert!(wide * 2 < narrow, "{wide} against {narrow}");
     }
 
     use agent_core::config::Osc52;
@@ -672,13 +892,13 @@ mod tests {
 
     /// A screen and the parser that finds what it is asked, as the host
     /// runs them.
-    struct Terminal {
-        screen: Vt100Screen,
+    struct Host {
+        screen: GhosttyScreen,
         egress: Egress,
         colours: Option<Colours>,
     }
 
-    impl Terminal {
+    impl Host {
         fn new(rows: u16, cols: u16) -> Self {
             Self {
                 screen: screen(rows, cols),
@@ -692,13 +912,13 @@ mod tests {
             let replies = self
                 .screen
                 .feed(&filtered.owner, &filtered.asked, self.colours);
-            String::from_utf8(replies).expect("replies are text")
+            String::from_utf8(replies.expect("answered")).expect("replies are text")
         }
     }
 
     #[test]
     fn a_cursor_position_report_reads_the_cursor_at_the_byte_that_asked() {
-        let mut terminal = Terminal::new(10, 40);
+        let mut terminal = Host::new(10, 40);
         assert_eq!(terminal.print(b"\x1b[5;10H\x1b[6n"), "\x1b[5;10R");
         assert_eq!(
             terminal.print(b"\x1b[1;1Hab\x1b[6ncd\x1b[6n\x1b[?6n"),
@@ -708,25 +928,25 @@ mod tests {
 
     #[test]
     fn a_cursor_position_report_split_across_reads_still_reads_the_cursor_where_it_ended() {
-        let mut terminal = Terminal::new(10, 40);
+        let mut terminal = Host::new(10, 40);
         assert_eq!(terminal.print(b"\x1b[3;4Hxy\x1b["), "");
         assert_eq!(terminal.print(b"6n"), "\x1b[3;6R");
     }
 
     #[test]
     fn a_cursor_position_report_counts_from_the_top_margin_in_origin_mode() {
-        let mut terminal = Terminal::new(10, 40);
+        let mut terminal = Host::new(10, 40);
         assert_eq!(
             terminal.print(b"\x1b[3;8r\x1b[?6h\x1b[2;4H\x1b[6n"),
             "\x1b[2;4R"
         );
-        assert_eq!(terminal.screen.parser.screen().cursor_position(), (3, 3));
+        assert_eq!(cursor_at(&terminal.screen.terminal), (3, 3));
         assert_eq!(terminal.print(b"\x1b[?6l\x1b[6n"), "\x1b[1;1R");
     }
 
     #[test]
     fn the_keyboard_flags_reply_follows_the_pushes_and_pops_the_program_made() {
-        let mut terminal = Terminal::new(6, 20);
+        let mut terminal = Host::new(6, 20);
         assert_eq!(terminal.print(b"\x1b[?u"), "\x1b[?0u");
         assert_eq!(terminal.print(b"\x1b[>1u\x1b[>5u\x1b[?u"), "\x1b[?5u");
         assert_eq!(terminal.print(b"\x1b[<u\x1b[?u"), "\x1b[?1u");
@@ -736,7 +956,7 @@ mod tests {
 
     #[test]
     fn a_mode_report_says_set_reset_or_unknown_from_what_the_program_set() {
-        let mut terminal = Terminal::new(6, 20);
+        let mut terminal = Host::new(6, 20);
         assert_eq!(terminal.print(b"\x1b[?2026$p"), "\x1b[?2026;2$y");
         assert_eq!(terminal.print(b"\x1b[?2004h\x1b[?2004$p"), "\x1b[?2004;1$y");
         assert_eq!(terminal.print(b"\x1b[?2004l\x1b[?2004$p"), "\x1b[?2004;2$y");
@@ -756,7 +976,7 @@ mod tests {
 
     #[test]
     fn the_identity_replies_are_the_documented_bytes() {
-        let mut terminal = Terminal::new(24, 80);
+        let mut terminal = Host::new(24, 80);
         assert_eq!(terminal.print(b"\x1b[c"), "\x1b[?62;22c");
         assert_eq!(terminal.print(b"\x1b[0c"), "\x1b[?62;22c");
         assert_eq!(terminal.print(b"\x1bZ"), "\x1b[?62;22c");
@@ -768,13 +988,13 @@ mod tests {
         );
         assert_eq!(terminal.print(b"\x1b[18t"), "\x1b[8;24;80t");
         assert_eq!(terminal.print(b"\x1b[14t"), "\x1b[4;384;640t");
-        terminal.screen.resize(size(30, 100));
+        terminal.screen.resize(size(30, 100)).expect("resized");
         assert_eq!(terminal.print(b"\x1b[18t"), "\x1b[8;30;100t");
     }
 
     #[test]
     fn colour_queries_are_answered_from_the_owner_with_the_terminator_they_used_and_not_without() {
-        let mut terminal = Terminal::new(6, 20);
+        let mut terminal = Host::new(6, 20);
         assert_eq!(terminal.print(b"\x1b]11;?\x07\x1b]10;?\x1b\\"), "");
         let mut palette = [Rgb { r: 0, g: 0, b: 0 }; 16];
         palette[5] = Rgb {
@@ -803,21 +1023,21 @@ mod tests {
 
     #[test]
     fn a_query_in_the_middle_of_a_chunk_leaves_the_screen_as_the_program_meant_it() {
-        let mut terminal = Terminal::new(6, 20);
+        let mut terminal = Host::new(6, 20);
         let mut plain = screen(6, 20);
         let bytes: &[u8] = b"one\x1b[6ntwo\x1b[c\r\nthree";
         terminal.print(bytes);
         plain.feed_plain(b"one\x1b[6ntwo\x1b[c\r\nthree");
         assert_eq!(
-            differences(terminal.screen.parser.screen(), plain.parser.screen()),
+            differences(&terminal.screen.terminal, &plain.terminal),
             Vec::<String>::new()
         );
     }
 
     fn replay_after(bytes: &[u8]) -> Vec<u8> {
-        let mut terminal = Terminal::new(10, 40);
+        let mut terminal = Host::new(10, 40);
         terminal.print(bytes);
-        terminal.screen.replay()
+        terminal.screen.replay().expect("a replay")
     }
 
     #[test]
@@ -863,11 +1083,14 @@ mod tests {
 
     #[test]
     fn a_dump_of_a_styled_screen_passes_the_allowlist_untouched() {
-        let mut terminal = Terminal::new(4, 30);
+        let mut terminal = Host::new(4, 30);
         terminal.print(
             b"\x1b[1;31mred\x1b[0m \xe6\x97\xa5\xe6\x9c\xac a\x01b\x1b]2;t\x07\x1b_G\x1b\\c",
         );
-        let dump = terminal.screen.dump(Scrollback::Full, Style::Styled);
+        let dump = terminal
+            .screen
+            .dump(Scrollback::Full, Style::Styled)
+            .expect("a dump");
         let cleaned = Egress::new(POLICY).clean(&dump, Recipient::Watcher);
         assert_eq!(cleaned.bytes, dump);
         assert!(cleaned.refused.is_empty(), "{}", cleaned.refused);
@@ -1026,34 +1249,6 @@ mod tests {
         all
     }
 
-    /// How two screens differ, leaving out two things a replay doesn't
-    /// carry and the parser doesn't forward differently: the mouse protocol
-    /// after a program reset it on the alternate screen it set on the main
-    /// one, and a cursor waiting to wrap at the right edge, which a replay
-    /// puts on the last column.
-    fn visible_differences(left: &vt100::Screen, right: &vt100::Screen) -> Vec<String> {
-        let last_column = left.size().1.saturating_sub(1);
-        let comparable = |side: &str| {
-            let side = side.split(" mouse ").next().unwrap_or(side);
-            let Some(rest) = side.strip_prefix("cursor (") else {
-                return side.to_owned();
-            };
-            let Some((position, rest)) = rest.split_once(')') else {
-                return side.to_owned();
-            };
-            let (row, column) = position.split_once(", ").unwrap_or((position, "0"));
-            let column = column.parse::<u16>().unwrap_or(0).min(last_column);
-            format!("cursor ({row}, {column}){rest}")
-        };
-        differences(left, right)
-            .into_iter()
-            .filter(|line| {
-                line.split_once(" | ")
-                    .is_none_or(|(a, b)| comparable(a) != comparable(b))
-            })
-            .collect()
-    }
-
     fn screen_of(egress: &Egress, bytes: &[u8]) -> Vec<u8> {
         egress.clean(bytes, Recipient::Owner).bytes
     }
@@ -1073,38 +1268,49 @@ mod tests {
             }
             let mut egress = Egress::new(POLICY);
             let mut host = screen(rows, cols);
-            let mut live = VtParser::new(rows, cols, 0);
+            let mut live = screen(rows, cols).terminal;
             let mut left = stream.as_slice();
             while !left.is_empty() {
                 let take = (1 + random.below(40)).min(left.len());
                 let (chunk, rest) = left.split_at(take);
                 left = rest;
                 let filtered = egress.feed(chunk);
-                host.feed(&filtered.owner, &filtered.asked, None);
-                live.process(&filtered.owner);
+                host.feed(&filtered.owner, &filtered.asked, None)
+                    .expect("taken");
+                live.vt_write(&filtered.owner);
             }
-            let mut late = VtParser::new(rows, cols, 0);
-            late.process(&screen_of(&egress, &host.replay()));
-            let mut reference = VtParser::new(rows, cols, 0);
-            reference.process(&Egress::new(POLICY).feed(&stream).owner);
+            let mut late = screen(rows, cols).terminal;
+            late.vt_write(&screen_of(&egress, &host.replay().expect("a replay")));
+            let mut reference = screen(rows, cols).terminal;
+            reference.vt_write(&Egress::new(POLICY).feed(&stream).owner);
             let shown: String = format!("{stream:?}").chars().take(300).collect();
             let context = format!("round {round}: {shown}");
             assert_eq!(
-                visible_differences(live.screen(), reference.screen())
+                differences(&live, &reference)
                     .into_iter()
                     .take(5)
                     .collect::<Vec<_>>(),
                 Vec::<String>::new(),
                 "live against reference, {context}"
             );
-            assert_eq!(
-                visible_differences(late.screen(), live.screen())
-                    .into_iter()
-                    .take(5)
-                    .collect::<Vec<_>>(),
-                Vec::<String>::new(),
-                "late against live, {context}"
-            );
+            for (next, wrapped) in [
+                ("", Wrapped::Joined),
+                // An emptied row can still be marked as wrapped, which no
+                // output shows and so no replay carries.
+                ("more \u{65e5}\u{672c}\r\n\x1b8restored", Wrapped::AsDrawn),
+                ("\x1b[?1049l\x1b8left", Wrapped::AsDrawn),
+            ] {
+                late.vt_write(next.as_bytes());
+                live.vt_write(next.as_bytes());
+                assert_eq!(
+                    compared(&late, &live, wrapped)
+                        .into_iter()
+                        .take(5)
+                        .collect::<Vec<_>>(),
+                    Vec::<String>::new(),
+                    "late against live after {next:?}, {context}"
+                );
+            }
         }
     }
 
@@ -1114,14 +1320,9 @@ mod tests {
         for i in 1..=20 {
             source.feed_plain(format!("row-{i:02}\r\n").as_bytes());
         }
-        let mut client = vt100::Parser::new(6, 40, 100);
-        client.process(&source.replay());
-        assert_eq!(
-            differences(source.parser.screen(), client.screen()),
-            Vec::<String>::new()
-        );
-        client.screen_mut().set_scrollback(usize::MAX);
-        assert!(client.screen().scrollback() >= 14);
-        assert!(client.screen().contents().contains("row-01"));
+        let client = client_of(&source);
+        assert_eq!(differences(&source.terminal, &client), Vec::<String>::new());
+        assert_eq!(client.scrollback_rows().expect("rows"), 15);
+        assert!(text(&client).starts_with("row-01\n"));
     }
 }

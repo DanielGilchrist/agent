@@ -1,14 +1,12 @@
 mod clipboard;
 mod colours;
 mod commands;
-mod compat;
 mod escapes;
+mod ghostty;
 mod handoff;
 mod hosted;
 mod input;
-mod kitty;
 mod pty;
-mod vt;
 
 pub use clipboard::{CLIPBOARD_LIMIT, CLIPBOARD_SELECTIONS, ClipboardWrite, Selections};
 pub use colours::{Graphics, TerminalProbe, probe_terminal, reported as reported_colours};
@@ -16,16 +14,14 @@ pub use commands::{
     CommandsShown, Remainder, ShownCommand, ShownName, command_lines, move_stops, printable_id,
     skipped_because, stops_for, truncate_end,
 };
-pub use compat::VtParser;
 pub use escapes::{Lines, output_lines, printable, strip_escapes};
+pub use ghostty::Ghostty;
 pub use handoff::{Ended, hand_over};
 pub use hosted::{Hosted, HostedChild, HostedCommand, HostedExit, HostedPty, spawn_hosted};
 pub use input::{CellPos, Selection, encode_key, encode_mouse};
-pub use kitty::KittyFlags;
 #[cfg(any(test, feature = "testing"))]
 pub use pty::wait_until;
 pub use pty::{Closed, Liveness, Pumped, Terminal};
-pub use vt::Vt100;
 
 use std::num::NonZeroU16;
 
@@ -60,8 +56,17 @@ pub struct Modes {
     pub mouse: MouseReporting,
     pub cursor_visible: bool,
     pub screen: Screen,
-    /// The kitty keyboard flags the program last asked for, 0 when none.
-    pub keyboard_flags: u32,
+    pub enter: EnterKey,
+}
+
+/// How Enter with a modifier is sent. A plain terminal can't tell it from
+/// Enter alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnterKey {
+    #[default]
+    Legacy,
+    /// The program asked the kitty keyboard protocol to disambiguate keys.
+    Disambiguated,
 }
 
 /// Which of a terminal's two screens a program is drawing on.
@@ -120,6 +125,6 @@ impl<E: Emulator + ?Sized> Emulator for Box<E> {
 /// Builds an emulator for a new terminal. Lets the TUI swap emulators.
 pub type EmulatorFactory = fn(TermSize) -> Box<dyn Emulator>;
 
-pub fn vt100(size: TermSize) -> Box<dyn Emulator> {
-    Box::new(Vt100::new(size))
+pub fn ghostty(size: TermSize) -> Box<dyn Emulator> {
+    Box::new(Ghostty::new(size))
 }
