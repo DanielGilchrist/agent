@@ -2,11 +2,11 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use agent_core::activity::{
-    About, AgentId, Common, Current, Input, MainEvent, Reported, SubagentEvent, Talk, TaskId,
-    ToolId, TranscriptRef,
+    About, AgentId, Common, Input, MainEvent, Reported, SubagentEvent, Talk, TaskId, ToolId,
+    TranscriptRef,
 };
 use agent_core::conversation::OwnConversation;
 use agent_core::names::{GivenTitle, Prompt};
@@ -14,16 +14,17 @@ use agent_core::ports::{
     ActivityDetail, CommandOutput, Harness, HarnessError, HarnessIcon, HarnessId, LaunchCtx,
     Launching, Log, Maker, PendingPrompt, ReadTo, Seen, TitleRead, UsersWords,
 };
-use agent_core::process::{LaunchSpec, output_within, quiet};
+use agent_core::process::{LaunchSpec, quiet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::launching::{Opening, answer_of, model_or_configured, resolved_workdir, scratch_of};
 use crate::output::tail_bytes;
 use crate::settings::{Word, expand_dirs};
 use crate::shared::{
-    NonEmpty, SafeId, bracketed_paste, clip, db_read_to, failure, finished, first_question,
-    permission_question, reported, sqlite_query_json, stopped, write_scratch_file,
+    NonEmpty, SafeId, bracketed_paste, clip, db_read_to, failed, failure, finished, first_question,
+    made_under, permission_question, reported, sqlite_query_json, stopped, write_scratch_file,
 };
 use crate::tool::Does;
 use crate::{LONG, SNIPPET};
@@ -32,7 +33,6 @@ mod transcript;
 
 use transcript::tool_of;
 
-const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 const PLUGIN_DIR_NAME: &str = ".opencode-plugin";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -747,11 +747,7 @@ impl Harness for OpenCode {
     }
 
     fn maker(&self, inside: &Path) -> Maker {
-        if inside.starts_with(PLUGIN_DIR_NAME) {
-            Maker::Harness
-        } else {
-            Maker::Agent
-        }
+        made_under(inside, PLUGIN_DIR_NAME)
     }
 
     fn program(&self) -> &OsStr {
@@ -759,34 +755,21 @@ impl Harness for OpenCode {
     }
 
     fn launch(&self, ctx: &LaunchCtx<'_>) -> Result<Launching, HarnessError> {
-        let workdir = ctx.workdir.canonicalize().map_err(|source| HarnessError {
-            context: format!("resolving {}", ctx.workdir.display()),
-            source,
-        })?;
-        let scratch = ctx
-            .scratch
-            .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
-        let (session_id, talk) = match ctx.conversation {
-            OwnConversation::Last { current, .. } => match session_id_of(current.current.at.path())
-            {
-                Some(id) => (id, current.current.talk),
-                None => (new_session_id(), Talk::Unspoken),
-            },
-            OwnConversation::Unrecorded { others, .. } => {
-                match self.newest_unclaimed(&workdir, others) {
-                    Some(id) => (id, Talk::Spoken),
-                    None => (new_session_id(), Talk::Unspoken),
-                }
-            }
-            OwnConversation::NotYet { .. } => (new_session_id(), Talk::Unspoken),
-        };
+        let workdir = resolved_workdir(ctx)?;
+        let scratch = scratch_of(ctx);
+        let opening = Opening::of(
+            ctx.conversation,
+            |last| Some((session_id_of(last.at.path())?, last.talk)),
+            |others| self.newest_unclaimed(&workdir, others),
+            new_session_id,
+        );
         let plugin_dir = match scratch.as_deref() {
             Some(scratch) => Some(
-                self.write_plugin_dir(scratch, ctx.report, ctx.session.as_str(), &session_id)
-                    .map_err(|source| HarnessError {
-                        context: format!("writing opencode plugin under {}", scratch.display()),
-                        source,
-                    })?,
+                self.write_plugin_dir(scratch, ctx.report, ctx.session.as_str(), opening.id())
+                    .map_err(failed(format!(
+                        "writing opencode plugin under {}",
+                        scratch.display()
+                    )))?,
             ),
             None => None,
         };
@@ -801,23 +784,17 @@ impl Harness for OpenCode {
         if self.settings.auto == AutoApprove::On {
             spec = spec.arg("--auto");
         }
-        if let Some(model) = ctx
-            .model
-            .map(agent_core::names::ModelName::as_str)
-            .or_else(|| self.settings.model.as_ref().map(Word::as_str))
-        {
+        if let Some(model) = model_or_configured(ctx, self.settings.model.as_ref()) {
             spec = spec.args(["--model", model]);
         }
-        spec = spec.args(["--session", session_id.as_str()]);
+        spec = spec.args(["--session", opening.id().as_str()]);
         if let Some(prompt) = ctx.bootstrap {
             spec = spec.args(["--prompt", prompt.as_str()]);
         }
 
-        let opens = Current {
-            at: TranscriptRef::new(self.session_ref(&session_id).to_string_lossy()),
-            talk,
-        };
-        Ok(Launching::new(spec, opens))
+        Ok(opening.launching(spec, ctx.session, |id| {
+            TranscriptRef::new(self.session_ref(id).to_string_lossy())
+        }))
     }
 
     fn event(&self, payload: &str, _known: &[&TranscriptRef]) -> Option<Reported> {
@@ -842,13 +819,8 @@ impl Harness for OpenCode {
              WHERE session_id = '{}' AND type = 'user';",
             id.as_str()
         );
-        let Some(rows) =
-            sqlite_query_json::<LatestRow>(&self.db_path(), &sql).map_err(|source| {
-                HarnessError {
-                    context: "checking opencode prompt acknowledgement".into(),
-                    source,
-                }
-            })?
+        let Some(rows) = sqlite_query_json::<LatestRow>(&self.db_path(), &sql)
+            .map_err(failed("checking opencode prompt acknowledgement"))?
         else {
             return Ok(None);
         };
@@ -873,15 +845,10 @@ impl Harness for OpenCode {
             cmd.args(["--model", model.as_str()]);
         }
         cmd.arg("--").arg(question.as_str());
-        let out = output_within(&mut cmd, ASK_TIMEOUT).map_err(|e| HarnessError {
-            context: "asking opencode".into(),
-            source: io::Error::other(e),
-        })?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let text = parse_run_json_text(&String::from_utf8_lossy(&out.stdout));
-        Ok((!text.trim().is_empty()).then_some(text))
+        let printed = answer_of(&mut cmd, "opencode")?;
+        Ok(printed
+            .map(|lines| parse_run_json_text(&lines))
+            .filter(|text| !text.trim().is_empty()))
     }
 
     fn subagent(
@@ -894,10 +861,7 @@ impl Harness for OpenCode {
             return Ok(None);
         };
         transcript::read_subagent(&self.db_path(), &self.session_ref(&session_id), &session_id)
-            .map_err(|source| HarnessError {
-                context: format!("reading opencode subagent {}", id.as_str()),
-                source,
-            })
+            .map_err(failed(format!("reading opencode subagent {}", id.as_str())))
     }
 
     fn activity_detail(
@@ -909,10 +873,7 @@ impl Harness for OpenCode {
             return Ok(None);
         };
         transcript::read_activity(&self.db_path(), &self.session_ref(&session_id), &session_id)
-            .map_err(|source| HarnessError {
-                context: "reading opencode activity detail".into(),
-                source,
-            })
+            .map_err(failed("reading opencode activity detail"))
     }
 
     fn conversation(
@@ -923,10 +884,8 @@ impl Harness for OpenCode {
         let Some((session_id, _)) = Self::resumable(own) else {
             return Ok(None);
         };
-        transcript::read_conversation(&self.db_path(), &session_id).map_err(|source| HarnessError {
-            context: "reading opencode conversation".into(),
-            source,
-        })
+        transcript::read_conversation(&self.db_path(), &session_id)
+            .map_err(failed("reading opencode conversation"))
     }
 
     fn command_output(
@@ -954,11 +913,9 @@ impl Harness for OpenCode {
             task_id.as_str(),
             session_id.as_str()
         );
-        let Some(rows) =
-            sqlite_query_json::<JobRow>(&self.db_path(), &sql).map_err(|source| HarnessError {
-                context: format!("reading opencode command output {}", task.as_str()),
-                source,
-            })?
+        let Some(rows) = sqlite_query_json::<JobRow>(&self.db_path(), &sql).map_err(failed(
+            format!("reading opencode command output {}", task.as_str()),
+        ))?
         else {
             return Ok(CommandOutput::Unlocated);
         };
@@ -997,11 +954,8 @@ impl Harness for OpenCode {
             "SELECT title FROM session_v2 WHERE id = '{}' LIMIT 1;",
             id.as_str()
         );
-        let Some(rows) =
-            sqlite_query_json::<TitleRow>(&db, &sql).map_err(|source| HarnessError {
-                context: "reading opencode session title".into(),
-                source,
-            })?
+        let Some(rows) = sqlite_query_json::<TitleRow>(&db, &sql)
+            .map_err(failed("reading opencode session title"))?
         else {
             return Ok(None);
         };
@@ -1024,6 +978,9 @@ impl Harness for OpenCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_core::activity::Current;
+    use std::time::Duration;
+
     use crate::fixtures::create_db;
     use agent_core::activity::Event;
     use agent_core::names::SessionName;
