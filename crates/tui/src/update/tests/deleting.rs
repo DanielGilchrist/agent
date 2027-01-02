@@ -132,35 +132,72 @@ fn with_none_selected_a_removal_only_removes_and_the_list_alone_does_nothing() {
 }
 
 #[test]
-fn no_branches_or_a_failed_list_leaves_the_removal_as_it_was_and_is_said_by_x() {
+fn no_branches_or_a_failed_list_leaves_the_removal_as_it_was_and_x_says_which() {
     let none = |warning: Option<&str>| ListedBranches {
         choices: None,
         warning: warning.map(str::to_string),
     };
     let failed = || Err(Cause::message("git broke".into()));
     let offline = || Ok(none(Some("couldn't ask origin")));
-    for (found, again, by_d, by_x) in [
-        (Ok(none(None)), Ok(none(None)), "", "no branches to delete"),
-        (failed(), failed(), "git broke", "git broke"),
-        (
-            offline(),
-            offline(),
-            "couldn't ask origin",
-            "couldn't ask origin",
-        ),
+    for (found, again, warned, listed) in [
+        (Ok(none(None)), Ok(none(None)), "", true),
+        (failed(), failed(), "git broke", false),
+        (offline(), offline(), "couldn't ask origin", true),
     ] {
         let world = World::new();
         let mut m = in_main(&world);
         let effects = remove(&mut m, &world, "api");
         answer(&mut m, effects, found);
         assert!(matches!(m.overlay, Overlay::Confirm(Confirm::Remove(_))));
-        assert_eq!(said(&m), by_d);
+        assert_eq!(said(&m), warned);
 
         let mut m = in_main(&world);
         let effects = in_branches(&mut m);
         answer(&mut m, effects, again);
+        let says_none = matches!(m.overlay, Overlay::Confirm(Confirm::NoBranches));
+        assert_eq!(says_none, listed);
+        assert_eq!(said(&m), warned);
+        press(&mut m, 'j');
+        let stays = matches!(m.overlay, Overlay::Confirm(Confirm::NoBranches));
+        assert_eq!(stays, listed);
+        update(&mut m, key(KeyCode::Esc));
         assert!(matches!(m.overlay, Overlay::None));
-        assert_eq!(said(&m), by_x);
+    }
+}
+
+#[test]
+fn the_box_says_branches_are_being_deleted_until_they_are() {
+    for hidden in [false, true] {
+        let world = World::new();
+        let mut m = in_main(&world);
+        let effects = in_branches(&mut m);
+        answer(&mut m, effects, Ok(listed(&world)));
+        assert_eq!(press(&mut m, 'y').len(), 1);
+        assert!(matches!(m.overlay, Overlay::Deleting));
+        assert!(press(&mut m, 'y').is_empty());
+        assert!(matches!(m.overlay, Overlay::Deleting));
+
+        update(&mut m, key(KeyCode::Esc));
+        assert!(matches!(m.overlay, Overlay::None));
+        assert!(press(&mut m, 'X').is_empty(), "nothing is listed meanwhile");
+        assert!(matches!(m.overlay, Overlay::Deleting));
+        if hidden {
+            update(&mut m, key(KeyCode::Esc));
+            press(&mut m, '?');
+        }
+
+        let deleted = DeletedBranches {
+            count: std::num::NonZeroUsize::new(2),
+            warnings: Vec::new(),
+        };
+        update(&mut m, Msg::Done(Ok(Outcome::BranchesDeleted(deleted))));
+        assert_eq!(matches!(m.overlay, Overlay::Help(_)), hidden);
+        if hidden {
+            update(&mut m, key(KeyCode::Esc));
+        }
+        assert!(matches!(m.overlay, Overlay::None));
+        assert_eq!(said(&m), "deleted 2 branches");
+        assert_eq!(press(&mut m, 'X').len(), 1);
     }
 }
 

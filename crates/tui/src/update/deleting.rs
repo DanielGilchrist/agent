@@ -18,6 +18,10 @@ pub(super) fn repo_of_main(m: &Model, name: &SessionName) -> Option<RepoRoot> {
 }
 
 pub(super) fn request(m: &mut Model) -> Option<Vec<Effect>> {
+    if m.deleting.is_some() {
+        m.overlay = Overlay::Deleting;
+        return Some(Vec::new());
+    }
     let repo = m.selected()?.0.key().root()?.clone();
     let ticket = m.ticket();
     m.overlay = Overlay::Planning {
@@ -52,12 +56,14 @@ pub(super) fn on_listed(m: &mut Model, listed: BranchesListed) -> Vec<Effect> {
     m.overlay = Overlay::None;
     let (choices, warning) = match result {
         Ok(listed) => (listed.choices, listed.warning.map(Cause::message)),
+        Err(e) if removal.is_none() => {
+            m.failed(&e);
+            return Vec::new();
+        }
         Err(e) => (None, Some(e)),
     };
-    match &warning {
-        Some(e) => m.failed(e),
-        None if removal.is_none() && choices.is_none() => m.info("no branches to delete"),
-        None => {}
+    if let Some(e) = &warning {
+        m.failed(e);
     }
     let removal = removal.map(|plan| (*plan).into());
     let confirm = match (removal, choices) {
@@ -67,7 +73,7 @@ pub(super) fn on_listed(m: &mut Model, listed: BranchesListed) -> Vec<Effect> {
             at: 0,
         })),
         (Some(removal), None) => Confirm::Remove(removal),
-        (None, None) => return Vec::new(),
+        (None, None) => Confirm::NoBranches,
     };
     m.overlay = Overlay::Confirm(confirm);
     Vec::new()
@@ -88,10 +94,13 @@ pub(super) fn on_key(m: &mut Model, mut ask: Box<BranchesAsk>, code: KeyCode) ->
                 let go = Answer::Remove(removal.go());
                 return answered(m, go, Some(ask.branches));
             }
-            None if ask.branches.selected().is_some() => {
-                return vec![Effect::Job(Job::DeleteBranches(ask.branches))];
+            None => {
+                if let Some(count) = ask.branches.selected() {
+                    m.deleting = Some(count);
+                    m.overlay = Overlay::Deleting;
+                    return vec![Effect::Job(Job::DeleteBranches(ask.branches))];
+                }
             }
-            None => {}
         },
         KeyCode::Char(KILL_ONLY) => match ask.removal.take().map(|r| r.answer(KILL_ONLY)) {
             Some(Ok(answer)) => return answered(m, answer, None),
@@ -105,6 +114,10 @@ pub(super) fn on_key(m: &mut Model, mut ask: Box<BranchesAsk>, code: KeyCode) ->
 }
 
 pub(super) fn report(m: &mut Model, deleted: &DeletedBranches) {
+    m.deleting = None;
+    if matches!(m.overlay, Overlay::Deleting) {
+        m.overlay = Overlay::None;
+    }
     let but = deleted.warnings.join(", ");
     match deleted.count.map(|n| plural(n, "branch", "branches")) {
         Some(gone) if but.is_empty() => m.info(format!("deleted {gone}")),

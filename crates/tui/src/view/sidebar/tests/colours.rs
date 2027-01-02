@@ -5,7 +5,7 @@ fn every_colour_comes_from_the_palette() {
     let palette = SENTINEL;
     let ours = [1, 2, 3, 4, 5].map(|n| Some(Color::Rgb(n, n, n)));
     for size in SIZES {
-        let cases: [Surface; 22] = [
+        let cases: [Surface; 23] = [
             (Focused::Agents, |_| Overlay::None),
             (Focused::Agents, |_| {
                 removal_box(&stats_world(&["a", "site/b"], &[("site", work(1, 1))]))
@@ -38,6 +38,9 @@ fn every_colour_comes_from_the_palette() {
             (Focused::Agents, move_that_makes_a_repo),
             (Focused::Agents, |_| deleting::beside_a_removal(6)),
             (Focused::Agents, |_| deleting::alone(6)),
+            (Focused::Agents, |_| {
+                Overlay::Confirm(crate::model::Confirm::NoBranches)
+            }),
         ];
         for (panel, overlay) in cases {
             let mut m = fleet(8);

@@ -483,7 +483,15 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
                 m.clock.wall(),
                 &checking_title(m, planning),
                 planning.checking(),
+                "cancel",
             );
+        }
+        Overlay::Deleting => {
+            if let Some(count) = m.deleting {
+                let deleting = format!("deleting {}…", plural(count, "branch", "branches"));
+                let title = Heading::Plain(deleting::HEADING.to_string());
+                draw_checking(frame, m.clock.wall(), &title, &deleting, "hide");
+            }
         }
         Overlay::Gathering(gathering) => {
             draw_checking(
@@ -491,6 +499,7 @@ pub fn draw(frame: &mut Frame<'_>, m: &Model) -> Drawn {
                 m.clock.wall(),
                 &Heading::Plain(gathering.title()),
                 gathering.checking(),
+                "cancel",
             );
         }
         Overlay::Broadcast(to) => draw_broadcast(frame, m, to),
@@ -2818,6 +2827,12 @@ fn confirm_card(m: &Model, confirm: &Confirm, space: CardRoom) -> ConfirmCard {
         Confirm::MarkedRestarts(bulk) => marked_restarts_card(m, bulk, now, room),
         Confirm::Remove(proposal) => removal_card(m, proposal, None, space),
         Confirm::Branches(ask) => deleting::card(m, ask, space),
+        Confirm::NoBranches => (
+            Heading::Plain(deleting::HEADING.to_string()),
+            vec![Line::raw("No branches to delete.")],
+            hints(&[("Esc", "close")]),
+            warning(),
+        ),
     };
     ConfirmCard {
         title,
@@ -3827,7 +3842,13 @@ fn checking_title(m: &Model, planning: &Planning) -> Heading {
     }
 }
 
-fn draw_checking(frame: &mut Frame<'_>, now: SystemTime, title: &Heading, checking: &str) {
+fn draw_checking(
+    frame: &mut Frame<'_>,
+    now: SystemTime,
+    title: &Heading,
+    checking: &str,
+    esc: &'static str,
+) {
     let line = Line::from(vec![
         Span::raw(" "),
         Span::styled(format!("{} {checking}", spinner(now)), dim()),
@@ -3836,7 +3857,7 @@ fn draw_checking(frame: &mut Frame<'_>, now: SystemTime, title: &Heading, checki
     let area = centred(frame, width.max(30), 3);
     clear_around(frame, area);
     let title = title.within(heading_room(area));
-    let block = overlay_block(&title, hints(&[("Esc", "cancel")]), warning());
+    let block = overlay_block(&title, hints(&[("Esc", esc)]), warning());
     frame.render_widget(Paragraph::new(line).block(block), area);
 }
 

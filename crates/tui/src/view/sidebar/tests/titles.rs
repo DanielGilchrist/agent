@@ -165,7 +165,8 @@ fn box_after_confirm(m: &mut Model, previous: &crate::model::Confirm) -> (Says, 
                 Overlay::Confirm(Confirm::Branches(Box::new(ask))),
             )
         }
-        Confirm::Branches(_) => {
+        Confirm::Branches(_) => (Says::Nothing, Overlay::Confirm(Confirm::NoBranches)),
+        Confirm::NoBranches => {
             let restart = Confirm::Restart(Box::new(restart_of_unsaid()));
             (Says::Title, Overlay::Confirm(restart))
         }
@@ -243,10 +244,14 @@ fn box_after(m: &mut Model, previous: &Overlay) -> Option<(Says, Overlay)> {
             Planning::Switch(_) => (Says::Nothing, planning(m, Planning::Restarts)),
             Planning::Restarts => (Says::Nothing, planning(m, Planning::Branches)),
             Planning::Branches => {
-                let kill = Confirm::Kill(running_in(m, UNSAID));
-                (Says::Title, Overlay::Confirm(kill))
+                m.deleting = NonZeroUsize::new(2);
+                (Says::Nothing, Overlay::Deleting)
             }
         },
+        Overlay::Deleting => {
+            let kill = Confirm::Kill(running_in(m, UNSAID));
+            (Says::Title, Overlay::Confirm(kill))
+        }
         Overlay::Confirm(confirm) => box_after_confirm(m, confirm),
         Overlay::Broadcast(_) => {
             let gather = Gathering::Restarts(Gather::new(Vec::new(), Vec::new()));

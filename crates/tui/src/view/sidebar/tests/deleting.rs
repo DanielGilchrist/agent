@@ -89,3 +89,20 @@ fn sixty_branches_scroll_under_a_box_that_keeps_its_width_states_and_keys_at_eve
         }
     }
 }
+
+#[test]
+fn the_box_says_when_there_are_none_and_how_many_are_being_deleted() {
+    let mut m = crate::fixtures::main_checkout_on_a_feature_branch();
+    for size in SIZES {
+        m.overlay = Overlay::Confirm(Confirm::NoBranches);
+        let none = screen(&render(&mut m, size)).join("\n");
+        let says = ["Delete branches", "No branches to delete.", "Esc close"];
+        assert_says(&none, &says, &format!("{size:?}"));
+
+        m.deleting = NonZeroUsize::new(10);
+        m.overlay = Overlay::Deleting;
+        let deleting = screen(&render(&mut m, size)).join("\n");
+        let says = ["Delete branches", "deleting 10 branches…", "Esc hide"];
+        assert_says(&deleting, &says, &format!("{size:?}"));
+    }
+}

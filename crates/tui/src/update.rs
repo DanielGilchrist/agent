@@ -757,6 +757,7 @@ fn on_paste(m: &mut Model, text: &str) -> Vec<Effect> {
         Overlay::Confirm(_)
         | Overlay::Actions(_)
         | Overlay::Planning { .. }
+        | Overlay::Deleting
         | Overlay::Gathering(_) => {
             m.info("paste not taken: Esc closes this first");
         }
@@ -4491,6 +4492,12 @@ fn on_overlay_key(m: &mut Model, key: KeyEvent) -> Vec<Effect> {
         Overlay::Planning { ticket, planning } => {
             if !matches!(key.code, KeyCode::Esc | KeyCode::Char('n' | 'q')) {
                 m.overlay = Overlay::Planning { ticket, planning };
+            }
+            Vec::new()
+        }
+        Overlay::Deleting => {
+            if !matches!(key.code, KeyCode::Esc | KeyCode::Char('n' | 'q')) {
+                m.overlay = Overlay::Deleting;
             }
             Vec::new()
         }

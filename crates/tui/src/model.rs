@@ -1763,6 +1763,7 @@ pub enum Confirm {
     Switch(Box<SwitchAsk>),
     Restarts(Box<FleetAsk>),
     Branches(Box<BranchesAsk>),
+    NoBranches,
     MarkedKills(Bulk<Running>),
     MarkedRemovals(Box<Bulk<Proposal>>),
     MarkedRestarts(Box<Bulk<RestartAsk>>),
@@ -2305,6 +2306,8 @@ pub enum Overlay {
         ticket: Ticket,
         planning: Planning,
     },
+    /// Shows what `Model::deleting` says.
+    Deleting,
 }
 
 /// What the user is told an agent is called. Shown as it is, a title is cut so
@@ -2770,6 +2773,8 @@ pub struct Model {
     /// start from `⏎` would race the first and skip its prompt.
     pub launching: Vec<(Ticket, SessionName)>,
     pub in_flight: InFlight,
+    /// How many branches are being deleted, until that is answered.
+    pub deleting: Option<NonZeroUsize>,
     /// What was selected before a tab that doesn't list it was cycled
     /// to, restored by the next tab that does unless you moved meanwhile.
     displaced: Option<Cursor>,
@@ -3047,6 +3052,7 @@ impl Model {
             errand: Errand::default(),
             launching: Vec::new(),
             in_flight: InFlight::default(),
+            deleting: None,
             displaced: None,
             next_ticket: 0,
             latest_look: None,
