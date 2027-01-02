@@ -48,7 +48,7 @@ fn an_empty_folder_goes_with_y_and_one_with_files_only_with_a_capital_y() {
         m.overlay = Overlay::Confirm(Confirm::Remove(plan.into()));
         assert!(update(&mut m, key(KeyCode::Char(wrong))).is_empty());
         let effects = update(&mut m, key(KeyCode::Char(right)));
-        assert!(matches!(effects.as_slice(), [Effect::Job(Job::Remove(_))]));
+        assert!(matches!(effects.as_slice(), [Effect::Job(Job::Remove(..))]));
     }
 }
 

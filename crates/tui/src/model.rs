@@ -20,8 +20,8 @@ use agent_core::names::{
     WebLink,
 };
 use agent_core::ops::{
-    Approved, End, Fleet, Hazardous, Kill, RemovalPlan, Restart, RestartApproval, RestartPlan,
-    Stops, Switch, WouldSwitch,
+    Approved, BranchChoices, End, Fleet, Hazardous, Kill, RemovalPlan, Restart, RestartApproval,
+    RestartPlan, Stake, Stops, Switch, WouldSwitch,
 };
 use agent_core::paths::{AgentWorktree, RepoRoot, Typed, typed_path_from};
 use agent_core::ports::{
@@ -1762,9 +1762,26 @@ pub enum Confirm {
     Restart(Box<RestartAsk>),
     Switch(Box<SwitchAsk>),
     Restarts(Box<FleetAsk>),
+    Branches(Box<BranchesAsk>),
     MarkedKills(Bulk<Running>),
     MarkedRemovals(Box<Bulk<Proposal>>),
     MarkedRestarts(Box<Bulk<RestartAsk>>),
+}
+
+pub struct BranchesAsk {
+    pub removal: Option<Proposal>,
+    pub branches: BranchChoices,
+    pub at: usize,
+}
+
+impl BranchesAsk {
+    pub fn go_key(&self) -> char {
+        match (self.branches.at_stake(), &self.removal) {
+            (Stake::Work, _) => 'Y',
+            (Stake::Nothing, Some(removal)) => removal.primary().0,
+            (Stake::Nothing, None) => 'y',
+        }
+    }
 }
 
 /// A restart that needs the user's word, because it would interrupt the
@@ -1976,7 +1993,7 @@ pub struct Offer {
 }
 
 /// Stops the session and keeps everything else, when it's running.
-const KILL_ONLY: char = 'd';
+pub const KILL_ONLY: char = 'd';
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfferEffect {
@@ -2345,6 +2362,7 @@ pub enum ChangesList {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Planning {
     Removal(SessionName),
+    Branches,
     Restart(SessionName),
     Switch(SessionName),
     Restarts,
@@ -2354,6 +2372,7 @@ impl Planning {
     pub fn checking(&self) -> &'static str {
         match self {
             Self::Removal(_) => "checking what would be lost…",
+            Self::Branches => "listing branches…",
             Self::Restart(_) | Self::Switch(_) | Self::Restarts => {
                 "checking what would be interrupted…"
             }

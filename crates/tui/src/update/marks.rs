@@ -436,7 +436,7 @@ pub(super) fn on_confirm_key(m: &mut Model, confirm: Confirm, code: KeyCode) -> 
         (Confirm::MarkedRemovals(bulk), KeyCode::Char(key)) if key == bulk.go_key() => {
             let proposals = bulk.go.into_vec().into_iter();
             proposals
-                .flat_map(|proposal| super::remove(m, proposal.go()))
+                .flat_map(|proposal| super::remove(m, proposal.go(), None))
                 .collect()
         }
         (Confirm::MarkedRestarts(bulk), KeyCode::Char('y') | KeyCode::Enter) => {

@@ -20,7 +20,7 @@ use agent_core::names::{
     WebLink, clean,
 };
 use agent_core::ops::{
-    Approved, BackgroundFate, Deletes, Reached, RemovalPlan, StartFailed, SwitchTo,
+    Approved, BackgroundFate, BranchChoices, Deletes, Reached, RemovalPlan, StartFailed, SwitchTo,
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
@@ -73,6 +73,7 @@ use crate::worker::{
     OutputRequest, ScrollbackRead, SendError, Sightings, SourceAdded,
 };
 
+mod deleting;
 mod marks;
 mod moving;
 mod no_repo;
@@ -361,6 +362,7 @@ fn step(m: &mut Model, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::RemovalPlanned { ticket, result } => on_removal_planned(m, ticket, result),
+        Msg::BranchesListed(listed) => deleting::on_listed(m, listed),
         Msg::RestartPlanned { ticket, result } => restart::on_restart_planned(m, ticket, result),
         Msg::SwitchPlanned { ticket, result } => switching::on_planned(m, ticket, result),
         Msg::FleetPlanned { ticket, result } => restart::on_fleet_planned(m, ticket, result),
@@ -875,11 +877,19 @@ fn on_removal_planned(
     if !waiting_on(m, ticket, |p| matches!(p, Planning::Removal(_))) {
         return Vec::new();
     }
-    m.overlay = Overlay::None;
-    match result {
-        Ok(plan) => m.overlay = Overlay::Confirm(Confirm::Remove(plan.into())),
-        Err(e) => m.failed(&e),
+    let plan = match result {
+        Ok(plan) => plan,
+        Err(e) => {
+            m.overlay = Overlay::None;
+            m.failed(&e);
+            return Vec::new();
+        }
+    };
+    if let Some(repo) = deleting::repo_of_main(m, &plan.name()) {
+        let removal = Some(Box::new(plan));
+        return deleting::list(repo, removal, ticket);
     }
+    m.overlay = Overlay::Confirm(Confirm::Remove(plan.into()));
     Vec::new()
 }
 
@@ -1859,6 +1869,7 @@ fn report(m: &mut Model, outcome: Outcome) {
             m.called(&name),
             and_staying(m, &background)
         )),
+        Outcome::BranchesDeleted(deleted) => deleting::report(m, &deleted),
         Outcome::Pinned(name) => m.info(format!("pinned {}", m.called(&name))),
         Outcome::Listed(listed) => {
             let name = listed.repo.name().into_owned();
@@ -3456,6 +3467,7 @@ fn changes_key(m: &mut Model, code: KeyCode) -> Option<Vec<Effect>> {
             }
             KeyCode::Char('0') if m.hover().is_some() => Some(open_document(m)),
             KeyCode::Char('o') if m.place().is(ChangesTab::Branches) => Some(open_branch_pr(m)),
+            KeyCode::Char('X') if m.place().is(ChangesTab::Branches) => deleting::request(m),
             KeyCode::Char('y') if m.place().is(ChangesTab::Commits) => copy_selected_commit(m),
             KeyCode::Char('e')
                 if m.selected_entry().is_some_and(|e| e.checkout().is_some())
@@ -5642,7 +5654,7 @@ fn let_go_of(m: &mut Model, name: &SessionName) {
     }
 }
 
-fn remove(m: &mut Model, approved: Approved) -> Vec<Effect> {
+fn remove(m: &mut Model, approved: Approved, choices: Option<BranchChoices>) -> Vec<Effect> {
     let name = approved.name();
     let called = m.called(&name);
     let had = m.mark(&name);
@@ -5670,7 +5682,17 @@ fn remove(m: &mut Model, approved: Approved) -> Vec<Effect> {
         } => {}
     }
     m.unmark([&name]);
-    vec![Effect::Job(Job::Remove(approved))]
+    vec![Effect::Job(Job::Remove(approved, choices))]
+}
+
+fn answered(m: &mut Model, answer: Answer, choices: Option<BranchChoices>) -> Vec<Effect> {
+    match answer {
+        Answer::Remove(approved) => remove(m, approved, choices),
+        Answer::KillOnly(kill) => {
+            let_go_of(m, kill.name());
+            vec![Effect::Job(Job::Kill(kill))]
+        }
+    }
 }
 
 fn on_confirm_key(m: &mut Model, confirm: Confirm, key: &KeyEvent) -> Vec<Effect> {
@@ -5682,6 +5704,7 @@ fn on_confirm_key(m: &mut Model, confirm: Confirm, key: &KeyEvent) -> Vec<Effect
         (Confirm::Quit(_), KeyCode::Char('y') | KeyCode::Enter) => vec![Effect::Quit],
         (_, KeyCode::Esc | KeyCode::Char('n' | 'q')) => Vec::new(),
         (Confirm::Switch(ask), code) => switching::on_key(m, ask, code),
+        (Confirm::Branches(ask), code) => deleting::on_key(m, ask, code),
         (confirm @ (Confirm::Restart(_) | Confirm::Restarts(_)), code) => {
             restart::on_restart_key(m, confirm, code)
         }
@@ -5692,11 +5715,7 @@ fn on_confirm_key(m: &mut Model, confirm: Confirm, key: &KeyEvent) -> Vec<Effect
             code,
         ) => marks::on_confirm_key(m, confirm, code),
         (Confirm::Remove(proposal), KeyCode::Char(key)) => match proposal.answer(key) {
-            Ok(Answer::Remove(approved)) => remove(m, approved),
-            Ok(Answer::KillOnly(kill)) => {
-                let_go_of(m, kill.name());
-                vec![Effect::Job(Job::Kill(kill))]
-            }
+            Ok(answer) => answered(m, answer, None),
             Err(proposal) => {
                 m.overlay = Overlay::Confirm(Confirm::Remove(proposal));
                 Vec::new()

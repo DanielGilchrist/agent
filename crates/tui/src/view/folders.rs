@@ -84,6 +84,19 @@ pub(super) fn choices<T>(
     most_rows: usize,
     says: impl Fn(&T) -> (String, Option<String>),
 ) -> Vec<Line<'static>> {
+    styled_choices(rows, at, room, most_rows, |row| {
+        let (name, detail) = says(row);
+        (name, detail.map(|detail| Span::styled(detail, dim())))
+    })
+}
+
+pub(super) fn styled_choices<T>(
+    rows: &[T],
+    at: Option<usize>,
+    room: usize,
+    most_rows: usize,
+    says: impl Fn(&T) -> (String, Option<Span<'static>>),
+) -> Vec<Line<'static>> {
     let fit = CHOICES.min(most_rows.saturating_sub(1)).max(1);
     let skipped = at.map_or(0, |at| (at + 1).saturating_sub(fit));
     let shown = rows.iter().enumerate().skip(skipped).take(fit);
@@ -100,8 +113,8 @@ pub(super) fn choices<T>(
         let name = truncate_end(&name, most);
         let left = room.saturating_sub(name.width() + 3);
         let detail = detail.map(|detail| {
-            let detail = truncate_start(&detail, left);
-            Span::styled(format!("  {detail}"), dim())
+            let text = truncate_start(&detail.content, left);
+            Span::styled(format!("  {text}"), detail.style)
         });
         let spans = [gutter, Span::styled(name, style)].into_iter();
         Line::from(spans.chain(detail).collect::<Vec<_>>())

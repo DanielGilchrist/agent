@@ -17,8 +17,9 @@ use agent_core::discover::{self, Catalogue, RepoFolder, Searched, SourceKind};
 use agent_core::model::{Checkout, Group, Removable, Snapshot, Startable};
 use agent_core::names::{AgentName, BranchName, Prompt, PullRequest, SessionName, WebLink};
 use agent_core::ops::{
-    self, Approved, Backend, BackgroundFate, Fleet, Kill, Launch, MovePlan, Reached, RemovalPlan,
-    Removed, Restart, RestartApproval, Services, StartFailed, Switch, SwitchApproval, SwitchTo,
+    self, Approved, Backend, BackgroundFate, BranchChoices, DeletedBranches, Fleet, Kill, Launch,
+    ListedBranches, MovePlan, Reached, RemovalPlan, Removed, Restart, RestartApproval, Services,
+    StartFailed, Switch, SwitchApproval, SwitchTo,
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
 use agent_core::ports::{
@@ -125,6 +126,7 @@ pub enum Msg {
         ticket: Ticket,
         result: Result<RemovalPlan, Cause>,
     },
+    BranchesListed(BranchesListed),
     RestartPlanned {
         ticket: Ticket,
         result: Result<RestartApproval, Cause>,
@@ -314,6 +316,7 @@ pub enum Outcome {
     },
     Pinned(SessionName),
     Unpinned(SessionName),
+    BranchesDeleted(DeletedBranches),
     /// A repo was asked into the list.
     Listed(ops::Listed),
     /// A configured action's process started.
@@ -326,6 +329,7 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gone {
     pub background: BackgroundFate,
+    pub branches: Option<NonZeroUsize>,
     pub warnings: Vec<Cause>,
 }
 
@@ -374,6 +378,18 @@ pub enum ImageError {
     /// The agent's harness has no key for pasting an image.
     NoKey,
     Failed(Cause),
+}
+
+pub struct ListBranches {
+    pub repo: RepoRoot,
+    pub removal: Option<Box<RemovalPlan>>,
+    pub ticket: Ticket,
+}
+
+pub struct BranchesListed {
+    pub ticket: Ticket,
+    pub removal: Option<Box<RemovalPlan>>,
+    pub result: Result<ListedBranches, Cause>,
 }
 
 /// A switch to another harness that was asked for.
@@ -454,7 +470,10 @@ pub enum Job {
         target: Removable,
         ticket: Ticket,
     },
-    Remove(Approved),
+    ListBranches(ListBranches),
+    /// With the branches to delete once the agent is gone.
+    Remove(Approved, Option<BranchChoices>),
+    DeleteBranches(BranchChoices),
     /// What moving the agent `name` to `to` would do.
     PlanMove {
         name: SessionName,
@@ -511,16 +530,18 @@ enum Refreshes {
 impl Job {
     fn refreshes(&self) -> Refreshes {
         match self {
-            Self::Remove(_) => Refreshes::BeforeAnswer,
+            Self::Remove(..) => Refreshes::BeforeAnswer,
             Self::Start { .. }
             | Self::Resurrect { .. }
             | Self::Launch { .. }
             | Self::Switch { .. }
             | Self::Kill(_)
+            | Self::DeleteBranches(_)
             | Self::Pin(_)
             | Self::Unpin(_)
             | Self::ListRepo(_) => Refreshes::AfterAnswer,
             Self::PlanRemoval { .. }
+            | Self::ListBranches(_)
             | Self::PlanMove { .. }
             | Self::PlanRestart { .. }
             | Self::PlanSwitch(_)
@@ -2081,10 +2102,14 @@ fn run(backend: &Arc<Backend>, job: Job, msgs: &Sender<Msg>) -> Option<Msg> {
                 .map_err(err),
         },
         Job::PlanMove { name, to, ticket } => plan_move(svc, &name, &to, ticket),
-        Job::Remove(approved) => Msg::Removed {
+        Job::ListBranches(asked) => list_branches(svc, asked),
+        Job::Remove(approved, choices) => Msg::Removed {
             name: approved.name(),
-            result: remove(svc, approved),
+            result: remove(svc, approved).map(|gone| with_branches(svc, gone, choices)),
         },
+        Job::DeleteBranches(choices) => Msg::Done(Ok(Outcome::BranchesDeleted(
+            ops::delete_selected(svc, choices),
+        ))),
         Job::PlanRestart { at, shown, ticket } => Msg::RestartPlanned {
             ticket,
             result: ops::plan_restart(svc, at, ops::Asked::Shown(shown))
@@ -2268,6 +2293,7 @@ fn remove(svc: ops::Services<'_>, approved: Approved) -> Result<Gone, Cause> {
     match ops::remove(svc, approved).map_err(|e| Cause::of(&e))? {
         Removed::Session { background, .. } => Ok(Gone {
             background,
+            branches: None,
             warnings: Vec::new(),
         }),
         Removed::Agent {
@@ -2284,6 +2310,24 @@ fn remove(svc: ops::Services<'_>, approved: Approved) -> Result<Gone, Cause> {
     }
 }
 
+fn list_branches(svc: Services<'_>, asked: ListBranches) -> Msg {
+    Msg::BranchesListed(BranchesListed {
+        ticket: asked.ticket,
+        removal: asked.removal,
+        result: ops::list_branches(svc, asked.repo).map_err(|e| Cause::of(&e)),
+    })
+}
+
+fn with_branches(svc: Services<'_>, mut gone: Gone, choices: Option<BranchChoices>) -> Gone {
+    if let Some(choices) = choices {
+        let deleted = ops::delete_selected(svc, choices);
+        gone.branches = deleted.count;
+        let kept = deleted.warnings.into_iter().map(Cause::message);
+        gone.warnings.extend(kept);
+    }
+    gone
+}
+
 /// Starts emptying the trash a removal filled, and says how it went.
 fn trashed(
     svc: ops::Services<'_>,
@@ -2297,6 +2341,7 @@ fn trashed(
     }
     Gone {
         background,
+        branches: None,
         warnings,
     }
 }
@@ -3103,7 +3148,10 @@ mod tests {
         let (backend, _dir) = world.into_backend();
         let (msgs, replies) = mpsc::channel();
         let workers = spawn(Arc::new(backend), Sources::default(), None, msgs);
-        workers.jobs.send(Job::Remove(approved)).expect("sent");
+        workers
+            .jobs
+            .send(Job::Remove(approved, None))
+            .expect("sent");
         let mut answers = std::iter::from_fn(|| replies.recv_timeout(PATIENCE).ok())
             .filter(|msg| matches!(msg, Msg::Snapshot(_) | Msg::Removed { .. }));
         let Some(Msg::Snapshot(Ok((listed, _)))) = answers.next() else {

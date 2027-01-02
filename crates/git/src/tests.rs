@@ -1,5 +1,8 @@
 use super::*;
-use agent_core::testing::{local_branch, remote_branch, sha};
+use agent_core::ops::{
+    BranchChoices, ListedBranches, Selected, Services, delete_selected, list_branches,
+};
+use agent_core::testing::{World, local_branch, remote_branch, sha};
 
 fn at(dir: &Path) -> model::Checkout {
     model::Checkout::Main(RepoRoot::new(dir.to_path_buf()).expect("absolute"))
@@ -2590,4 +2593,173 @@ fn a_path_that_reads_as_a_pattern_is_only_that_file() {
         panic!("expected text");
     };
     assert_eq!(lines[1..], ["+pattern"]);
+}
+
+struct BranchRepo {
+    _tmp: tempfile::TempDir,
+    world: World,
+    origin: PathBuf,
+    work: PathBuf,
+}
+
+impl BranchRepo {
+    /// A clone with a branch in each state, named for it. Origin deleted `gone`
+    /// after it was squash-merged, and that wasn't fetched.
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        let (origin, work) = (tmp.path().join("origin"), tmp.path().join("work"));
+        run_git(
+            tmp.path(),
+            &["init", "-q", "--bare", "-b", "main", "origin"],
+        );
+        run_git(tmp.path(), &["clone", "-q", "origin", "work"]);
+        let commit = ["commit", "-q", "--allow-empty", "-m", "one"];
+        run_git(&work, &["switch", "-q", "-C", "main"]);
+        run_git(&work, &commit);
+        let work_on = |branches: &[&str]| {
+            for branch in branches {
+                run_git(&work, &["switch", "-q", "-c", branch, "main"]);
+                std::fs::write(work.join(branch), branch).expect("writes");
+                run_git(&work, &["add", branch]);
+                run_git(&work, &commit);
+            }
+            run_git(&work, &["switch", "-q", "main"]);
+        };
+        work_on(&["merged", "merged-2"]);
+        run_git(&work, &["merge", "-q", "--ff-only", "merged"]);
+        run_git(&work, &["merge", "-q", "--no-ff", "--no-edit", "merged-2"]);
+        run_git(&work, &["branch", "new"]);
+        run_git(&work, &["switch", "-q", "-c", "new-2"]);
+        work_on(&["ahead", "gone", "parent", "pushed"]);
+        run_git(&work, &["merge", "-q", "--squash", "gone"]);
+        run_git(&work, &["commit", "-q", "-m", "gone (#1)"]);
+        let push = ["push", "-q", "-u", "origin", "main", "ahead", "gone"];
+        run_git(&work, &[&push[..], &["pushed"]].concat());
+        run_git(&origin, &["branch", "-D", "gone"]);
+        run_git(&work, &["branch", "--no-track", "never", "parent"]);
+        run_git(&work, &["branch", "--track", "child", "parent"]);
+        run_git(&work, &["branch", "-D", "parent"]);
+        run_git(&work, &["branch", "--track", "new-3", "origin/main"]);
+        run_git(&work, &["branch", "--track", "on-gone", "origin/gone"]);
+        run_git(&work, &["switch", "-q", "ahead"]);
+        run_git(&work, &commit);
+        run_git(&work, &commit);
+        run_git(&work, &["switch", "-q", "main"]);
+        run_git(&work, &["worktree", "add", "-q", "-b", "there", "../there"]);
+        Self {
+            _tmp: tmp,
+            world: World::new(),
+            origin,
+            work,
+        }
+    }
+
+    fn svc(&self) -> Services<'_> {
+        Services {
+            vcs: &Git,
+            ..self.world.svc()
+        }
+    }
+
+    fn listed(&self) -> ListedBranches {
+        let repo = RepoRoot::new(self.work.clone()).expect("absolute");
+        list_branches(self.svc(), repo).expect("lists")
+    }
+}
+
+fn branches_in(dir: &Path) -> Vec<String> {
+    let args = ["for-each-ref", "--format=%(refname:short)", "refs/heads"];
+    let listed = run_git(dir, &args);
+    listed.lines().map(str::to_string).collect()
+}
+
+fn rows(listed: &ListedBranches) -> Vec<(&str, Backing, Selected)> {
+    let rows = listed.choices.as_ref().map_or(&[][..], BranchChoices::rows);
+    let row = rows.iter();
+    row.map(|r| (r.branch.name().as_str(), r.backing, r.selected))
+        .collect()
+}
+
+#[test]
+fn every_branch_says_what_has_its_commits_and_only_ones_gone_from_origin_or_merged_are_selected() {
+    let f = BranchRepo::new();
+    let listed = f.listed();
+    assert_eq!(listed.warning, None);
+    let two = NonZeroUsize::new(2).expect("two");
+    assert_eq!(
+        rows(&listed),
+        [
+            ("gone", Backing::RemoteGone, Selected::Yes),
+            ("merged", Backing::Merged, Selected::Yes),
+            ("merged-2", Backing::Merged, Selected::Yes),
+            ("ahead", Backing::Unpushed(two), Selected::No),
+            ("child", Backing::NeverPushed, Selected::No),
+            ("never", Backing::NeverPushed, Selected::No),
+            ("new", Backing::New, Selected::No),
+            ("new-2", Backing::New, Selected::No),
+            ("new-3", Backing::New, Selected::No),
+            ("on-gone", Backing::NeverPushed, Selected::No),
+            ("pushed", Backing::Pushed, Selected::No),
+        ]
+    );
+    let mut choices = listed.choices.expect("eleven");
+    choices.toggle(10);
+    let deleted = delete_selected(f.svc(), choices);
+    assert_eq!(deleted.count.map(usize::from), Some(4));
+    assert_eq!(deleted.warnings, Vec::<String>::new());
+    let left = "ahead child main never new new-2 new-3 on-gone there";
+    assert_eq!(branches_in(&f.work).join(" "), left);
+    assert_eq!(branches_in(&f.origin), ["ahead", "main", "pushed"]);
+}
+
+#[test]
+fn branches_are_listed_and_kept_when_origin_cant_be_pruned() {
+    let f = BranchRepo::new();
+    let here = branches_in(&f.work);
+    let was = |listed: &ListedBranches, name| {
+        let rows = rows(listed);
+        rows.iter().find(|r| r.0 == name).map(|r| (r.1, r.2))
+    };
+    let url = run_git(&f.work, &["remote", "get-url", "origin"]);
+    run_git(&f.work, &["remote", "set-url", "origin", "../nowhere"]);
+    let listed = f.listed();
+    let why = listed.warning.as_deref().expect("it failed");
+    assert!(why.starts_with("couldn't ask origin: "), "{why}");
+    let pushed = Some((Backing::Pushed, Selected::No));
+    assert_eq!(was(&listed, "gone"), pushed);
+
+    run_git(&f.work, &["remote", "set-url", "origin", url.trim()]);
+    let mirrored = [
+        "config",
+        "remote.origin.fetch",
+        "+refs/heads/*:refs/heads/*",
+    ];
+    run_git(&f.work, &mirrored);
+    assert_eq!(f.listed().warning, None);
+    assert_eq!(branches_in(&f.work), here);
+
+    run_git(&f.work, &["remote", "remove", "origin"]);
+    let listed = f.listed();
+    assert_eq!(listed.warning, None);
+    let never = Some((Backing::NeverPushed, Selected::No));
+    assert_eq!(was(&listed, "gone"), never);
+    assert_eq!(was(&listed, "merged").map(|w| w.0), Some(Backing::Merged));
+    assert_eq!(was(&listed, "main"), None);
+}
+
+#[test]
+fn a_branch_that_was_pushed_moved_or_checked_out_since_it_was_listed_stays() {
+    let f = BranchRepo::new();
+    let mut choices = f.listed().choices.expect("nine");
+    choices.toggle(2);
+    choices.toggle(5);
+    run_git(&f.work, &["push", "-q", "origin", "gone"]);
+    run_git(&f.work, &["branch", "-f", "never", "main"]);
+    run_git(&f.work, &["switch", "-q", "merged"]);
+    let here = branches_in(&f.work);
+    let deleted = delete_selected(f.svc(), choices);
+    assert_eq!(deleted.count, None);
+    let kept = ["gone", "merged", "never"].map(|b| format!("kept {b}, changed since"));
+    assert_eq!(deleted.warnings, kept);
+    assert_eq!(branches_in(&f.work), here);
 }

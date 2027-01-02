@@ -23,15 +23,16 @@ use crate::names::{BranchName, GivenTitle, HostName, NameLimit, Prompt, PullRequ
 use crate::ops::{Backend, Services};
 use crate::paths::{AgentWorktree, Layout, OwnFolder, RepoRoot, Searchable};
 use crate::ports::{
-    AgentRecord, Attachment, Base, Began, BranchAge, BranchLog, BranchPullRequest, BranchState,
-    Branches, CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput, Compared,
-    ConfigFile, DiffBase, Extent, Fetch, FileDiff, Forge, Handover, Harness, HarnessError,
-    HarnessId, Harnesses, Heard, Hint, HostError, Identity, LaunchCtx, LaunchId, Launching,
-    ListError, Listing, Liveness, LocalBranch, Lookup, Maker, Observation, OtherCase, PaneCommand,
-    PendingPrompt, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo, RemoteBranch, Rendering,
-    ReplaceError, Replaced, RepoRefs, RepoWorktrees, Reserved, Seen, SessionHost, SessionInfo,
-    SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState, TitleRead, TranscriptStamp,
-    Trunk, Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts, WorktreeStart,
+    AgentRecord, Attachment, Backing, Base, Began, BranchAge, BranchLog, BranchPullRequest,
+    BranchState, Branches, CallSeen, CallsSeen, Change, Checkout, ClientControl, CommandOutput,
+    Compared, ConfigFile, DiffBase, Extent, Fetch, FileDiff, Forge, Handover, Harness,
+    HarnessError, HarnessId, Harnesses, Heard, Hint, HostError, Identity, LaunchCtx, LaunchId,
+    Launching, ListError, Listing, Liveness, LocalBranch, Lookup, Maker, Observation, OtherCase,
+    PaneCommand, PendingPrompt, Probe, PullChecks, PullRequestHead, RangeFiles, ReadTo,
+    RemoteBranch, Rendering, ReplaceError, Replaced, RepoRefs, RepoWorktrees, Reserved, Seen,
+    SessionHost, SessionInfo, SessionStatus, Stop, Store, StoreError, Survivor, SurvivorState,
+    TitleRead, TranscriptStamp, Trunk, Unlisted, Unlisting, Vcs, WhenDown, Word, WorktreeFacts,
+    WorktreeStart,
 };
 use crate::process::{CommandError, LaunchSpec};
 use crate::revision::{BranchBase, BranchRange, Commit, CommitSha, DiffRange, ReadRange};
@@ -222,6 +223,7 @@ pub struct FakeVcs {
     /// Listing the worktrees fails, as when git can't run.
     pub listing_fails: Mutex<bool>,
     pub branch_names: Mutex<Branches>,
+    pub deletable: Mutex<Vec<(LocalBranch, Backing)>>,
     /// Origin's default branch.
     pub trunk: Mutex<Option<RemoteBranch>>,
     /// No repo has a commit.
@@ -252,6 +254,7 @@ impl FakeVcs {
             offline: Mutex::default(),
             listing_fails: Mutex::default(),
             branch_names: Mutex::default(),
+            deletable: Mutex::default(),
             trunk: Mutex::default(),
             unborn: Mutex::default(),
             journal: Journal::default(),
@@ -546,6 +549,14 @@ impl Vcs for FakeVcs {
             lines: Vec::new(),
             more: 0,
         })
+    }
+
+    fn prune(&self, _: &RepoRoot) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    fn deletable(&self, _: &RepoRoot) -> Result<Vec<(LocalBranch, Backing)>, CommandError> {
+        Ok(self.deletable.lock().expect("lock").clone())
     }
 
     fn delete_branch(&self, _: &RepoRoot, branch: LocalBranch) -> Result<(), CommandError> {

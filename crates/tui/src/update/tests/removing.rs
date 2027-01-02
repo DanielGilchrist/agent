@@ -35,7 +35,7 @@ fn begin(m: &mut Model) {
     world.own_folder(FOLDER);
     m.overlay = Overlay::Confirm(Confirm::Remove(planned_removal(&world, FOLDER).into()));
     let effects = press(m, 'y');
-    assert!(matches!(effects.as_slice(), [Effect::Job(Job::Remove(_))]));
+    assert!(matches!(effects.as_slice(), [Effect::Job(Job::Remove(..))]));
     m.status = None;
 }
 
@@ -223,6 +223,7 @@ fn an_agent_that_was_removed_isnt_attached_to_while_it_is_still_listed() {
     m.preview_at = None;
     let gone = Gone {
         background: BackgroundFate::NoneFound,
+        branches: None,
         warnings: Vec::new(),
     };
     let name = name(FOLDER);

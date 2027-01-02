@@ -14,7 +14,9 @@ use agent_core::contents::{Contents, Held, RepoLoss, RepoWork, Tally, plural};
 use agent_core::discover::Warning;
 use agent_core::model::{Called, Entry, Head, Repo, RepoKey, Running};
 use agent_core::names::{Checkout, NameLimit, SessionName, Title};
-use agent_core::ops::{BackgroundFate, Deletes, DoomedBranch, RemovalPlan, counted_losses};
+use agent_core::ops::{
+    BackgroundFate, BranchChoices, Deletes, DoomedBranch, RemovalPlan, counted_losses,
+};
 use agent_core::paths::RepoRoot;
 use agent_core::ports::{BranchPullRequest, PullRequestState, SurvivorState};
 use agent_core::several::Several;
@@ -37,13 +39,13 @@ use crate::folders::Folders;
 use crate::keymap::{self, Priority, Situation, Spelling};
 use crate::marks::{Broadcast, Bulk, Marks, Skipped};
 use crate::model::{
-    AgentStatus, Areas, Blocked, CommentDraft, Confirm, Derived, Drawn, Enter, Errand, Field,
-    FirstField, FleetAsk, Focus, FormKind, HarnessPicker, HelpState, Launchable, Load, Mention,
-    Model, NameCheck, NameSource, NamingState, NewAgent, OfferEffect, Overlay, Pane, Peek, Phase,
-    Planning, PrBranch, Proposal, Pulse, Reach, Recipient, RepoInput, RepoRows, RestartAsk, Screen,
-    StatusKind, Submission, SwitchAsk, SwitchStep, TITLE_MENTIONED, Tab, Unsent, View, Waiting,
-    Watch, WatchView, Windows, WorkRoom, elsewhere_banner, elsewhere_note, fuzzy_match,
-    invalid_chars,
+    AgentStatus, Areas, Blocked, BranchesAsk, CommentDraft, Confirm, Derived, Drawn, Enter, Errand,
+    Field, FirstField, FleetAsk, Focus, FormKind, HarnessPicker, HelpState, Launchable, Load,
+    Mention, Model, NameCheck, NameSource, NamingState, NewAgent, Offer, OfferEffect, Overlay,
+    Pane, Peek, Phase, Planning, PrBranch, Proposal, Pulse, Reach, Recipient, RepoInput, RepoRows,
+    RestartAsk, Screen, StatusKind, Submission, SwitchAsk, SwitchStep, TITLE_MENTIONED, Tab,
+    Unsent, View, Waiting, Watch, WatchView, Windows, WorkRoom, elsewhere_banner, elsewhere_note,
+    fuzzy_match, invalid_chars,
 };
 use crate::palette::Palette;
 use crate::picker::{Adding, At, Is, QUIET, RepoPicker, Unusable, count_of};
@@ -52,6 +54,7 @@ use crate::track::Compose;
 use crate::typed::{Columns, Message, Room, Wrapped, scrolled};
 use crate::update::{Pick, PickGroup, PickedFrom, Untypeable, pick_groups, picked, untypeable};
 
+mod deleting;
 mod folders;
 mod log;
 mod moving;
@@ -2813,56 +2816,8 @@ fn confirm_card(m: &Model, confirm: &Confirm, space: CardRoom) -> ConfirmCard {
         Confirm::MarkedKills(bulk) => marked_kills_card(m, bulk, room),
         Confirm::MarkedRemovals(bulk) => marked_removals_card(m, bulk, space),
         Confirm::MarkedRestarts(bulk) => marked_restarts_card(m, bulk, now, room),
-        Confirm::Remove(proposal) => {
-            let plan = proposal.plan();
-            let background = background_line(m, plan.background());
-            let mut body = match plan.deletes() {
-                Deletes::Agent {
-                    worktree: _,
-                    session,
-                    branches,
-                } => followed_by(background, agent_removal_lines(session, branches)),
-                Deletes::Session { scratch } => {
-                    followed_by(background, session_removal_lines(scratch))
-                }
-                Deletes::Folder { session, contents } => {
-                    folder_removal_lines(session, contents, background, space)
-                }
-            };
-            body.extend(
-                plan.worktree_hazards()
-                    .iter()
-                    .map(|h| Line::styled(h.to_string(), danger.add_modifier(Modifier::BOLD))),
-            );
-            let mut keys: Vec<Span<'_>> = proposal
-                .offers()
-                .into_iter()
-                .flat_map(|offer| {
-                    let key = match offer.effect {
-                        OfferEffect::Destroys => {
-                            Span::styled(offer.key.to_string(), danger.add_modifier(Modifier::BOLD))
-                        }
-                        OfferEffect::Keeps => Span::raw(offer.key.to_string()),
-                    };
-                    [
-                        key,
-                        Span::styled(format!(" {}", offer.label), dim()),
-                        Span::raw("  "),
-                    ]
-                })
-                .collect();
-            keys.extend(hints(&[("n/Esc", "cancel")]));
-            let border = match proposal {
-                Proposal::Clean(_) => warn,
-                Proposal::Hazardous(_) => danger,
-            };
-            (
-                Heading::about("Remove", m.called(&plan.name())),
-                body,
-                keys,
-                border,
-            )
-        }
+        Confirm::Remove(proposal) => removal_card(m, proposal, None, space),
+        Confirm::Branches(ask) => deleting::card(m, ask, space),
     };
     ConfirmCard {
         title,
@@ -2870,6 +2825,73 @@ fn confirm_card(m: &Model, confirm: &Confirm, space: CardRoom) -> ConfirmCard {
         keys,
         border,
     }
+}
+
+fn removal_card(
+    m: &Model,
+    proposal: &Proposal,
+    with: Option<&BranchesAsk>,
+    space: CardRoom,
+) -> Card {
+    let danger = error();
+    let choices = with.map(|ask| &ask.branches);
+    let untouched = choices.map_or("files or branches", |_| "files");
+    let selected = choices.and_then(BranchChoices::selected);
+    let label = |offer: &Offer| match (offer.effect, selected) {
+        (OfferEffect::Destroys, Some(n)) => {
+            format!("{} and {}", offer.label, plural(n, "branch", "branches"))
+        }
+        (OfferEffect::Destroys | OfferEffect::Keeps, _) => offer.label.to_string(),
+    };
+    let plan = proposal.plan();
+    let background = background_line(m, plan.background());
+    let mut body = match plan.deletes() {
+        Deletes::Agent {
+            worktree: _,
+            session,
+            branches,
+        } => followed_by(background, agent_removal_lines(session, branches)),
+        Deletes::Session { scratch } => {
+            followed_by(background, session_removal_lines(scratch, untouched))
+        }
+        Deletes::Folder { session, contents } => {
+            folder_removal_lines(session, contents, background, space)
+        }
+    };
+    body.extend(
+        plan.worktree_hazards()
+            .iter()
+            .map(|h| Line::styled(h.to_string(), danger.add_modifier(Modifier::BOLD))),
+    );
+    let mut keys: Vec<Span<'_>> = proposal
+        .offers()
+        .into_iter()
+        .flat_map(|offer| {
+            let key = match offer.effect {
+                OfferEffect::Destroys => {
+                    let key = with.map_or(offer.key, BranchesAsk::go_key);
+                    Span::styled(key.to_string(), danger.add_modifier(Modifier::BOLD))
+                }
+                OfferEffect::Keeps => Span::raw(offer.key.to_string()),
+            };
+            [
+                key,
+                Span::styled(format!(" {}", label(&offer)), dim()),
+                Span::raw("  "),
+            ]
+        })
+        .collect();
+    keys.extend(choices.map_or_else(|| hints(&[("n/Esc", "cancel")]), deleting::keys));
+    let border = match proposal {
+        Proposal::Clean(_) => warning(),
+        Proposal::Hazardous(_) => danger,
+    };
+    (
+        Heading::about("Remove", m.called(&plan.name())),
+        body,
+        keys,
+        border,
+    )
 }
 
 fn interrupt_glyph(stops: &Stops, now: SystemTime) -> Span<'static> {
@@ -2890,9 +2912,9 @@ type Card = (Heading, Vec<Line<'static>>, Vec<Span<'static>>, Style);
 
 /// The key that goes ahead with something that interrupts or destroys, which
 /// is BOLD Red so it differs from the border.
-fn go_ahead(key: &'static str, what: &str) -> Vec<Span<'static>> {
+fn go_ahead(key: impl Into<String>, what: &str) -> Vec<Span<'static>> {
     vec![
-        Span::styled(key, error().add_modifier(Modifier::BOLD)),
+        Span::styled(key.into(), error().add_modifier(Modifier::BOLD)),
         Span::styled(format!(" {what}"), dim()),
         Span::raw("  "),
     ]
@@ -3185,13 +3207,13 @@ fn followed_by(last: Option<String>, mut lines: Vec<Line<'static>>) -> Vec<Line<
     lines
 }
 
-fn session_removal_lines(scratch: &ScratchFate) -> Vec<Line<'static>> {
-    let alone = "Deletes the session. No files or branches are touched.";
+fn session_removal_lines(scratch: &ScratchFate, untouched: &str) -> Vec<Line<'static>> {
+    let alone = format!("Deletes the session. No {untouched} are touched.");
     match scratch {
         ScratchFate::Missing => vec![Line::raw(alone)],
         ScratchFate::Goes => vec![
             Line::raw("Deletes the session and its scratch directory."),
-            Line::raw("No other files or branches are touched."),
+            Line::raw(format!("No other {untouched} are touched.")),
         ],
         ScratchFate::MayBeInUse => vec![
             Line::raw(alone),
@@ -3798,6 +3820,7 @@ fn draw_card(frame: &mut Frame<'_>, card: ConfirmCard) {
 fn checking_title(m: &Model, planning: &Planning) -> Heading {
     match planning {
         Planning::Removal(name) => Heading::about("Remove", m.called(name)),
+        Planning::Branches => Heading::Plain(deleting::HEADING.to_string()),
         Planning::Restart(name) => Heading::about("Restart", m.called(name)),
         Planning::Switch(name) => Heading::about("Switch", m.called(name)),
         Planning::Restarts => Heading::Plain(says("Restart every agent").into_owned()),

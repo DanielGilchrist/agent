@@ -189,6 +189,11 @@ pub fn created_by(arrivals: &[Arrival], branch: &BranchName, log: &[Entry]) -> b
     })
 }
 
+/// False when the log expired.
+pub fn only_created(log: &[Entry]) -> bool {
+    matches!(log, [only] if only.subject.starts_with(CREATED))
+}
+
 /// Whether `log`, a branch's own reflog (oldest first), reaches back before
 /// the worktree's birth, the first entry of its `head` log. A branch's log
 /// goes when the branch is deleted, so an older entry is this branch's. A

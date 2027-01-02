@@ -78,7 +78,7 @@ Run `agent` inside a repo to open the TUI, then press `n` to start an agent. It 
 | `s` | Send a message without opening the agent |
 | `a` | Go to the agent that needs you most |
 | `3` | See what the agent has changed: files, branches, pull requests, CI checks and commits (`[` / `]` switches tabs) |
-| `D` | Remove the agent, its worktree and its branches |
+| `D` | Remove the agent, its worktree and its branches. In a repo's main checkout, also the local branches you select |
 | `?` | Every other key |
 
 Send an agent a message with `s`, without leaving the list

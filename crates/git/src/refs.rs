@@ -3,13 +3,16 @@
 
 use std::path::Path;
 
-use agent_core::ports::{Branches, LocalBranch, RemoteBranch, RepoRefs};
+use agent_core::ports::{Backing, Branches, LocalBranch, RemoteBranch, RepoRefs};
 use agent_core::process::{self, CommandError};
 use agent_core::revision::CommitSha;
 
 use super::{Command, git, parse_error, parsed};
 
 const FORMAT: &str = "--format=%(objectname)%09%(refname)%09%(symref)%09%(HEAD)";
+/// The name is last, since only that is never empty.
+const BACKED: &str = "--format=%(objectname)%09%(if)%(worktreepath)%(then)*%(end)%09%(upstream)%09%(upstream:track,nobracket)%09%(refname:lstrip=2)";
+pub const REMOTES: &str = "refs/remotes/";
 const ORIGIN_HEAD: &str = "refs/remotes/origin/HEAD";
 /// Where origin's default branch can be found.
 const DEFAULTS: [&str; 3] = [
@@ -70,12 +73,62 @@ fn list_refs(dir: &Path, patterns: &[&str]) -> Result<Vec<Ref>, CommandError> {
 }
 
 pub fn local(dir: &Path) -> Result<Vec<(LocalBranch, AtHead)>, CommandError> {
-    let refs = list_refs(dir, &["refs/heads"])?.into_iter();
+    local_of(dir, &["refs/heads"])
+}
+
+fn local_of(dir: &Path, args: &[&str]) -> Result<Vec<(LocalBranch, AtHead)>, CommandError> {
+    let refs = list_refs(dir, args)?.into_iter();
     let local = refs.filter_map(|r| match r {
         Ref::Local(branch, head) => Some((branch, head)),
         _ => None,
     });
     Ok(local.collect())
+}
+
+pub fn merged(dir: &Path, into: &str) -> Result<Vec<LocalBranch>, CommandError> {
+    let merged = local_of(dir, &[&format!("--merged={into}"), "refs/heads"])?;
+    Ok(merged.into_iter().map(|(branch, _)| branch).collect())
+}
+
+/// A merged branch that was never pushed comes back as [`Backing::New`], which
+/// the caller checks against its log.
+pub fn backed(
+    dir: &Path,
+    merged: &[LocalBranch],
+) -> Result<Vec<(LocalBranch, Backing)>, CommandError> {
+    let mut cmd = git(dir);
+    cmd.args(["for-each-ref", BACKED, "refs/heads"]);
+    let out = process::run(&mut cmd)?;
+    let mut backed = Vec::new();
+    for line in out.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [tip, head, upstream, track, name] = fields[..] else {
+            return Err(parse_error(&cmd, format!("unreadable ref {line:?}")));
+        };
+        let (Ok(name), "") = (name.parse(), head) else {
+            continue;
+        };
+        let branch = LocalBranch::found(name, parsed(&cmd, tip)?);
+        let ahead = track
+            .strip_prefix("ahead ")
+            .and_then(|n| n.split(',').next());
+        // One made from another remote branch can track that, which says
+        // nothing about where its own commits are.
+        let own = upstream
+            .strip_prefix(REMOTES)
+            .and_then(|on| on.split_once('/'))
+            .is_some_and(|(_, on)| on == branch.name().as_str());
+        let backing = match (own, track, ahead) {
+            (true, "gone", _) => Backing::RemoteGone,
+            (true, ..) if merged.contains(&branch) => Backing::Merged,
+            (false, ..) if merged.contains(&branch) => Backing::New,
+            (false, ..) => Backing::NeverPushed,
+            (true, _, Some(ahead)) => Backing::Unpushed(parsed(&cmd, ahead)?),
+            (true, _, None) => Backing::Pushed,
+        };
+        backed.push((branch, backing));
+    }
+    Ok(backed)
 }
 
 /// Origin's default branch.

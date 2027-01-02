@@ -623,6 +623,7 @@ mod actions_chord;
 mod closing;
 mod command_output;
 mod continuing;
+mod deleting;
 mod elsewhere;
 mod entering;
 mod focus_chords;

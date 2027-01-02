@@ -151,6 +151,21 @@ fn box_after_confirm(m: &mut Model, previous: &crate::model::Confirm) -> (Says, 
             (Says::Title, Overlay::Confirm(remove))
         }
         Confirm::Remove(_) => {
+            let world = agent_core::testing::World::new();
+            let ask = crate::model::BranchesAsk {
+                removal: Some(removal_of(UNSAID)),
+                branches: crate::fixtures::branches_in(
+                    &world,
+                    [("done", agent_core::ports::Backing::Merged)],
+                ),
+                at: 0,
+            };
+            (
+                Says::Title,
+                Overlay::Confirm(Confirm::Branches(Box::new(ask))),
+            )
+        }
+        Confirm::Branches(_) => {
             let restart = Confirm::Restart(Box::new(restart_of_unsaid()));
             (Says::Title, Overlay::Confirm(restart))
         }
@@ -226,7 +241,8 @@ fn box_after(m: &mut Model, previous: &Overlay) -> Option<(Says, Overlay)> {
             Planning::Removal(_) => (Says::Title, planning(m, Planning::Restart(name(UNSAID)))),
             Planning::Restart(_) => (Says::Title, planning(m, Planning::Switch(name(UNSAID)))),
             Planning::Switch(_) => (Says::Nothing, planning(m, Planning::Restarts)),
-            Planning::Restarts => {
+            Planning::Restarts => (Says::Nothing, planning(m, Planning::Branches)),
+            Planning::Branches => {
                 let kill = Confirm::Kill(running_in(m, UNSAID));
                 (Says::Title, Overlay::Confirm(kill))
             }
@@ -441,6 +457,7 @@ fn no_answer_says_the_name_of_an_agent_that_has_a_title() {
                 name: name(UNSAID),
                 result: Ok(crate::worker::Gone {
                     background: BackgroundFate::NoneFound,
+                    branches: None,
                     warnings: vec![why()],
                 }),
             }
