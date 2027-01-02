@@ -76,7 +76,7 @@ workers ──────┴─▶ Msg ──▶ update(&mut Model) ──▶ V
               view::draw(&Model) ──▶ Drawn ──▶ update::drawn
 ```
 
-- `model` is the whole state, and `track` everything kept per agent. What only one feature needs is private to its own type, which `Model` holds: `harnesses`, `catalogue`, `pull_checks` and `bell`.
+- `model` is the whole state, with a module for each subject that holds its types and the `Model` methods about it. `track` is everything kept per agent. What only one feature needs is private to its own type, which `Model` holds: `harnesses`, `catalogue`, `pull_checks` and `bell`.
 - `update` makes every decision. `settle` runs after each message and tick, so a draw only reads.
 - `worker` does the work, off the UI thread.
 - `view` draws. `keymap` has `BINDINGS`, the one table of keys, and `palette` the resolved theme.

@@ -313,3 +313,42 @@ impl Harnesses {
         self.default = id;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_harness_is_picked_only_among_several_installed_ones() {
+        let claude: HarnessId = "claude".parse().expect("id");
+        let agy: HarnessId = "agy".parse().expect("id");
+        let mut harnesses = Harnesses::new(claude.clone(), "claude".into());
+        harnesses.register(vec![
+            Registered::named(claude.clone(), "claude".into()),
+            Registered::named(agy.clone(), "agy".into()),
+        ]);
+        let ticket = crate::fixtures::fleet(0).ticket();
+        harnesses.detecting(ticket);
+        assert_eq!(
+            harnesses.detected(ticket, vec![claude.clone()]),
+            Receipt::Awaited
+        );
+        assert!(!harnesses.has_picker());
+        harnesses.detecting(ticket);
+        let both = vec![claude.clone(), agy.clone()];
+        assert_eq!(harnesses.detected(ticket, both), Receipt::Awaited);
+        assert!(harnesses.has_picker());
+
+        let mut field = Choice::default();
+        assert_eq!(harnesses.rows(&field).rows.len(), 2);
+        field.paste("a");
+        assert_eq!(harnesses.highlighted(&field), Some(agy.clone()));
+        field.paste("g");
+        assert_eq!(harnesses.rows(&field).rows.len(), 1);
+        field.paste("z");
+        assert_eq!(harnesses.rows(&field).rows, []);
+        assert_eq!(harnesses.highlighted(&field), None);
+        field = Choice::of(agy.clone());
+        assert_eq!(harnesses.highlighted(&field), Some(agy.clone()));
+    }
+}
