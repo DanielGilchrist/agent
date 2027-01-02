@@ -859,7 +859,9 @@ impl Program for Grok {
         if let Some(model) = &self.settings.quick_model {
             cmd.args(["--model", model.as_str()]);
         }
-        cmd.arg("--always-approve").arg(question.as_str());
+        // `-p` can run tools without asking, and the question can hold text
+        // the user pasted.
+        cmd.args(["--deny", "*"]).arg(question.as_str());
         answer_of(&mut cmd, Self::ID)
     }
 
@@ -1374,6 +1376,21 @@ mod tests {
                 .any(|pair| pair[0] == "--resume" && pair[1] == newer)
         );
         assert!(!args.iter().any(|a| a == claimed || a == "--continue"));
+    }
+
+    #[test]
+    fn a_one_off_question_is_answered_without_tools() {
+        let grok = Grok::with_dirs(
+            "/h/.grok".into(),
+            "/bin/echo".into(),
+            GrokSettings {
+                auto: AutoApprove::On,
+                ..GrokSettings::default()
+            },
+        );
+        let question = "Name this".parse().expect("a prompt");
+        let passed = grok.ask(&question).expect("runs").expect("an answer");
+        assert_eq!(passed.trim_end(), "-p --deny * Name this");
     }
 
     #[test]
