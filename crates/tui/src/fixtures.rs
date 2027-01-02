@@ -1271,7 +1271,10 @@ pub fn answer_pulls(
 ) -> Vec<crate::update::Effect> {
     let ask = crate::switcher::PullAsk {
         repo: root.clone(),
-        branches: branches.into_iter().collect(),
+        with: crate::switcher::AskedWith {
+            branches: branches.into_iter().collect(),
+            refs: m.repo_refs.get(root).and_then(|load| load.refs().cloned()),
+        },
     };
     let _ = m.pulls.due([ask], m.clock.mono(), Duration::ZERO);
     hear_pulls(m, root, found)
