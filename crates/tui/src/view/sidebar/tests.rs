@@ -1,7 +1,7 @@
 use crate::keymap::Ctx;
 use crate::model::{Company, Mode};
 use crate::moving::Stage;
-use agent_core::ports::Lines;
+use agent_core::changes::Lines;
 use agent_core::revision::{BranchBase, BranchRange, DiffRange};
 use agent_core::testing::{commit, local_branch, sha};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -148,7 +148,7 @@ fn branch_name(name: &str) -> agent_core::names::BranchName {
 }
 
 fn facts() -> WorktreeFacts {
-    use agent_core::ports::{Change, TrackedState};
+    use agent_core::changes::{Change, TrackedState};
     WorktreeFacts {
         changed: vec![
             Change::tracked(
@@ -171,7 +171,7 @@ fn facts() -> WorktreeFacts {
                 TrackedState::Staged(Edit::Added),
             ),
             Change::tracked("logo.png", Lines::Binary, TrackedState::Committed),
-            Change::untracked("notes.md", agent_core::ports::Added::Unread),
+            Change::untracked("notes.md", agent_core::changes::Added::Unread),
         ],
         ..crate::fixtures::unchanged()
     }
@@ -312,15 +312,15 @@ const SENTINEL: crate::palette::Palette = crate::palette::Palette {
     success: Color::Rgb(5, 5, 5),
 };
 
-fn find_pulls(m: &mut Model, found: Vec<agent_core::ports::BranchPullRequest>) {
+fn find_pulls(m: &mut Model, found: Vec<agent_core::pulls::BranchPullRequest>) {
     crate::fixtures::tick(m);
     let repo = agent_core::paths::RepoRoot::new("/src/api".into()).expect("absolute");
     crate::fixtures::hear_pulls(m, &repo, found);
 }
 
-fn sample_pull_checks() -> agent_core::ports::PullChecks {
+fn sample_pull_checks() -> agent_core::pulls::PullChecks {
     use crate::fixtures::{check, thread};
-    use agent_core::ports::{CheckState, Checks, Partial, PullChecks};
+    use agent_core::pulls::{CheckState, Checks, Partial, PullChecks};
     PullChecks {
         checks: Checks::Listed {
             left_out: 0,
@@ -394,7 +394,7 @@ fn move_plan(
     agent: &str,
     to: &str,
 ) -> agent_core::ops::MovePlan {
-    use agent_core::ports::SessionStatus;
+    use agent_core::sessions::SessionStatus;
     crate::fixtures::planned_move(world, agent, to, |cwd| SessionStatus::Live { cwd })
 }
 
@@ -484,9 +484,9 @@ fn assert_says(screen: &str, all: &[&str], context: &str) {
     }
 }
 
-fn log_of(entries: usize, finished: bool) -> agent_core::ports::Log {
+fn log_of(entries: usize, finished: bool) -> agent_core::transcript::Log {
     use crate::log::fixtures::{bash, said};
-    use agent_core::ports::{CallState, LogEntry, Summary, Target};
+    use agent_core::transcript::{CallState, LogEntry, Summary, Target};
     let mut log = Vec::new();
     for i in 0..entries {
         log.push(LogEntry::Called(Box::new(crate::log::fixtures::call(
@@ -508,14 +508,14 @@ fn log_of(entries: usize, finished: bool) -> agent_core::ports::Log {
         }
     }
     log.push(bash("cargo test", CallState::Running));
-    agent_core::ports::Log {
+    agent_core::transcript::Log {
         prompt: Some("Find every call site of roundCurrency.".into()),
         outcome: if finished {
-            agent_core::ports::Outcome::Finished {
+            agent_core::transcript::Outcome::Finished {
                 report: Some("All done, three call sites.".to_string()),
             }
         } else {
-            agent_core::ports::Outcome::Running
+            agent_core::transcript::Outcome::Running
         },
         log,
         ..crate::log::fixtures::detail(Vec::new())
@@ -593,10 +593,10 @@ fn tree_fleet() -> Model {
     ]
     .into_iter()
     .map(|(p, added, removed)| {
-        agent_core::ports::Change::tracked(
+        agent_core::changes::Change::tracked(
             p,
             Lines::Counted { added, removed },
-            agent_core::ports::TrackedState::Committed,
+            agent_core::changes::TrackedState::Committed,
         )
     })
     .collect();
@@ -685,7 +685,7 @@ fn press(m: &mut Model, code: crossterm::event::KeyCode) -> Vec<crate::update::E
 /// focused.
 fn with_a_loaded_diff(lines: &[String]) -> Model {
     use crate::document::Doc;
-    use agent_core::ports::FileDiff;
+    use agent_core::changes::FileDiff;
     let mut m = tree_fleet();
     m.enter_changes_at(2);
     let key = due_after_rest(&mut m);

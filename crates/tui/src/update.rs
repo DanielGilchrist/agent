@@ -10,27 +10,28 @@ use agent_core::actions::{Action, CommandLine, Context, EventName, Invocation};
 use agent_core::activity::{
     Activity, AgentId, Hold, InConversation, Standing, State, TranscriptRef,
 };
+use agent_core::branches::{LocalBranch, RepoRefs};
+use agent_core::changes::{Edit, FileState, RangeFiles};
 use agent_core::config::{KeyField, SavedEntry};
 use agent_core::discover::{RepoFolder, Searched, SourceKind};
 use agent_core::model::{
     Checkout, Entry, EntryState, Head, Repo, RepoKey, Snapshot, Startable, Unremovable,
 };
 use agent_core::names::{
-    BranchName, CarriageReturn, InvalidPrompt, ModelName, Prompt, PullRequest, SessionName,
-    WebLink, clean,
+    BranchName, CarriageReturn, HarnessId, InvalidPrompt, ModelName, Prompt, PullRequest,
+    SessionName, WebLink, clean,
 };
 use agent_core::ops::{
     Approved, BackgroundFate, BranchChoices, Deletes, Reached, RemovalPlan, StartFailed, SwitchTo,
 };
 use agent_core::paths::{AgentWorktree, RepoRoot};
-use agent_core::ports::{
-    ActivityDetail, CheckState, ClientId, Edit, FileState, HarnessId, Heard, Listing, LocalBranch,
-    Log, Observation, Probe, PullChecks, RangeFiles, ReadTo, RepoRefs, TitleRead, TranscriptStamp,
-    Unlisted,
-};
+use agent_core::ports::Listing;
+use agent_core::pulls::{CheckState, Heard, PullChecks, Unlisted};
 use agent_core::revision::{Commit, DiffRange};
+use agent_core::sessions::{ClientId, Observation};
 use agent_core::several::Several;
 use agent_core::tenancy::SessionFate;
+use agent_core::transcript::{ActivityDetail, Log, Probe, ReadTo, TitleRead, TranscriptStamp};
 use agent_term::{CellPos, encode_key, encode_mouse};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -173,7 +174,7 @@ pub enum Effect {
         key: Key,
         checkout: Checkout,
         /// Diffs already read, for a folder's to take.
-        reuse: Vec<(PathBuf, agent_core::ports::FileDiff)>,
+        reuse: Vec<(PathBuf, agent_core::changes::FileDiff)>,
     },
     /// Read what a subagent of an agent working in `workdir` has done.
     ReadSubagent {
@@ -224,7 +225,7 @@ pub enum Effect {
     /// Ask the harness's model to name the form's prompt.
     SuggestName {
         prompt: Prompt,
-        harness: agent_core::ports::HarnessId,
+        harness: agent_core::names::HarnessId,
         edit: PromptEdit,
     },
     /// Ask for the pull requests of a repo's branches.
@@ -2007,7 +2008,7 @@ fn read_subagent(m: &mut Model) -> Option<Effect> {
     let events = m.activity(&name)?.events;
     let now = m.clock.mono();
     let watched = m.watched(&(name.clone(), id.clone()));
-    if matches!(watched.and_then(|w| w.watch.log.as_ref()), Some(Ok(Some(detail))) if matches!(detail.outcome, agent_core::ports::Outcome::Finished { .. }))
+    if matches!(watched.and_then(|w| w.watch.log.as_ref()), Some(Ok(Some(detail))) if matches!(detail.outcome, agent_core::transcript::Outcome::Finished { .. }))
     {
         return None;
     }
@@ -4528,7 +4529,7 @@ fn on_overlay_key(m: &mut Model, key: KeyEvent) -> Vec<Effect> {
 fn on_harnesses_detected(
     m: &mut Model,
     ticket: Ticket,
-    installed: Vec<agent_core::ports::HarnessId>,
+    installed: Vec<agent_core::names::HarnessId>,
 ) -> Vec<Effect> {
     if m.harnesses_ticket != Some(ticket) {
         return Vec::new();
@@ -4550,7 +4551,7 @@ fn on_default_harness_set(
     ticket: Ticket,
     result: Result<
         (
-            agent_core::ports::HarnessId,
+            agent_core::names::HarnessId,
             agent_core::config::SavedHarness,
         ),
         Cause,
@@ -5343,7 +5344,7 @@ fn on_pull_requests(m: &mut Model, repo: &RepoRoot, heard: Heard) -> Vec<Effect>
 fn on_pull_request_branch(
     m: &mut Model,
     ticket: Ticket,
-    result: Result<agent_core::ports::PullRequestHead, Cause>,
+    result: Result<agent_core::pulls::PullRequestHead, Cause>,
 ) -> Vec<Effect> {
     if let Overlay::Switcher(switcher) = &mut m.overlay {
         switcher.head.answered(ticket, result);

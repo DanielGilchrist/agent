@@ -3,7 +3,7 @@ use crate::fixtures::{fleet, listed, run_commands};
 use crate::output::{OUTPUT_REFRESH, OUTPUT_STALLED};
 use crate::worker::{OutputRead, OutputRequest};
 use agent_core::activity::TaskId;
-use agent_core::ports::{CommandOutput, Cut};
+use agent_core::transcript::{CommandOutput, Cut};
 
 const AGENT: &str = "payroll-fix-3";
 const FOUR_MINUTES: Duration = Duration::from_secs(240);

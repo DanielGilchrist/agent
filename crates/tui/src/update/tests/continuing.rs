@@ -289,7 +289,7 @@ fn lists_idle(m: &mut Model, agent: &str) {
     let observation = agent_core::discover::Observation {
         repos: vec![(
             root("/src/api"),
-            agent_core::ports::RepoWorktrees {
+            agent_core::branches::RepoWorktrees {
                 main: wt("/src/api"),
                 linked: vec![wt(&format!("/w/api/{agent}"))],
             },

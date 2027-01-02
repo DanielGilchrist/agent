@@ -256,7 +256,7 @@ fn a_bulk_send_reaches_an_agent_running_a_command_the_user_already_approved() {
         &mut m,
         &effects,
         "auth-refresh-2",
-        agent_core::ports::CallSeen::Started,
+        agent_core::transcript::CallSeen::Started,
         30,
     );
     mark(&mut m, &["rate-limit-1", "auth-refresh-2", "payroll-fix-3"]);

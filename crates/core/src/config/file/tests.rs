@@ -211,7 +211,7 @@ fn a_folder_that_went_since_it_was_looked_at_is_refused() {
 
 #[test]
 fn setting_default_harness_splices_every_table_shape_and_preserves_other_bytes() {
-    let id = |s: &str| s.parse::<crate::ports::HarnessId>().expect("id");
+    let id = |s: &str| s.parse::<crate::names::HarnessId>().expect("id");
     for (before, target, expected) in [
         ("", "agy", "[harness]\ndefault = \"agy\"\n"),
         (

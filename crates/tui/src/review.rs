@@ -1,8 +1,8 @@
 //! Reading a diff line by line: what each shown line is in its file, the
 //! cursor over them, and the comments a reviewer drafts for an agent.
 
+use agent_core::changes::FileState;
 use agent_core::names::{BranchName, CarriageReturn, WebLink, clean};
-use agent_core::ports::FileState;
 use agent_core::revision::{CommitSha, DiffRange};
 
 use crate::keymap::CursorKey;

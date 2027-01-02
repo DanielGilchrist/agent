@@ -5,7 +5,8 @@ use std::os::unix::fs::PermissionsExt;
 use super::*;
 use crate::contents::{Gap, Held, Place, Tally, Work};
 use crate::ops::removal::remove_within;
-use crate::ports::{Identity, LaunchId, SurvivorState};
+use crate::ports::SurvivorState;
+use crate::sessions::{Identity, LaunchId};
 use crate::tenancy::{Keeper, SessionFate};
 use crate::testing::{Lurking, Step, Stopping};
 

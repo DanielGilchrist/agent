@@ -11,9 +11,8 @@ use agent_core::activity::{Activity, Move, Reported, TranscriptRef};
 use agent_core::model::Group;
 use agent_core::names::{GivenTitle, SessionName};
 use agent_core::paths::{PathError, RepoRoot, base_dir};
-use agent_core::ports::{
-    AgentRecord, Hint, Listing, OtherCase, Replaced, Store, StoreError, Unlisting,
-};
+use agent_core::ports::{Hint, Listing, OtherCase, Replaced, Store, StoreError, Unlisting};
+use agent_core::record::AgentRecord;
 use agent_core::tenancy::{Deletable, OwnName};
 use nix::fcntl::{Flock, FlockArg};
 
@@ -666,7 +665,7 @@ impl Store for FsStore {
 mod tests {
     use super::*;
     use agent_core::activity::{MainEvent, TranscriptRef};
-    use agent_core::ports::{Probe, TranscriptStamp};
+    use agent_core::transcript::{Probe, TranscriptStamp};
     use std::sync::atomic::Ordering;
 
     fn name(s: &str) -> SessionName {
@@ -690,7 +689,7 @@ mod tests {
     fn a_record_without_a_task_loads_and_one_with_a_task_keeps_all_of_it() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let store = FsStore::new(dir.path().to_path_buf());
-        let harness: agent_core::ports::HarnessId = "claude".parse().expect("parses");
+        let harness: agent_core::names::HarnessId = "claude".parse().expect("parses");
         put(&store, "old", &AgentRecord::new(harness.clone(), None));
         let path = dir.path().join("records/old.json");
         let written = std::fs::read_to_string(&path).expect("reads");
@@ -1266,7 +1265,7 @@ mod tests {
     #[test]
     fn an_allowed_call_is_written_for_every_reader_only_for_the_question_it_was_proved_for() {
         use agent_core::activity::{About, Common, ToolId};
-        use agent_core::ports::{CallSeen, CallsSeen};
+        use agent_core::transcript::{CallSeen, CallsSeen};
         let dir = tempfile::tempdir().expect("a temp dir");
         let store = FsStore::new(dir.path().to_path_buf());
         let report = |event| {

@@ -1,4 +1,4 @@
-use agent_core::ports::{CallKind, Target};
+use agent_core::transcript::{CallKind, Target};
 use serde_json::{Map, Value};
 
 use crate::SNIPPET;

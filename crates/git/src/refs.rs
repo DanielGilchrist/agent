@@ -4,7 +4,7 @@
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use agent_core::ports::{LocalBranch, RemoteBranch, Trunk, Unpushed};
+use agent_core::branches::{LocalBranch, RemoteBranch, Trunk, Unpushed};
 use agent_core::process::{self, CommandError};
 use agent_core::revision::CommitSha;
 

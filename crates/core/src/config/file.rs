@@ -8,8 +8,9 @@ use toml::Spanned;
 use super::{Config, ConfigError, Sources};
 use crate::complete::{SOURCE_BUDGET, Slow, bounded};
 use crate::discover::RepoFolder;
+use crate::names::HarnessId;
 use crate::paths::Layout;
-use crate::ports::{ConfigFile, HarnessId, ReplaceError};
+use crate::ports::{ConfigFile, ReplaceError};
 
 /// The sources the config has now, and what saving a folder did to it.
 #[derive(Debug, Clone, PartialEq, Eq)]

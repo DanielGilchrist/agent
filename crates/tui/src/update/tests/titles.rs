@@ -5,7 +5,7 @@ use crate::fixtures::{exited_one_off, fleet_doing, fleet_with};
 use crate::track::PROBE_EVERY;
 use agent_core::activity::State;
 use agent_core::model::OneOff;
-use agent_core::ports::{ReadTo, TitleRead};
+use agent_core::transcript::{ReadTo, TitleRead};
 
 const STATS: &str = "stats";
 

@@ -11,6 +11,7 @@ use crate::activity::{
     Activity, AgentId, Hold, Launched, Lineage, MainEvent, Move, Reported, Run, Standing, TaskId,
     TranscriptRef,
 };
+use crate::branches::{Trunk, WorktreeStart};
 use crate::conversation::OwnConversation;
 use crate::discover::{self, Warning};
 use crate::handoff::HandoffPreview;
@@ -18,19 +19,24 @@ use crate::model::{
     self, HostedRepo, HostedWorktree, Hosting, Presence, Snapshot, Startable, Unremovable,
 };
 use crate::names::{
-    AgentName, BranchName, Checkout, InvalidPrompt, NameError, NameLimit, Prompt, SessionName,
+    AgentName, BranchName, Checkout, HarnessId, InvalidPrompt, NameError, NameLimit, Prompt,
+    SessionName,
 };
 use crate::paths::{AgentWorktree, Layout, OwnFolder, PathError, RepoRoot, WorktreeState};
 use crate::ports::{
-    ActivityDetail, AgentRecord, Attachment, CommandOutput, ConfigFile, Fetch, Forge, Harness,
-    HarnessError, HarnessId, Harnesses, Heard, HostError, LaunchCtx, Launches, Listing, Log,
-    PendingPrompt, Probe, ReadTo, Seen, SessionHost, SessionInfo, SessionStatus, Store, StoreError,
-    TitleRead, TranscriptStamp, Trunk, Unlisting, Vcs, WhenDown, Word, WorktreeStart,
+    ConfigFile, Forge, Harness, HarnessError, Harnesses, HostError, LaunchCtx, Listing,
+    SessionHost, Store, StoreError, Unlisting, Vcs,
 };
 use crate::predecessor::{Inheritance, Predecessor};
 use crate::process::{CommandError, LaunchSpec, can_run};
+use crate::pulls::{Fetch, Heard};
+use crate::record::{AgentRecord, Launches, PendingPrompt, Seen};
 use crate::sentence::Sentence;
+use crate::sessions::{Attachment, SessionInfo, SessionStatus, WhenDown, Word};
 use crate::tenancy::{self, Occupant, OwnRecord, SessionListing, Site, Tenancy, has_record};
+use crate::transcript::{
+    ActivityDetail, CommandOutput, Log, Probe, ReadTo, TitleRead, TranscriptStamp,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -41,8 +41,8 @@ use serde::Deserialize;
 use crate::actions::{Actions, RawAction};
 use crate::brand::{Brand, BrandError, RawBrand};
 use crate::keyspec::{Binding, Control, Detachable, FunctionKey, InvalidKeySpec, KeySpec};
+use crate::names::HarnessId;
 use crate::paths::{self, Typed};
-use crate::ports::HarnessId;
 use crate::theme::{RawTheme, Theme, ThemeError};
 
 mod file;

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use agent_core::activity::Pid;
 use agent_core::command;
-use agent_core::ports::{Place, TerminalApp};
 use agent_core::process::Argv;
+use agent_core::sessions::{Place, TerminalApp};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 mod descendants;
@@ -259,7 +259,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use agent_core::ports::{Place, TerminalApp};
+    use agent_core::sessions::{Place, TerminalApp};
 
     use super::*;
 

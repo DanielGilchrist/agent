@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ops::{Error, Services};
 use crate::paths::{Layout, OwnFolder};
-use crate::ports::{Harness, Maker, Vcs};
+use crate::ports::{Harness, Maker, NestedRepos};
 use crate::process::parallel_map;
 use crate::several::Several;
 use crate::tenancy::SessionFate;
@@ -210,7 +210,7 @@ pub enum RepoWork {
 
 impl RepoWork {
     /// `None` when it has none.
-    fn of(vcs: &dyn Vcs, repo: &NestedRepo) -> Option<Self> {
+    fn of(vcs: &dyn NestedRepos, repo: &NestedRepo) -> Option<Self> {
         match vcs.unsaved(repo) {
             Ok(unsaved) => unsaved.map(Self::Unsaved),
             Err(_) => Some(Self::Unknown),

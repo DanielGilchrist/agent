@@ -5,8 +5,9 @@ use super::*;
 use crate::activity::{Busy, Current, Input, Talk};
 use crate::handoff::{HandoffPreview, SwitchMode};
 use crate::ops::switching::switch_within;
-use crate::ports::{ConversationHistory, SurvivorState, TranscriptSpeaker, TranscriptTurn};
+use crate::ports::SurvivorState;
 use crate::testing::{FakeHarness, Lurking, Step};
+use crate::transcript::{ConversationHistory, TranscriptSpeaker, TranscriptTurn};
 
 fn to(harness: &HarnessId) -> SwitchTo {
     SwitchTo {

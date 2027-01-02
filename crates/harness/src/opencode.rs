@@ -9,12 +9,11 @@ use agent_core::activity::{
     TranscriptRef,
 };
 use agent_core::conversation::OwnConversation;
-use agent_core::names::{GivenTitle, Prompt};
-use agent_core::ports::{
-    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessIcon, HarnessId, LaunchCtx,
-    Launching, Log, Maker, PendingPrompt, ReadTo, Seen, TitleRead, UsersWords,
-};
+use agent_core::names::{GivenTitle, HarnessId, Prompt};
+use agent_core::ports::{Harness, HarnessError, HarnessIcon, LaunchCtx, Launching, Maker};
 use agent_core::process::{LaunchSpec, quiet};
+use agent_core::record::{PendingPrompt, Seen, UsersWords};
+use agent_core::transcript::{ActivityDetail, CommandOutput, Log, ReadTo, TitleRead};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -880,7 +879,7 @@ impl Harness for OpenCode {
         &self,
         _workdir: &Path,
         own: &OwnConversation,
-    ) -> Result<Option<agent_core::ports::ConversationHistory>, HarnessError> {
+    ) -> Result<Option<agent_core::transcript::ConversationHistory>, HarnessError> {
         let Some((session_id, _)) = Self::resumable(own) else {
             return Ok(None);
         };
@@ -1375,7 +1374,7 @@ INSERT INTO job VALUES ('sh_123', 'ses_main', 'line 1\nline 2\n', NULL, 17984920
         assert_eq!(detail.log.model.as_deref(), Some("google/gemini-helium"));
         assert!(matches!(
             detail.progress,
-            agent_core::ports::Progress::Finished { .. }
+            agent_core::transcript::Progress::Finished { .. }
         ));
         assert_eq!(detail.log.log.len(), 2);
 
@@ -1444,10 +1443,13 @@ INSERT INTO session_part VALUES ('l2', 'ses_len', 0, 'text', NULL, 2000, 3000, '
             .activity_detail(temp.path(), &idle_own)
             .expect("reads")
             .expect("some");
-        assert_eq!(idle_detail.progress, agent_core::ports::Progress::Stopped);
+        assert_eq!(
+            idle_detail.progress,
+            agent_core::transcript::Progress::Stopped
+        );
         assert!(matches!(
             idle_detail.log.outcome,
-            agent_core::ports::Outcome::Stopped { ref reason }
+            agent_core::transcript::Outcome::Stopped { ref reason }
             if reason == "OAuth access token is invalid"
         ));
 
@@ -1465,11 +1467,11 @@ INSERT INTO session_part VALUES ('l2', 'ses_len', 0, 'text', NULL, 2000, 3000, '
             .expect("some");
         assert!(matches!(
             len_detail.progress,
-            agent_core::ports::Progress::Finished { .. }
+            agent_core::transcript::Progress::Finished { .. }
         ));
         assert!(matches!(
             len_detail.log.outcome,
-            agent_core::ports::Outcome::Finished { .. }
+            agent_core::transcript::Outcome::Finished { .. }
         ));
     }
 

@@ -3,8 +3,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::branches::{LocalBranch, RemoteBranch};
 use crate::names::BranchName;
-use crate::ports::{LocalBranch, RemoteBranch};
 
 /// A commit's whole object name, SHA-1 or SHA-256, in lowercase hex.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

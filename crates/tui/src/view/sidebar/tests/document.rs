@@ -137,7 +137,7 @@ fn a_file_under_changes_cursor_replaces_the_terminal_with_its_diff_and_the_pty_k
     m.docs.loaded(
         &key,
         Ok(crate::document::Doc::Diff(
-            agent_core::ports::FileDiff::Text {
+            agent_core::changes::FileDiff::Text {
                 lines: vec![
                     "@@ -1,2 +1,3 @@".into(),
                     " keep".into(),
@@ -203,7 +203,7 @@ fn an_asking_agent_opens_a_banner_over_its_diff_and_a_focused_document_takes_the
     m.docs.loaded(
         &key,
         Ok(crate::document::Doc::Diff(
-            agent_core::ports::FileDiff::Text {
+            agent_core::changes::FileDiff::Text {
                 lines: vec!["@@ -1 +1 @@".into(), "+added".into()],
                 more: 0,
             },
@@ -262,7 +262,7 @@ fn a_stopped_subagent_says_stopped_and_why() {
     m.panel = Focused::activity();
     m.point_at_subagent("s1");
     let mut detail = log_of(2, false);
-    detail.outcome = agent_core::ports::Outcome::Stopped {
+    detail.outcome = agent_core::transcript::Outcome::Stopped {
         reason: "API Error: overloaded".into(),
     };
     m.set_log((name("obs-layout-4"), AgentId::new("s1")), Ok(Some(detail)));
@@ -357,7 +357,7 @@ fn a_subagent_without_a_transcript_says_so() {
 #[test]
 fn the_branch_row_reads_the_branch_and_full_screen_hides_the_sidebar_with_the_position_in_the_title()
  {
-    use agent_core::ports::BranchLog;
+    use agent_core::changes::BranchLog;
     let mut m = fleet(10);
     m.set_cursor(Cursor::Entry(name("obs-layout-4")));
     m.show_tab(ChangesTab::Branches);
@@ -368,7 +368,7 @@ fn the_branch_row_reads_the_branch_and_full_screen_hides_the_sidebar_with_the_po
         Ok(crate::document::Doc::Branch(BranchLog {
             base: None,
             commits: vec![commit("abc1234", "Fix the rounding")],
-            uncommitted: vec![agent_core::ports::Uncommitted {
+            uncommitted: vec![agent_core::changes::Uncommitted {
                 path: "src/a.rs".into(),
                 state: FileState::Unstaged(Edit::Modified),
             }],

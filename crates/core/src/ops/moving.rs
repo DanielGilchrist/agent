@@ -22,8 +22,9 @@ use crate::conversation::OwnConversation;
 use crate::model::{HostedRepo, Hosting, Presence, RepoKey, Startable, ToStop};
 use crate::names::SessionName;
 use crate::paths::{OwnFolder, RepoRoot, Typed, normalise, typed_path_from};
-use crate::ports::{AgentRecord, HostError, Moving, Replaced, StoreError};
+use crate::ports::{HostError, Replaced, StoreError};
 use crate::process::CommandError;
+use crate::record::{AgentRecord, Moving};
 use crate::sentence::Sentence;
 use crate::tenancy::{Holder, Leaving, SessionFate, ShownHolder};
 

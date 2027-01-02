@@ -1,5 +1,5 @@
+use agent_core::branches::Backing;
 use agent_core::ops::{BranchChoices, Row, Selected, Stake};
-use agent_core::ports::Backing;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 

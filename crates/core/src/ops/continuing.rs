@@ -4,8 +4,8 @@
 use super::{Error, Result, Services, moving};
 use crate::conversation::OwnConversation;
 use crate::names::Title;
-use crate::ports::AgentRecord;
 use crate::predecessor::{Inheritance, Predecessor};
+use crate::record::AgentRecord;
 
 /// What there is of `from` now. Refused when nothing is left, or when what was
 /// typed to start it, by its record, isn't what `from` has, which a record that

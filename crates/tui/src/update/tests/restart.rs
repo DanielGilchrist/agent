@@ -5,7 +5,7 @@ use crate::model::{AgentStatus, Finish, Planning, Reach, StatusKind, Unsent};
 use agent_core::activity::Busy;
 use agent_core::ops::{End, Interrupts, Stops};
 use agent_core::ports::SurvivorState;
-use agent_core::ports::{Identity, SessionInfo, SessionStatus};
+use agent_core::sessions::{Identity, SessionInfo, SessionStatus};
 use agent_core::testing::{Doing, Lurking, World};
 
 const AGENT: &str = "auth-refresh-2";

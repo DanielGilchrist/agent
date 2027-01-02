@@ -1050,7 +1050,7 @@ fn a_command_documents_age_is_the_listings_not_the_wall_clock() {
 }
 
 mod output {
-    use agent_core::ports::{CommandOutput, Cut};
+    use agent_core::transcript::{CommandOutput, Cut};
 
     use super::*;
     use crate::cause::Cause;

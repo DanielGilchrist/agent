@@ -9,7 +9,8 @@ use crate::model::{Hosting, Startable};
 use crate::names::Prompt;
 use crate::naming;
 use crate::paths::{ClaimedFolder, OwnFolder};
-use crate::ports::{AgentRecord, Harness, HostError};
+use crate::ports::{Harness, HostError};
+use crate::record::AgentRecord;
 use crate::tenancy::OwnRecord;
 
 /// Makes the folder of the first name for `task` that nothing has. Making it

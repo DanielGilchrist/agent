@@ -27,7 +27,7 @@ impl<'a> NestedGit<'a> {
         Ok(nested)
     }
 
-    /// As [`Vcs::check_whole`](agent_core::ports::Vcs::check_whole). What it
+    /// As [`NestedRepos::check_whole`](agent_core::ports::NestedRepos::check_whole). What it
     /// asks runs no filter, so a repo with its own is fine.
     pub fn check_whole(repo: &'a NestedRepo) -> Result<(), CommandError> {
         let nested = Self { repo };

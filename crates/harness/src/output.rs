@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use agent_core::activity::TaskId;
-use agent_core::ports::{CommandOutput, Cut};
+use agent_core::transcript::{CommandOutput, Cut};
 use nix::errno::Errno;
 use nix::fcntl::OFlag;
 use nix::unistd::Uid;

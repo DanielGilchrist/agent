@@ -62,9 +62,9 @@ fn every_colour_comes_from_the_palette() {
                     &mut m,
                     agent,
                     "c1",
-                    Ok(agent_core::ports::CommandOutput::of(
+                    Ok(agent_core::transcript::CommandOutput::of(
                         "compiling\n".into(),
-                        agent_core::ports::Cut::Whole,
+                        agent_core::transcript::Cut::Whole,
                     )),
                 );
             }
@@ -122,11 +122,11 @@ fn sample_pr(
     num: u64,
     branch: &agent_core::names::BranchName,
     base: &str,
-    state: agent_core::ports::PullRequestState,
-    checks: Option<agent_core::ports::ChecksRollup>,
-    review: Option<agent_core::ports::ReviewDecision>,
-) -> agent_core::ports::BranchPullRequest {
-    agent_core::ports::BranchPullRequest {
+    state: agent_core::pulls::PullRequestState,
+    checks: Option<agent_core::pulls::ChecksRollup>,
+    review: Option<agent_core::pulls::ReviewDecision>,
+) -> agent_core::pulls::BranchPullRequest {
+    agent_core::pulls::BranchPullRequest {
         state,
         checks,
         review,
@@ -143,7 +143,7 @@ fn palette_branch_base(
     agent_core::names::BranchName,
 ) {
     use agent_core::names::BranchName;
-    use agent_core::ports::{ChecksRollup, Maturity, PullRequestState, ReviewDecision};
+    use agent_core::pulls::{ChecksRollup, Maturity, PullRequestState, ReviewDecision};
 
     let mut m = fleet(4);
     m.palette = palette;
@@ -191,7 +191,7 @@ fn palette_branch_base(
 }
 
 fn palette_tab_and_branch_surfaces(palette: crate::palette::Palette) -> Vec<Model> {
-    use agent_core::ports::{Change, Lines, TrackedState};
+    use agent_core::changes::{Change, Lines, TrackedState};
 
     let mut surfaces = Vec::new();
 

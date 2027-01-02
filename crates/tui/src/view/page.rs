@@ -3,15 +3,18 @@
 
 use agent_core::activity::{AgentId, TaskId};
 use agent_core::brand::{Symbol, symbol};
+use agent_core::changes::{
+    Added, BranchLog, Change, Compared, Count, DiffStat, Edit, FileDiff, FileState,
+};
 use agent_core::contents::{grouped, plural};
 use agent_core::model::{Head, RepoKey};
 use agent_core::names::{BranchName, CarriageReturn, SessionName, clean};
-use agent_core::ports::{
-    Added, BranchLog, BranchPullRequest, Change, CheckState, Checks, CommandOutput, Compared,
-    Count, Cut, DiffStat, Edit, FileDiff, FileState, Maturity, PullCheck, PullChecks,
-    PullRequestState, ReviewThread,
+use agent_core::pulls::{
+    BranchPullRequest, CheckState, Checks, Maturity, PullCheck, PullChecks, PullRequestState,
+    ReviewThread,
 };
 use agent_core::revision::{BranchBase, BranchRange, DiffRange, ReadRange};
+use agent_core::transcript::{CommandOutput, Cut};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -1776,7 +1779,7 @@ fn size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use agent_core::ports::{ChecksRollup, Partial, Rest, ReviewDecision};
+    use agent_core::pulls::{ChecksRollup, Partial, Rest, ReviewDecision};
     use agent_core::testing::{commit, sha};
 
     use super::*;

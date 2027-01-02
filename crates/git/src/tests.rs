@@ -909,8 +909,8 @@ fn branches_lists_local_and_origin_names_without_origin_head() {
     );
 }
 
-fn stat(added: usize, removed: usize, files: usize) -> agent_core::ports::DiffStat {
-    agent_core::ports::DiffStat {
+fn stat(added: usize, removed: usize, files: usize) -> agent_core::changes::DiffStat {
+    agent_core::changes::DiffStat {
         files,
         added,
         removed,

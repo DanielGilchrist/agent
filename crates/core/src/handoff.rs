@@ -4,7 +4,7 @@ use std::fmt::Write;
 use std::path::Path;
 
 use crate::names::Prompt;
-use crate::ports::ConversationHistory;
+use crate::transcript::ConversationHistory;
 
 const MAX_INLINE_TASK_BYTES: usize = 4 * 1024;
 
@@ -123,7 +123,7 @@ pub(crate) fn prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::{TranscriptSpeaker, TranscriptTurn};
+    use crate::transcript::{TranscriptSpeaker, TranscriptTurn};
 
     fn turn(speaker: TranscriptSpeaker, text: &str) -> TranscriptTurn {
         TranscriptTurn {

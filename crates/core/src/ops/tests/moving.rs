@@ -12,7 +12,8 @@ use crate::names::Title;
 use crate::ops::moving::{landed, move_within};
 use crate::ops::switching::switch_within;
 use crate::ops::{DestinationError, GoesOn, movable, typed_destination, usual_parent};
-use crate::ports::{Launches, Seen, SurvivorState};
+use crate::ports::SurvivorState;
+use crate::record::{Launches, Seen};
 use crate::testing::{FAKE_NOTICE, Lurking, Mishap, Step};
 
 const TASK: &str = "pull stats\nand rank them";
@@ -628,12 +629,12 @@ fn an_agent_moved_while_a_handover_waits_still_goes_back_to_the_conversation_it_
         SwitchApproval::Free(go) => go,
         planned => panic!("free: {planned:?}"),
     };
-    let turn = crate::ports::TranscriptTurn {
-        speaker: crate::ports::TranscriptSpeaker::User,
+    let turn = crate::transcript::TranscriptTurn {
+        speaker: crate::transcript::TranscriptSpeaker::User,
         text: TASK.into(),
     };
     *idea.w.harnesses.0.conversation.lock().expect("lock") =
-        crate::ports::ConversationHistory::new(vec![turn], false);
+        crate::transcript::ConversationHistory::new(vec![turn], false);
     let typed = idea.stored().relaunched(Some(prompt("and by week")));
     idea.record(typed);
 
@@ -1226,7 +1227,7 @@ fn what_changed_since_it_was_shown_is_refused_before_the_stop() {
             "another start",
             |idea| {
                 let mut sessions = idea.w.host.sessions.lock().expect("lock");
-                sessions[0].identity = Identity::Start(crate::ports::LaunchId::new("new"));
+                sessions[0].identity = Identity::Start(crate::sessions::LaunchId::new("new"));
             },
             |e| matches!(e, Error::Changed(_)),
         ),

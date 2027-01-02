@@ -59,7 +59,7 @@ fn the_name_row_says_how_far_finding_a_pull_requests_branch_got() {
     assert!(asking.contains("looking up the PR's branch"), "{asking}");
     let found = screen(crate::model::HeadLookup::Found {
         pr: pr.clone(),
-        head: agent_core::ports::PullRequestHead {
+        head: agent_core::pulls::PullRequestHead {
             branch: "feature/x".parse().expect("parses"),
             cross_repository: false,
         },
@@ -106,7 +106,7 @@ fn switcher_on_branches(query: &str) -> Model {
 
 fn switcher_with_pull_requests(
     query: &str,
-    found: Vec<agent_core::ports::BranchPullRequest>,
+    found: Vec<agent_core::pulls::BranchPullRequest>,
 ) -> Model {
     let mut m = crate::fixtures::on_branches();
     find_pulls(&mut m, found);
@@ -138,7 +138,7 @@ fn a_switcher_row_shows_the_branch_and_pull_request_and_the_branch_yields_first(
 
 #[test]
 fn a_switcher_row_says_when_its_pull_request_was_merged_or_closed_in_dim() {
-    use agent_core::ports::{HeadSince, PullRequestState::Closed};
+    use agent_core::pulls::{HeadSince, PullRequestState::Closed};
     let mut m = switcher_with_pull_requests(
         "",
         vec![
@@ -181,7 +181,7 @@ fn a_switcher_row_says_when_its_pull_request_was_merged_or_closed_in_dim() {
 
 fn pane_title_of(
     agent: &str,
-    found: Vec<agent_core::ports::BranchPullRequest>,
+    found: Vec<agent_core::pulls::BranchPullRequest>,
     width: u16,
 ) -> String {
     let mut m = switcher_with_pull_requests("", found);
@@ -202,8 +202,8 @@ fn pane_title_of(
 }
 
 fn fix_login(
-    state: agent_core::ports::PullRequestState,
-) -> Vec<agent_core::ports::BranchPullRequest> {
+    state: agent_core::pulls::PullRequestState,
+) -> Vec<agent_core::pulls::BranchPullRequest> {
     vec![crate::fixtures::pull_request(
         69181,
         "fix-login",
@@ -215,8 +215,8 @@ fn fix_login(
 
 #[test]
 fn the_title_adds_the_checkouts_branch_and_pull_request() {
-    use agent_core::ports::Maturity::Ready;
-    use agent_core::ports::PullRequestState::Open;
+    use agent_core::pulls::Maturity::Ready;
+    use agent_core::pulls::PullRequestState::Open;
     assert_eq!(
         pane_title_of("auth", fix_login(Open(Ready)), 140),
         "[0] api / auth · fix-login #69181"

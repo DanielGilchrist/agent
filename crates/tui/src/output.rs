@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use agent_core::ports::{CommandOutput, Cut};
+use agent_core::transcript::{CommandOutput, Cut};
 
 use crate::cause::Cause;
 use crate::model::{Moment, Presence, Ticket};

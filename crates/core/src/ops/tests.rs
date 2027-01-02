@@ -6,14 +6,16 @@ use super::*;
 use crate::activity::{
     Activity, Current, Input, InterruptSignal, Standing, State, Talk, TaskId, ToolId, TranscriptRef,
 };
+use crate::branches::BranchState;
 use crate::model::{self, Head, ListedSession, Removable, Running};
 use crate::names::PullRequest;
-use crate::ports::{
-    BranchState, CallSeen, Identity, Launches, Probe, PullRequestHead, SessionStatus,
-    TranscriptStamp,
-};
+use crate::ports::Worktrees;
+use crate::pulls::PullRequestHead;
+use crate::record::Launches;
+use crate::sessions::{Identity, SessionStatus};
 use crate::several::Several;
 use crate::testing::{Doing, World, local_branch};
+use crate::transcript::{CallSeen, Probe, TranscriptStamp};
 
 /// Looks a few times without waiting between them.
 const NOW: Patience = Patience {

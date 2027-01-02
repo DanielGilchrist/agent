@@ -3,7 +3,8 @@ use std::time::SystemTime;
 
 use crate::activity::{Activity, Current, InConversation, Talk, TranscriptRef};
 use crate::names::{GivenTitle, SessionName};
-use crate::ports::{AgentRecord, Launches, Store, StoreError};
+use crate::ports::{Store, StoreError};
+use crate::record::{AgentRecord, Launches};
 
 /// Which conversation is an agent's own. Several agents can work in one
 /// folder, so a harness follows this and not what it finds there. Only `core`

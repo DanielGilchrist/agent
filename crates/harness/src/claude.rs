@@ -12,13 +12,14 @@ use agent_core::activity::{
     MainEvent, Reported, Standing, SubagentEvent, Talk, TaskId, ToolId, TranscriptRef,
 };
 use agent_core::conversation::OwnConversation;
-use agent_core::names::{GivenTitle, Prompt};
-use agent_core::ports::{
-    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessIcon, HarnessId, LaunchCtx,
-    Launching, Log, Lookup, Maker, Outcome, PendingPrompt, Probe, ReadTo, Seen, TitleRead,
-    TranscriptStamp, UsersWords, ends_with_report,
-};
+use agent_core::names::{GivenTitle, HarnessId, Prompt};
+use agent_core::ports::{Harness, HarnessError, HarnessIcon, LaunchCtx, Launching, Lookup, Maker};
 use agent_core::process::{LaunchSpec, quiet};
+use agent_core::record::{PendingPrompt, Seen, UsersWords};
+use agent_core::transcript::{
+    ActivityDetail, CommandOutput, Log, Outcome, Probe, ReadTo, TitleRead, TranscriptStamp,
+    ends_with_report,
+};
 use serde::Deserialize;
 
 use crate::background::{Found, JobId, ProcStart, Survivor};
@@ -950,7 +951,7 @@ impl Harness for Claude {
         &self,
         workdir: &Path,
         own: &OwnConversation,
-    ) -> Result<Option<agent_core::ports::ConversationHistory>, HarnessError> {
+    ) -> Result<Option<agent_core::transcript::ConversationHistory>, HarnessError> {
         let context = |source| HarnessError {
             context: "reading the conversation transcript".into(),
             source,

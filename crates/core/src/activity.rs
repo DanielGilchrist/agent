@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::contents::plural;
 use crate::names::GivenTitle;
-use crate::ports::UsersWords;
+use crate::record::UsersWords;
 
 mod standing;
 

@@ -4,7 +4,7 @@
 use std::time::{Duration, SystemTime};
 
 use agent_core::activity::TranscriptRef;
-use agent_core::ports::{
+use agent_core::transcript::{
     ActivityDetail, ActivityMark, Asked, Call, CallKind, CallState, Log, LogEntry, Outcome,
     Progress, Question, TranscriptSpeaker, TranscriptTurn,
 };

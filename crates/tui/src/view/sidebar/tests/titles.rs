@@ -156,7 +156,7 @@ fn box_after_confirm(m: &mut Model, previous: &crate::model::Confirm) -> (Says, 
                 removal: Some(removal_of(UNSAID)),
                 branches: crate::fixtures::branches_in(
                     &world,
-                    [("done", agent_core::ports::Backing::Merged)],
+                    [("done", agent_core::branches::Backing::Merged)],
                 ),
                 at: 0,
             };

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use agent_core::activity::{ToolId, TranscriptRef};
-use agent_core::ports::{
+use agent_core::transcript::{
     ActivityDetail, ActivityMark, Call, CallState, ConversationHistory, Log, Target,
     TranscriptSpeaker,
 };
@@ -536,6 +536,6 @@ fn month_number(name: &str) -> Option<i64> {
     })
 }
 
-pub(super) fn command_output_of(text: &str) -> agent_core::ports::CommandOutput {
+pub(super) fn command_output_of(text: &str) -> agent_core::transcript::CommandOutput {
     tail_bytes(text.as_bytes())
 }

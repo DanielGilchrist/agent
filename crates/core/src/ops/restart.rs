@@ -7,8 +7,10 @@ use super::{
 use crate::activity::{Activity, BackgroundCommands, Busy, counted_commands};
 use crate::conversation::OwnConversation;
 use crate::model::{Entry, Presence, Running, Startable, ToStop};
-use crate::names::SessionName;
-use crate::ports::{AgentRecord, HarnessId, Lookup, SessionInfo, SurvivorState};
+use crate::names::{HarnessId, SessionName};
+use crate::ports::{Lookup, SurvivorState};
+use crate::record::AgentRecord;
+use crate::sessions::SessionInfo;
 use crate::tenancy::{OwnRecord, ShownSessions};
 
 /// How long to wait for something that settles on its own, as polls `every`.

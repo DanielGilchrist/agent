@@ -10,11 +10,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use crate::branches::{LocalBranch, RemoteBranch};
 use crate::config::Sources;
 use crate::discover;
 use crate::names::SessionName;
 use crate::ops::{self, Services};
-use crate::ports::{Liveness, LocalBranch, RemoteBranch};
+use crate::sessions::Liveness;
 
 /// Text that fits one tab-separated line of a completion listing: no
 /// control character, so it can never be split into two candidates or
@@ -304,9 +305,12 @@ pub fn harnesses(svc: Services<'_>) -> Completion {
 mod tests {
     use super::*;
     use crate::PATIENCE;
+    use crate::branches::Branches;
     use crate::model::Head;
     use crate::names::AgentName;
-    use crate::ports::{AgentRecord, Branches, Identity, SessionInfo, SessionStatus, Store};
+    use crate::ports::Store;
+    use crate::record::AgentRecord;
+    use crate::sessions::{Identity, SessionInfo, SessionStatus};
     use crate::testing::{World, local_branch, remote_branch};
 
     fn lines(done: &Completion, notes: Notes) -> Vec<String> {

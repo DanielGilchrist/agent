@@ -6,7 +6,7 @@ use std::fmt::Write;
 use std::time::{Duration, SystemTime};
 
 use agent_core::activity::{AgentId, ToolId};
-use agent_core::ports::{
+use agent_core::transcript::{
     Call, CallKind, CallSeen, CallState, CallsSeen, Choice, Excerpt, LogEntry, Question, Summary,
     Target,
 };

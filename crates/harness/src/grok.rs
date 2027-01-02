@@ -10,12 +10,11 @@ use agent_core::activity::{
     TranscriptRef,
 };
 use agent_core::conversation::OwnConversation;
-use agent_core::names::{GivenTitle, Prompt};
-use agent_core::ports::{
-    ActivityDetail, CommandOutput, Harness, HarnessError, HarnessIcon, HarnessId, LaunchCtx,
-    Launching, Log, Maker, PendingPrompt, ReadTo, Seen, TitleRead, UsersWords,
-};
+use agent_core::names::{GivenTitle, HarnessId, Prompt};
+use agent_core::ports::{Harness, HarnessError, HarnessIcon, LaunchCtx, Launching, Maker};
 use agent_core::process::{LaunchSpec, quiet};
+use agent_core::record::{PendingPrompt, Seen, UsersWords};
+use agent_core::transcript::{ActivityDetail, CommandOutput, Log, ReadTo, TitleRead};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -944,7 +943,7 @@ impl Harness for Grok {
         &self,
         _workdir: &Path,
         own: &OwnConversation,
-    ) -> Result<Option<agent_core::ports::ConversationHistory>, HarnessError> {
+    ) -> Result<Option<agent_core::transcript::ConversationHistory>, HarnessError> {
         let Some(id) = Self::resumable(own) else {
             return Ok(None);
         };
@@ -1020,7 +1019,8 @@ mod tests {
 
     use agent_core::activity::Event;
     use agent_core::names::SessionName;
-    use agent_core::ports::{LogEntry, Outcome, Progress, Startup};
+    use agent_core::ports::Startup;
+    use agent_core::transcript::{LogEntry, Outcome, Progress};
 
     fn parse_settings(text: &str) -> Result<GrokSettings, GrokSettingsError> {
         GrokSettings::parse(text.parse().expect("toml"), Path::new("/h"))

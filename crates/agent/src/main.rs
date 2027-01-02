@@ -13,18 +13,20 @@ use agent_core::config::{self, Config};
 use agent_core::contents::plural;
 use agent_core::editor::{Editor, EditorError, Target};
 use agent_core::model::{Called, Entry, ListedSession, Presence, Removable, Snapshot};
-use agent_core::names::{AgentName, BranchName, Checkout, InvalidPrompt, Prompt, SessionName};
+use agent_core::names::{
+    AgentName, BranchName, Checkout, HarnessId, InvalidPrompt, Prompt, SessionName,
+};
 use agent_core::ops::{
     self, Approved, Backend, BackgroundFate, Consent, Deletes, Delivery, DoomedBranch, Hazard,
     Hazardous, Launch, MadeIn, Own, OwnRemoval, Planned, Reached, RecordOnly, RemovalPlan, Removed,
     Services, ToRemove,
 };
 use agent_core::paths::{self, Layout, RepoRoot, WorktreeState};
-use agent_core::ports::{
-    Attachment, Extent, Harness, HarnessId, Identity, LaunchId, Listing, Liveness, Rendering,
-    SessionHost, SessionStatus, Unlisting, WhenDown, Word,
-};
+use agent_core::ports::{Harness, Listing, SessionHost, Unlisting};
 use agent_core::process::LaunchSpec;
+use agent_core::sessions::{
+    Attachment, Extent, Identity, LaunchId, Liveness, Rendering, SessionStatus, WhenDown, Word,
+};
 use agent_core::several::Several;
 use agent_core::tenancy::{SCRATCH_MAY_BE_IN_USE, ScratchFate, SessionFate};
 use agent_git::{Git, GitHub};
@@ -1814,7 +1816,8 @@ fn run(command: Cmd, requested_harness: Option<&HarnessId>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use agent_core::activity::{MainEvent, Reported, TranscriptRef};
-    use agent_core::ports::{SessionStatus, Store};
+    use agent_core::ports::Store;
+    use agent_core::sessions::SessionStatus;
     use agent_core::testing::World;
 
     use super::*;

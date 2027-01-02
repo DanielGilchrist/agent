@@ -10,11 +10,12 @@ use super::stop::{Stopping, holder_as_shown};
 use super::{
     Error, Home, Own, Patience, Planned, Result, Services, find_home, find_session, io_error,
 };
+use crate::branches::{BranchAge, BranchState};
 use crate::contents::{Contents, FileCount, Gap, Held, Place, RepoLoss, RepoWork, Tally, plural};
 use crate::model::{Checkout, ListedSession, Presence, Removable, Running, ToStop};
 use crate::names::{AgentName, BranchName, SessionName};
 use crate::paths::{AgentWorktree, OwnFolder, RepoRoot, TrashSlot};
-use crate::ports::{AgentRecord, BranchAge, BranchState};
+use crate::record::AgentRecord;
 use crate::several::Several;
 use crate::tenancy::{
     Conversant, Holder, Keeper, OwnRecord, Picked, Relook, ScratchFate, SessionFate, ShownHolder,
@@ -246,8 +247,8 @@ impl DoomedBranch {
 }
 
 /// The branches a removal deletes, by name: those
-/// [`Vcs::created_branches`](crate::ports::Vcs::created_branches) finds and
-/// the head branch unless [`Vcs::branch_age`](crate::ports::Vcs::branch_age)
+/// [`Worktrees::created_branches`](crate::ports::Worktrees::created_branches) finds and
+/// the head branch unless [`Worktrees::branch_age`](crate::ports::Worktrees::branch_age)
 /// proves it older than the worktree, less origin's default branch and any
 /// branch another worktree has checked out.
 fn doomed_branches(

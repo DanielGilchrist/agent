@@ -1,5 +1,5 @@
 use super::*;
-use agent_core::ports::{Backing, Unpushed};
+use agent_core::branches::{Backing, Unpushed};
 
 use crate::model::{BranchesAsk, Confirm, Proposal};
 
@@ -40,7 +40,7 @@ pub(super) fn alone(n: usize) -> Overlay {
 pub(super) fn beside_a_removal(n: usize) -> Overlay {
     let world = agent_core::testing::World::new();
     let cwd = Some(world.vcs.root.path().to_path_buf());
-    world.add_session("api", agent_core::ports::SessionStatus::Live { cwd });
+    world.add_session("api", agent_core::sessions::SessionStatus::Live { cwd });
     let removal = crate::fixtures::planned_removal(&world, "api").into();
     listed(&world, n, Some(removal))
 }

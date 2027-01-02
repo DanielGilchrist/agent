@@ -8,10 +8,9 @@ use agent_core::activity::{
     AgentId, CommandListing, Common, MainEvent, Reported, SubagentEvent, TranscriptRef,
 };
 use agent_core::names::{Prompt, SessionName};
-use agent_core::ports::{
-    Choice, Excerpt, HarnessError, Maker, Question, ReadTo, Summary, TranscriptStamp,
-};
+use agent_core::ports::{HarnessError, Maker};
 use agent_core::process::{output_within, quiet};
+use agent_core::transcript::{Choice, Excerpt, Question, ReadTo, Summary, TranscriptStamp};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};

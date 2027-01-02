@@ -7,14 +7,14 @@ use agent_core::activity::{
     About, Activity, AgentId, Common, Current, InConversation, InterruptSignal, Join, Launch,
     ListedCommand, Reported, Session, State, Subagent, Talk, Tool, ToolId, TranscriptRef,
 };
+use agent_core::branches::{Checkout, RepoWorktrees};
+use agent_core::changes::{Added, Change, Compared, Lines, TrackedState, WorktreeFacts};
 use agent_core::discover::{Observation, Searched, SearchedFolder, SeenFolder, assemble};
 use agent_core::model::{Head, OneOff, Worktree};
 use agent_core::names::{SessionName, Title};
 use agent_core::paths::{Layout, RepoRoot};
-use agent_core::ports::{
-    Added, CallSeen, CallsSeen, Change, Checkout, Compared, Identity, Lines, Place, Probe,
-    RepoWorktrees, SessionInfo, SessionStatus, TrackedState, TranscriptStamp, WorktreeFacts,
-};
+use agent_core::sessions::{Identity, Place, SessionInfo, SessionStatus};
+use agent_core::transcript::{CallSeen, CallsSeen, Probe, TranscriptStamp};
 
 use crate::model::{Company, Connection, Cursor, Mode, Model, Moment, Pane};
 use crate::update::{Effect, update};
@@ -108,7 +108,7 @@ fn connect_with(
         term,
         mode,
         opened: m.clock.mono(),
-        id: agent_core::ports::ClientId::new(1),
+        id: agent_core::sessions::ClientId::new(1),
         drag: None,
     });
 }
@@ -292,7 +292,7 @@ pub fn heard_output(
     m: &mut Model,
     agent: &str,
     task: &str,
-    result: Result<agent_core::ports::CommandOutput, crate::cause::Cause>,
+    result: Result<agent_core::transcript::CommandOutput, crate::cause::Cause>,
 ) {
     let ticket = m.ticket();
     let moment = m.clock;
@@ -776,7 +776,7 @@ pub fn planned_removal(
 
 pub fn branches_in<'a>(
     world: &agent_core::testing::World,
-    branches: impl IntoIterator<Item = (&'a str, agent_core::ports::Backing)>,
+    branches: impl IntoIterator<Item = (&'a str, agent_core::branches::Backing)>,
 ) -> agent_core::ops::BranchChoices {
     let found = branches.into_iter();
     let found =
@@ -812,10 +812,10 @@ pub fn planned_move(
 }
 
 /// The record of an agent with no repo that was never launched.
-pub fn unlaunched(world: &agent_core::testing::World) -> agent_core::ports::AgentRecord {
+pub fn unlaunched(world: &agent_core::testing::World) -> agent_core::record::AgentRecord {
     let harness = world.harness().id().clone();
     let task = "pull stats".parse().expect("a prompt");
-    agent_core::ports::AgentRecord::with_no_repo(harness, task)
+    agent_core::record::AgentRecord::with_no_repo(harness, task)
 }
 
 /// [`planned_move`] for the agent `record` is of.
@@ -824,7 +824,7 @@ pub fn planned_move_of(
     agent: &str,
     to: &str,
     status: fn(Option<std::path::PathBuf>) -> SessionStatus,
-    record: agent_core::ports::AgentRecord,
+    record: agent_core::record::AgentRecord,
 ) -> agent_core::ops::MovePlan {
     let folder = world.own_folder(agent);
     let mut records = world.store.records.lock().expect("lock");
@@ -1069,8 +1069,8 @@ pub fn pinned_main_checkouts() -> Model {
 }
 
 /// Merged from a branch that was then deleted.
-pub const MERGED: agent_core::ports::PullRequestState =
-    agent_core::ports::PullRequestState::Merged(agent_core::ports::HeadSince::Gone);
+pub const MERGED: agent_core::pulls::PullRequestState =
+    agent_core::pulls::PullRequestState::Merged(agent_core::pulls::HeadSince::Gone);
 
 /// An open pull request on `acme/api`.
 pub fn open_pull_request(
@@ -1078,12 +1078,12 @@ pub fn open_pull_request(
     branch: &str,
     cross_repository: bool,
     title: &str,
-) -> agent_core::ports::BranchPullRequest {
+) -> agent_core::pulls::BranchPullRequest {
     pull_request(
         number,
         branch,
         cross_repository,
-        agent_core::ports::PullRequestState::Open(agent_core::ports::Maturity::Ready),
+        agent_core::pulls::PullRequestState::Open(agent_core::pulls::Maturity::Ready),
         title,
     )
 }
@@ -1093,16 +1093,16 @@ pub fn pull_request(
     number: u64,
     branch: &str,
     cross_repository: bool,
-    state: agent_core::ports::PullRequestState,
+    state: agent_core::pulls::PullRequestState,
     title: &str,
-) -> agent_core::ports::BranchPullRequest {
-    agent_core::ports::BranchPullRequest {
+) -> agent_core::pulls::BranchPullRequest {
+    agent_core::pulls::BranchPullRequest {
         pr: agent_core::names::PullRequest {
             owner: "acme".into(),
             repo: "api".into(),
             number,
         },
-        head: agent_core::ports::PullRequestHead {
+        head: agent_core::pulls::PullRequestHead {
             branch: branch.parse().expect("parses"),
             cross_repository,
         },
@@ -1118,9 +1118,9 @@ pub fn pull_request(
 }
 
 /// An open pull request on `acme/api` onto `base`, titled by its number.
-pub fn stacked_pr(number: u64, branch: &str, base: &str) -> agent_core::ports::BranchPullRequest {
+pub fn stacked_pr(number: u64, branch: &str, base: &str) -> agent_core::pulls::BranchPullRequest {
     let title = format!("PR {number}");
-    agent_core::ports::BranchPullRequest {
+    agent_core::pulls::BranchPullRequest {
         base: Some(base.parse().expect("parses")),
         ..open_pull_request(number, branch, false, &title)
     }
@@ -1131,7 +1131,7 @@ pub fn stacked_pr(number: u64, branch: &str, base: &str) -> agent_core::ports::B
 pub fn list_pulls(
     m: &mut Model,
     root: &RepoRoot,
-    pulls: Vec<agent_core::ports::BranchPullRequest>,
+    pulls: Vec<agent_core::pulls::BranchPullRequest>,
 ) {
     let heads: Vec<_> = pulls.iter().map(|pr| pr.head.branch.clone()).collect();
     set_refs(
@@ -1150,11 +1150,11 @@ pub fn root(m: &Model) -> RepoRoot {
 
 pub fn check(
     name: &str,
-    state: agent_core::ports::CheckState,
+    state: agent_core::pulls::CheckState,
     url: Option<agent_core::names::WebLink>,
     summary: Option<&str>,
-) -> agent_core::ports::PullCheck {
-    agent_core::ports::PullCheck {
+) -> agent_core::pulls::PullCheck {
+    agent_core::pulls::PullCheck {
         name: name.into(),
         state,
         url,
@@ -1169,8 +1169,8 @@ pub fn thread(
     author: &str,
     body: &str,
     url: Option<agent_core::names::WebLink>,
-) -> agent_core::ports::ReviewThread {
-    agent_core::ports::ReviewThread {
+) -> agent_core::pulls::ReviewThread {
+    agent_core::pulls::ReviewThread {
         path: Some(path.into()),
         line: Some(line),
         author: author.into(),
@@ -1224,7 +1224,7 @@ pub fn read_refs(m: &mut Model) {
 pub fn set_refs(
     m: &mut Model,
     root: &agent_core::paths::RepoRoot,
-    refs: agent_core::ports::RepoRefs,
+    refs: agent_core::branches::RepoRefs,
 ) {
     let mut load = crate::model::RefsLoad::asked(m.snapshots);
     load.answered(Ok(refs));
@@ -1233,9 +1233,9 @@ pub fn set_refs(
 }
 
 /// The forge's answer about none of a repo's branches.
-pub fn unlisted(kind: agent_core::ports::Unlisted, why: &str) -> agent_core::ports::Heard {
-    agent_core::ports::Heard {
-        failed: Some(agent_core::ports::ListError {
+pub fn unlisted(kind: agent_core::pulls::Unlisted, why: &str) -> agent_core::pulls::Heard {
+    agent_core::pulls::Heard {
+        failed: Some(agent_core::pulls::ListError {
             kind,
             error: agent_core::process::CommandError::Parse {
                 command: "gh".into(),
@@ -1250,9 +1250,9 @@ pub fn unlisted(kind: agent_core::ports::Unlisted, why: &str) -> agent_core::por
 pub fn hear_pulls(
     m: &mut Model,
     root: &agent_core::paths::RepoRoot,
-    found: Vec<agent_core::ports::BranchPullRequest>,
+    found: Vec<agent_core::pulls::BranchPullRequest>,
 ) -> Vec<crate::update::Effect> {
-    let heard = agent_core::ports::Heard {
+    let heard = agent_core::pulls::Heard {
         about: m.pulls.asking(root),
         found,
         failed: None,
@@ -1266,7 +1266,7 @@ pub fn answer_pulls(
     m: &mut Model,
     root: &agent_core::paths::RepoRoot,
     branches: impl IntoIterator<Item = agent_core::names::BranchName>,
-    found: Vec<agent_core::ports::BranchPullRequest>,
+    found: Vec<agent_core::pulls::BranchPullRequest>,
 ) -> Vec<crate::update::Effect> {
     let ask = crate::switcher::PullAsk {
         repo: root.clone(),
@@ -1280,7 +1280,7 @@ pub fn answer_pulls(
 pub fn read_checks(
     m: &mut Model,
     pr: &agent_core::names::PullRequest,
-    found: agent_core::ports::PullChecks,
+    found: agent_core::pulls::PullChecks,
 ) {
     let (_, listed) = m.pulls.find(pr).expect("listed");
     let ask = crate::model::ListedAs::of(listed);
@@ -1303,9 +1303,9 @@ pub fn read_range(
 pub fn range_files(
     used: agent_core::revision::DiffRange,
     files: Vec<Change>,
-) -> agent_core::ports::RangeFiles {
+) -> agent_core::changes::RangeFiles {
     let read = agent_core::revision::ReadRange::found(used);
-    agent_core::ports::RangeFiles { read, files }
+    agent_core::changes::RangeFiles { read, files }
 }
 
 /// `files` as the answer to an ask for `range`.
@@ -1313,7 +1313,7 @@ pub fn read_range_as(
     m: &mut Model,
     agent: &SessionName,
     range: agent_core::revision::DiffRange,
-    files: agent_core::ports::RangeFiles,
+    files: agent_core::changes::RangeFiles,
 ) {
     let (repo, _) = m.snapshot().and_then(|s| s.entry(agent)).expect("listed");
     let tips = m.tips(repo.key().root().expect("a repo"), &range);
@@ -1337,7 +1337,7 @@ pub fn read_commits(m: &mut Model, commits: Vec<agent_core::revision::Commit>) {
 }
 
 pub fn log(commits: Vec<agent_core::revision::Commit>) -> crate::document::Doc {
-    crate::document::Doc::Branch(agent_core::ports::BranchLog {
+    crate::document::Doc::Branch(agent_core::changes::BranchLog {
         base: None,
         commits,
         uncommitted: Vec::new(),
@@ -1366,9 +1366,9 @@ pub fn origin_main() -> agent_core::revision::BranchBase {
 }
 
 /// A repo's refs with local `branches`, and `origin/main` as its default.
-pub fn refs<'a>(branches: impl IntoIterator<Item = &'a str>) -> agent_core::ports::RepoRefs {
+pub fn refs<'a>(branches: impl IntoIterator<Item = &'a str>) -> agent_core::branches::RepoRefs {
     let main = agent_core::testing::remote_branch("main", "a1");
-    let branches = agent_core::ports::Branches {
+    let branches = agent_core::branches::Branches {
         local: branches
             .into_iter()
             .map(|name| agent_core::testing::local_branch(name, "a1"))
@@ -1376,5 +1376,5 @@ pub fn refs<'a>(branches: impl IntoIterator<Item = &'a str>) -> agent_core::port
         on_origin: vec![main.clone()],
         ..Default::default()
     };
-    agent_core::ports::RepoRefs::new(branches, Some(main.name()))
+    agent_core::branches::RepoRefs::new(branches, Some(main.name()))
 }

@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::names::Title;
-use crate::ports::UsersWords;
 use crate::predecessor::Predecessor;
+use crate::record::UsersWords;
 
 const OLD: &str = "stats";
 const TASK: &str = "pull stats\n\nThe agent it continues from:\nand rank them";

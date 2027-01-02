@@ -5,11 +5,13 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use agent_core::branches::LocalBranch;
 use agent_core::model::Removable;
 use agent_core::names::BranchName;
 use agent_core::ops::{self, Deletes, Doom, Error, Hazard, RemovalPlan, Removed, Services};
 use agent_core::paths::{AgentWorktree, Layout, RepoRoot};
-use agent_core::ports::{Attachment, LocalBranch, Vcs};
+use agent_core::ports::{Refs, Worktrees};
+use agent_core::sessions::Attachment;
 use agent_core::several::Several;
 use agent_core::testing::World;
 use agent_git::Git;

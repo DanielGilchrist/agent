@@ -547,6 +547,56 @@ impl FromStr for Checkout {
     }
 }
 
+/// Names a harness in the registry and in agent records.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct HarnessId(String);
+
+impl FromStr for HarnessId {
+    type Err = InvalidHarnessId;
+
+    fn from_str(s: &str) -> Result<Self, InvalidHarnessId> {
+        let valid = !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if valid {
+            Ok(Self(s.into()))
+        } else {
+            Err(InvalidHarnessId(s.into()))
+        }
+    }
+}
+
+impl TryFrom<String> for HarnessId {
+    type Error = InvalidHarnessId;
+
+    fn try_from(s: String) -> Result<Self, InvalidHarnessId> {
+        s.parse()
+    }
+}
+
+impl HarnessId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<HarnessId> for String {
+    fn from(id: HarnessId) -> String {
+        id.0
+    }
+}
+
+impl fmt::Display for HarnessId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("'{0}' is not a harness id (lowercase letters, digits and '-')")]
+pub struct InvalidHarnessId(String);
+
 #[cfg(test)]
 mod tests {
     use super::*;

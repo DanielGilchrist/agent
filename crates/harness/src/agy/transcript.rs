@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use agent_core::activity::ToolId;
-use agent_core::ports::{
+use agent_core::transcript::{
     ActivityDetail, ActivityMark, Call, CallState, ConversationHistory, Log, TranscriptSpeaker,
 };
 use serde_json::Value;

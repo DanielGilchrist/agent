@@ -1,9 +1,9 @@
 //! `agent repo --harness`: the repo's own session runs another harness.
 
 use agent_core::handoff::SwitchMode;
+use agent_core::names::HarnessId;
 use agent_core::ops::{self, Launch, Services, SwitchApproval, SwitchTo};
 use agent_core::paths::RepoRoot;
-use agent_core::ports::HarnessId;
 use anyhow::Result;
 
 use crate::restart::{Interrupting, OnStops, Terminal, confirm_stops};
@@ -44,7 +44,9 @@ pub fn repo(
 mod tests {
     use agent_core::activity::{Input, MainEvent, Reported};
     use agent_core::names::SessionName;
-    use agent_core::ports::{AgentRecord, SessionStatus, Store};
+    use agent_core::ports::Store;
+    use agent_core::record::AgentRecord;
+    use agent_core::sessions::SessionStatus;
     use agent_core::testing::World;
 
     use super::*;

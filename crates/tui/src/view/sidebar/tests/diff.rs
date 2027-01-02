@@ -123,7 +123,7 @@ fn a_commits_lines_are_not_edited_and_comments_name_the_commit(m: &mut Model) {
 #[test]
 fn enter_on_a_commit_in_the_branch_opens_its_files_and_escape_goes_back() {
     use crate::document::{Doc, FolderDocs, FolderFile, Hover, Key};
-    use agent_core::ports::{BranchLog, Change, FileDiff, FileState, Lines, TrackedState};
+    use agent_core::changes::{BranchLog, Change, FileDiff, FileState, Lines, TrackedState};
     use crossterm::event::KeyCode;
     let mut m = fleet(10);
     m.set_cursor(Cursor::Entry(name("obs-layout-4")));
@@ -138,7 +138,7 @@ fn enter_on_a_commit_in_the_branch_opens_its_files_and_escape_goes_back() {
                 commit("abc1234", "Fix the rounding"),
                 commit("def5678", "Add tests"),
             ],
-            uncommitted: vec![agent_core::ports::Uncommitted {
+            uncommitted: vec![agent_core::changes::Uncommitted {
                 path: "src/a.rs".into(),
                 state: FileState::Unstaged(Edit::Modified),
             }],

@@ -1,6 +1,6 @@
 use super::*;
 use agent_core::activity::{Current, InterruptSignal, Talk};
-use agent_core::ports::{Probe, TranscriptStamp};
+use agent_core::transcript::{Probe, TranscriptStamp};
 
 const WORKER: &str = "auth-refresh-2";
 

@@ -1,6 +1,7 @@
 use agent_core::activity::{Activity, Join, Launched, Lineage, Run};
-use agent_core::ports::{CallState, LogEntry, Store};
+use agent_core::ports::Store;
 use agent_core::testing::{MemStore, last_in, never_launched, unrecorded};
+use agent_core::transcript::{CallState, LogEntry};
 
 use super::*;
 
@@ -994,7 +995,7 @@ mod background_sessions {
     fn a_prompt_is_seen_only_once_a_conversation_of_the_agents_own_is_written_to() {
         let project = Project::new();
         let pending =
-            agent_core::ports::AgentRecord::new(claude_id(), Some("go".parse().expect("parses")));
+            agent_core::record::AgentRecord::new(claude_id(), Some("go".parse().expect("parses")));
         let pending = pending.pending().expect("a prompt");
         let seen = |own: &OwnConversation| {
             project
@@ -1901,7 +1902,7 @@ fn the_activity_is_read_from_the_agents_own_transcript_and_no_other() {
 
 mod command_output {
     use super::*;
-    use agent_core::ports::Cut;
+    use agent_core::transcript::Cut;
 
     struct Setup {
         _home: tempfile::TempDir,
@@ -2013,7 +2014,7 @@ mod command_output {
 
 mod command_output_layout {
     use super::*;
-    use agent_core::ports::Cut;
+    use agent_core::transcript::Cut;
     use std::os::unix::fs::symlink;
 
     /// A conversation as Claude Code lays it out: the transcript the hooks
@@ -2543,7 +2544,7 @@ mod titles {
 mod probing {
     use super::*;
     use crate::fixtures::{call_started, result_of, said, stopped, typed, user, write};
-    use agent_core::ports::CallSeen;
+    use agent_core::transcript::CallSeen;
 
     const BEFORE: &str = "2026-11-08T10:00:00.000Z";
     const MARKER: &str = "2026-11-08T10:00:05.000Z";
