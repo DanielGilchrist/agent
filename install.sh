@@ -28,8 +28,7 @@ fi
 if [ -n "$commit" ]; then
   export AGENT_BUILD_COMMIT="$commit"
 fi
-ZIG="$(./zig.sh)"
-export ZIG
+./ghostty.sh
 cargo build --release --locked --package agent
 
 bin="$HOME/.local/bin"

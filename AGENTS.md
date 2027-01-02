@@ -7,7 +7,7 @@ Type-driven design comes first. Every invariant the code relies on lives in a ty
 ## Definition of done
 
 ```sh
-export ZIG="$(./zig.sh)"   # builds Ghostty's terminal
+./ghostty.sh   # downloads the library Cargo links, unless it is there
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
