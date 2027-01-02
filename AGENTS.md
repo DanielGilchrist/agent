@@ -7,6 +7,7 @@ Type-driven design comes first. Every invariant the code relies on lives in a ty
 ## Definition of done
 
 ```sh
+./ghostty.sh   # downloads the library Cargo links, unless it is there
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -170,6 +171,9 @@ The TUI:
 
 The session host:
 
+- Only `term` and `session` use `libghostty-vt`, and no other crate names anything of it. `vt100` is for tests, as a terminal that isn't Ghostty.
+- What a host's screen shows and was told is asked of Ghostty's terminal, and a cursor or keyboard stack it can't be asked for is read from a copy. The `Ledger` is what a client has to undo on the terminal it drew on. The host asks it only for the order modes were changed in, since of the mouse modes the last change counts, and for the levels of `modifyOtherKeys` Ghostty doesn't track.
+- After a replay, and after more output, the terminal that got it and one that saw everything are in the same state. What a replay leaves out is listed at `state` in `screen.rs`.
 - A host runs only while it holds the lock on its record exclusively, and reads a connection only after `PeerPolicy::admit`.
 - At most one client owns a session, and only the owner types and sizes it. `Seating` is the only thing that changes who does.
 - Nothing in the program's output controls the host. Clients are shown only what `egress` forwarded.

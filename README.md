@@ -56,6 +56,8 @@ Install Rust with [`rustup`](https://rustup.rs/), which picks up the right versi
 ```
 It installs to `~/.local/bin/agent`, or pass `--as intern` to call it `intern`, for example.
 
+The first build downloads [Ghostty's terminal library](https://lib.ghostty.org/vt/). On Linux that needs `unzip` and `zstd`.
+
 To update, run `git pull` and the same command again. `agent update` only replaces a source build if you pass `--stable` or `--nightly`.
 
 ### Uninstalling

@@ -3,7 +3,7 @@ use std::num::NonZeroU16;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
-use crate::{KittyFlags, Modes, MouseReporting};
+use crate::{EnterKey, Modes, MouseReporting};
 
 /// A 1-based cell inside a terminal area, as mouse protocols report it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +118,7 @@ pub fn encode_key(key: KeyEvent, modes: Modes) -> Vec<u8> {
             control_byte(c).map_or_else(|| c.to_string().into_bytes(), |b| vec![b])
         }
         KeyCode::Char(c) => c.to_string().into_bytes(),
-        KeyCode::Enter if param > 1 && KittyFlags::disambiguates(modes.keyboard_flags) => {
+        KeyCode::Enter if param > 1 && modes.enter == EnterKey::Disambiguated => {
             return format!("\x1b[13;{param}u").into_bytes();
         }
         KeyCode::Enter if mods.contains(KeyModifiers::SHIFT) => b"\x1b\r".to_vec(),
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn a_modified_enter_is_a_csi_u_once_the_program_asked_for_kitty_keys() {
         let asked = Modes {
-            keyboard_flags: 1,
+            enter: EnterKey::Disambiguated,
             ..Modes::default()
         };
         let enter = |mods| encode_key(key(KeyCode::Enter, mods), asked);

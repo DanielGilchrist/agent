@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::sync::{Mutex, PoisonError, TryLockError};
 
-use crate::ledger::{ALTERNATE_SCREEN_MODES, Ledger};
+use crate::ledger::{ALTERNATE_SCREEN_MODES, Grid, Ledger};
 
 /// What undoes everything `ledger` saw a program turn on, so a terminal that
 /// showed it is left as it was found: keyboard modes popped, mouse, paste
@@ -9,9 +9,7 @@ use crate::ledger::{ALTERNATE_SCREEN_MODES, Ledger};
 /// left, then drawing attributes reset and the cursor shown.
 fn restoration(ledger: &Ledger) -> Vec<u8> {
     let mut out = Vec::new();
-    if !ledger.kitty_stack().is_empty() {
-        out.extend(format!("\x1b[<{}u", ledger.kitty_stack().len()).bytes());
-    }
+    out.extend(popped(ledger.kitty_stack(ledger.showing())));
     if ledger.modify_other_keys().is_some() {
         out.extend(b"\x1b[>4m");
     }
@@ -20,7 +18,6 @@ fn restoration(ledger: &Ledger) -> Vec<u8> {
     }
     for mode in ledger
         .modes()
-        .iter()
         .filter(|mode| !ALTERNATE_SCREEN_MODES.contains(mode))
     {
         let direction = if mode.starts_on() { 'h' } else { 'l' };
@@ -30,12 +27,22 @@ fn restoration(ledger: &Ledger) -> Vec<u8> {
         out.extend(b"\x1b[r");
     }
     for mode in ALTERNATE_SCREEN_MODES.iter().rev() {
-        if ledger.modes().contains(mode) {
+        if ledger.modes().any(|set| set == *mode) {
             out.extend(format!("\x1b[?{}l", mode.number()).bytes());
         }
     }
+    if ledger.showing() == Grid::Alternate {
+        out.extend(popped(ledger.kitty_stack(Grid::Main)));
+    }
     out.extend(b"\x1b[0m\x1b[?25h");
     out
+}
+
+fn popped(stack: &[u32]) -> Vec<u8> {
+    if stack.is_empty() {
+        return Vec::new();
+    }
+    format!("\x1b[<{}u", stack.len()).into_bytes()
 }
 
 struct State {
@@ -112,7 +119,15 @@ mod tests {
         );
         assert_eq!(
             restored,
-            "\x1b[<2u\x1b[>4m\x1b>\x1b[?25h\x1b[?1000l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[r\x1b[?1049l\x1b[0m\x1b[?25h"
+            "\x1b[<2u\x1b[>4m\x1b>\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?25h\x1b[r\x1b[?1049l\x1b[0m\x1b[?25h"
+        );
+    }
+
+    #[test]
+    fn keys_pushed_on_the_main_screen_are_popped_once_the_alternate_one_is_left() {
+        assert_eq!(
+            restoring(b"\x1b[>1u\x1b[?1049h\x1b[>5u\x1b[>7u"),
+            "\x1b[<2u\x1b[?1049l\x1b[<1u\x1b[0m\x1b[?25h"
         );
     }
 

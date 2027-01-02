@@ -32,6 +32,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           brew install fish
+          ./ghostty.sh
           cargo test --workspace --locked --no-fail-fast
         env:
           AGENT_TEST_SHELLS: 1

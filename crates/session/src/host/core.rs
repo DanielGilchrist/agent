@@ -20,7 +20,7 @@ use super::door::{Door, Update, Waiting};
 use super::leftovers::Sweeper;
 use super::message::{Delivery, Held, Joining, Message, Outbox, Outgoing, Pending, output_frames};
 use crate::egress::{Egress, Filtered, Policy, Recipient, Tally};
-use crate::screen::Screen;
+use crate::screen::{Screen, ScreenError};
 use crate::seating::{Change, Demotion, Seating};
 
 /// The longest a refusal tally waits before it is logged, so a program that
@@ -327,6 +327,7 @@ impl Core {
             None => self.colours,
         };
         let replies = self.screen.feed(&owner, &asked, colours);
+        let replies = self.read(replies);
         if !replies.is_empty() {
             self.reply_to_program(replies);
         }
@@ -353,10 +354,15 @@ impl Core {
     }
 
     fn update(&self) -> Update {
-        if self.screen.synchronized() {
-            Update::Drawing
-        } else {
-            Update::Finished
+        match self.screen.synchronized() {
+            Ok(true) => Update::Drawing,
+            Ok(false) => Update::Finished,
+            Err(e) => {
+                self.shared
+                    .log
+                    .warn(format_args!("reading the screen: {e}"));
+                Update::Finished
+            }
         }
     }
 
@@ -368,6 +374,34 @@ impl Core {
             return;
         };
         self.program_input(replies, held);
+    }
+
+    /// Nothing when the screen couldn't be read. A client still gets what the
+    /// program prints next.
+    fn read(&self, read: Result<Vec<u8>, ScreenError>) -> Vec<u8> {
+        read.unwrap_or_else(|e| {
+            self.shared
+                .log
+                .warn(format_args!("reading the screen: {e}"));
+            Vec::new()
+        })
+    }
+
+    fn cleaned(
+        &mut self,
+        read: Result<Vec<u8>, ScreenError>,
+        to: Recipient,
+        now: Instant,
+    ) -> Vec<u8> {
+        let bytes = self.read(read);
+        let cleaned = self.egress.clean(&bytes, to);
+        self.note_refusals(cleaned.refused, now);
+        cleaned.bytes
+    }
+
+    fn replay(&mut self, to: Recipient, now: Instant) -> Vec<Arc<[u8]>> {
+        let replay = self.screen.replay();
+        output_frames(&self.cleaned(replay, to, now))
     }
 
     fn note_refusals(&mut self, refused: Tally, now: Instant) {
@@ -457,11 +491,7 @@ impl Core {
             standing: arrival.standing,
             you: client,
         };
-        let replay = Recipient::of(arrival.standing).map(|recipient| {
-            let replay = self.egress.clean(&self.screen.replay(), recipient);
-            self.note_refusals(replay.refused, now);
-            output_frames(&replay.bytes)
-        });
+        let replay = Recipient::of(arrival.standing).map(|to| self.replay(to, now));
         let ended = match self.life {
             Life::Ended { status, .. } => Some(status),
             Life::Running { .. } | Life::Reaped { .. } => None,
@@ -557,11 +587,8 @@ impl Core {
             );
             return;
         };
-        let dump = self
-            .egress
-            .clean(&self.screen.dump(scrollback, style), Recipient::Watcher);
-        self.note_refusals(dump.refused, now);
-        let bytes: Arc<[u8]> = dump.bytes.into();
+        let dump = self.screen.dump(scrollback, style);
+        let bytes: Arc<[u8]> = self.cleaned(dump, Recipient::Watcher, now).into();
         let Some(attached) = self.seating.attached(client) else {
             return;
         };
@@ -591,16 +618,13 @@ impl Core {
     /// preview drew nothing while it watched, and the program repaints only
     /// when the size changes.
     fn repaint(&mut self, client: ClientRef, now: Instant) {
-        let replay = self.egress.clean(&self.screen.replay(), Recipient::Owner);
-        self.note_refusals(replay.refused, now);
+        let replay = self.replay(Recipient::Owner, now);
         let Some(attached) = self.seating.attached(client) else {
             return;
         };
         let mut delivery = attached.outbox.send(&HostFrame::Resync);
         if delivery == Delivery::Queued {
-            delivery = attached
-                .outbox
-                .deliver_replay(&output_frames(&replay.bytes));
+            delivery = attached.outbox.deliver_replay(&replay);
         }
         if delivery != Delivery::Queued {
             self.drop_failed(client, delivery);
@@ -798,7 +822,11 @@ impl Core {
             self.shared.log.warn(format_args!("resizing the pty: {e}"));
             return;
         }
-        self.screen.resize(size);
+        if let Err(e) = self.screen.resize(size) {
+            self.shared
+                .log
+                .warn(format_args!("resizing the screen: {e}"));
+        }
         self.size = size;
     }
 }

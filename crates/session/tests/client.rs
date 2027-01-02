@@ -636,10 +636,10 @@ fn a_preview_that_attaches_after_the_program_asked_for_kitty_keys_types_ctrl_ent
     };
     let mut pane = Running::start(&host.socket, preview, None);
     assert!(pane.shows("up"));
-    let mut emulator = agent_term::Vt100::new(size(24, 80));
+    let mut emulator = agent_term::Ghostty::new(size(24, 80));
     agent_term::Emulator::feed(&mut emulator, &pane.screen.bytes());
     let modes = agent_term::Emulator::modes(&emulator);
-    assert_eq!(modes.keyboard_flags, 5);
+    assert_eq!(modes.enter, agent_term::EnterKey::Disambiguated);
     let ctrl_enter = crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Enter,
         crossterm::event::KeyModifiers::CONTROL,

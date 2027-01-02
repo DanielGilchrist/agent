@@ -1710,7 +1710,7 @@ fn run_tui(
         home: paths::home().ok(),
         start_dir: cwd()?,
         harness,
-        emulator: agent_term::vt100,
+        emulator: agent_term::ghostty,
         editor,
         backend: Arc::new(backend),
         colours: probe.colours,

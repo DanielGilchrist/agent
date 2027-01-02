@@ -10,6 +10,7 @@ agent-host.workspace = true
 agent-places.workspace = true
 agent-term.workspace = true
 crossterm.workspace = true
+libghostty-vt.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "process", "resource", "signal", "socket", "user"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -17,15 +18,16 @@ signal-hook.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
-vt100.workspace = true
+vt100 = { workspace = true, optional = true }
 vte.workspace = true
 
 [features]
-testing = []
+testing = ["dep:vt100"]
 
 [dev-dependencies]
 agent-session = { workspace = true, features = ["testing"] }
 portable-pty.workspace = true
+vt100.workspace = true
 
 [lints]
 workspace = true

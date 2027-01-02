@@ -1,0 +1,6 @@
+# ghostty.sh puts the library here. The version is the one the libghostty-vt
+# revision in Cargo.toml has bindings for. Cargo keeps what it linked until this
+# path changes, so a different download of the same version needs a suffix, as in
+# ghostty-vt-1.1.0-2.
+[env]
+GHOSTTY_DIR = { value = "target/ghostty-vt-1.1.0", relative = true, force = true }

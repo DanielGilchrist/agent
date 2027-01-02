@@ -1,113 +1,107 @@
-use std::collections::BTreeSet;
-
 use vte::{Params, Parser, Perform};
 
 use crate::egress::Mode;
 
-/// The private modes that switch to the alternate screen, as `vt100` sees
-/// them. `?1047` is not one of them, since `vt100` ignores it.
-pub const ALTERNATE_SCREEN_MODES: [Mode; 2] = [Mode::AlternateScreenLegacy, Mode::AlternateScreen];
+/// The private modes that switch to the alternate screen.
+pub const ALTERNATE_SCREEN_MODES: [Mode; 3] = [
+    Mode::AlternateScreenLegacy,
+    Mode::AlternateScreenClear,
+    Mode::AlternateScreen,
+];
 
 const KITTY_STACK_LIMIT: usize = 16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CursorSave {
-    /// `CSI s`.
-    Csi,
-    /// `ESC 7`.
-    Dec,
+/// Which of a terminal's two screens is showing. Each has its own stack of
+/// kitty keyboard flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Grid {
+    #[default]
+    Main,
+    Alternate,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Switch {
-    Enter,
-    Leave,
+#[derive(Debug, Default)]
+struct KittyStacks {
+    main: Vec<u32>,
+    alternate: Vec<u32>,
 }
 
-/// What the byte just stepped did that the screen has to act on at that very
-/// byte, not at the end of the chunk it arrived in. The ledger doesn't know
-/// which screen `vt100` is showing, so it only says that something that may
-/// change it, or that depends on it, happened. The screen looks at `vt100`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    /// The final byte of a sequence that sets or resets an alternate screen mode.
-    Switched(Switch),
-    /// `DECSTBM` as written, with 0 for a missing number.
-    Region {
-        top: u16,
-        bottom: u16,
-    },
-    Saved(CursorSave),
-    /// `CSI u`, which `vt100` ignores.
-    RestoredCsi,
-    /// A full or soft reset.
-    Reset,
+impl KittyStacks {
+    fn of(&self, grid: Grid) -> &Vec<u32> {
+        match grid {
+            Grid::Main => &self.main,
+            Grid::Alternate => &self.alternate,
+        }
+    }
+
+    fn of_mut(&mut self, grid: Grid) -> &mut Vec<u32> {
+        match grid {
+            Grid::Main => &mut self.main,
+            Grid::Alternate => &mut self.alternate,
+        }
+    }
 }
 
-/// What a byte stream has set that `vt100` doesn't serialise: private modes
-/// that differ from a terminal's defaults,
-/// the kitty keyboard stack, `modifyOtherKeys` and the title. It reads the
-/// stream the egress parser forwarded, so every sequence in it is whole and
-/// one the host lists.
-/// The host replays it to a new client, and a client undoes it on exit.
+/// What a byte stream has set that a terminal has to be told to undo. It
+/// reads the stream the egress parser forwarded, so every sequence in it is
+/// whole and one the host lists. A soft reset undoes some of it, and which
+/// depends on the terminal, so nothing is forgotten for one. A client undoes it on exit. The host asks it only what Ghostty can't say.
 pub struct Ledger {
     parser: Parser,
     state: State,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ModeChange {
+    mode: Mode,
+    on: bool,
+}
+
 #[derive(Debug)]
 struct State {
-    modes: BTreeSet<Mode>,
-    kitty: Vec<u32>,
+    changes: Vec<ModeChange>,
+    showing: Grid,
+    kitty: KittyStacks,
     modify_other_keys: Option<u16>,
     application_keypad: bool,
     margins: bool,
-    title: Option<Vec<u8>>,
-    event: Option<Event>,
 }
 
 impl State {
     fn new() -> Self {
         Self {
-            modes: BTreeSet::new(),
-            kitty: Vec::new(),
+            changes: Vec::new(),
+            showing: Grid::default(),
+            kitty: KittyStacks::default(),
             modify_other_keys: None,
             application_keypad: false,
             margins: false,
-            title: None,
-            event: None,
         }
     }
 
     fn set_mode(&mut self, mode: Mode, on: bool) {
-        if on == mode.starts_on() {
-            self.modes.remove(&mode);
-        } else {
-            self.modes.insert(mode);
-        }
+        self.changes.retain(|change| change.mode != mode);
+        self.changes.push(ModeChange { mode, on });
         if ALTERNATE_SCREEN_MODES.contains(&mode) {
-            self.event = Some(Event::Switched(if on {
-                Switch::Enter
-            } else {
-                Switch::Leave
-            }));
+            self.showing = if on { Grid::Alternate } else { Grid::Main };
         }
     }
 
     fn push_kitty(&mut self, flags: u32) {
-        if self.kitty.len() == KITTY_STACK_LIMIT {
-            self.kitty.remove(0);
+        let stack = self.kitty.of_mut(self.showing);
+        if stack.len() == KITTY_STACK_LIMIT {
+            stack.remove(0);
         }
-        self.kitty.push(flags);
+        stack.push(flags);
     }
 
     fn pop_kitty(&mut self, count: usize) {
-        let kept = self.kitty.len().saturating_sub(count);
-        self.kitty.truncate(kept);
+        let stack = self.kitty.of_mut(self.showing);
+        stack.truncate(stack.len().saturating_sub(count));
     }
 
     fn set_kitty(&mut self, flags: u32, how: u16) {
-        let Some(top) = self.kitty.last_mut() else {
+        let Some(top) = self.kitty.of_mut(self.showing).last_mut() else {
             self.push_kitty(flags);
             return;
         };
@@ -117,12 +111,6 @@ impl State {
             _ => flags,
         };
     }
-}
-
-/// `CSI s` and `CSI u` take no parameter. With two they are other
-/// sequences, and with one they are not the cursor's.
-fn bare(params: &Params) -> bool {
-    params.len() <= 1 && first(params).unwrap_or(0) == 0
 }
 
 fn first(params: &Params) -> Option<u16> {
@@ -154,8 +142,6 @@ impl Perform for State {
                     }
                 }
             }
-            ([], 's') if bare(params) => self.event = Some(Event::Saved(CursorSave::Csi)),
-            ([], 'u') if bare(params) => self.event = Some(Event::RestoredCsi),
             ([b'>'], 'u') => self.push_kitty(u32::from(first(params).unwrap_or(0))),
             ([b'<'], 'u') => self.pop_kitty(usize::from(number(1))),
             ([b'='], 'u') => self.set_kitty(
@@ -169,12 +155,6 @@ impl Perform for State {
             ([], 'r') => {
                 let (top, bottom) = (first(params).unwrap_or(0), second(params).unwrap_or(0));
                 self.margins = top > 1 || bottom != 0;
-                self.event = Some(Event::Region { top, bottom });
-            }
-            ([b'!'], 'p') => {
-                self.modes.clear();
-                self.margins = false;
-                self.event = Some(Event::Reset);
             }
             _ => {}
         }
@@ -185,20 +165,10 @@ impl Perform for State {
             return;
         }
         match byte {
-            b'7' => self.event = Some(Event::Saved(CursorSave::Dec)),
             b'=' => self.application_keypad = true,
             b'>' => self.application_keypad = false,
-            b'c' => {
-                *self = Self::new();
-                self.event = Some(Event::Reset);
-            }
+            b'c' => *self = Self::new(),
             _ => {}
-        }
-    }
-
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if let [b"0" | b"2", title @ ..] = params {
-            self.title = Some(title.join(&b';'));
         }
     }
 }
@@ -211,26 +181,24 @@ impl Ledger {
         }
     }
 
-    /// Takes one byte and says what it did that can't wait for the end of
-    /// the chunk it came in.
-    pub fn step(&mut self, byte: u8) -> Option<Event> {
-        self.parser.advance(&mut self.state, &[byte]);
-        self.state.event.take()
-    }
-
     pub fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.state, bytes);
-        self.state.event = None;
     }
 
     /// The private modes that are not as a terminal starts: the ones set that
     /// start off and the ones reset that start on ([`Mode::starts_on`]).
-    pub fn modes(&self) -> &BTreeSet<Mode> {
-        &self.state.modes
+    pub fn modes(&self) -> impl Iterator<Item = Mode> {
+        self.state
+            .changes
+            .iter()
+            .filter(|change| change.on != change.mode.starts_on())
+            .map(|change| change.mode)
     }
 
-    pub fn synchronized(&self) -> bool {
-        self.state.modes.contains(&Mode::SynchronizedOutput)
+    /// Every private mode the program set or reset, the one it did so to last
+    /// at the end.
+    pub fn changed_modes(&self) -> impl Iterator<Item = Mode> {
+        self.state.changes.iter().map(|change| change.mode)
     }
 
     /// Whether a scroll region other than the whole screen was set.
@@ -238,9 +206,14 @@ impl Ledger {
         self.state.margins
     }
 
-    /// The kitty keyboard flags pushed and not yet popped, oldest first.
-    pub fn kitty_stack(&self) -> &[u32] {
-        &self.state.kitty
+    pub fn showing(&self) -> Grid {
+        self.state.showing
+    }
+
+    /// The kitty keyboard flags pushed on `grid` and not yet popped, oldest
+    /// first.
+    pub fn kitty_stack(&self, grid: Grid) -> &[u32] {
+        self.state.kitty.of(grid)
     }
 
     pub fn modify_other_keys(&self) -> Option<u16> {
@@ -249,10 +222,6 @@ impl Ledger {
 
     pub fn application_keypad(&self) -> bool {
         self.state.application_keypad
-    }
-
-    pub fn title(&self) -> Option<&[u8]> {
-        self.state.title.as_deref()
     }
 }
 
@@ -270,57 +239,39 @@ mod tests {
     fn modes_are_the_ones_set_and_not_reset() {
         let ledger = fed(b"\x1b[?1004h\x1b[?1000;1006h\x1b[?1000l\x1b[?2004h");
         assert_eq!(
-            ledger.modes().iter().copied().collect::<Vec<_>>(),
+            ledger.modes().collect::<Vec<_>>(),
             [Mode::FocusReports, Mode::MouseSgr, Mode::BracketedPaste]
         );
     }
 
-    fn events(bytes: &[u8]) -> Vec<Event> {
-        let mut ledger = Ledger::new();
-        bytes.iter().filter_map(|byte| ledger.step(*byte)).collect()
-    }
-
     #[test]
-    fn setting_or_resetting_an_alternate_screen_mode_is_reported_at_its_final_byte() {
-        assert_eq!(
-            events(b"a\x1b[?1049h\x1b[?47l\x1b[?1047h"),
-            [
-                Event::Switched(Switch::Enter),
-                Event::Switched(Switch::Leave)
-            ]
-        );
-        let mut ledger = Ledger::new();
-        let at = b"ab\x1b[?1049hc"
-            .iter()
-            .position(|byte| ledger.step(*byte).is_some());
-        assert_eq!(at, Some(9));
-    }
-
-    #[test]
-    fn a_scroll_region_is_reported_as_written_and_noted_when_it_isnt_the_whole_screen() {
-        assert_eq!(
-            events(b"\x1b[3;20r\x1b[r\x1b[5r"),
-            [
-                Event::Region { top: 3, bottom: 20 },
-                Event::Region { top: 0, bottom: 0 },
-                Event::Region { top: 5, bottom: 0 }
-            ]
-        );
+    fn a_scroll_region_is_noted_when_it_isnt_the_whole_screen() {
         assert!(fed(b"\x1b[3;20r").margins_set());
         assert!(!fed(b"\x1b[3;20r\x1b[r").margins_set());
     }
 
     #[test]
     fn the_kitty_stack_pushes_pops_and_changes_its_top() {
-        assert_eq!(fed(b"\x1b[>1u\x1b[>5u").kitty_stack(), [1, 5]);
-        assert_eq!(fed(b"\x1b[>1u\x1b[>5u\x1b[<u").kitty_stack(), [1]);
+        assert_eq!(fed(b"\x1b[>1u\x1b[>5u").kitty_stack(Grid::Main), [1, 5]);
+        assert_eq!(fed(b"\x1b[>1u\x1b[>5u\x1b[<u").kitty_stack(Grid::Main), [1]);
         assert_eq!(
-            fed(b"\x1b[>1u\x1b[>5u\x1b[<9u").kitty_stack(),
+            fed(b"\x1b[>1u\x1b[>5u\x1b[<9u").kitty_stack(Grid::Main),
             Vec::<u32>::new()
         );
-        assert_eq!(fed(b"\x1b[>1u\x1b[=4;2u").kitty_stack(), [5]);
-        assert_eq!(fed(b"\x1b[>5u\x1b[=4;3u").kitty_stack(), [1]);
-        assert_eq!(fed(b"\x1b[>1u\x1b[=8u").kitty_stack(), [8]);
+        assert_eq!(fed(b"\x1b[>1u\x1b[=4;2u").kitty_stack(Grid::Main), [5]);
+        assert_eq!(fed(b"\x1b[>5u\x1b[=4;3u").kitty_stack(Grid::Main), [1]);
+        assert_eq!(fed(b"\x1b[>1u\x1b[=8u").kitty_stack(Grid::Main), [8]);
+    }
+
+    #[test]
+    fn each_screen_has_its_own_kitty_stack() {
+        let inside = fed(b"\x1b[>1u\x1b[?1049h\x1b[>5u\x1b[>7u");
+        assert_eq!(inside.showing(), Grid::Alternate);
+        assert_eq!(inside.kitty_stack(Grid::Main), [1]);
+        assert_eq!(inside.kitty_stack(Grid::Alternate), [5, 7]);
+        let left = fed(b"\x1b[>1u\x1b[?1049h\x1b[>5u\x1b[?1049l\x1b[<u");
+        assert_eq!(left.showing(), Grid::Main);
+        assert_eq!(left.kitty_stack(Grid::Main), [0u32; 0]);
     }
 
     #[test]
@@ -330,8 +281,8 @@ mod tests {
             bytes.extend(format!("\x1b[>{flags}u").bytes());
         }
         let ledger = fed(&bytes);
-        assert_eq!(ledger.kitty_stack().len(), KITTY_STACK_LIMIT);
-        assert_eq!(ledger.kitty_stack().last(), Some(&39));
+        assert_eq!(ledger.kitty_stack(Grid::Main).len(), KITTY_STACK_LIMIT);
+        assert_eq!(ledger.kitty_stack(Grid::Main).last(), Some(&39));
     }
 
     #[test]
@@ -343,55 +294,28 @@ mod tests {
     }
 
     #[test]
-    fn the_title_is_the_last_one_set_with_its_semicolons() {
-        assert_eq!(
-            fed(b"\x1b]0;first\x07\x1b]2;a;b\x1b\\").title(),
-            Some(&b"a;b"[..])
-        );
-    }
-
-    #[test]
-    fn saving_and_restoring_the_cursor_are_events() {
-        let mut ledger = Ledger::new();
-        let events: Vec<_> = b"\x1b[s\x1b7\x1b[u\x1b[1;2s"
-            .iter()
-            .filter_map(|byte| ledger.step(*byte))
-            .collect();
-        assert_eq!(
-            events,
-            [
-                Event::Saved(CursorSave::Csi),
-                Event::Saved(CursorSave::Dec),
-                Event::RestoredCsi
-            ]
-        );
-    }
-
-    #[test]
     fn a_full_reset_forgets_everything() {
         let ledger = fed(b"\x1b[?1004h\x1b[>1u\x1b[3;9r\x1b=\x1bc");
-        assert!(ledger.modes().is_empty());
-        assert_eq!(ledger.kitty_stack(), [0u32; 0]);
+        assert_eq!(ledger.modes().count(), 0);
+        assert_eq!(ledger.kitty_stack(Grid::Main), [0u32; 0]);
         assert!(!ledger.margins_set());
         assert!(!ledger.application_keypad());
     }
 
     #[test]
     fn a_mode_reset_that_starts_on_is_tracked_until_it_is_set_again() {
-        assert!(fed(b"\x1b[?7l\x1b[?25l").modes().contains(&Mode::Autowrap));
         assert!(
             fed(b"\x1b[?7l\x1b[?25l")
                 .modes()
-                .contains(&Mode::CursorVisible)
+                .any(|mode| mode == Mode::Autowrap)
         );
-        assert!(fed(b"\x1b[?7l\x1b[?7h").modes().is_empty());
-        assert!(fed(b"\x1b[?7h").modes().is_empty());
-    }
-
-    #[test]
-    fn synchronized_output_is_on_between_its_set_and_reset() {
-        assert!(fed(b"\x1b[?2026h").synchronized());
-        assert!(!fed(b"\x1b[?2026h\x1b[?2026l").synchronized());
+        assert!(
+            fed(b"\x1b[?7l\x1b[?25l")
+                .modes()
+                .any(|mode| mode == Mode::CursorVisible)
+        );
+        assert_eq!(fed(b"\x1b[?7l\x1b[?7h").modes().count(), 0);
+        assert_eq!(fed(b"\x1b[?7h").modes().count(), 0);
     }
 
     #[test]
@@ -399,6 +323,6 @@ mod tests {
         let mut ledger = Ledger::new();
         ledger.feed(b"\x1b[?10");
         ledger.feed(b"04h");
-        assert!(ledger.modes().contains(&Mode::FocusReports));
+        assert!(ledger.modes().any(|mode| mode == Mode::FocusReports));
     }
 }

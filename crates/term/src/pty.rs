@@ -10,13 +10,13 @@ use std::{
 };
 
 use agent_core::process::LaunchSpec;
-use portable_pty::{Child, CommandBuilder, MasterPty, native_pty_system};
+use portable_pty::{Child, MasterPty, native_pty_system};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use crate::clipboard::{ClipboardScanner, ClipboardWrite};
 use crate::escapes::{Sequence, consume};
-use crate::hosted::{pty_size, to_io};
+use crate::hosted::{pty_size, start, to_io};
 use crate::{Emulator, Modes, Screen, Selection, TermSize};
 
 /// Output chunks buffered before the reader waits for the UI to catch up.
@@ -130,20 +130,20 @@ impl<E: Emulator> Terminal<E> {
     pub fn spawn(spec: &LaunchSpec, size: TermSize, emulator: E) -> io::Result<Self> {
         let pair = native_pty_system().openpty(pty_size(size)).map_err(to_io)?;
 
-        let mut cmd = CommandBuilder::new(spec.program());
-        cmd.args(spec.arguments());
-        if let Some(cwd) = spec.working_dir() {
-            cmd.cwd(cwd);
-        }
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        for key in spec.removed_environment() {
-            cmd.env_remove(key);
-        }
-        for (key, value) in spec.environment() {
-            cmd.env(key, value);
-        }
-        let child = pair.slave.spawn_command(cmd).map_err(to_io)?;
+        let child = start(&*pair.slave, spec.program(), |cmd| {
+            cmd.args(spec.arguments());
+            if let Some(cwd) = spec.working_dir() {
+                cmd.cwd(cwd);
+            }
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("COLORTERM", "truecolor");
+            for key in spec.removed_environment() {
+                cmd.env_remove(key);
+            }
+            for (key, value) in spec.environment() {
+                cmd.env(key, value);
+            }
+        })?;
         drop(pair.slave);
         let pid = child
             .process_id()
@@ -366,14 +366,14 @@ mod tests {
     use agent_core::process::LaunchSpec;
 
     use super::{TAIL_KEPT, Terminal, keep_tail, last_line, wait_until};
-    use crate::{PATIENCE, TermSize, Vt100, area_size};
+    use crate::{Ghostty, PATIENCE, TermSize, area_size};
 
-    fn printing(script: &str) -> Terminal<Vt100> {
+    fn printing(script: &str) -> Terminal<Ghostty> {
         let size: TermSize = area_size(ratatui::layout::Rect::new(0, 0, 80, 24)).expect("a size");
         Terminal::spawn(
             &LaunchSpec::new("sh").arg("-c").arg(script),
             size,
-            Vt100::new(size),
+            Ghostty::new(size),
         )
         .expect("spawned")
     }
